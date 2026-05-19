@@ -15,7 +15,7 @@
 pyo3_bindgen::import_python!("pygal");
 
 fn main() -> pyo3::PyResult<()> {
-    pyo3::Python::with_gil(|py| {
+    pyo3::Python::attach(|py| {
         let bar_chart = pygal::Bar::new(
             py,
             (),

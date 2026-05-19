@@ -32,10 +32,6 @@ allow = [
     "Unicode-3.0",                    # https://spdx.org/licenses/Unicode-3.0.html
 ]
 exceptions = []
-[[licenses.clarify]]
-crate = "ring"
-expression = "ISC"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
 # Considered when running `cargo deny check sources`
 # https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html

@@ -19,7 +19,7 @@
 //! pyo3_bindgen = { version = "0.5" }
 //!
 //! [dependencies]
-//! pyo3 = { version = "0.21", features = ["auto-initialize"] }
+//! pyo3 = { version = "0.28", features = ["auto-initialize"] }
 //! ```
 //!
 //! Then, create a [`build.rs`](https://doc.rust-lang.org/cargo/reference/build-scripts.html) script in the root of your crate that generates bindings to the selected Python modules. In this example, the bindings are simultaneously generated for the "os", "posixpath", and "sys" Python modules. At the end of the generation process, the Rust bindings are written to `${OUT_DIR}/bindings.rs`.
@@ -38,15 +38,14 @@
 //! }
 //! ```
 //!
-//! Afterwards, you can include the generated Rust code via the `include!` macro anywhere in your crate and use the generated bindings as regular Rust modules. However, the bindings must be used within the `pyo3::Python::with_gil` closure to ensure that Python [GIL](https://wiki.python.org/moin/GlobalInterpreterLock) is held.
+//! Afterwards, you can include the generated Rust code via the `include!` macro anywhere in your crate and use the generated bindings as regular Rust modules. The bindings take a `pyo3::Python<'_>` token and can be called from a `pyo3::Python::attach` closure.
 //!
 //! ```ignore
 //! //! src/main.rs
 //! include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 //!
 //! fn main() -> pyo3::PyResult<()> {
-//!     # pyo3::prepare_freethreaded_python();
-//!     pyo3::Python::with_gil(|py| {
+//!     pyo3::Python::attach(|py| {
 //!         // Get the path to the Python executable via "sys" Python module
 //!         let python_exe_path = sys::executable(py)?;
 //!         // Get the current working directory via "os" Python module
@@ -69,7 +68,7 @@
 //! pyo3_bindgen = { version = "0.5", features = ["macros"] }
 //! ```
 //!
-//! Subsequently, the `import_python!` macro can be used to generate Rust bindings for the selected Python modules anywhere in your crate. As demonstrated in the example below, Rust bindings are generated for the "math" Python module and can directly be used in the same scope. Similar to the previous approach, the generated bindings must be used within the `pyo3::Python::with_gil` closure to ensure that Python [GIL](https://wiki.python.org/moin/GlobalInterpreterLock) is held.
+//! Subsequently, the `import_python!` macro can be used to generate Rust bindings for the selected Python modules anywhere in your crate. As demonstrated in the example below, Rust bindings are generated for the "math" Python module and can directly be used in the same scope. Similar to the previous approach, call the generated bindings while attached to Python via `pyo3::Python::attach`.
 //!
 //! > As opposed to using build scripts, this approach does not offer the same level of customization via `pyo3_bindgen::Config`. Furthermore, the procedural macro is quite experimental and might not work in all cases.
 //!
@@ -81,8 +80,7 @@
 //! // a) 🐍 Pi from Python "math" module
 //! // b) 🦀 Pi from Rust standard library
 //! // c) 🥧 Pi from your favourite bakery
-//! # pyo3::prepare_freethreaded_python();
-//! pyo3::Python::with_gil(|py| {
+//! pyo3::Python::attach(|py| {
 //!     let python_pi = math::pi(py).unwrap();
 //!     let rust_pi = std::f64::consts::PI;
 //!     assert_eq!(python_pi, rust_pi);

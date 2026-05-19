@@ -43,7 +43,7 @@ fn conditioned_dedup(input: &mut String, mut predicate: impl FnMut(char) -> bool
     let mut previous = None;
     input.retain(|c| {
         if predicate(c) {
-            Some(c) != std::mem::replace(&mut previous, Some(c))
+            Some(c) != previous.replace(c)
         } else {
             previous = None;
             true

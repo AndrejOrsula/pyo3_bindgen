@@ -2,7 +2,7 @@ use super::{FunctionImplementation, Ident, Path, TraitMethod};
 use crate::{typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
-use pyo3::{prelude::*, types::IntoPyDict, ToPyObject};
+use pyo3::{prelude::*, types::IntoPyDict};
 use rustc_hash::FxHashMap as HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,14 +52,14 @@ impl Function {
 
         // Extract the signature of the function
         if let Ok(function_signature) = py
-            .import_bound(pyo3::intern!(py, "inspect"))?
+            .import(pyo3::intern!(py, "inspect"))?
             .call_method1(pyo3::intern!(py, "signature"), (function,))
         {
             // Extract the parameters of the function
             let mut parameters = function_signature
                 .getattr(pyo3::intern!(py, "parameters"))?
                 .call_method0(pyo3::intern!(py, "values"))?
-                .iter()?
+                .try_iter()?
                 .map(|param| {
                     let param = param?;
 
@@ -84,20 +84,16 @@ impl Function {
                         }
                     };
 
-                    let default = {
+                    let has_default = {
                         let default = param.getattr(pyo3::intern!(py, "default"))?;
-                        if default.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
-                            None
-                        } else {
-                            Some(default.to_object(py))
-                        }
+                        !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
                     };
 
                     Result::Ok(Parameter {
                         name,
                         kind,
                         annotation,
-                        default,
+                        has_default,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -123,20 +119,13 @@ impl Function {
                     typ: method_typ,
                 } if *method_typ == MethodType::Unknown => {
                     // Get the class object from its class path
-                    let class = py
-                        .import_bound(
-                            class_path
-                                .root()
-                                .unwrap_or_else(|| unreachable!())
-                                .to_py()
-                                .as_str(),
-                        )
-                        .and_then(|root_module| {
-                            class_path.iter().skip(1).try_fold(
-                                root_module.extract::<&pyo3::types::PyAny>()?,
-                                |module, name| module.getattr(name.as_py()),
-                            )
-                        });
+                    let class = py.import(
+                        class_path
+                            .root()
+                            .unwrap_or_else(|| unreachable!())
+                            .to_py()
+                            .as_str(),
+                    );
 
                     // Try to get the static object of the method (from __dict__), which still contains information about what kind of method it is
                     if let Ok(static_fn_obj) = class.and_then(|class| {
@@ -144,14 +133,22 @@ impl Function {
                             .getattr(pyo3::intern!(py, "__dict__"))?
                             .get_item(name.name().as_py())
                     }) {
-                        let locals = [("obj", static_fn_obj)].into_py_dict_bound(py);
+                        let locals = [("obj", static_fn_obj)].into_py_dict(py)?;
                         let method_type = if py
-                            .eval_bound("isinstance(obj, classmethod)", None, Some(&locals))?
+                            .eval(
+                                pyo3::ffi::c_str!("isinstance(obj, classmethod)"),
+                                None,
+                                Some(&locals),
+                            )?
                             .is_truthy()?
                         {
                             MethodType::ClassMethod
                         } else if py
-                            .eval_bound("isinstance(obj, staticmethod)", None, Some(&locals))?
+                            .eval(
+                                pyo3::ffi::c_str!("isinstance(obj, staticmethod)"),
+                                None,
+                                Some(&locals),
+                            )?
                             .is_truthy()?
                         {
                             MethodType::StaticMethod
@@ -211,7 +208,7 @@ impl Function {
                                     name: Ident::from_rs("args"),
                                     kind: ParameterKind::VarPositional,
                                     annotation: Type::PyTuple(vec![Type::Unknown]),
-                                    default: None,
+                                    has_default: false,
                                 },
                                 Parameter {
                                     name: Ident::from_rs("kwargs"),
@@ -220,7 +217,7 @@ impl Function {
                                         key_type: Box::new(Type::Unknown),
                                         value_type: Box::new(Type::Unknown),
                                     })),
-                                    default: None,
+                                    has_default: false,
                                 },
                             ];
                         }
@@ -269,7 +266,7 @@ impl Function {
                         name: Ident::from_rs("args"),
                         kind: ParameterKind::VarPositional,
                         annotation: Type::PyTuple(vec![Type::Unknown]),
-                        default: None,
+                        has_default: false,
                     },
                     Parameter {
                         name: Ident::from_rs("kwargs"),
@@ -278,7 +275,7 @@ impl Function {
                             key_type: Box::new(Type::Unknown),
                             value_type: Box::new(Type::Unknown),
                         })),
-                        default: None,
+                        has_default: false,
                     },
                 ];
             }
@@ -299,7 +296,7 @@ impl Function {
                         name: Ident::from_rs("args"),
                         kind: ParameterKind::VarPositional,
                         annotation: Type::PyTuple(vec![Type::Unknown]),
-                        default: None,
+                        has_default: false,
                     },
                     Parameter {
                         name: Ident::from_rs("kwargs"),
@@ -308,7 +305,7 @@ impl Function {
                             key_type: Box::new(Type::Unknown),
                             value_type: Box::new(Type::Unknown),
                         })),
-                        default: None,
+                        has_default: false,
                     },
                 ],
                 return_annotation: Type::Unknown,
@@ -394,7 +391,8 @@ impl Function {
             } => {
                 quote::quote! {
                     fn #function_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                         #(#param_idents: #param_types),*
                     ) -> ::pyo3::PyResult<#return_type>
                 }
@@ -408,7 +406,7 @@ impl Function {
                     loop {
                         let ident = Ident::from_py(&format!(
                             "call{}",
-                            (i > 0).then(|| i.to_string()).unwrap_or_default()
+                            if i > 0 { i.to_string() } else { String::new() }
                         ));
                         if !scoped_function_idents.contains(&&ident) {
                             break ident;
@@ -419,7 +417,8 @@ impl Function {
                 .try_into()?;
                 quote::quote! {
                     fn #call_fn_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                         #(#param_idents: #param_types),*
                     ) -> ::pyo3::PyResult<#return_type>
                 }
@@ -433,7 +432,7 @@ impl Function {
                     loop {
                         let ident = Ident::from_py(&format!(
                             "new{}",
-                            (i > 0).then(|| i.to_string()).unwrap_or_default()
+                            if i > 0 { i.to_string() } else { String::new() }
                         ));
                         if !scoped_function_idents.contains(&&ident) {
                             break ident;
@@ -446,7 +445,7 @@ impl Function {
                     pub fn #new_fn_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
                         #(#param_idents: #param_types),*
-                    ) -> ::pyo3::PyResult<::pyo3::Bound<'py, Self>>
+                    ) -> ::pyo3::PyResult<Self>
                 }
             }
             _ => {
@@ -461,19 +460,11 @@ impl Function {
         impl_fn.extend(fn_contract.clone());
 
         // If the function is a method with `self` as a parameter, extract the Python marker from `self`
-        let maybe_extract_py = match &self.typ {
-            FunctionType::Method {
-                typ: MethodType::InstanceMethod | MethodType::Callable,
-                ..
-            } => quote::quote! {
-                let py = self.py();
-            },
-            _ => TokenStream::new(),
-        };
+        let maybe_extract_py = TokenStream::new();
 
         // Function body (function dispatcher)
         let function_dispatcher = match &self.typ {
-            FunctionType::Function | FunctionType::Closure => pyo3::Python::with_gil(|py| {
+            FunctionType::Function | FunctionType::Closure => pyo3::Python::attach(|py| {
                 self.name
                     .parent()
                     .unwrap_or_else(|| unreachable!())
@@ -482,13 +473,13 @@ impl Function {
             FunctionType::Method {
                 class_path,
                 typ: MethodType::ClassMethod | MethodType::StaticMethod | MethodType::Constructor,
-            } => pyo3::Python::with_gil(|py| class_path.import_quote(py)),
+            } => pyo3::Python::attach(|py| class_path.import_quote(py)),
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
                 ..
             } => {
                 quote::quote! {
-                    self
+                    self.bind(py)
                 }
             }
             FunctionType::Method {
@@ -532,13 +523,13 @@ impl Function {
                 let n_args_fixed = positional_args_idents.len();
                 quote::quote! {
                     {
-                        let mut __internal__args = Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
-                        __internal__args.extend([#(::pyo3::ToPyObject::to_object(&#positional_args_idents, py),)*]);
-                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(#var_positional_args_ident).map(|__internal__arg| ::pyo3::ToPyObject::to_object(&__internal__arg, py)));
-                        ::pyo3::types::PyTuple::new_bound(
+                        let mut __internal__args = Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(&#var_positional_args_ident));
+                        __internal__args.extend([#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*]);
+                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(&#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
+                        ::pyo3::types::PyTuple::new(
                             py,
                             __internal__args,
-                        )
+                        )?
                     }
                 }
             }
@@ -548,10 +539,10 @@ impl Function {
             }
         } else {
             quote::quote! {
-                ::pyo3::types::PyTuple::new_bound(
+                ::pyo3::types::PyTuple::new(
                     py,
-                    [#(::pyo3::ToPyObject::to_object(&#positional_args_idents, py),)*],
-                )
+                    [#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*],
+                )?
             }
         };
         // Function body: keyword args
@@ -584,7 +575,7 @@ impl Function {
                     {
                         let __internal__kwargs = #var_keyword_args_ident;
                         #(
-                            ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents);
+                            ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
                         )*
                         __internal__kwargs
                     }
@@ -592,14 +583,14 @@ impl Function {
             }
         } else if keyword_args_idents.is_empty() {
             quote::quote! {
-                ::pyo3::types::PyDict::new_bound(py)
+                ::pyo3::types::PyDict::new(py)
             }
         } else {
             quote::quote! {
                 {
-                    let __internal__kwargs = ::pyo3::types::PyDict::new_bound(py);
+                    let __internal__kwargs = ::pyo3::types::PyDict::new(py);
                     #(
-                        ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents);
+                        ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
                     )*
                     __internal__kwargs
                 }
@@ -646,9 +637,9 @@ impl Function {
             {
                 #maybe_extract_py
                 #param_preprocessing
-                ::pyo3::types::PyAnyMethods::extract(
+                ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
                     &#call?
-                )
+                )?)
             }
         });
 
@@ -670,7 +661,7 @@ struct Parameter {
     name: Ident,
     kind: ParameterKind,
     annotation: Type,
-    default: Option<pyo3::Py<pyo3::types::PyAny>>,
+    has_default: bool,
 }
 
 impl PartialEq for Parameter {
@@ -678,7 +669,7 @@ impl PartialEq for Parameter {
         self.name == other.name
             && self.kind == other.kind
             && self.annotation == other.annotation
-            && self.default.is_some() == other.default.is_some()
+            && self.has_default == other.has_default
     }
 }
 
@@ -689,7 +680,7 @@ impl std::hash::Hash for Parameter {
         self.name.hash(state);
         self.kind.hash(state);
         self.annotation.hash(state);
-        self.default.is_some().hash(state);
+        self.has_default.hash(state);
     }
 }
 

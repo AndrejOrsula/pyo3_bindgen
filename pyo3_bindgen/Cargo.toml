@@ -22,6 +22,8 @@ default = []
 macros = ["dep:pyo3_bindgen_macros"]
 # Enables type mapping between Python `numpy::ndarray` and Rust `numpy::PyArray`
 numpy = ["pyo3_bindgen_engine/numpy"]
+# Enables mapping between Python `num_complex` and Rust `num_complex`
+num-complex = ["pyo3_bindgen_engine/num-complex"]
 
 [package.metadata.docs.rs]
 all-features = true

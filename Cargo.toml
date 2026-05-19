@@ -39,15 +39,15 @@ assert_cmd = { version = "2" }
 clap = { version = "4.5", features = ["derive"] }
 criterion = { version = "0.5" }
 indoc = { version = "2" }
-itertools = { version = "0.12" }
+itertools = { version = "0.13" }
 libc = { version = "0.2" }
 predicates = { version = "3" }
 prettyplease = { version = "0.2" }
 proc-macro2 = { version = "1" }
-pyo3 = { version = "0.21", default-features = false }
-pyo3-build-config = { version = "0.22", features = ["resolve-config"] }
+pyo3 = { version = "0.28.3", default-features = false, features = ["py-clone"] }
+pyo3-build-config = { version = "0.28.3", features = ["resolve-config"] }
 quote = { version = "1" }
-rustc-hash = { version = "1" }
+rustc-hash = { version = "2" }
 syn = { version = "2" }
-thiserror = { version = "1" }
-typed-builder = { version = "0.18" }
+thiserror = { version = "2" }
+typed-builder = { version = "0.20" }

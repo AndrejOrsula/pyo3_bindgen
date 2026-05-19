@@ -24,7 +24,7 @@ pub struct Module {
 
 impl Module {
     pub fn empty(py: pyo3::Python, name: Path) -> Result<Self> {
-        let module = py.import_bound(name.to_py().as_str())?;
+        let module = py.import(name.to_py().as_str())?;
 
         // Extract the docstring of the module
         let docstring = {
@@ -84,7 +84,7 @@ impl Module {
 
         // Extract the list of all attribute names in the module
         module
-            .dir()
+            .dir()?
             .iter()
             // Convert each attribute name to an identifier
             .map(|attr_name| Ident::from_py(&attr_name.to_string()))
@@ -143,7 +143,7 @@ impl Module {
                             let attr_type = if i == origin.len() - 1 {
                                 attr_type.clone()
                             } else {
-                                py.get_type_bound::<pyo3::types::PyModule>()
+                                py.get_type::<pyo3::types::PyModule>()
                             };
                             cfg.is_attr_allowed(attr_name, &attr_module, &attr_type)
                         });
@@ -170,7 +170,7 @@ impl Module {
                     }
                     AttributeVariant::Class => {
                         let class =
-                            Class::parse(cfg, attr.downcast().unwrap_or_else(|_| unreachable!(
+                            Class::parse(cfg, attr.cast().unwrap_or_else(|_| unreachable!(
                                 "The attribute is known to be a class at this point"
                             )), attr_name_full)?;
                         classes.push(class);
@@ -221,11 +221,11 @@ impl Module {
                         .find(|import| import.target == full_submodule_name)
                     {
                         if let Ok(submodule) = py
-                            .import_bound(full_submodule_name.to_py().as_str())
+                            .import(full_submodule_name.to_py().as_str())
                             .map_err(crate::PyBindgenError::from)
                             .map(|attr| {
                                 <pyo3::Bound<'_, PyAny> as Clone>::clone(&attr)
-                                    .downcast_into::<pyo3::types::PyModule>()
+                                    .cast_into::<pyo3::types::PyModule>()
                                     .unwrap()
                             })
                             .and_then(|module| Self::parse(cfg, &module))
@@ -276,11 +276,11 @@ impl Module {
                     }
 
                     // Try to import both as a package and as a attribute of the current module
-                    py.import_bound(full_submodule_name.to_py().as_str())
+                    py.import(full_submodule_name.to_py().as_str())
                         .or_else(|_| {
                             module
                                 .getattr(submodule_name.as_py())
-                                .and_then(|attr| Ok(attr.downcast_into::<pyo3::types::PyModule>()?))
+                                .and_then(|attr| Ok(attr.cast_into::<pyo3::types::PyModule>()?))
                         })
                         .ok()
                 })
@@ -368,7 +368,6 @@ impl Module {
                 all_types
                     .iter()
                     .filter(|&path| path.starts_with(&import.origin))
-                    .cloned()
                     .map(|path| {
                         let imported_path = {
                             if let Some(stripped_path) = path
@@ -383,7 +382,7 @@ impl Module {
                                 import.target.name().to_owned().into()
                             }
                         };
-                        let relative_path = self.name.relative_to(&path, false);
+                        let relative_path = self.name.relative_to(path, false);
                         (imported_path, relative_path)
                     })
             }))
@@ -483,18 +482,17 @@ impl Module {
                 /// Embed the Python source code of the module into the Python interpreter
                 /// in order to enable the use of the generated Rust bindings.
                 pub fn pyo3_embed_python_source_code<'py>(py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<()> {
-                    const SOURCE_CODE: &str = #source_code;
                     pyo3::types::PyAnyMethods::set_item(
                         &pyo3::types::PyAnyMethods::getattr(
-                            py.import_bound(pyo3::intern!(py, "sys"))?.as_any(),
+                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
                             pyo3::intern!(py, "modules"),
                         )?,
                         #module_name,
-                        pyo3::types::PyModule::from_code_bound(
+                        pyo3::types::PyModule::from_code(
                             py,
-                            SOURCE_CODE,
-                            #file_name,
-                            #module_name,
+                            ::pyo3::ffi::c_str!(#source_code),
+                            ::pyo3::ffi::c_str!(#file_name),
+                            ::pyo3::ffi::c_str!(#module_name),
                         )?,
                     )
                 }
@@ -526,12 +524,12 @@ impl Module {
         module: &pyo3::Bound<pyo3::types::PyModule>,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
-        let pkgutil = py.import_bound(pyo3::intern!(py, "pkgutil"))?;
+        let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
 
         // Extract the paths of the module
         let module_paths = module
             .getattr(pyo3::intern!(py, "__path__"))?
-            .iter()?
+            .try_iter()?
             .map(|x| Ok(std::path::PathBuf::from(x?.to_string())))
             .collect::<Result<Vec<_>>>()?;
 
@@ -539,7 +537,7 @@ impl Module {
         let module_name = Path::from_py(&module.name().unwrap().to_string());
         pkgutil
             .call_method1(pyo3::intern!(py, "iter_modules"), (module_paths,))?
-            .iter()?
+            .try_iter()?
             .map(|submodule| {
                 Ok(Ident::from_py(
                     &submodule?.getattr(pyo3::intern!(py, "name"))?.to_string(),
@@ -551,7 +549,7 @@ impl Module {
                     cfg.is_attr_allowed(
                         submodule_name,
                         &module_name,
-                        &py.get_type_bound::<pyo3::types::PyModule>(),
+                        &py.get_type::<pyo3::types::PyModule>(),
                     )
                 })
             })
@@ -579,6 +577,7 @@ impl Module {
         {
             let public_attr_names_set: HashSet<_> = module
                 .dir()
+                .unwrap_or_else(|_| unreachable!())
                 .iter()
                 .map(|attr_name| Ident::from_py(&attr_name.to_string()))
                 .filter(|attr_name| !attr_name.as_py().starts_with('_'))
@@ -654,7 +653,7 @@ impl Module {
             loop {
                 let ident = Ident::from_py(&format!(
                     "call{}",
-                    (i > 0).then(|| i.to_string()).unwrap_or_default()
+                    if i > 0 { i.to_string() } else { String::new() }
                 ));
                 if !self.check_ident_exists_immediate(&ident, true) {
                     break ident;

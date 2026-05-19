@@ -24,10 +24,16 @@ impl AttributeVariant {
         owner_name: &Path,
         consider_import: bool,
     ) -> Result<Self> {
-        let inspect = py.import_bound("inspect")?;
+        let inspect = py.import("inspect")?;
 
         // Get the name and module of the attribute type
-        let attr_type_name = Ident::from_py(&attr_type.name().unwrap_or_default());
+        let attr_type_name = Ident::from_py(
+            attr_type
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+                .as_str(),
+        );
         let attr_type_module = Path::from_py(
             &attr_type
                 .getattr(pyo3::intern!(py, "__module__"))

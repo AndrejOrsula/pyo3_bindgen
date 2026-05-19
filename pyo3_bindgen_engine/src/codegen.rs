@@ -75,10 +75,10 @@ impl Codegen {
 
     /// Add a Python module by its name to the list of modules for which to generate bindings.
     pub fn module_name(self, module_name: &str) -> Result<Self> {
-        #[cfg(not(PyPy))]
-        pyo3::prepare_freethreaded_python();
-        pyo3::Python::with_gil(|py| {
-            let module = py.import_bound(module_name)?;
+        #[cfg(not(any(PyPy, GraalPy)))]
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let module = py.import(module_name)?;
             self.module(&module)
         })
     }
@@ -96,14 +96,16 @@ impl Codegen {
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
         self.embedded_source_code
             .insert(module_name.to_owned(), source_code.to_owned());
-        #[cfg(not(PyPy))]
-        pyo3::prepare_freethreaded_python();
-        pyo3::Python::with_gil(|py| {
-            let module = pyo3::types::PyModule::from_code_bound(
+        #[cfg(not(any(PyPy, GraalPy)))]
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let module = pyo3::types::PyModule::from_code(
                 py,
-                source_code,
-                &format!("{module_name}/__init__.py"),
-                module_name,
+                std::ffi::CString::new(source_code).unwrap().as_c_str(),
+                std::ffi::CString::new(format!("{module_name}/__init__.py"))
+                    .unwrap()
+                    .as_c_str(),
+                std::ffi::CString::new(module_name).unwrap().as_c_str(),
             )?;
             self.module(&module)
         })
@@ -193,13 +195,13 @@ impl Codegen {
             .collect_vec();
 
         // Parse the external imports and add them to the module tree
-        pyo3::Python::with_gil(|py| {
+        pyo3::Python::attach(|py| {
             external_imports
                 .iter()
                 // Get the last valid module within the path of the import
                 .map(|import| {
                     let mut last_module = py
-                        .import_bound(
+                        .import(
                             import
                                 .root()
                                 .unwrap_or_else(|| unreachable!())
@@ -209,7 +211,7 @@ impl Codegen {
                         .unwrap();
                     for path in &import[1..] {
                         if let Ok(attr) = last_module.getattr(path.as_py()) {
-                            if let Ok(module) = attr.downcast_into::<pyo3::types::PyModule>() {
+                            if let Ok(module) = attr.cast_into::<pyo3::types::PyModule>() {
                                 last_module = module;
                             } else {
                                 break;
@@ -232,7 +234,7 @@ impl Codegen {
                                 .map(|a| a.to_string())
                                 .unwrap_or_default(),
                         ),
-                        &py.get_type_bound::<pyo3::types::PyModule>(),
+                        &py.get_type::<pyo3::types::PyModule>(),
                     )
                 })
                 .try_for_each(|module| {
@@ -254,7 +256,7 @@ impl Codegen {
         // Canonicalize the module tree, such that no submodules remain at the top-level
         // Example: If `mod.submod.subsubmod` is currently top-level, it will be embedded as submodule into `mod.submod`
         //          and `mod.submod` will be embedded in top-level `mod`
-        pyo3::Python::with_gil(|py| {
+        pyo3::Python::attach(|py| {
             self.modules.iter_mut().for_each(|module| {
                 if module.name.len() > 1 {
                     *module =

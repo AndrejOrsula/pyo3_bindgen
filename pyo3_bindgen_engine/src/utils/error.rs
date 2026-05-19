@@ -5,7 +5,7 @@ pub enum PyBindgenError {
     IoError(#[from] std::io::Error),
     #[error(transparent)]
     PyError(#[from] pyo3::PyErr),
-    #[error("Failed to downcast Python object")]
+    #[error("Failed to cast Python object")]
     PyDowncastError,
     #[error(transparent)]
     SynError(#[from] syn::Error),
@@ -15,10 +15,4 @@ pub enum PyBindgenError {
     CodegenError(String),
     #[error(transparent)]
     Infallible(#[from] std::convert::Infallible),
-}
-
-impl From<pyo3::PyDowncastError<'_>> for PyBindgenError {
-    fn from(value: pyo3::PyDowncastError) -> Self {
-        pyo3::PyErr::from(value).into()
-    }
 }

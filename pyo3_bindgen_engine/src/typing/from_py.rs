@@ -12,7 +12,7 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyAny>> for Type {
             none if none.is_none() => Ok(Self::Unknown),
             // Handle PyType
             t if t.is_instance_of::<pyo3::types::PyType>() => {
-                let x = t.downcast_into::<pyo3::types::PyType>().unwrap();
+                let x = t.cast_into::<pyo3::types::PyType>().unwrap();
                 Self::try_from(x)
             }
             // Handle typing
@@ -28,12 +28,7 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyAny>> for Type {
             // Handle everything else as string
             _ => {
                 if value.is_instance_of::<pyo3::types::PyString>() {
-                    Self::from_str(
-                        value
-                            .downcast::<pyo3::types::PyString>()
-                            .unwrap()
-                            .to_str()?,
-                    )
+                    Self::from_str(value.cast::<pyo3::types::PyString>().unwrap().to_str()?)
                 } else {
                     Self::from_str(&value.to_string())
                 }
@@ -51,7 +46,7 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
             t if t.is_subclass_of::<pyo3::types::PyByteArray>()? => Self::PyByteArray,
             t if t.is_subclass_of::<pyo3::types::PyBytes>()? => Self::PyBytes,
             t if t.is_subclass_of::<pyo3::types::PyFloat>()? => Self::PyFloat,
-            t if t.is_subclass_of::<pyo3::types::PyLong>()? => Self::PyLong,
+            t if t.is_subclass_of::<pyo3::types::PyInt>()? => Self::PyInt,
             t if t.is_subclass_of::<pyo3::types::PyString>()? => Self::PyString,
 
             // Collections
@@ -124,12 +119,9 @@ impl Type {
         if let Ok(wrapping_type) = value.getattr(pyo3::intern!(py, "__origin__")) {
             let wrapping_type = Self::try_from(wrapping_type)?;
             Ok(
-                if let Ok(inner_types) =
-                    value
-                        .getattr(pyo3::intern!(py, "__args__"))
-                        .and_then(|inner_types| {
-                            Ok(inner_types.downcast_into::<pyo3::types::PyTuple>()?)
-                        })
+                if let Ok(inner_types) = value
+                    .getattr(pyo3::intern!(py, "__args__"))
+                    .and_then(|inner_types| Ok(inner_types.cast_into::<pyo3::types::PyTuple>()?))
                 {
                     let inner_types = inner_types
                         .iter()
@@ -220,7 +212,7 @@ impl std::str::FromStr for Type {
             "bytearray" => Self::PyByteArray,
             "bytes" => Self::PyBytes,
             "float" => Self::PyFloat,
-            "int" => Self::PyLong,
+            "int" => Self::PyInt,
             "str" => Self::PyString,
 
             // Enums

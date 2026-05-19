@@ -34,13 +34,13 @@ impl Type {
                     .contains("PyAny") =>
             {
                 quote! {
-                    let #ident = ::pyo3::types::IntoPyDict::into_py_dict_bound(#ident, py);
+                    let #ident = ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?;
                 }
             }
             Self::PyTuple(inner_types) if inner_types.len() < 2 => {
                 quote! {
-                    let #ident = ::pyo3::IntoPy::<::pyo3::Py<::pyo3::types::PyTuple>>::into_py(#ident, py);
-                    let #ident = #ident.bind(py);
+                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?
+                        .cast_into::<::pyo3::types::PyTuple>()?;
                 }
             }
             Self::PyAny
@@ -50,15 +50,13 @@ impl Type {
             | Self::PyDelta
             | Self::PyEllipsis => {
                 quote! {
-                    let #ident = ::pyo3::IntoPy::<::pyo3::Py<::pyo3::types::PyAny>>::into_py(#ident, py);
-                    let #ident = #ident.bind(py);
+                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
                 }
             }
             #[cfg(not(all(not(Py_LIMITED_API), not(PyPy))))]
             Self::PyFunction { .. } => {
                 quote! {
-                    let #ident = ::pyo3::IntoPy::<::pyo3::Py<::pyo3::types::PyAny>>::into_py(#ident, py);
-                    let #ident = #ident.bind(py);
+                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
                 }
             }
             Self::Other(type_name)
@@ -66,8 +64,7 @@ impl Type {
                     && !local_types.contains_key(&Path::from_py(type_name)) =>
             {
                 quote! {
-                    let #ident = ::pyo3::IntoPy::<::pyo3::Py<::pyo3::types::PyAny>>::into_py(#ident, py);
-                    let #ident = #ident.bind(py);
+                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
                 }
             }
             Self::Optional(inner_type) => match inner_type.as_ref() {
@@ -84,9 +81,9 @@ impl Type {
                 {
                     quote! {
                         let #ident = if let Some(#ident) = #ident {
-                            ::pyo3::types::IntoPyDict::into_py_dict_bound(#ident, py)
+                            ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
                         } else {
-                            ::pyo3::types::PyDict::new_bound(py)
+                            ::pyo3::types::PyDict::new(py)
                         };
                     }
                 }
@@ -100,7 +97,7 @@ impl Type {
         match self {
             Self::PyAny | Self::Unknown => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                quote!(impl ::pyo3::IntoPyObject<'py>),
             ),
             Self::Other(..) => self.map_type(local_types),
 
@@ -108,7 +105,7 @@ impl Type {
             Self::PyBool => OutputType::new_identical(quote!(bool)),
             Self::PyByteArray | Self::PyBytes => OutputType::new(quote!(Vec<u8>), quote!(&[u8])),
             Self::PyFloat => OutputType::new_identical(quote!(f64)),
-            Self::PyLong => OutputType::new_identical(quote!(i64)),
+            Self::PyInt => OutputType::new_identical(quote!(i64)),
             Self::PyString => OutputType::new(quote!(::std::string::String), quote!(&str)),
 
             // Enums
@@ -120,14 +117,14 @@ impl Type {
                 // TODO: Support Rust enums where possible | alternatively, overload functions for each variant
                 OutputType::new(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                    quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                    quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
             Self::PyNone => {
                 // TODO: Determine if PyNone is even possible
                 OutputType::new(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                    quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                    quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
 
@@ -146,7 +143,7 @@ impl Type {
                 } else {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyDict>),
-                        quote!(impl ::pyo3::types::IntoPyDict),
+                        quote!(impl ::pyo3::types::IntoPyDict<'py>),
                     )
                 }
             }
@@ -186,7 +183,7 @@ impl Type {
                 if inner_types.len() < 2 {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
-                        quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyTuple>>),
+                        quote!(impl ::pyo3::IntoPyObject<'py>),
                     )
                 } else if inner_types.len() == 2
                     && *inner_types.last().unwrap_or_else(|| unreachable!()) == Self::PyEllipsis
@@ -230,11 +227,11 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyDateTime>),
             ),
             Self::PyDelta => {
-                // The trait `ToPyObject` is not implemented for `Duration`, so we can't use it here yet
+                // `Duration` does not round-trip cleanly through PyO3 conversion traits yet.
                 // OutputType::new_identical(quote!(::std::time::Duration))
                 OutputType::new(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                    quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                    quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
             #[cfg(not(Py_LIMITED_API))]
@@ -266,7 +263,7 @@ impl Type {
                 // TODO: Determine if PyEllipsis is even possible
                 OutputType::new(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                    quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                    quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
             #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
@@ -282,7 +279,7 @@ impl Type {
             #[cfg(not(all(not(Py_LIMITED_API), not(PyPy))))]
             Self::PyFunction { .. } => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+                quote!(impl ::pyo3::IntoPyObject<'py>),
             ),
             Self::PyModule => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyModule>),
@@ -316,20 +313,18 @@ impl Type {
         }
 
         // Try to map the local types
-        let type_name_without_delimiters =
-            type_name.split_once('[').map(|s| s.0).unwrap_or(&type_name);
+        let type_name_without_delimiters = type_name
+            .split_once('[')
+            .map_or(type_name.as_ref(), |s| s.0);
         if let Some(relative_path) = local_types.get(&Path::from_py(type_name_without_delimiters)) {
             let relative_path: syn::Path = relative_path.try_into().unwrap();
-            return OutputType::new(
-                quote!(::pyo3::Bound<'py, #relative_path>),
-                quote!(&::pyo3::Bound<'py, #relative_path>),
-            );
+            return OutputType::new(quote!(#relative_path), quote!(&#relative_path));
         }
 
         // Unhandled types
         OutputType::new(
             quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-            quote!(impl ::pyo3::IntoPy<::pyo3::Py<::pyo3::types::PyAny>>),
+            quote!(impl ::pyo3::IntoPyObject<'py>),
         )
     }
 
@@ -340,8 +335,7 @@ impl Type {
             numpy_ndarray
                 if numpy_ndarray
                     .split_once('[')
-                    .map(|s| s.0)
-                    .unwrap_or(numpy_ndarray)
+                    .map_or(numpy_ndarray, |s| s.0)
                     .split('.')
                     .last()
                     .unwrap_or(numpy_ndarray)

@@ -13,7 +13,7 @@ pub enum Type {
     PyByteArray,
     PyBytes,
     PyFloat,
-    PyLong,
+    PyInt,
     PyString,
 
     // Enums
@@ -82,7 +82,7 @@ impl Type {
                 | Self::PyDelta
                 | Self::PyDict { .. }
                 | Self::PyFrozenSet(..)
-                | Self::PyLong
+                | Self::PyInt
                 | Self::PySet(..)
                 | Self::PyString
         )

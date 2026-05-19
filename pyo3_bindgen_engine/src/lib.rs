@@ -14,3 +14,5 @@ use utils::result::Result;
 pub use codegen::Codegen;
 pub use config::Config;
 pub use utils::{error::PyBindgenError, result::PyBindgenResult};
+
+mod test;

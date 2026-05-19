@@ -47,7 +47,7 @@ impl Property {
             }
             PropertyOwner::Class => {
                 let signature = py
-                    .import_bound(pyo3::intern!(py, "inspect"))?
+                    .import(pyo3::intern!(py, "inspect"))?
                     .getattr(pyo3::intern!(py, "signature"))?;
 
                 if let Ok(getter) = property.getattr(pyo3::intern!(py, "fget")) {
@@ -94,7 +94,7 @@ impl Property {
                                 let param = function_signature
                                     .getattr(pyo3::intern!(py, "parameters"))?
                                     .call_method0(pyo3::intern!(py, "values"))?
-                                    .iter()?
+                                    .try_iter()?
                                     .nth(1)
                                     .unwrap()?;
                                 let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
@@ -245,7 +245,7 @@ impl Property {
         let param_type = self.annotation.clone().into_rs_owned(local_types);
         match &self.owner {
             PropertyOwner::Module => {
-                let import = pyo3::Python::with_gil(|py| {
+                let import = pyo3::Python::attach(|py| {
                     self.name
                         .parent()
                         .unwrap_or_else(|| unreachable!())
@@ -255,9 +255,9 @@ impl Property {
                     fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
-                        ::pyo3::types::PyAnyMethods::extract(
+                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
                             &::pyo3::types::PyAnyMethods::getattr(#import.as_any(), ::pyo3::intern!(py, #param_name))?
-                        )
+                        )?)
                     }
                 });
             }
@@ -266,16 +266,18 @@ impl Property {
 
                 trait_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type>;
                 });
                 impl_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
-                        ::pyo3::types::PyAnyMethods::extract(
-                            &::pyo3::types::PyAnyMethods::getattr(self.as_any(), ::pyo3::intern!(self.py(), #param_name))?
-                        )
+                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
+                            &::pyo3::types::PyAnyMethods::getattr(self.bind(py), ::pyo3::intern!(py, #param_name))?
+                        )?)
                     }
                 });
             }
@@ -322,7 +324,7 @@ impl Property {
         let param_type = self.annotation.clone().into_rs_borrowed(local_types);
         match &self.owner {
             PropertyOwner::Module => {
-                let import = pyo3::Python::with_gil(|py| {
+                let import = pyo3::Python::attach(|py| {
                     self.name
                         .parent()
                         .unwrap_or_else(|| unreachable!())
@@ -341,18 +343,19 @@ impl Property {
             PropertyOwner::Class => {
                 trait_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()>;
                 });
                 impl_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
-                        &'py self,
+                        &self,
+                        py: ::pyo3::marker::Python<'py>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()> {
-                        let py = self.py();
                         #param_preprocessing
-                        ::pyo3::types::PyAnyMethods::setattr(self.as_any(), ::pyo3::intern!(py, #param_name), p_value)
+                        ::pyo3::types::PyAnyMethods::setattr(self.bind(py), ::pyo3::intern!(py, #param_name), p_value)
                     }
                 });
             }

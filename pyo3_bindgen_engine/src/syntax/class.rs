@@ -31,7 +31,7 @@ impl Class {
 
         // Extract the list of all attribute names in the module
         class
-            .dir()
+            .dir()?
             .iter()
             // Convert each attribute name to an identifier
             .map(|attr_name| Ident::from_py(&attr_name.to_string()))
@@ -79,8 +79,7 @@ impl Class {
                         );
                     }
                     AttributeVariant::Class => {
-                        // let subclass =
-                        //     Self::parse(cfg, attr.downcast()?, attr_name_full)?;
+                        // let subclass = Self::parse(cfg, attr.cast()?, attr_name_full)?;
                         // subclasses.push(subclass);
                         eprintln!(
                             "WARN: Subclasses in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.",
@@ -185,21 +184,97 @@ impl Class {
                 }
             }
         };
-        output.extend(quote::quote! {
-            #[repr(transparent)]
-            pub struct #struct_ident(::pyo3::PyAny);
-        });
-
-        // Employ pyo3 macros for native types
-        // Note: Using these macros is probably not the best idea, but it makes possible wrapping around ::pyo3::PyAny instead of ::pyo3::PyObject, which improves usability
         let object_name = self.name.to_py();
+        let object_import = pyo3::Python::attach(|py| self.name.import_quote(py));
         output.extend(quote::quote! {
-            ::pyo3::pyobject_native_type_named!(#struct_ident);
-            ::pyo3::pyobject_native_type_info!(
-                #struct_ident,
-                ::pyo3::pyobject_native_static_type_object!(::pyo3::ffi::PyBaseObject_Type),
-                ::std::option::Option::Some(#object_name)
-            );
+            #[derive(Debug)]
+            pub struct #struct_ident {
+                obj: ::pyo3::Py<::pyo3::types::PyAny>,
+            }
+
+            #[automatically_derived]
+            impl #struct_ident {
+                pub fn from_py_any<'py>(
+                    obj: ::pyo3::Bound<'py, ::pyo3::types::PyAny>,
+                ) -> ::pyo3::PyResult<Self> {
+                    let py = obj.py();
+                    let expected_type = #object_import;
+                    if !::pyo3::types::PyAnyMethods::is_instance(
+                        obj.as_any(),
+                        expected_type.as_any(),
+                    )? {
+                        return ::std::result::Result::Err(
+                            ::pyo3::exceptions::PyTypeError::new_err(
+                                ::std::format!("expected Python instance of '{}'", #object_name),
+                            ),
+                        );
+                    }
+                    ::std::result::Result::Ok(Self { obj: obj.unbind() })
+                }
+
+                pub fn bind<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.obj.bind(py)
+                }
+
+                pub fn as_any<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.bind(py)
+                }
+
+                pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
+                    Self {
+                        obj: self.obj.clone_ref(py),
+                    }
+                }
+
+                pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny> {
+                    self.obj
+                }
+            }
+
+            #[automatically_derived]
+            impl<'py> ::pyo3::FromPyObject<'_, 'py> for #struct_ident {
+                type Error = ::pyo3::PyErr;
+
+                fn extract(
+                    obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
+                ) -> ::std::result::Result<Self, Self::Error> {
+                    Self::from_py_any(obj.to_owned())
+                }
+            }
+
+            #[automatically_derived]
+            impl<'py> ::pyo3::IntoPyObject<'py> for #struct_ident {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Bound<'py, Self::Target>;
+                type Error = ::std::convert::Infallible;
+
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                    ::std::result::Result::Ok(self.obj.into_bound(py))
+                }
+            }
+
+            #[automatically_derived]
+            impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a #struct_ident {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Borrowed<'a, 'py, Self::Target>;
+                type Error = ::std::convert::Infallible;
+
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                    ::std::result::Result::Ok(self.obj.bind_borrowed(py))
+                }
+            }
         });
 
         // Get the names of all methods to avoid name clashes
@@ -285,16 +360,14 @@ impl Class {
             Ident::from_py(&format!("{struct_ident}Methods")).try_into()?;
         let struct_ident_str = struct_ident.to_string();
         output.extend(quote::quote! {
-            /// These methods are defined for the `Bound<'py, T>` smart pointer, so to use
-            /// method call syntax these methods are separated into a trait, because stable
-            /// Rust does not yet support `arbitrary_self_types`.
+            /// These methods are defined on the owning Python object wrapper.
             #[doc(alias = #struct_ident_str)]
             #[automatically_derived]
             pub trait #trait_ident {
                 #method_defs
             }
             #[automatically_derived]
-            impl #trait_ident for ::pyo3::Bound<'_, #struct_ident> {
+            impl #trait_ident for #struct_ident {
                 #method_impls
             }
         });

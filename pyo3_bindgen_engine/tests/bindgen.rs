@@ -1,335 +1,445 @@
-macro_rules! test_bindgen {
-    {
-        $(#[$meta:meta])*
-        $test_name:ident                       $(,)?
-        $(py)?$(python)?$(:)? $code_py:literal $(,)?
-        $(rs)?$(rust)?$(:)?   $code_rs:literal $(,)?
-    } => {
-        #[test]
-        $(#[$meta])*
-        fn $test_name() {
-            // Arrange
-            const CODE_PY: &str = indoc::indoc! { $code_py };
-            const CODE_RS: &str = indoc::indoc! { $code_rs };
+fn generate_bindings(code_py: &str, module_name: &str) -> String {
+    let bindings = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(code_py, module_name)
+        .unwrap()
+        .generate()
+        .unwrap();
 
-            // Act
-            let bindings = pyo3_bindgen_engine::Codegen::default()
-                .module_from_str(CODE_PY, concat!("mod_", stringify!($test_name)))
-                .unwrap()
-                .generate()
-                .unwrap();
+    prettyplease::unparse(&syn::parse_str(&bindings.to_string()).unwrap())
+}
 
-            // Assert
-            fn format_code(input: &str) -> String {
-                prettyplease::unparse(&syn::parse_str(input).unwrap())
+fn assert_bindgen_eq(code_py: &str, module_name: &str, code_rs: &str) {
+    let generated_code = generate_bindings(code_py, module_name);
+    let target_code = prettyplease::unparse(&syn::parse_str(code_rs).unwrap());
+    assert_eq!(
+        generated_code, target_code,
+        "\nGenerated:\n\n{generated_code}"
+    );
+}
+
+#[test]
+fn bindgen_property() {
+    assert_bindgen_eq(
+        indoc::indoc! { r#"
+            my_property: float = 0.42
+        "# },
+        "mod_bindgen_property",
+        indoc::indoc! { r#"
+            #[allow(
+                clippy::all,
+                clippy::nursery,
+                clippy::pedantic,
+                non_camel_case_types,
+                non_snake_case,
+                non_upper_case_globals,
+                unused
+            )]
+            pub mod mod_bindgen_property {
+                /// Embed the Python source code of the module into the Python interpreter
+                /// in order to enable the use of the generated Rust bindings.
+                pub fn pyo3_embed_python_source_code<'py>(
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::pyo3::PyResult<()> {
+                    pyo3::types::PyAnyMethods::set_item(
+                        &pyo3::types::PyAnyMethods::getattr(
+                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
+                            pyo3::intern!(py, "modules"),
+                        )?,
+                        "mod_bindgen_property",
+                        pyo3::types::PyModule::from_code(
+                            py,
+                            ::pyo3::ffi::c_str!("my_property: float = 0.42\n"),
+                            ::pyo3::ffi::c_str!("mod_bindgen_property/__init__.py"),
+                            ::pyo3::ffi::c_str!("mod_bindgen_property"),
+                        )?,
+                    )
+                }
+                pub fn my_property<'py>(
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::pyo3::PyResult<f64> {
+                    ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
+                        &::pyo3::types::PyAnyMethods::getattr(
+                            py.import(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
+                            ::pyo3::intern!(py, "my_property"),
+                        )?,
+                    )?)
+                }
+                pub fn set_my_property<'py>(
+                    py: ::pyo3::marker::Python<'py>,
+                    p_value: f64,
+                ) -> ::pyo3::PyResult<()> {
+                    ::pyo3::types::PyAnyMethods::setattr(
+                        py.import(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
+                        ::pyo3::intern!(py, "my_property"),
+                        p_value,
+                    )
+                }
             }
-            let generated_code = format_code(&bindings.to_string());
-            let target_code = format_code(CODE_RS);
-            assert_eq!(
-                generated_code, target_code,
-                "\nGenerated:\n\n{generated_code}"
-            );
-        }
-    };
+        "# },
+    );
 }
 
-test_bindgen! {
-    bindgen_property
-
-    py: r#"
-    my_property: float = 0.42
-    "#
-
-    rs: r#"
-    #[allow(
-        clippy::all,
-        clippy::nursery,
-        clippy::pedantic,
-        non_camel_case_types,
-        non_snake_case,
-        non_upper_case_globals,
-        unused
-    )]
-    pub mod mod_bindgen_property {
-        /// Embed the Python source code of the module into the Python interpreter
-        /// in order to enable the use of the generated Rust bindings.
-        pub fn pyo3_embed_python_source_code<'py>(
-            py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<()> {
-            const SOURCE_CODE: &str = "my_property: float = 0.42\n";
-            pyo3::types::PyAnyMethods::set_item(
-                &pyo3::types::PyAnyMethods::getattr(
-                    py.import_bound(pyo3::intern!(py, "sys"))?.as_any(),
-                    pyo3::intern!(py, "modules"),
-                )?,
-                "mod_bindgen_property",
-                pyo3::types::PyModule::from_code_bound(
-                    py,
-                    SOURCE_CODE,
-                    "mod_bindgen_property/__init__.py",
-                    "mod_bindgen_property",
-                )?,
-            )
-        }
-        pub fn my_property<'py>(py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<f64> {
-            ::pyo3::types::PyAnyMethods::extract(
-                &::pyo3::types::PyAnyMethods::getattr(
-                    py.import_bound(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
-                    ::pyo3::intern!(py, "my_property"),
-                )?,
-            )
-        }
-        pub fn set_my_property<'py>(
-            py: ::pyo3::marker::Python<'py>,
-            p_value: f64,
-        ) -> ::pyo3::PyResult<()> {
-            ::pyo3::types::PyAnyMethods::setattr(
-                py.import_bound(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
-                ::pyo3::intern!(py, "my_property"),
-                p_value,
-            )
-        }
-    }
-    "#
+#[test]
+fn bindgen_function() {
+    assert_bindgen_eq(
+        indoc::indoc! { r#"
+            def my_function(my_arg1: str) -> int:
+                """My docstring for `my_function`"""
+                ...
+        "# },
+        "mod_bindgen_function",
+        indoc::indoc! { r#"
+            #[allow(
+                clippy::all,
+                clippy::nursery,
+                clippy::pedantic,
+                non_camel_case_types,
+                non_snake_case,
+                non_upper_case_globals,
+                unused
+            )]
+            pub mod mod_bindgen_function {
+                /// Embed the Python source code of the module into the Python interpreter
+                /// in order to enable the use of the generated Rust bindings.
+                pub fn pyo3_embed_python_source_code<'py>(
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::pyo3::PyResult<()> {
+                    pyo3::types::PyAnyMethods::set_item(
+                        &pyo3::types::PyAnyMethods::getattr(
+                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
+                            pyo3::intern!(py, "modules"),
+                        )?,
+                        "mod_bindgen_function",
+                        pyo3::types::PyModule::from_code(
+                            py,
+                            ::pyo3::ffi::c_str!(
+                                "def my_function(my_arg1: str) -> int:\n    \"\"\"My docstring for `my_function`\"\"\"\n    ...\n"
+                            ),
+                            ::pyo3::ffi::c_str!("mod_bindgen_function/__init__.py"),
+                            ::pyo3::ffi::c_str!("mod_bindgen_function"),
+                        )?,
+                    )
+                }
+                /// My docstring for `my_function`
+                pub fn my_function<'py>(
+                    py: ::pyo3::marker::Python<'py>,
+                    p_my_arg1: &str,
+                ) -> ::pyo3::PyResult<i64> {
+                    ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
+                        &::pyo3::types::PyAnyMethods::call_method1(
+                            py.import(::pyo3::intern!(py, "mod_bindgen_function"))?.as_any(),
+                            ::pyo3::intern!(py, "my_function"),
+                            ::pyo3::types::PyTuple::new(
+                                py,
+                                [::pyo3::IntoPyObjectExt::into_bound_py_any(p_my_arg1, py)?],
+                            )?,
+                        )?,
+                    )?)
+                }
+            }
+        "# },
+    );
 }
 
-test_bindgen! {
-    bindgen_function
+#[test]
+fn bindgen_class_uses_owning_wrapper_contract() {
+    let generated_code = generate_bindings(
+        indoc::indoc! { r#"
+            from typing import Dict, Optional
+            class MyClass:
+                """My docstring for `MyClass`"""
+                def __init__(self, my_arg1: str, my_arg2: Optional[int] = None):
+                    """My docstring for __init__"""
+                    ...
+                def my_method(self, my_arg1: Dict[str, int], **kwargs):
+                    """My docstring for `my_method`"""
+                    ...
+                @property
+                def my_property(self) -> int:
+                    ...
+                @my_property.setter
+                def my_property(self, value: int):
+                    ...
 
-    py: r#"
-    def my_function(my_arg1: str) -> int:
-        """My docstring for `my_function`"""
-        ...
-    "#
+            def my_function_with_class_param(my_arg1: MyClass):
+                ...
 
-    rs: r#"
-    #[allow(
-        clippy::all,
-        clippy::nursery,
-        clippy::pedantic,
-        non_camel_case_types,
-        non_snake_case,
-        non_upper_case_globals,
-        unused
-    )]
-    pub mod mod_bindgen_function {
-        /// Embed the Python source code of the module into the Python interpreter
-        /// in order to enable the use of the generated Rust bindings.
-        pub fn pyo3_embed_python_source_code<'py>(
-            py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<()> {
-            const SOURCE_CODE: &str = "def my_function(my_arg1: str) -> int:\n    \"\"\"My docstring for `my_function`\"\"\"\n    ...\n";
-            pyo3::types::PyAnyMethods::set_item(
-                &pyo3::types::PyAnyMethods::getattr(
-                    py.import_bound(pyo3::intern!(py, "sys"))?.as_any(),
-                    pyo3::intern!(py, "modules"),
-                )?,
-                "mod_bindgen_function",
-                pyo3::types::PyModule::from_code_bound(
-                    py,
-                    SOURCE_CODE,
-                    "mod_bindgen_function/__init__.py",
-                    "mod_bindgen_function",
-                )?,
-            )
-        }
-        /// My docstring for `my_function`
-        pub fn my_function<'py>(
-            py: ::pyo3::marker::Python<'py>,
-            p_my_arg1: &str,
-        ) -> ::pyo3::PyResult<i64> {
-            ::pyo3::types::PyAnyMethods::extract(
-                &::pyo3::types::PyAnyMethods::call_method1(
-                    py.import_bound(::pyo3::intern!(py, "mod_bindgen_function"))?.as_any(),
-                    ::pyo3::intern!(py, "my_function"),
-                    ::pyo3::types::PyTuple::new_bound(
-                        py,
-                        [::pyo3::ToPyObject::to_object(&p_my_arg1, py)],
-                    ),
-                )?,
-            )
-        }
-    }
-    "#
-}
+            def my_function_with_class_return() -> MyClass:
+                ...
+        "# },
+        "mod_bindgen_class",
+    );
 
-test_bindgen! {
-    bindgen_class
+    let wrapper_start = generated_code
+        .find("    /// My docstring for `MyClass`\n    #[derive(Debug)]")
+        .unwrap();
+    let constructor_start = generated_code
+        .find("    #[automatically_derived]\n    impl MyClass {\n        /// My docstring for __init__")
+        .unwrap();
+    let wrapper_block = generated_code[wrapper_start..constructor_start]
+        .lines()
+        .map(|line| line.strip_prefix("    ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        wrapper_block,
+        indoc::indoc! { r#"
+            /// My docstring for `MyClass`
+            #[derive(Debug)]
+            pub struct MyClass {
+                obj: ::pyo3::Py<::pyo3::types::PyAny>,
+            }
+            #[automatically_derived]
+            impl MyClass {
+                pub fn from_py_any<'py>(
+                    obj: ::pyo3::Bound<'py, ::pyo3::types::PyAny>,
+                ) -> ::pyo3::PyResult<Self> {
+                    let py = obj.py();
+                    let expected_type = ::pyo3::types::PyAnyMethods::getattr(
+                        py.import(::pyo3::intern!(py, "mod_bindgen_class"))?.as_any(),
+                        ::pyo3::intern!(py, "MyClass"),
+                    )?;
+                    if !::pyo3::types::PyAnyMethods::is_instance(
+                        obj.as_any(),
+                        expected_type.as_any(),
+                    )? {
+                        return ::std::result::Result::Err(
+                            ::pyo3::exceptions::PyTypeError::new_err(
+                                ::std::format!(
+                                    "expected Python instance of '{}'",
+                                    "mod_bindgen_class.MyClass"
+                                ),
+                            ),
+                        );
+                    }
+                    ::std::result::Result::Ok(Self { obj: obj.unbind() })
+                }
+                pub fn bind<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.obj.bind(py)
+                }
+                pub fn as_any<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.bind(py)
+                }
+                pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
+                    Self {
+                        obj: self.obj.clone_ref(py),
+                    }
+                }
+                pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny> {
+                    self.obj
+                }
+            }
+            #[automatically_derived]
+            impl<'py> ::pyo3::FromPyObject<'_, 'py> for MyClass {
+                type Error = ::pyo3::PyErr;
+                fn extract(
+                    obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
+                ) -> ::std::result::Result<Self, Self::Error> {
+                    Self::from_py_any(obj.to_owned())
+                }
+            }
+            #[automatically_derived]
+            impl<'py> ::pyo3::IntoPyObject<'py> for MyClass {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Bound<'py, Self::Target>;
+                type Error = ::std::convert::Infallible;
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                    ::std::result::Result::Ok(self.obj.into_bound(py))
+                }
+            }
+            #[automatically_derived]
+            impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a MyClass {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Borrowed<'a, 'py, Self::Target>;
+                type Error = ::std::convert::Infallible;
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                    ::std::result::Result::Ok(self.obj.bind_borrowed(py))
+                }
+            }
+        "# }
+        .trim_end()
+    );
 
-    py: r#"
-    from typing import Dict, Optional
-    class MyClass:
-        """My docstring for `MyClass`"""
-        def __init__(self, my_arg1: str, my_arg2: Optional[int] = None):
-            """My docstring for __init__"""
-            ...
-        def my_method(self, my_arg1: Dict[str, int], **kwargs):
-            """My docstring for `my_method`"""
-            ...
-        @property
-        def my_property(self) -> int:
-            ...
-        @my_property.setter
-        def my_property(self, value: int):
-            ...
-
-    def my_function_with_class_param(my_arg1: MyClass):
-        ...
-
-    def my_function_with_class_return() -> MyClass:
-        ...
-    "#
-
-    rs: r#"
-    #[allow(
-        clippy::all,
-        clippy::nursery,
-        clippy::pedantic,
-        non_camel_case_types,
-        non_snake_case,
-        non_upper_case_globals,
-        unused
-    )]
-    pub mod mod_bindgen_class {
-        /// Embed the Python source code of the module into the Python interpreter
-        /// in order to enable the use of the generated Rust bindings.
-        pub fn pyo3_embed_python_source_code<'py>(
-            py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<()> {
-            const SOURCE_CODE: &str = "from typing import Dict, Optional\nclass MyClass:\n    \"\"\"My docstring for `MyClass`\"\"\"\n    def __init__(self, my_arg1: str, my_arg2: Optional[int] = None):\n        \"\"\"My docstring for __init__\"\"\"\n        ...\n    def my_method(self, my_arg1: Dict[str, int], **kwargs):\n        \"\"\"My docstring for `my_method`\"\"\"\n        ...\n    @property\n    def my_property(self) -> int:\n        ...\n    @my_property.setter\n    def my_property(self, value: int):\n        ...\n\ndef my_function_with_class_param(my_arg1: MyClass):\n    ...\n\ndef my_function_with_class_return() -> MyClass:\n    ...\n";
-            pyo3::types::PyAnyMethods::set_item(
-                &pyo3::types::PyAnyMethods::getattr(
-                    py.import_bound(pyo3::intern!(py, "sys"))?.as_any(),
-                    pyo3::intern!(py, "modules"),
-                )?,
-                "mod_bindgen_class",
-                pyo3::types::PyModule::from_code_bound(
-                    py,
-                    SOURCE_CODE,
-                    "mod_bindgen_class/__init__.py",
-                    "mod_bindgen_class",
-                )?,
-            )
-        }
-        /// My docstring for `MyClass`
-        #[repr(transparent)]
-        pub struct MyClass(::pyo3::PyAny);
-        ::pyo3::pyobject_native_type_named!(MyClass);
-        ::pyo3::pyobject_native_type_info!(
-            MyClass,
-            ::pyo3::pyobject_native_static_type_object!(::pyo3::ffi::PyBaseObject_Type),
-            ::std::option::Option::Some("mod_bindgen_class.MyClass")
+    for expected in [
+        "pub struct MyClass {\n        obj: ::pyo3::Py<::pyo3::types::PyAny>,\n    }",
+        "impl<'py> ::pyo3::FromPyObject<'_, 'py> for MyClass",
+        "impl<'py> ::pyo3::IntoPyObject<'py> for MyClass",
+        "pub fn bind<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
+        "pub fn as_any<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
+        "pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self",
+        "pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny>",
+        "pub fn new<'py>(\n            py: ::pyo3::marker::Python<'py>,",
+        "fn my_method<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
+        "fn set_my_property<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
+        "pub fn my_function_with_class_param<'py>(\n        py: ::pyo3::marker::Python<'py>,\n        p_my_arg1: &MyClass,",
+        "pub fn my_function_with_class_return<'py>(\n        py: ::pyo3::marker::Python<'py>,\n    ) -> ::pyo3::PyResult<MyClass>",
+    ] {
+        assert!(
+            generated_code.contains(expected),
+            "missing expected snippet:\n{expected}\n\nGenerated:\n{generated_code}"
         );
-        #[automatically_derived]
-        impl MyClass {
-            /// My docstring for __init__
-            pub fn new<'py>(
-                py: ::pyo3::marker::Python<'py>,
-                p_my_arg1: &str,
-                p_my_arg2: ::std::option::Option<i64>,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, Self>> {
-                ::pyo3::types::PyAnyMethods::extract(
-                    &::pyo3::types::PyAnyMethods::call1(
-                        ::pyo3::types::PyAnyMethods::getattr(
-                                py
-                                    .import_bound(::pyo3::intern!(py, "mod_bindgen_class"))?
-                                    .as_any(),
-                                ::pyo3::intern!(py, "MyClass"),
-                            )?
-                            .as_any(),
-                        ::pyo3::types::PyTuple::new_bound(
-                            py,
-                            [
-                                ::pyo3::ToPyObject::to_object(&p_my_arg1, py),
-                                ::pyo3::ToPyObject::to_object(&p_my_arg2, py),
-                            ],
-                        ),
-                    )?,
-                )
-            }
-        }
-        /// These methods are defined for the `Bound<'py, T>` smart pointer, so to use
-        /// method call syntax these methods are separated into a trait, because stable
-        /// Rust does not yet support `arbitrary_self_types`.
-        #[doc(alias = "MyClass")]
-        #[automatically_derived]
-        pub trait MyClassMethods {
-            fn my_method<'py>(
-                &'py self,
-                p_my_arg1: &::std::collections::HashMap<::std::string::String, i64>,
-                p_kwargs: ::std::option::Option<::pyo3::Bound<'py, ::pyo3::types::PyDict>>,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>>;
-            fn my_property<'py>(&'py self) -> ::pyo3::PyResult<i64>;
-            fn set_my_property<'py>(&'py self, p_value: i64) -> ::pyo3::PyResult<()>;
-        }
-        #[automatically_derived]
-        impl MyClassMethods for ::pyo3::Bound<'_, MyClass> {
-            /// My docstring for `my_method`
-            fn my_method<'py>(
-                &'py self,
-                p_my_arg1: &::std::collections::HashMap<::std::string::String, i64>,
-                p_kwargs: ::std::option::Option<::pyo3::Bound<'py, ::pyo3::types::PyDict>>,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-                let py = self.py();
-                let p_kwargs = if let Some(p_kwargs) = p_kwargs {
-                    ::pyo3::types::IntoPyDict::into_py_dict_bound(p_kwargs, py)
-                } else {
-                    ::pyo3::types::PyDict::new_bound(py)
-                };
-                ::pyo3::types::PyAnyMethods::extract(
-                    &::pyo3::types::PyAnyMethods::call_method(
-                        self.as_any(),
-                        ::pyo3::intern!(py, "my_method"),
-                        ::pyo3::types::PyTuple::new_bound(
-                            py,
-                            [::pyo3::ToPyObject::to_object(&p_my_arg1, py)],
-                        ),
-                        Some(&p_kwargs),
-                    )?,
-                )
-            }
-            fn my_property<'py>(&'py self) -> ::pyo3::PyResult<i64> {
-                ::pyo3::types::PyAnyMethods::extract(
-                    &::pyo3::types::PyAnyMethods::getattr(
-                        self.as_any(),
-                        ::pyo3::intern!(self.py(), "my_property"),
-                    )?,
-                )
-            }
-            fn set_my_property<'py>(&'py self, p_value: i64) -> ::pyo3::PyResult<()> {
-                let py = self.py();
-                ::pyo3::types::PyAnyMethods::setattr(
-                    self.as_any(),
-                    ::pyo3::intern!(py, "my_property"),
-                    p_value,
-                )
-            }
-        }
-        pub fn my_function_with_class_param<'py>(
-            py: ::pyo3::marker::Python<'py>,
-            p_my_arg1: &::pyo3::Bound<'py, MyClass>,
-        ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-            ::pyo3::types::PyAnyMethods::extract(
-                &::pyo3::types::PyAnyMethods::call_method1(
-                    py.import_bound(::pyo3::intern!(py, "mod_bindgen_class"))?.as_any(),
-                    ::pyo3::intern!(py, "my_function_with_class_param"),
-                    ::pyo3::types::PyTuple::new_bound(
-                        py,
-                        [::pyo3::ToPyObject::to_object(&p_my_arg1, py)],
-                    ),
-                )?,
-            )
-        }
-        pub fn my_function_with_class_return<'py>(
-            py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<::pyo3::Bound<'py, MyClass>> {
-            ::pyo3::types::PyAnyMethods::extract(
-                &::pyo3::types::PyAnyMethods::call_method0(
-                    py.import_bound(::pyo3::intern!(py, "mod_bindgen_class"))?.as_any(),
-                    ::pyo3::intern!(py, "my_function_with_class_return"),
-                )?,
-            )
-        }
     }
-    "#
+
+    assert!(!generated_code.contains("pyobject_native_type_info"));
+    assert!(!generated_code.contains("derive(Debug, Clone)"));
+    assert!(!generated_code.contains("ToPyObject"));
+    assert!(!generated_code.contains("Python::with_gil"));
+}
+
+#[test]
+fn generated_fixture_compiles_and_runs() {
+    let code_py = indoc::indoc! { r#"
+        class Widget:
+            def __init__(self, value: int):
+                if value < 0:
+                    raise ValueError("bad widget")
+                self._value = value
+
+            @property
+            def value(self) -> int:
+                return self._value
+
+            @value.setter
+            def value(self, value: int):
+                self._value = value
+
+            @property
+            def read_only(self) -> int:
+                return self._value + 1
+
+            @property
+            def explode(self) -> int:
+                raise ValueError("bad property")
+
+            def bump(self, delta: int) -> int:
+                self._value += delta
+                return self._value
+
+            def fail_method(self):
+                raise ValueError("bad method")
+
+        def make_widget(value: int) -> Widget:
+            return Widget(value)
+
+        def raw_value():
+            return 7
+
+        def fail():
+            raise ValueError("boom")
+    "# };
+    let generated_code = generate_bindings(code_py, "mod_bindgen_runtime");
+    assert!(!generated_code.contains("set_read_only"));
+
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_runtime_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        indoc::indoc! { r#"
+            [package]
+            name = "pyo3_bindgen_runtime_smoke"
+            version = "0.0.0"
+            edition = "2021"
+            publish = false
+
+            [dependencies]
+            pyo3 = { version = "0.28.3", features = ["auto-initialize"] }
+        "# },
+    )
+    .unwrap();
+
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_bindgen_runtime::{{self, Widget, WidgetMethods}};
+    use pyo3::types::PyAnyMethods;
+
+    #[test]
+    fn generated_bindings_run() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_bindgen_runtime::pyo3_embed_python_source_code(py)?;
+
+            let widget = Widget::new(py, 41)?;
+            assert_eq!(widget.value(py)?, 41);
+            widget.set_value(py, 100)?;
+            assert_eq!(widget.value(py)?, 100);
+            assert_eq!(widget.read_only(py)?, 101);
+            assert_eq!(widget.bump(py, 1)?, 101);
+            assert_eq!(widget.read_only(py)?, 102);
+
+            let widget_ref = widget.clone_ref(py);
+            widget.set_value(py, 7)?;
+            assert_eq!(widget_ref.value(py)?, 7);
+
+            let class_name: String = widget
+                .as_any(py)
+                .getattr(pyo3::intern!(py, "__class__"))?
+                .getattr(pyo3::intern!(py, "__name__"))?
+                .extract()?;
+            assert_eq!(class_name, "Widget");
+
+            let made = mod_bindgen_runtime::make_widget(py, 5)?;
+            assert_eq!(made.value(py)?, 5);
+            let made_raw = made.clone_ref(py).into_py_any();
+            assert_eq!(made_raw.bind(py).getattr(pyo3::intern!(py, "value"))?.extract::<i64>()?, 5);
+
+            let raw = mod_bindgen_runtime::raw_value(py)?;
+            assert_eq!(raw.extract::<i64>()?, 7);
+
+            let err = Widget::new(py, -1).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+
+            let err = widget.fail_method(py).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+
+            let err = widget.explode(py).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+
+            let err = mod_bindgen_runtime::fail(py).unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "generated runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

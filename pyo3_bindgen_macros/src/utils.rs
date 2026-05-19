@@ -18,11 +18,11 @@ use pyo3::prelude::*;
 /// ([source code](https://github.com/fusion-engineering/inline-python/blob/24b04b59c0e7f059bbf319e7227054023b3fba55/macros/src/run.rs#L6-L25)).
 #[cfg(unix)]
 pub fn try_load_libpython_symbols() -> pyo3::PyResult<()> {
-    #[cfg(not(PyPy))]
-    pyo3::prepare_freethreaded_python();
-    pyo3::Python::with_gil(|py| {
+    #[cfg(not(any(PyPy, GraalPy)))]
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
         let fn_get_config_var = py
-            .import_bound(pyo3::intern!(py, "sysconfig"))?
+            .import(pyo3::intern!(py, "sysconfig"))?
             .getattr(pyo3::intern!(py, "get_config_var"))?;
         let libpython_dir = fn_get_config_var.call1(("LIBDIR",))?.to_string();
         let libpython_so_name = fn_get_config_var.call1(("INSTSONAME",))?.to_string();
