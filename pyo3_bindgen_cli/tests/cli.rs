@@ -2,8 +2,27 @@
 mod test_cli {
     use assert_cmd::Command;
     use predicates::prelude::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     const BIN_NAME: &str = "pyo3_bindgen";
+
+    fn temp_dir(test_name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_cli_{test_name}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
 
     #[test]
     fn test_cli_help() {
@@ -18,7 +37,15 @@ mod test_cli {
             predicate::str::contains(format!("Usage: {BIN_NAME}"))
                 .and(predicate::str::contains("Options:"))
                 .and(predicate::str::contains("--module-name <MODULE_NAMES>"))
-                .and(predicate::str::contains("--output <OUTPUT>")),
+                .and(predicate::str::contains("--output <OUTPUT>"))
+                .and(predicate::str::contains("--output-dir <OUTPUT_DIR>"))
+                .and(predicate::str::contains("--report <REPORT>"))
+                .and(predicate::str::contains("--check"))
+                .and(predicate::str::contains("--include-private"))
+                .and(predicate::str::contains("--no-traverse-submodules"))
+                .and(predicate::str::contains(
+                    "--blocklist-name <BLOCKLIST_NAMES>",
+                )),
         );
     }
 
@@ -60,5 +87,227 @@ mod test_cli {
 
         // Assert
         assert.success();
+    }
+
+    #[test]
+    fn test_cli_file_report_and_check_mode() {
+        // Arrange
+        let temp_dir = temp_dir("file_report_and_check_mode");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+
+        // Act
+        let mut generate_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let generate_assert = generate_cmd
+            .args(["-m", "sys", "--output"])
+            .arg(&output)
+            .args(["--report"])
+            .arg(&report)
+            .assert();
+
+        // Assert
+        generate_assert.success();
+        assert!(fs::read_to_string(&output).unwrap().contains("pub mod sys"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(
+            report_json["outputs"][0]["path"],
+            output.display().to_string()
+        );
+
+        let mut check_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        check_cmd
+            .args(["-m", "sys", "--output"])
+            .arg(&output)
+            .arg("--check")
+            .assert()
+            .success();
+
+        fs::write(&output, "stale\n").unwrap();
+        let drift_report = temp_dir.join("drift_report.json");
+        let mut drift_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        drift_cmd
+            .args(["-m", "sys", "--output"])
+            .arg(&output)
+            .arg("--check")
+            .arg("--report")
+            .arg(&drift_report)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("generated output drift detected"));
+        let drift_report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&drift_report).unwrap()).unwrap();
+        assert!(drift_report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "output_drift"));
+    }
+
+    #[test]
+    fn test_cli_output_dir() {
+        // Arrange
+        let temp_dir = temp_dir("output_dir");
+
+        // Act
+        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let assert = cmd
+            .args(["-m", "sys", "--output-dir"])
+            .arg(&temp_dir)
+            .assert();
+
+        // Assert
+        assert.success();
+        assert!(temp_dir.join("bindings.rs").exists());
+    }
+
+    #[test]
+    fn test_cli_warning_policy_report() {
+        // Arrange
+        let temp_dir = temp_dir("warning_policy_report");
+        let python_dir = temp_dir.join("python");
+        fs::create_dir_all(&python_dir).unwrap();
+        fs::write(
+            python_dir.join("warnmod.py"),
+            r#"
+from enum import Flag, auto
+
+class Permission(Flag):
+    READ = auto()
+    WRITE = auto()
+"#,
+        )
+        .unwrap();
+        let report = temp_dir.join("warning_report.json");
+
+        // Act
+        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let assert = cmd
+            .env("PYTHONPATH", &python_dir)
+            .args(["-m", "warnmod", "--deny-warnings", "--report"])
+            .arg(&report)
+            .assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("--deny-warnings is set"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "enum_flag_fallback"));
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "warning_policy"));
+    }
+
+    #[test]
+    fn test_cli_filters_private_blocklist_and_submodule_traversal() {
+        // Arrange
+        let temp_dir = temp_dir("filters_private_blocklist_and_submodule_traversal");
+        let python_dir = temp_dir.join("python");
+        let package_dir = python_dir.join("filterpkg");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("__init__.py"),
+            r#"
+from . import child
+
+def visible():
+    pass
+
+def _secret():
+    pass
+
+def blocked():
+    pass
+"#,
+        )
+        .unwrap();
+        fs::write(
+            package_dir.join("child.py"),
+            r#"
+def child_visible():
+    pass
+"#,
+        )
+        .unwrap();
+        let default_output = temp_dir.join("default.rs");
+        let filtered_output = temp_dir.join("filtered.rs");
+        let filtered_report = temp_dir.join("filtered_report.json");
+
+        // Act + assert default filtering keeps public attrs, skips private attrs, and traverses packages.
+        let mut default_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        default_cmd
+            .env("PYTHONPATH", &python_dir)
+            .args(["-m", "filterpkg", "--output"])
+            .arg(&default_output)
+            .assert()
+            .success();
+        let default_bindings = fs::read_to_string(&default_output).unwrap();
+        assert!(default_bindings.contains("pub fn visible"));
+        assert!(default_bindings.contains("pub fn blocked"));
+        assert!(default_bindings.contains("pub mod child"));
+        assert!(!default_bindings.contains("pub fn _secret"));
+
+        // Act + assert explicit flags include private attrs, skip the custom blocklist, and stop at the package root.
+        let mut filtered_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        filtered_cmd
+            .env("PYTHONPATH", &python_dir)
+            .args([
+                "-m",
+                "filterpkg",
+                "--include-private",
+                "--no-traverse-submodules",
+                "--blocklist-name",
+                "blocked",
+                "--output",
+            ])
+            .arg(&filtered_output)
+            .args(["--report"])
+            .arg(&filtered_report)
+            .assert()
+            .success();
+        let filtered_bindings = fs::read_to_string(&filtered_output).unwrap();
+        assert!(filtered_bindings.contains("pub fn visible"));
+        assert!(filtered_bindings.contains("pub fn _secret"));
+        assert!(!filtered_bindings.contains("pub fn blocked"));
+        assert!(!filtered_bindings.contains("pub mod child"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&filtered_report).unwrap()).unwrap();
+        assert_eq!(report_json["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(report_json["modules"][0]["name"], "filterpkg");
+    }
+
+    #[test]
+    fn test_cli_parse_failure_writes_report() {
+        // Arrange
+        let temp_dir = temp_dir("parse_failure_writes_report");
+        let report = temp_dir.join("failure_report.json");
+
+        // Act
+        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let assert = cmd
+            .args(["-m", "definitely_missing_bindgen_module", "--report"])
+            .arg(&report)
+            .assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("Failed to parse the content"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "module_parse_failed"
+                && diagnostic["path"] == "definitely_missing_bindgen_module"));
     }
 }

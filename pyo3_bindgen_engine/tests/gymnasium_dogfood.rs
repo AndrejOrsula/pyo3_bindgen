@@ -1,0 +1,134 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn gymnasium_available() -> bool {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| py.import("gymnasium.envs.registration").is_ok())
+}
+
+fn temp_dir(test_name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_{test_name}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn formatted_gymnasium_registration_bindings() -> pyo3_bindgen_engine::GeneratedBindings {
+    pyo3_bindgen_engine::Codegen::default()
+        .module_name("gymnasium.envs.registration")
+        .unwrap()
+        .generate_with_report()
+        .unwrap()
+}
+
+fn formatted_tokens(tokens: proc_macro2::TokenStream) -> String {
+    prettyplease::unparse(&syn::parse2(tokens).unwrap())
+}
+
+fn write_temp_crate(root: &Path, bindings: &str) {
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "pyo3_bindgen_gymnasium_dogfood"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+pyo3 = { version = "0.28.3", default-features = false, features = ["auto-initialize"] }
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("bindings.rs"), bindings).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"include!(concat!(env!("CARGO_MANIFEST_DIR"), "/bindings.rs"));
+
+#[cfg(test)]
+mod tests {
+    use pyo3::types::PyAnyMethods;
+
+    #[test]
+    fn generated_gymnasium_registration_bindings_run() -> pyo3::PyResult<()> {
+        pyo3::Python::attach(|py| {
+            let mode = crate::gymnasium::envs::registration::VectorizeMode::Sync.into_py_any(py)?;
+            let mode_name: String = mode.getattr("name")?.extract()?;
+            assert_eq!(mode_name, "SYNC");
+
+            let env = crate::gymnasium::envs::registration::make(
+                py,
+                "CartPole-v1",
+                None,
+                Some(true),
+                None,
+            )?;
+            let action_space = env.getattr("action_space")?;
+            let _sample = action_space.call_method0("sample")?;
+            Ok(())
+        })
+    }
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
+    if !gymnasium_available() {
+        eprintln!("skipping Gymnasium dogfood smoke because Python gymnasium is not installed");
+        return;
+    }
+
+    let generated = formatted_gymnasium_registration_bindings();
+    let bindings = formatted_tokens(generated.tokens.clone());
+    let regenerated = formatted_gymnasium_registration_bindings();
+    let regenerated_bindings = formatted_tokens(regenerated.tokens);
+
+    assert_eq!(bindings, regenerated_bindings);
+    assert!(bindings.contains("pub enum VectorizeMode"));
+    assert!(bindings.contains("pub fn make"));
+    assert!(bindings.contains("pub fn make_vec"));
+
+    let registration_report = generated
+        .report
+        .modules
+        .iter()
+        .find(|module| module.name == "gymnasium.envs.registration")
+        .unwrap();
+    assert!(registration_report
+        .enums
+        .iter()
+        .any(|py_enum| py_enum.name == "gymnasium.envs.registration.VectorizeMode"));
+    assert!(registration_report.counts.classes >= 2);
+    assert!(registration_report.counts.functions >= 2);
+    assert!(generated.report.outputs[0].hash.starts_with("fnv1a64:"));
+
+    let crate_root = temp_dir("gymnasium_registration_dogfood");
+    write_temp_crate(&crate_root, &bindings);
+    let output = Command::new("cargo")
+        .arg("test")
+        .arg("-q")
+        .current_dir(&crate_root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "generated Gymnasium dogfood crate failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -1,8 +1,11 @@
 use super::{
     AttributeVariant, Class, Function, FunctionImplementation, FunctionType, Ident, Import, Path,
-    Property, PropertyOwner, TypeVar,
+    Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
-use crate::{Config, Result};
+use crate::{
+    report::{GeneratedCounts, GenerationDiagnostic, ModuleReport},
+    Config, Result,
+};
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
@@ -13,6 +16,7 @@ pub struct Module {
     pub prelude: Vec<Ident>,
     pub imports: Vec<Import>,
     pub submodules: Vec<Module>,
+    pub enums: Vec<PyEnum>,
     pub classes: Vec<Class>,
     pub type_vars: Vec<TypeVar>,
     pub functions: Vec<Function>,
@@ -20,6 +24,7 @@ pub struct Module {
     pub docstring: Option<String>,
     pub is_package: bool,
     pub source_code: Option<String>,
+    pub diagnostics: Vec<GenerationDiagnostic>,
 }
 
 impl Module {
@@ -41,6 +46,7 @@ impl Module {
             prelude: Vec::default(),
             imports: Vec::default(),
             submodules: Vec::default(),
+            enums: Vec::default(),
             classes: Vec::default(),
             type_vars: Vec::default(),
             functions: Vec::default(),
@@ -48,6 +54,7 @@ impl Module {
             docstring,
             is_package: true,
             source_code: None,
+            diagnostics: Vec::default(),
         })
     }
 
@@ -77,10 +84,12 @@ impl Module {
         // Initialize lists for all other members of the module
         let mut imports = Vec::new();
         let mut conflicting_imports = Vec::new();
+        let mut enums = Vec::new();
         let mut classes: Vec<Class> = Vec::new();
         let mut type_vars = Vec::new();
         let mut functions = Vec::new();
         let mut properties = Vec::new();
+        let diagnostics = std::cell::RefCell::new(Vec::new());
 
         // Extract the list of all attribute names in the module
         module
@@ -107,8 +116,13 @@ impl Module {
 
                     Some((attr, attr_name, attr_module, attr_type))
                 } else {
-                    eprintln!(
-                        "WARN: Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                    crate::report::warn(
+                        &mut diagnostics.borrow_mut(),
+                        "attribute_access_failed",
+                        name.to_py(),
+                        format!(
+                            "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                        ),
                     );
                     None
                 }
@@ -169,10 +183,63 @@ impl Module {
                         submodules_to_process.insert(attr_name.clone());
                     }
                     AttributeVariant::Class => {
-                        let class =
-                            Class::parse(cfg, attr.cast().unwrap_or_else(|_| unreachable!(
-                                "The attribute is known to be a class at this point"
-                            )), attr_name_full)?;
+                        let class_type = attr.cast().unwrap_or_else(|_| unreachable!(
+                            "The attribute is known to be a class at this point"
+                        ));
+                        let force_raw_enum_fallback = cfg
+                            .enum_raw_fallback_paths
+                            .iter()
+                            .any(|path| path == &attr_name_full.to_py());
+                        if cfg.generate_enums && !force_raw_enum_fallback {
+                            match PyEnum::classify(class_type)? {
+                                PyEnumParse::Supported => {
+                                    match PyEnum::parse(cfg, class_type, attr_name_full.clone()) {
+                                        Ok(py_enum) => {
+                                            enums.push(py_enum);
+                                            return Ok(());
+                                        }
+                                        Err(err) => {
+                                            crate::report::warn(
+                                                &mut diagnostics.borrow_mut(),
+                                                "enum_mirror_fallback",
+                                                attr_name_full.to_py(),
+                                                format!(
+                                                    "Python enum '{name}.{attr_name}' could not be generated as a Rust enum ({err}). Falling back to a Python object wrapper.",
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                PyEnumParse::Unsupported => {
+                                    crate::report::warn(
+                                        &mut diagnostics.borrow_mut(),
+                                        "enum_flag_fallback",
+                                        attr_name_full.to_py(),
+                                        format!(
+                                            "Flag-style enum '{name}.{attr_name}' is not yet supported as a Rust enum. Falling back to a Python object wrapper.",
+                                        ),
+                                    );
+                                }
+                                PyEnumParse::NotEnum => {}
+                            }
+                        } else if force_raw_enum_fallback
+                            && matches!(PyEnum::classify(class_type)?, PyEnumParse::Supported)
+                        {
+                            crate::report::warn(
+                                &mut diagnostics.borrow_mut(),
+                                "enum_configured_raw_fallback",
+                                attr_name_full.to_py(),
+                                format!(
+                                    "Python enum '{name}.{attr_name}' is configured for raw fallback. Generating a Python object wrapper.",
+                                ),
+                            );
+                        }
+                        let class = Class::parse(
+                            cfg,
+                            class_type,
+                            attr_name_full,
+                            &mut diagnostics.borrow_mut(),
+                        )?;
                         classes.push(class);
                     }
                     AttributeVariant::TypeVar => {
@@ -180,18 +247,33 @@ impl Module {
                         type_vars.push(type_var);
                     }
                     AttributeVariant::Function => {
-                        let function =
-                            Function::parse(cfg, &attr, attr_name_full, FunctionType::Function)
-                                ?;
+                        let function = Function::parse(
+                            cfg,
+                            &attr,
+                            attr_name_full,
+                            FunctionType::Function,
+                            &mut diagnostics.borrow_mut(),
+                        )?;
                         functions.push(function);
                     }
                     AttributeVariant::Method => {
-                        eprintln!("WARN: Methods in modules are not supported: '{name}.{attr_name}'. Bindings will not be generated.");
+                        crate::report::warn(
+                            &mut diagnostics.borrow_mut(),
+                            "module_method_skipped",
+                            attr_name_full.to_py(),
+                            format!(
+                                "Methods in modules are not supported: '{name}.{attr_name}'. Bindings will not be generated."
+                            ),
+                        );
                     }
                     AttributeVariant::Closure => {
-                        let function =
-                            Function::parse(cfg, &attr, attr_name_full, FunctionType::Closure)
-                                ?;
+                        let function = Function::parse(
+                            cfg,
+                            &attr,
+                            attr_name_full,
+                            FunctionType::Closure,
+                            &mut diagnostics.borrow_mut(),
+                        )?;
                         functions.push(function);
                     }
                     AttributeVariant::Property => {
@@ -246,6 +328,14 @@ impl Module {
                             {
                                 class.name = conflicting_import.target.clone();
                                 classes.push(class);
+                            }
+                            if let Some(mut py_enum) = submodule
+                                .enums
+                                .into_iter()
+                                .find(|py_enum| py_enum.name == conflicting_import.origin)
+                            {
+                                py_enum.name = conflicting_import.target.clone();
+                                enums.push(py_enum);
                             }
                             if let Some(mut type_var) = submodule
                                 .type_vars
@@ -305,6 +395,7 @@ impl Module {
             prelude,
             imports,
             submodules,
+            enums,
             classes,
             type_vars,
             functions,
@@ -312,6 +403,7 @@ impl Module {
             docstring,
             is_package,
             source_code: None,
+            diagnostics: diagnostics.into_inner(),
         })
     }
 
@@ -320,6 +412,7 @@ impl Module {
         cfg: &Config,
         top_level_modules: &[Self],
         all_types: &[Path],
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -417,12 +510,21 @@ impl Module {
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
+        // Enums
+        if cfg.generate_enums {
+            module_content.extend(
+                self.enums
+                    .iter()
+                    .map(|py_enum| py_enum.generate(cfg))
+                    .collect::<Result<proc_macro2::TokenStream>>()?,
+            );
+        }
         // Classes
         if cfg.generate_classes {
             module_content.extend(
                 self.classes
                     .iter()
-                    .map(|class| class.generate(cfg, &local_types))
+                    .map(|class| class.generate(cfg, &local_types, diagnostics))
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -433,7 +535,7 @@ impl Module {
                     .iter()
                     .map(|function| {
                         function
-                            .generate(cfg, &scoped_function_idents, &local_types)
+                            .generate(cfg, &scoped_function_idents, &local_types, diagnostics)
                             .map(|def| {
                                 if let FunctionImplementation::Function(impl_fn) = def {
                                     impl_fn
@@ -469,7 +571,7 @@ impl Module {
             module_content.extend(
                 self.submodules
                     .iter()
-                    .map(|module| module.generate(cfg, top_level_modules, all_types))
+                    .map(|module| module.generate(cfg, top_level_modules, all_types, diagnostics))
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -500,6 +602,21 @@ impl Module {
         } else {
             proc_macro2::TokenStream::new()
         };
+        let provenance = if cfg.generate_provenance {
+            let generator_version = env!("CARGO_PKG_VERSION");
+            let module_name = self.name.to_py();
+            let input_hash = self.input_hash();
+            quote::quote! {
+                #[doc(hidden)]
+                pub const PYO3_BINDGEN_GENERATOR_VERSION: &str = #generator_version;
+                #[doc(hidden)]
+                pub const PYO3_BINDGEN_MODULE_NAME: &str = #module_name;
+                #[doc(hidden)]
+                pub const PYO3_BINDGEN_INPUT_HASH: &str = #input_hash;
+            }
+        } else {
+            proc_macro2::TokenStream::new()
+        };
 
         // Finalize the module with its content
         let module_ident: syn::Ident = self.name.name().try_into().map_err(|err| {
@@ -511,12 +628,55 @@ impl Module {
         })?;
         output.extend(quote::quote! {
             pub mod #module_ident {
+                #provenance
                 #embed_source_code_fn
                 #module_content
             }
         });
 
         Ok(output)
+    }
+
+    pub(crate) fn collect_report_entries(
+        &self,
+        modules: &mut Vec<ModuleReport>,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+    ) {
+        modules.push(ModuleReport {
+            name: self.name.to_py(),
+            input_kind: if self.source_code.is_some() {
+                "embedded_source".to_owned()
+            } else {
+                "imported_module".to_owned()
+            },
+            input_hash: self.input_hash(),
+            source_hash: self
+                .source_code
+                .as_ref()
+                .map(|source_code| crate::report::stable_hash(source_code.as_bytes())),
+            enums: self.enums.iter().map(PyEnum::report).collect(),
+            counts: GeneratedCounts {
+                imports: self.imports.len(),
+                submodules: self.submodules.len(),
+                enums: self.enums.len(),
+                classes: self.classes.len(),
+                type_vars: self.type_vars.len(),
+                functions: self.functions.len(),
+                properties: self.properties.len(),
+            },
+        });
+        diagnostics.extend(self.diagnostics.iter().cloned());
+        for submodule in &self.submodules {
+            submodule.collect_report_entries(modules, diagnostics);
+        }
+    }
+
+    fn input_hash(&self) -> String {
+        if let Some(source_code) = &self.source_code {
+            crate::report::stable_hash(source_code.as_bytes())
+        } else {
+            crate::report::stable_hash(self.name.to_py().as_bytes())
+        }
     }
 
     fn extract_submodules(
@@ -530,7 +690,7 @@ impl Module {
         let module_paths = module
             .getattr(pyo3::intern!(py, "__path__"))?
             .try_iter()?
-            .map(|x| Ok(std::path::PathBuf::from(x?.to_string())))
+            .map(|x| Ok(x?.to_string()))
             .collect::<Result<Vec<_>>>()?;
 
         // Extract the names of all submodules via `pkgutil.iter_modules`
@@ -672,6 +832,7 @@ impl Module {
     fn check_path_exists_recursive(&self, path: &Path, consider_imports: bool) -> bool {
         (consider_imports && self.imports.iter().any(|import| import.target == *path))
             || self.submodules.iter().any(|module| module.name == *path)
+            || self.enums.iter().any(|py_enum| py_enum.name == *path)
             || self.classes.iter().any(|class| class.name == *path)
             || self.functions.iter().any(|function| function.name == *path)
             || self.type_vars.iter().any(|type_var| type_var.name == *path)
@@ -695,6 +856,10 @@ impl Module {
                 .submodules
                 .iter()
                 .any(|module| module.name.name() == ident)
+            || self
+                .enums
+                .iter()
+                .any(|py_enum| py_enum.name.name() == ident)
             || self.classes.iter().any(|class| class.name.name() == ident)
             || self
                 .functions

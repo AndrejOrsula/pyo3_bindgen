@@ -105,7 +105,12 @@
 pub use pyo3;
 
 // Public API re-exports from engine
-pub use pyo3_bindgen_engine::{Codegen, Config, PyBindgenError, PyBindgenResult};
+pub use pyo3_bindgen_engine::{
+    stable_hash, Codegen, Config, DiagnosticSeverity, EnumAliasReport, EnumReport,
+    EnumVariantReport, GeneratedBindings, GeneratedCounts, GenerationDiagnostic, GenerationReport,
+    GeneratorMetadata, ModuleReport, OutputMetadata, PyBindgenError, PyBindgenResult,
+    PythonMetadata,
+};
 
 // Public API re-exports from macros
 #[cfg(feature = "macros")]

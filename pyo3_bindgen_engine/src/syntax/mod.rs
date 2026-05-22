@@ -1,5 +1,6 @@
 pub(crate) mod class;
 pub(crate) mod common;
+pub(crate) mod enumeration;
 pub(crate) mod function;
 pub(crate) mod import;
 pub(crate) mod module;
@@ -8,6 +9,7 @@ pub(crate) mod type_var;
 
 pub use class::Class;
 pub use common::{AttributeVariant, FunctionImplementation, Ident, Path, TraitMethod};
+pub use enumeration::{PyEnum, PyEnumParse};
 pub use function::{Function, FunctionType, MethodType};
 pub use import::Import;
 pub use module::Module;

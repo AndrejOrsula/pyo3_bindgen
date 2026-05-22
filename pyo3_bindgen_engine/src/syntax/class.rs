@@ -2,7 +2,7 @@ use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, MethodType, Path,
     Property, PropertyOwner, TraitMethod,
 };
-use crate::{Config, Result};
+use crate::{report::GenerationDiagnostic, Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
@@ -21,6 +21,7 @@ impl Class {
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: Path,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<Self> {
         let py = class.py();
 
@@ -29,98 +30,123 @@ impl Class {
         let mut methods = Vec::new();
         let mut properties = Vec::new();
 
-        // Extract the list of all attribute names in the module
-        class
+        // Extract the list of all attribute names in the module.
+        let attr_names = class
             .dir()?
             .iter()
-            // Convert each attribute name to an identifier
             .map(|attr_name| Ident::from_py(&attr_name.to_string()))
             .unique()
+            .collect_vec();
+
+        for attr_name in attr_names {
             // TODO: Try to first access the attribute via __dict__ because Python's descriptor protocol might change the attributes obtained via getattr()
             //       - For example, classmethod and staticmethod are converted to method/function
             //       - However, this might also change some of the parsing and it would need to be fixed
-            // Expand each attribute to a tuple of (attr, attr_name, attr_module, attr_type)
-            .filter_map(|attr_name| {
-                if let Ok(attr) = class.getattr(attr_name.as_py()) {
-
-                    let attr_module = Path::from_py(
-                        &attr
-                        .getattr(pyo3::intern!(py, "__module__"))
-                        .map(|a|a.to_string())
-                        .unwrap_or_default(),
-                    );
-                    let attr_type = attr.get_type();
-
-                    Some((attr, attr_name, attr_module, attr_type))
-                } else {
-                    eprintln!(
-                        "WARN: Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
-                    );
-                    None
-                }
-            })
-            // Filter attributes based on various configurable conditions
-            .filter(|(_attr, attr_name, attr_module, attr_type)| {
-                cfg.is_attr_allowed(attr_name, attr_module, attr_type)
-                    || ["__init__", "__call__"].contains(&attr_name.as_py())
-            })
-            // Iterate over the remaining attributes and parse them
-            .try_for_each(|(attr, attr_name, attr_module, attr_type)| {
+            let Ok(attr) = class.getattr(attr_name.as_py()) else {
                 let attr_name_full = name.join(&attr_name.clone().into());
-                match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)
-                    ?
-                {
-                    AttributeVariant::Import => {
-                        eprintln!("WARN: Imports in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.");
-                    }
-                    AttributeVariant::Module => {
-                        eprintln!(
-                            "WARN: Submodules in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.",
-                        );
-                    }
-                    AttributeVariant::Class => {
-                        // let subclass = Self::parse(cfg, attr.cast()?, attr_name_full)?;
-                        // subclasses.push(subclass);
-                        eprintln!(
-                            "WARN: Subclasses in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.",
-                        );
-                    }
-                    AttributeVariant::Function | AttributeVariant::Method => {
-                        let method = Function::parse(
-                            cfg,
-                            &attr,
-                            attr_name_full,
-                            FunctionType::Method {
-                                class_path: name.clone(),
-                                typ: match attr_name.as_py() {
-                                    "__init__" => MethodType::Constructor,
-                                    "__call__" => MethodType::Callable,
-                                    _ => MethodType::Unknown,
-                                },
-                            },
-                        )
-                        ?;
-                        methods.push(method);
-                    }
-                    AttributeVariant::Closure => {
-                        eprintln!("WARN: Closures are not supported in classes: '{attr_name}'. Bindings will not be generated.");
-                    }
-                    AttributeVariant::TypeVar => {
-                        eprintln!("WARN: TypesVars are not supported in classes: '{attr_name}'. Bindings will not be generated.");
-                    }
-                    AttributeVariant::Property => {
-                        let property = Property::parse(
-                            cfg,
-                            &attr,
-                            attr_name_full,
-                            PropertyOwner::Class,
-                        )
-                        ?;
-                        properties.push(property);
-                    }
+                crate::report::warn(
+                    diagnostics,
+                    "class_attribute_inaccessible",
+                    attr_name_full.to_py(),
+                    format!(
+                        "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                    ),
+                );
+                continue;
+            };
+
+            let attr_module = Path::from_py(
+                &attr
+                    .getattr(pyo3::intern!(py, "__module__"))
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+            );
+            let attr_type = attr.get_type();
+
+            if !(cfg.is_attr_allowed(&attr_name, &attr_module, &attr_type)
+                || ["__init__", "__call__"].contains(&attr_name.as_py()))
+            {
+                continue;
+            }
+
+            let attr_name_full = name.join(&attr_name.clone().into());
+            match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)? {
+                AttributeVariant::Import => {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_import_skipped",
+                        attr_name_full.to_py(),
+                        format!(
+                            "Imports in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated."
+                        ),
+                    );
                 }
-                Result::Ok(())
-            })?;
+                AttributeVariant::Module => {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_submodule_skipped",
+                        attr_name_full.to_py(),
+                        format!(
+                            "Submodules in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.",
+                        ),
+                    );
+                }
+                AttributeVariant::Class => {
+                    // let subclass = Self::parse(cfg, attr.cast()?, attr_name_full)?;
+                    // subclasses.push(subclass);
+                    crate::report::warn(
+                        diagnostics,
+                        "class_subclass_skipped",
+                        attr_name_full.to_py(),
+                        format!(
+                            "Subclasses in classes are not supported: '{name}.{attr_name}'. Bindings will not be generated.",
+                        ),
+                    );
+                }
+                AttributeVariant::Function | AttributeVariant::Method => {
+                    let method = Function::parse(
+                        cfg,
+                        &attr,
+                        attr_name_full,
+                        FunctionType::Method {
+                            class_path: name.clone(),
+                            typ: match attr_name.as_py() {
+                                "__init__" => MethodType::Constructor,
+                                "__call__" => MethodType::Callable,
+                                _ => MethodType::Unknown,
+                            },
+                        },
+                        diagnostics,
+                    )?;
+                    methods.push(method);
+                }
+                AttributeVariant::Closure => {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_closure_skipped",
+                        attr_name_full.to_py(),
+                        format!(
+                            "Closures are not supported in classes: '{attr_name}'. Bindings will not be generated."
+                        ),
+                    );
+                }
+                AttributeVariant::TypeVar => {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_type_var_skipped",
+                        attr_name_full.to_py(),
+                        format!(
+                            "TypeVars are not supported in classes: '{attr_name}'. Bindings will not be generated."
+                        ),
+                    );
+                }
+                AttributeVariant::Property => {
+                    let property =
+                        Property::parse(cfg, &attr, attr_name_full, PropertyOwner::Class)?;
+                    properties.push(property);
+                }
+            }
+        }
 
         // Extract the docstring of the class
         let docstring = {
@@ -145,6 +171,7 @@ impl Class {
         &self,
         cfg: &Config,
         local_types: &HashMap<Path, Path>,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -170,15 +197,26 @@ impl Class {
                     name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
                 ));
                 if let Ok(sanitized_ident) = new_name.clone().try_into() {
-                    eprintln!(
-                        "WARN: Struct '{}' is an invalid Rust ident for a struct name. Renamed to '{}'.",
-                        self.name, self.name.parent().unwrap_or_default().join(&new_name.into())
+                    crate::report::warn(
+                        diagnostics,
+                        "class_invalid_ident_renamed",
+                        self.name.to_py(),
+                        format!(
+                            "Struct '{}' is an invalid Rust ident for a struct name. Renamed to '{}'.",
+                            self.name,
+                            self.name.parent().unwrap_or_default().join(&new_name.into())
+                        ),
                     );
                     sanitized_ident
                 } else {
-                    eprintln!(
-                        "WARN: Struct '{}' is an invalid Rust ident for a struct name. Renaming failed. Bindings will not be generated.",
-                        self.name
+                    crate::report::warn(
+                        diagnostics,
+                        "class_invalid_ident_skipped",
+                        self.name.to_py(),
+                        format!(
+                            "Struct '{}' is an invalid Rust ident for a struct name. Renaming failed. Bindings will not be generated.",
+                            self.name
+                        ),
                     );
                     return Ok(proc_macro2::TokenStream::new());
                 }
@@ -291,7 +329,7 @@ impl Class {
         // Methods
         self.methods
             .iter()
-            .map(|method| method.generate(cfg, &scoped_function_idents, local_types))
+            .map(|method| method.generate(cfg, &scoped_function_idents, local_types, diagnostics))
             .try_for_each(|def| {
                 match def? {
                     FunctionImplementation::Function(impl_fn) => {

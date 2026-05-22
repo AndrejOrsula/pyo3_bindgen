@@ -547,6 +547,7 @@ dependencies = [
  "predicates",
  "prettyplease",
  "pyo3_bindgen",
+ "serde_json",
  "syn",
 ]
 
@@ -563,6 +564,7 @@ dependencies = [
  "pyo3-build-config",
  "quote",
  "rustc-hash",
+ "serde",
  "syn",
  "thiserror",
  "typed-builder",

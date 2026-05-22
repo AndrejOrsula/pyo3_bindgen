@@ -32,6 +32,12 @@ pub struct Config {
     /// Flag that determines whether to generate code for classes.
     #[builder(default = true)]
     pub generate_classes: bool,
+    /// Flag that determines whether to generate Rust mirror enums for supported Python enum classes.
+    #[builder(default = true)]
+    pub generate_enums: bool,
+    /// Exact Python enum paths that should keep using owning Python object wrappers instead of Rust mirror enums.
+    #[builder(default)]
+    pub enum_raw_fallback_paths: Vec<String>,
     /// Flag that determines whether to generate code for type variables.
     #[builder(default = true)]
     pub generate_type_vars: bool,
@@ -45,6 +51,9 @@ pub struct Config {
     /// The documentation is based on Python docstrings.
     #[builder(default = true)]
     pub generate_docs: bool,
+    /// Flag that determines whether to embed lightweight provenance metadata in generated modules.
+    #[builder(default = true)]
+    pub generate_provenance: bool,
 
     /// List of blocklisted attribute names that are skipped during the code generation.
     #[builder(default = DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES.iter().map(|&s| s.to_string()).collect())]

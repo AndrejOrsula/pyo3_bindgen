@@ -41,6 +41,12 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
     type Error = PyBindgenError;
     fn try_from(value: pyo3::Bound<pyo3::types::PyType>) -> Result<Self> {
         Ok(match value {
+            t if is_python_enum_type(&t)? => Self::Other(format!(
+                "{}.{}",
+                t.getattr(pyo3::intern!(t.py(), "__module__"))?,
+                t.getattr(pyo3::intern!(t.py(), "__qualname__"))?
+            )),
+
             // Primitives
             t if t.is_subclass_of::<pyo3::types::PyBool>()? => Self::PyBool,
             t if t.is_subclass_of::<pyo3::types::PyByteArray>()? => Self::PyByteArray,
@@ -103,6 +109,12 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
             _ => Self::from_str(&value.to_string())?,
         })
     }
+}
+
+fn is_python_enum_type(value: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool> {
+    let py = value.py();
+    let enum_type = py.import("enum")?.getattr(pyo3::intern!(py, "Enum"))?;
+    Ok(value.is_subclass(enum_type.as_any())?)
 }
 
 impl Type {

@@ -1,5 +1,5 @@
 use super::{FunctionImplementation, Ident, Path, TraitMethod};
-use crate::{typing::Type, Config, Result};
+use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{prelude::*, types::IntoPyDict};
@@ -37,6 +37,7 @@ impl Function {
         function: &pyo3::Bound<pyo3::types::PyAny>,
         name: Path,
         mut typ: FunctionType,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<Self> {
         let py = function.py();
 
@@ -194,14 +195,24 @@ impl Function {
                         ]
                         .contains(&parameters[0].kind)
                         {
-                            eprintln!(
-                                "WARN: Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
+                            crate::report::warn(
+                                diagnostics,
+                                "function_self_parameter_renamed",
+                                name.to_py(),
+                                format!(
+                                    "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
+                                ),
                             );
                             parameters[0].name = Ident::from_rs("__unknown_self__");
                             parameters[0].annotation = Type::Unknown;
                         } else {
-                            eprintln!(
-                                "WARN: Function '{name}' has the first parameter named 'self', but is not marked as a method. All parameters are replaced with '*args' and '**kwargs'."
+                            crate::report::warn(
+                                diagnostics,
+                                "function_self_parameters_replaced",
+                                name.to_py(),
+                                format!(
+                                    "Function '{name}' has the first parameter named 'self', but is not marked as a method. All parameters are replaced with '*args' and '**kwargs'."
+                                ),
                             );
                             parameters = vec![
                                 Parameter {
@@ -233,9 +244,14 @@ impl Function {
             } = &typ
             {
                 if parameters.is_empty() {
-                    eprintln!(
-                            "WARN: Method '{name}' is marked as an instance method, but has no parameters. Changed to static method.",
-                        );
+                    crate::report::warn(
+                        diagnostics,
+                        "method_static_fallback",
+                        name.to_py(),
+                        format!(
+                            "Method '{name}' is marked as an instance method, but has no parameters. Changed to static method.",
+                        ),
+                    );
                     typ = FunctionType::Method {
                         class_path: name.clone(),
                         typ: MethodType::StaticMethod,
@@ -257,9 +273,13 @@ impl Function {
                 .iter()
                 .any(|param| param.name.as_rs() == "r#self")
             {
-                eprintln!(
-                    "WARN: Method '{name}' has a non-first parameter named 'self'. All parameters are replaced with '*args' and '**kwargs'.",
-
+                crate::report::warn(
+                    diagnostics,
+                    "method_self_parameters_replaced",
+                    name.to_py(),
+                    format!(
+                        "Method '{name}' has a non-first parameter named 'self'. All parameters are replaced with '*args' and '**kwargs'.",
+                    ),
                 );
                 parameters = vec![
                     Parameter {
@@ -319,6 +339,7 @@ impl Function {
         cfg: &Config,
         scoped_function_idents: &[&Ident],
         local_types: &HashMap<Path, Path>,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<FunctionImplementation> {
         let mut impl_fn = proc_macro2::TokenStream::new();
 
@@ -348,15 +369,26 @@ impl Function {
                     name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
                 ));
                 if let Ok(sanitized_ident) = new_name.clone().try_into() {
-                    eprintln!(
-                        "WARN: Function '{}' is an invalid Rust ident for a function name. Renamed to '{}'.",
-                        self.name, self.name.parent().unwrap_or_default().join(&new_name.into())
+                    crate::report::warn(
+                        diagnostics,
+                        "function_invalid_ident_renamed",
+                        self.name.to_py(),
+                        format!(
+                            "Function '{}' is an invalid Rust ident for a function name. Renamed to '{}'.",
+                            self.name,
+                            self.name.parent().unwrap_or_default().join(&new_name.into())
+                        ),
                     );
                     sanitized_ident
                 } else {
-                    eprintln!(
-                        "WARN: Function '{}' is an invalid Rust ident for a function name. Renaming failed. Bindings will not be generated.",
-                        self.name
+                    crate::report::warn(
+                        diagnostics,
+                        "function_invalid_ident_skipped",
+                        self.name.to_py(),
+                        format!(
+                            "Function '{}' is an invalid Rust ident for a function name. Renaming failed. Bindings will not be generated.",
+                            self.name
+                        ),
                     );
                     return Ok(FunctionImplementation::empty_function());
                 }
@@ -486,9 +518,14 @@ impl Function {
                 typ: MethodType::Unknown,
                 ..
             } => {
-                eprintln!(
-                    "WARN: Method '{}' has an unknown type. Bindings will not be generated.",
-                    self.name
+                crate::report::warn(
+                    diagnostics,
+                    "method_unknown_type_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Method '{}' has an unknown type. Bindings will not be generated.",
+                        self.name
+                    ),
                 );
                 return Ok(FunctionImplementation::empty_method());
             }

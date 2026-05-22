@@ -1,5 +1,14 @@
 fn generate_bindings(code_py: &str, module_name: &str) -> String {
-    let bindings = pyo3_bindgen_engine::Codegen::default()
+    generate_bindings_with_config(code_py, module_name, pyo3_bindgen_engine::Config::default())
+}
+
+fn generate_bindings_with_config(
+    code_py: &str,
+    module_name: &str,
+    mut cfg: pyo3_bindgen_engine::Config,
+) -> String {
+    cfg.generate_provenance = false;
+    let bindings = pyo3_bindgen_engine::Codegen::new(cfg)
         .module_from_str(code_py, module_name)
         .unwrap()
         .generate()
@@ -15,6 +24,128 @@ fn assert_bindgen_eq(code_py: &str, module_name: &str, code_rs: &str) {
         generated_code, target_code,
         "\nGenerated:\n\n{generated_code}"
     );
+}
+
+#[test]
+fn bindgen_report_tracks_modules_outputs_and_warnings() {
+    let cfg = pyo3_bindgen_engine::Config {
+        generate_provenance: false,
+        ..Default::default()
+    };
+    let generated = pyo3_bindgen_engine::Codegen::new(cfg)
+        .module_from_str(
+            indoc::indoc! { r#"
+                from enum import Enum, Flag, auto
+
+                class Color(Enum):
+                    RED = 1
+                    SCARLET = 1
+
+                class Permission(Flag):
+                    READ = auto()
+                    WRITE = auto()
+            "# },
+            "mod_bindgen_report",
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    let report = generated.report;
+    assert_eq!(report.generator.name, "pyo3_bindgen");
+    assert!(report.generator.pyo3_version.is_some());
+    assert!(report.python.is_some());
+    assert_eq!(report.modules.len(), 1);
+    assert_eq!(report.modules[0].name, "mod_bindgen_report");
+    assert_eq!(report.modules[0].input_kind, "embedded_source");
+    assert!(report.modules[0].source_hash.is_some());
+    assert_eq!(report.modules[0].enums.len(), 1);
+    assert_eq!(report.modules[0].enums[0].name, "mod_bindgen_report.Color");
+    assert_eq!(report.modules[0].enums[0].variants[0].python_name, "RED");
+    assert_eq!(report.modules[0].enums[0].aliases[0].python_name, "SCARLET");
+    assert_eq!(
+        report.modules[0].enums[0].aliases[0].target_python_name,
+        "RED"
+    );
+    assert_eq!(report.outputs.len(), 1);
+    assert_eq!(report.outputs[0].kind, "token_stream");
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "enum_flag_fallback"
+            && diagnostic.path.as_deref() == Some("mod_bindgen_report.Permission")));
+}
+
+#[test]
+fn bindgen_generated_output_contains_matching_provenance() {
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str("my_property: int = 1", "mod_bindgen_provenance")
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    let generated_code =
+        prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    let module_report = generated
+        .report
+        .modules
+        .iter()
+        .find(|module| module.name == "mod_bindgen_provenance")
+        .unwrap();
+    assert!(generated_code.contains("pub const PYO3_BINDGEN_GENERATOR_VERSION"));
+    assert!(generated_code
+        .contains("pub const PYO3_BINDGEN_MODULE_NAME: &str = \"mod_bindgen_provenance\""));
+    assert!(generated_code.contains(&format!(
+        "pub const PYO3_BINDGEN_INPUT_HASH: &str = \"{}\"",
+        module_report.input_hash
+    )));
+}
+
+#[test]
+fn bindgen_report_tracks_generation_time_renames() {
+    let cfg = pyo3_bindgen_engine::Config {
+        generate_provenance: false,
+        ..Default::default()
+    };
+    let generated = pyo3_bindgen_engine::Codegen::new(cfg)
+        .module_from_str(
+            indoc::indoc! { r#"
+                import sys
+
+                def generated_function():
+                    pass
+
+                generated_function.__name__ = "bad-function"
+                setattr(sys.modules[__name__], "bad-function", generated_function)
+                setattr(sys.modules[__name__], "bad-class", type("bad-class", (), {}))
+            "# },
+            "mod_bindgen_generation_report",
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    assert!(generated
+        .report
+        .diagnostics
+        .iter()
+        .any(
+            |diagnostic| diagnostic.code == "function_invalid_ident_renamed"
+                && diagnostic.path.as_deref() == Some("mod_bindgen_generation_report.bad-function")
+        ));
+    assert!(generated
+        .report
+        .diagnostics
+        .iter()
+        .any(
+            |diagnostic| diagnostic.code == "class_invalid_ident_renamed"
+                && diagnostic.path.as_deref() == Some("mod_bindgen_generation_report.bad-class")
+        ));
+
+    let generated_code =
+        prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    assert!(generated_code.contains("pub fn f_bad_function"));
+    assert!(generated_code.contains("pub struct s_bad_class"));
 }
 
 #[test]
@@ -299,6 +430,135 @@ fn bindgen_class_uses_owning_wrapper_contract() {
 }
 
 #[test]
+fn bindgen_enum_mirror_contract() {
+    let generated_code = generate_bindings(
+        indoc::indoc! { r#"
+            from enum import Enum, IntEnum
+
+            class Color(Enum):
+                """Paint colors."""
+                RED = "red"
+                GREEN = "green"
+                SCARLET = RED
+
+            class Mode(IntEnum):
+                FAST = 1
+                SLOW = 2
+
+            def paint(color: Color) -> Color:
+                return color
+
+            def mode_value(mode: Mode) -> int:
+                return int(mode)
+        "# },
+        "mod_bindgen_enum",
+    );
+
+    for expected in [
+        "Python enum mirror for `mod_bindgen_enum.Color`.",
+        "pub enum Color",
+        "Python enum member `mod_bindgen_enum.Color.RED` with value `'red'`.",
+        "#[doc(alias = \"RED\")]\n        Red,",
+        "#[doc(alias = \"GREEN\")]\n        Green,",
+        "Python enum alias `mod_bindgen_enum.Color.SCARLET` for `mod_bindgen_enum.Color.RED` with value `'red'`.",
+        "pub const Scarlet: Self = Self::Red;",
+        "pub fn as_py_name(self) -> &'static str",
+        "pub fn from_py_name(name: &str) -> ::pyo3::PyResult<Self>",
+        "impl<'py> ::pyo3::FromPyObject<'_, 'py> for Color",
+        "impl<'py> ::pyo3::IntoPyObject<'py> for Color",
+        "impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a Color",
+        "pub enum Mode",
+        "p_color: &Color,",
+        ") -> ::pyo3::PyResult<Color>",
+        "p_mode: &Mode,",
+    ] {
+        assert!(
+            generated_code.contains(expected),
+            "missing expected snippet:\n{expected}\n\nGenerated:\n{generated_code}"
+        );
+    }
+
+    assert!(!generated_code.contains("pub struct Color"));
+    assert!(!generated_code.contains("pub struct Mode"));
+}
+
+#[test]
+fn bindgen_flag_enum_falls_back_to_class_wrapper() {
+    let generated_code = generate_bindings(
+        indoc::indoc! { r#"
+            from enum import Flag, auto
+
+            class Permission(Flag):
+                READ = auto()
+                WRITE = auto()
+
+            def default_permission() -> Permission:
+                return Permission.READ
+        "# },
+        "mod_bindgen_flag",
+    );
+
+    assert!(!generated_code.contains("pub enum Permission"));
+    assert!(generated_code.contains("pub struct Permission"));
+    assert!(generated_code.contains(") -> ::pyo3::PyResult<Permission>"));
+}
+
+#[test]
+fn bindgen_enum_name_collision_falls_back_to_class_wrapper() {
+    let generated_code = generate_bindings(
+        indoc::indoc! { r#"
+            from enum import Enum
+
+            class Weird(Enum):
+                A_B = 1
+                A__B = 2
+        "# },
+        "mod_bindgen_enum_collision",
+    );
+
+    assert!(!generated_code.contains("pub enum Weird"));
+    assert!(generated_code.contains("pub struct Weird"));
+}
+
+#[test]
+fn bindgen_enum_generation_can_be_disabled() {
+    let generated_code = generate_bindings_with_config(
+        indoc::indoc! { r#"
+            from enum import Enum
+
+            class Color(Enum):
+                RED = "red"
+        "# },
+        "mod_bindgen_enum_disabled",
+        pyo3_bindgen_engine::Config::builder()
+            .generate_enums(false)
+            .build(),
+    );
+
+    assert!(!generated_code.contains("pub enum Color"));
+    assert!(generated_code.contains("pub struct Color"));
+}
+
+#[test]
+fn bindgen_enum_generation_can_be_disabled_by_exact_path() {
+    let generated_code = generate_bindings_with_config(
+        indoc::indoc! { r#"
+            from enum import Enum
+
+            class Color(Enum):
+                RED = "red"
+        "# },
+        "mod_bindgen_enum_path_fallback",
+        pyo3_bindgen_engine::Config::builder()
+            .enum_raw_fallback_paths(vec!["mod_bindgen_enum_path_fallback.Color".to_owned()])
+            .build(),
+    );
+
+    assert!(!generated_code.contains("pub enum Color"));
+    assert!(generated_code.contains("pub struct Color"));
+}
+
+#[test]
 fn generated_fixture_compiles_and_runs() {
     let code_py = indoc::indoc! { r#"
         class Widget:
@@ -438,6 +698,123 @@ mod tests {{
     assert!(
         output.status.success(),
         "generated runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn generated_enum_fixture_compiles_and_runs() {
+    let code_py = indoc::indoc! { r#"
+        from enum import Enum, Flag, IntEnum, auto
+
+        class Color(Enum):
+            RED = "red"
+            GREEN = "green"
+            SCARLET = RED
+
+        class Mode(IntEnum):
+            FAST = 1
+            SLOW = 2
+
+        class Permission(Flag):
+            READ = auto()
+            WRITE = auto()
+
+        def paint(color: Color) -> Color:
+            return color
+
+        def describe(color: Color) -> str:
+            return color.name
+
+        def mode_value(mode: Mode) -> int:
+            return int(mode)
+
+        def default_permission() -> Permission:
+            return Permission.READ
+    "# };
+    let generated_code = generate_bindings(code_py, "mod_bindgen_enum_runtime");
+
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_enum_runtime_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        indoc::indoc! { r#"
+            [package]
+            name = "pyo3_bindgen_enum_runtime_smoke"
+            version = "0.0.0"
+            edition = "2021"
+            publish = false
+
+            [dependencies]
+            pyo3 = { version = "0.28.3", features = ["auto-initialize"] }
+        "# },
+    )
+    .unwrap();
+
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_bindgen_enum_runtime::{{self, Color, Mode}};
+    use pyo3::{{IntoPyObject, types::PyAnyMethods}};
+
+    #[test]
+    fn generated_enum_bindings_run() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_bindgen_enum_runtime::pyo3_embed_python_source_code(py)?;
+
+            assert_eq!(Color::Red.as_py_name(), "RED");
+            assert_eq!(Color::Scarlet, Color::Red);
+            assert_eq!(Color::from_py_name("SCARLET")?, Color::Red);
+            assert_eq!(mod_bindgen_enum_runtime::paint(py, &Color::Red)?, Color::Red);
+            assert_eq!(mod_bindgen_enum_runtime::describe(py, &Color::Green)?, "GREEN");
+
+            let py_alias = Color::Scarlet.into_pyobject(py)?;
+            assert_eq!(py_alias.getattr(pyo3::intern!(py, "name"))?.extract::<String>()?, "RED");
+            assert_eq!(py_alias.extract::<Color>()?, Color::Red);
+
+            assert_eq!(Mode::from_py_name("SLOW")?, Mode::Slow);
+            assert_eq!(mod_bindgen_enum_runtime::mode_value(py, &Mode::Fast)?, 1);
+
+            let permission = mod_bindgen_enum_runtime::default_permission(py)?;
+            assert_eq!(
+                permission
+                    .as_any(py)
+                    .getattr(pyo3::intern!(py, "name"))?
+                    .extract::<String>()?,
+                "READ",
+            );
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "generated enum runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

@@ -17,6 +17,7 @@ proc-macro2 = { workspace = true }
 pyo3 = { workspace = true }
 quote = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { workspace = true }
 syn = { workspace = true }
 thiserror = { workspace = true }
 typed-builder = { workspace = true }

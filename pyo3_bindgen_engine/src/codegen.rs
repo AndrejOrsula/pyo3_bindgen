@@ -1,4 +1,5 @@
 use crate::{
+    report::{GenerationDiagnostic, GenerationReport, ModuleReport, OutputMetadata},
     syntax::{Ident, Import, Module, Path},
     Config, PyBindgenError, Result,
 };
@@ -47,6 +48,12 @@ pub struct Codegen {
     modules: Vec<Module>,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratedBindings {
+    pub tokens: proc_macro2::TokenStream,
+    pub report: GenerationReport,
 }
 
 impl Codegen {
@@ -135,7 +142,12 @@ impl Codegen {
     }
 
     /// Generate the Rust FFI bindings for all modules added to the engine.
-    pub fn generate(mut self) -> Result<proc_macro2::TokenStream> {
+    pub fn generate(self) -> Result<proc_macro2::TokenStream> {
+        Ok(self.generate_with_report()?.tokens)
+    }
+
+    /// Generate the Rust FFI bindings and return a structured report describing the generated output.
+    pub fn generate_with_report(mut self) -> Result<GeneratedBindings> {
         if self.modules.is_empty() {
             return Err(PyBindgenError::CodegenError(
                 "There are no modules for which to generate bindings".to_string(),
@@ -158,10 +170,22 @@ impl Codegen {
         });
 
         // Generate the bindings for all modules
-        self.modules
+        let all_types = self.get_all_types();
+        let mut generation_diagnostics = Vec::new();
+        let tokens = self
+            .modules
             .iter()
-            .map(|module| module.generate(&self.cfg, &self.modules, &self.get_all_types()))
-            .collect::<Result<_>>()
+            .map(|module| {
+                module.generate(
+                    &self.cfg,
+                    &self.modules,
+                    &all_types,
+                    &mut generation_diagnostics,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let report = self.report_for_tokens(&tokens, generation_diagnostics);
+        Ok(GeneratedBindings { tokens, report })
     }
 
     /// Generate the Rust FFI bindings for all modules added to the engine and write them to the given file.
@@ -331,6 +355,14 @@ impl Codegen {
                         });
                     submodules
                 },
+                enums: input
+                    .iter()
+                    .fold(HashSet::default(), |mut prelude, module| {
+                        prelude.extend(module.enums.iter().cloned());
+                        prelude
+                    })
+                    .into_iter()
+                    .collect(),
                 classes: input
                     .iter()
                     .fold(HashSet::default(), |mut prelude, module| {
@@ -363,6 +395,10 @@ impl Codegen {
                     })
                     .into_iter()
                     .collect(),
+                diagnostics: input
+                    .iter()
+                    .flat_map(|module| module.diagnostics.iter().cloned())
+                    .collect(),
                 ..input[0].clone()
             }
         }
@@ -382,6 +418,7 @@ impl Codegen {
             let mut types = Vec::new();
             for module in input {
                 types.extend(module.classes.iter().map(|class| class.name.clone()));
+                types.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
                 types.extend(
                     module
                         .type_vars
@@ -397,5 +434,29 @@ impl Codegen {
             .into_iter()
             .unique()
             .collect()
+    }
+
+    fn report_for_tokens(
+        &self,
+        tokens: &proc_macro2::TokenStream,
+        mut generation_diagnostics: Vec<GenerationDiagnostic>,
+    ) -> GenerationReport {
+        let mut modules = Vec::<ModuleReport>::new();
+        let mut diagnostics = Vec::<GenerationDiagnostic>::new();
+        for module in &self.modules {
+            module.collect_report_entries(&mut modules, &mut diagnostics);
+        }
+        diagnostics.append(&mut generation_diagnostics);
+        let token_text = tokens.to_string();
+        GenerationReport::new(
+            modules,
+            diagnostics,
+            vec![OutputMetadata {
+                kind: "token_stream".to_owned(),
+                path: None,
+                hash: crate::report::stable_hash(token_text.as_bytes()),
+                bytes: token_text.len(),
+            }],
+        )
     }
 }
