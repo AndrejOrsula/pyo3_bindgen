@@ -3,6 +3,7 @@ name: Rust
 on:
   push:
     branches:
+      - dev
       - main
   pull_request:
   release:
@@ -14,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MSRV: "1.74"
+  MSRV: "1.83"
   PYTHON_VERSION: "3.10"
   CARGO_TERM_COLOR: always
   LIB_PACKAGE_NAME: pyo3_bindgen
@@ -64,7 +65,7 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 

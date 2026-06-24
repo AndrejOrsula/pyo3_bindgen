@@ -5,7 +5,7 @@ compatibility.
 
 ## Generated API breakage
 
-The 0.6 generated output targets the selected current PyO3 API shape. Users with
+The 0.6 generated output targets the selected PyO3 `0.29` API shape. Users with
 checked-in generated code should expect generated API breakage from older
 patterns and regenerate before comparing compile failures.
 

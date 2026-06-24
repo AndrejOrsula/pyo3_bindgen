@@ -30,29 +30,29 @@ impl Path {
         debug_assert!(!value.contains("::"), "Invalid Python path: {value}");
         Self {
             leading_colon: false,
-            segments: std::iter::repeat(Ident::from_rs("super"))
-                .take(value.chars().take_while(|&c| c == '.').count())
-                .chain(
-                    value
-                        .split('.')
-                        .filter(|s| !s.is_empty())
-                        .map(Ident::from_py),
-                )
-                .collect_vec(),
+            segments: std::iter::repeat_n(
+                Ident::from_rs("super"),
+                value.chars().take_while(|&c| c == '.').count(),
+            )
+            .chain(
+                value
+                    .split('.')
+                    .filter(|s| !s.is_empty())
+                    .map(Ident::from_py),
+            )
+            .collect_vec(),
         }
     }
 
     pub fn into_rs(self) -> String {
-        std::iter::repeat(String::new())
-            .take(usize::from(self.leading_colon))
+        std::iter::repeat_n(String::new(), usize::from(self.leading_colon))
             .chain(self.segments.into_iter().map(Ident::into_rs))
             .collect_vec()
             .join("::")
     }
 
     pub fn to_rs(&self) -> String {
-        std::iter::repeat("")
-            .take(usize::from(self.leading_colon))
+        std::iter::repeat_n("", usize::from(self.leading_colon))
             .chain(self.segments.iter().map(Ident::as_rs))
             .collect_vec()
             .join("::")
@@ -155,10 +155,11 @@ impl Path {
         // Determine the relative path
         let mut relative_segments = if fully_unambiguous {
             match common_prefix_length {
-                n if n < self.segments.len() => std::iter::repeat(Ident::from_rs("super"))
-                    .take(self.segments.len() - n)
-                    .chain(target.segments.iter().skip(n).cloned())
-                    .collect_vec(),
+                n if n < self.segments.len() => {
+                    std::iter::repeat_n(Ident::from_rs("super"), self.segments.len() - n)
+                        .chain(target.segments.iter().skip(n).cloned())
+                        .collect_vec()
+                }
                 n if n == self.segments.len() => std::iter::once(Ident::from_rs("self"))
                     .chain(target.segments.iter().skip(n).cloned())
                     .collect_vec(),
@@ -168,10 +169,11 @@ impl Path {
             }
         } else {
             match common_prefix_length {
-                n if n < self.segments.len() => std::iter::repeat(Ident::from_rs("super"))
-                    .take(self.segments.len() - n)
-                    .chain(target.segments.iter().skip(n).cloned())
-                    .collect_vec(),
+                n if n < self.segments.len() => {
+                    std::iter::repeat_n(Ident::from_rs("super"), self.segments.len() - n)
+                        .chain(target.segments.iter().skip(n).cloned())
+                        .collect_vec()
+                }
                 n if n == self.segments.len() => {
                     target.segments.iter().skip(n).cloned().collect_vec()
                 }

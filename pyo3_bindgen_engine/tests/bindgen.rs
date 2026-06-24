@@ -620,7 +620,7 @@ fn generated_fixture_compiles_and_runs() {
             publish = false
 
             [dependencies]
-            pyo3 = { version = "0.28.3", features = ["auto-initialize"] }
+            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
         "# },
     )
     .unwrap();
@@ -754,7 +754,7 @@ fn generated_enum_fixture_compiles_and_runs() {
             publish = false
 
             [dependencies]
-            pyo3 = { version = "0.28.3", features = ["auto-initialize"] }
+            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
         "# },
     )
     .unwrap();

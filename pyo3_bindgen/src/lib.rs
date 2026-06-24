@@ -16,10 +16,10 @@
 //!
 //! ```toml
 //! [build-dependencies]
-//! pyo3_bindgen = { version = "0.5" }
+//! pyo3_bindgen = { version = "0.6" }
 //!
 //! [dependencies]
-//! pyo3 = { version = "0.28", features = ["auto-initialize"] }
+//! pyo3 = { version = "0.29", features = ["auto-initialize"] }
 //! ```
 //!
 //! Then, create a [`build.rs`](https://doc.rust-lang.org/cargo/reference/build-scripts.html) script in the root of your crate that generates bindings to the selected Python modules. In this example, the bindings are simultaneously generated for the "os", "posixpath", and "sys" Python modules. At the end of the generation process, the Rust bindings are written to `${OUT_DIR}/bindings.rs`.
@@ -65,7 +65,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pyo3_bindgen = { version = "0.5", features = ["macros"] }
+//! pyo3_bindgen = { version = "0.6", features = ["macros"] }
 //! ```
 //!
 //! Subsequently, the `import_python!` macro can be used to generate Rust bindings for the selected Python modules anywhere in your crate. As demonstrated in the example below, Rust bindings are generated for the "math" Python module and can directly be used in the same scope. Similar to the previous approach, call the generated bindings while attached to Python via `pyo3::Python::attach`.

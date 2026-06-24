@@ -1,6 +1,6 @@
 #[cfg(target_arch = "x86_64")]
 mod test_cli {
-    use assert_cmd::Command;
+    use assert_cmd::cargo::cargo_bin_cmd;
     use predicates::prelude::*;
     use std::{
         fs,
@@ -8,6 +8,10 @@ mod test_cli {
     };
 
     const BIN_NAME: &str = "pyo3_bindgen";
+
+    fn cli_command() -> assert_cmd::Command {
+        cargo_bin_cmd!("pyo3_bindgen")
+    }
 
     fn temp_dir(test_name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
@@ -27,7 +31,7 @@ mod test_cli {
     #[test]
     fn test_cli_help() {
         // Arrange
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
 
         // Act
         let assert = cmd.arg("-h").assert();
@@ -52,7 +56,7 @@ mod test_cli {
     #[test]
     fn test_cli_default() {
         // Arrange
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
 
         // Act
         let assert = cmd.assert();
@@ -68,7 +72,7 @@ mod test_cli {
     #[test]
     fn test_cli_bindgen_os() {
         // Arrange
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
 
         // Act
         let assert = cmd.arg("-m").arg("os").assert();
@@ -80,7 +84,7 @@ mod test_cli {
     #[test]
     fn test_cli_bindgen_sys() {
         // Arrange
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
 
         // Act
         let assert = cmd.arg("-m").arg("sys").assert();
@@ -97,7 +101,7 @@ mod test_cli {
         let report = temp_dir.join("report.json");
 
         // Act
-        let mut generate_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut generate_cmd = cli_command();
         let generate_assert = generate_cmd
             .args(["-m", "sys", "--output"])
             .arg(&output)
@@ -115,7 +119,7 @@ mod test_cli {
             output.display().to_string()
         );
 
-        let mut check_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut check_cmd = cli_command();
         check_cmd
             .args(["-m", "sys", "--output"])
             .arg(&output)
@@ -125,7 +129,7 @@ mod test_cli {
 
         fs::write(&output, "stale\n").unwrap();
         let drift_report = temp_dir.join("drift_report.json");
-        let mut drift_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut drift_cmd = cli_command();
         drift_cmd
             .args(["-m", "sys", "--output"])
             .arg(&output)
@@ -150,7 +154,7 @@ mod test_cli {
         let temp_dir = temp_dir("output_dir");
 
         // Act
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "sys", "--output-dir"])
             .arg(&temp_dir)
@@ -181,7 +185,7 @@ class Permission(Flag):
         let report = temp_dir.join("warning_report.json");
 
         // Act
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
         let assert = cmd
             .env("PYTHONPATH", &python_dir)
             .args(["-m", "warnmod", "--deny-warnings", "--report"])
@@ -242,7 +246,7 @@ def child_visible():
         let filtered_report = temp_dir.join("filtered_report.json");
 
         // Act + assert default filtering keeps public attrs, skips private attrs, and traverses packages.
-        let mut default_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut default_cmd = cli_command();
         default_cmd
             .env("PYTHONPATH", &python_dir)
             .args(["-m", "filterpkg", "--output"])
@@ -256,7 +260,7 @@ def child_visible():
         assert!(!default_bindings.contains("pub fn _secret"));
 
         // Act + assert explicit flags include private attrs, skip the custom blocklist, and stop at the package root.
-        let mut filtered_cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut filtered_cmd = cli_command();
         filtered_cmd
             .env("PYTHONPATH", &python_dir)
             .args([
@@ -291,7 +295,7 @@ def child_visible():
         let report = temp_dir.join("failure_report.json");
 
         // Act
-        let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
+        let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "definitely_missing_bindgen_module", "--report"])
             .arg(&report)

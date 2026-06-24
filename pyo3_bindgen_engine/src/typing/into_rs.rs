@@ -337,7 +337,7 @@ impl Type {
                     .split_once('[')
                     .map_or(numpy_ndarray, |s| s.0)
                     .split('.')
-                    .last()
+                    .next_back()
                     .unwrap_or(numpy_ndarray)
                     .to_lowercase()
                     == "ndarray" =>

@@ -46,7 +46,7 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-pyo3 = { version = "0.28.3", default-features = false, features = ["auto-initialize"] }
+pyo3 = { version = "0.29.0", default-features = false, features = ["auto-initialize"] }
 "#,
     )
     .unwrap();
