@@ -576,6 +576,7 @@ name = "pyo3_bindgen_macros"
 version = "0.6.0"
 dependencies = [
  "libc",
+ "proc-macro2",
  "pyo3",
  "pyo3-build-config",
  "pyo3_bindgen_engine",

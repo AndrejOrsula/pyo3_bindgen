@@ -5,9 +5,11 @@ mod utils;
 
 /// Procedural macro for generating Rust bindings to Python modules in-place.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the bindings cannot be generated.
+/// If the module cannot be introspected or the bindings cannot be generated, the
+/// macro expands to a `compile_error!` spanned at the call site (rather than panicking
+/// the compiler), so the failure surfaces as an ordinary, located compile error.
 ///
 /// # Examples
 ///
@@ -36,26 +38,38 @@ mod utils;
 /// ```
 #[proc_macro]
 pub fn import_python(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    // Parse the macro arguments
-    let parser::Args { module_name } = syn::parse_macro_input!(input as parser::Args);
+    let args = syn::parse_macro_input!(input as parser::Args);
+    // A codegen failure becomes a `compile_error!` located at the call site instead of
+    // an opaque proc-macro panic.
+    expand(&args)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
+/// Introspect the requested module and generate its bindings, mapping any engine error
+/// to a call-site-spanned [`syn::Error`].
+fn expand(args: &parser::Args) -> syn::Result<proc_macro2::TokenStream> {
     // On Unix systems, ensure that the symbols of the libpython shared library are loaded globally
     #[cfg(unix)]
-    utils::try_load_libpython_symbols().unwrap_or_else(|err| {
+    if let Err(err) = utils::try_load_libpython_symbols() {
         eprintln!(
             "Failed to load libpython symbols, code generation might not work as expected:\n{err}"
         );
-    });
+    }
 
-    // Generate the bindings
-    pyo3_bindgen_engine::Codegen::default()
-        .module_name(&module_name)
-        .unwrap_or_else(|err| {
-            panic!("Failed to parse the content of '{module_name}' Python module:\n{err}")
-        })
-        .generate()
-        .unwrap_or_else(|err| {
-            panic!("Failed to generate bindings for '{module_name}' Python module:\n{err}")
-        })
-        .into()
+    let module_name = &args.module_name;
+    let codegen = pyo3_bindgen_engine::Codegen::default()
+        .module_name(module_name)
+        .map_err(|err| {
+            syn::Error::new_spanned(
+                &args.literal,
+                format!("failed to parse the content of the '{module_name}' Python module:\n{err}"),
+            )
+        })?;
+    codegen.generate().map_err(|err| {
+        syn::Error::new_spanned(
+            &args.literal,
+            format!("failed to generate bindings for the '{module_name}' Python module:\n{err}"),
+        )
+    })
 }
