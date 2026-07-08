@@ -1,0 +1,548 @@
+//! Tests for the external schema-source (IR) seam.
+
+use pyo3_bindgen_engine::{
+    ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
+    MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+};
+
+/// A `ModuleIr` with every collection empty; individual tests fill in what they need.
+fn empty_module(name: &str, is_package: bool) -> ModuleIr {
+    ModuleIr {
+        name: name.to_owned(),
+        docstring: None,
+        is_package,
+        classes: vec![],
+        enums: vec![],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    }
+}
+
+/// A base-less `ClassIr` with no members.
+fn class(name: &str, base_classes: Vec<String>) -> ClassIr {
+    ClassIr {
+        name: name.to_owned(),
+        base_classes,
+        docstring: None,
+        methods: vec![],
+        properties: vec![],
+    }
+}
+
+fn cstr(value: &str) -> std::ffi::CString {
+    std::ffi::CString::new(value).unwrap()
+}
+
+/// (a) A hand-built `SchemaIr` for a tiny module emits byte-identical tokens to the
+/// equivalent live-introspected module.
+#[test]
+fn ir_emits_byte_identical_tokens_to_live_module() {
+    // Compare the actual generated bindings; the provenance hash is intentionally
+    // content-derived (and therefore differs by design between the two paths), and
+    // the prelude adds an orthogonal re-export module, so both are disabled here.
+    let cfg = Config::builder()
+        .generate_provenance(false)
+        .generate_preludes(false)
+        .build();
+
+    // Live introspection of a tiny module.
+    pyo3::Python::initialize();
+    let live_codegen = pyo3::Python::attach(|py| {
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr("\"\"\"Tiny module.\"\"\"\n\ndef foo(x: int) -> int:\n    return x\n").as_c_str(),
+            cstr("tinymod/__init__.py").as_c_str(),
+            cstr("tinymod").as_c_str(),
+        )
+        .unwrap();
+        Codegen::new(cfg.clone()).module(&module).unwrap()
+    });
+    let live_tokens = live_codegen.generate().unwrap().to_string();
+
+    // Equivalent hand-built IR (no live introspection).
+    let ir = SchemaIr {
+        modules: vec![ModuleIr {
+            name: "tinymod".to_owned(),
+            docstring: Some("Tiny module.".to_owned()),
+            is_package: false,
+            classes: vec![],
+            enums: vec![],
+            functions: vec![FunctionIr {
+                name: "tinymod.foo".to_owned(),
+                kind: FunctionKindIr::Function,
+                params: vec![ParameterIr {
+                    name: "x".to_owned(),
+                    kind: ParameterKindIr::PositionalOrKeyword,
+                    annotation: "int".to_owned(),
+                    has_default: false,
+                }],
+                return_type: "int".to_owned(),
+                docstring: None,
+            }],
+            properties: vec![],
+            submodules: vec![],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        }],
+    };
+    let ir_tokens = Codegen::new(cfg)
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        live_tokens, ir_tokens,
+        "IR-generated tokens must be byte-identical to the live path"
+    );
+}
+
+/// Build a small but representative IR: a package with a typed-pointer getter that
+/// resolves to another class newtype, plus a mirrored enum.
+fn sample_schema() -> SchemaIr {
+    SchemaIr {
+        modules: vec![ModuleIr {
+            name: "pkg".to_owned(),
+            docstring: Some("Package.".to_owned()),
+            is_package: true,
+            classes: vec![],
+            enums: vec![],
+            functions: vec![],
+            properties: vec![],
+            submodules: vec![ModuleIr {
+                name: "pkg.types".to_owned(),
+                docstring: None,
+                is_package: true,
+                enums: vec![EnumIr {
+                    name: "pkg.types.Color".to_owned(),
+                    kind: EnumKindIr::Enum,
+                    variants: vec![
+                        EnumVariantIr {
+                            py_name: "RED".to_owned(),
+                            value_repr: "1".to_owned(),
+                        },
+                        EnumVariantIr {
+                            py_name: "GREEN".to_owned(),
+                            value_repr: "2".to_owned(),
+                        },
+                    ],
+                    aliases: vec![],
+                    docstring: None,
+                    is_flag: false,
+                    is_open: false,
+                }],
+                classes: vec![
+                    ClassIr {
+                        name: "pkg.types.Inner".to_owned(),
+                        base_classes: vec![],
+                        docstring: None,
+                        methods: vec![],
+                        properties: vec![],
+                    },
+                    ClassIr {
+                        name: "pkg.types.Outer".to_owned(),
+                        base_classes: vec![],
+                        docstring: None,
+                        methods: vec![],
+                        properties: vec![
+                            PropertyIr {
+                                name: "inner".to_owned(),
+                                py_type: "pkg.types.Inner".to_owned(),
+                                setter_type: None,
+                                readonly: true,
+                                docstring: None,
+                                setter_docstring: None,
+                            },
+                            PropertyIr {
+                                name: "color".to_owned(),
+                                py_type: "pkg.types.Color".to_owned(),
+                                setter_type: None,
+                                readonly: true,
+                                docstring: None,
+                                setter_docstring: None,
+                            },
+                        ],
+                    },
+                ],
+                functions: vec![],
+                properties: vec![],
+                submodules: vec![],
+                prelude: vec![],
+                imports: vec![],
+                type_vars: vec![],
+            }],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        }],
+    }
+}
+
+/// (b) The IR path produces bindings without reaching any `pyo3` interpreter: it
+/// never imports Python, and the report carries no Python metadata.
+#[test]
+fn ir_path_is_python_free() {
+    // NOTE: deliberately do NOT call `pyo3::Python::initialize()`.
+    let generated = Codegen::new(Config::default())
+        .modules_from_ir(sample_schema())
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    // The report must not attach to a Python interpreter for the IR path.
+    assert!(
+        generated.report.python.is_none(),
+        "IR path must not populate Python metadata"
+    );
+    assert!(
+        generated
+            .report
+            .modules
+            .iter()
+            .all(|module| module.input_kind == "external_ir"),
+        "IR modules should be reported as `external_ir`"
+    );
+
+    // Sanity: the expected emitted shapes are present.
+    let tokens = generated.tokens.to_string();
+    assert!(tokens.contains("pub struct Outer"), "missing Outer newtype");
+    assert!(tokens.contains("pub struct Inner"), "missing Inner newtype");
+    assert!(tokens.contains("pub enum Color"), "missing Color enum");
+    // The typed pointer getter resolves to the `Inner` newtype, not a bare PyAny.
+    assert!(
+        tokens.contains("PyResult < Inner >"),
+        "typed getter should resolve to the Inner newtype: {tokens}"
+    );
+}
+
+/// (b') The same IR regenerated twice yields a stable, content-derived drift hash.
+#[test]
+fn ir_input_hash_is_stable_across_regenerations() {
+    let first = Codegen::new(Config::default())
+        .modules_from_ir(sample_schema())
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let second = Codegen::new(Config::default())
+        .modules_from_ir(sample_schema())
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    let hashes = |report: &pyo3_bindgen_engine::GenerationReport| {
+        report
+            .modules
+            .iter()
+            .map(|module| module.input_hash.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hashes(&first.report), hashes(&second.report));
+    assert_eq!(first.tokens.to_string(), second.tokens.to_string());
+}
+
+/// (c) `SchemaIr` round-trips losslessly through JSON.
+#[test]
+fn schema_ir_serde_round_trip() {
+    let schema = sample_schema();
+    let json = serde_json::to_string(&schema).unwrap();
+    let restored: SchemaIr = serde_json::from_str(&json).unwrap();
+    assert_eq!(schema, restored);
+}
+
+/// Two dotted-named top-level modules sharing a root must collapse into a single
+/// `pub mod` for that root, not emit it twice (which would be `E0428`).
+#[test]
+fn dotted_sibling_modules_merge_into_one_root() {
+    let mut a = empty_module("pkg.a", true);
+    a.functions.push(FunctionIr {
+        name: "pkg.a.foo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    let mut b = empty_module("pkg.b", true);
+    b.functions.push(FunctionIr {
+        name: "pkg.b.bar".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![a, b],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        tokens.matches("mod pkg ").count(),
+        1,
+        "the shared `pkg` root must be emitted exactly once: {tokens}"
+    );
+    // Both siblings survived the merge.
+    assert!(tokens.contains("mod a "), "missing merged submodule `a`");
+    assert!(tokens.contains("mod b "), "missing merged submodule `b`");
+}
+
+/// A class supplying only its direct base must still receive an empty impl for every
+/// transitive ancestor's `Methods` trait (otherwise the supertrait bound is
+/// unsatisfied — `E0277`).
+#[test]
+fn direct_bases_expand_to_full_ancestor_impls() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.A", vec![]),
+        class("pkg.B", vec!["pkg.A".to_owned()]),
+        // Only the direct base is listed; the engine must complete the closure.
+        class("pkg.C", vec!["pkg.B".to_owned()]),
+    ];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("BMethods for C"),
+        "missing direct-base impl for C: {tokens}"
+    );
+    assert!(
+        tokens.contains("AMethods for C"),
+        "transitive ancestor impl (A) was not emitted for C: {tokens}"
+    );
+}
+
+/// A base that resolves to an enum is not a class newtype: no `<Enum>Methods` trait
+/// exists and no `#[repr(transparent)]` upcast is sound, so it must be dropped rather
+/// than emitted.
+#[test]
+fn enum_base_is_skipped_not_emitted_as_trait() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.Color".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "RED".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+    module.classes = vec![class("pkg.Widget", vec!["pkg.Color".to_owned()])];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    // Generation must succeed (no panic) and must not reference a nonexistent trait.
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("ColorMethods"),
+        "an enum base must not be emitted as a `<Enum>Methods` supertrait/impl: {tokens}"
+    );
+    assert!(
+        !tokens.contains("AsRef < Color >"),
+        "an enum base must not receive an unsound `AsRef`/upcast impl: {tokens}"
+    );
+}
+
+/// A constructor declared with no parameters must not panic (`Vec::remove(0)` on an
+/// empty parameter list); the live path always includes the receiver, but the IR path
+/// must tolerate its absence.
+#[test]
+fn empty_constructor_does_not_panic() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.__init__".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Constructor,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    // The assertion is that this does not panic.
+    let generated = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate();
+    assert!(generated.is_ok(), "empty-constructor IR failed to generate");
+}
+
+/// A property with a distinct `setter_type` must type the generated setter's parameter
+/// from that type, not from the getter type.
+#[test]
+fn setter_type_is_honored() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.properties = vec![PropertyIr {
+        name: "label".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: Some("str".to_owned()),
+        readonly: false,
+        docstring: None,
+        setter_docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("p_value : & str"),
+        "the setter parameter must use `setter_type` (`str`), not the getter type: {tokens}"
+    );
+}
+
+/// A `*args`/`**kwargs` IR parameter must lower to the same synthetic tuple/dict type
+/// the live path forces by kind, regardless of the supplied annotation string.
+#[test]
+fn var_args_ir_matches_live_forced_types() {
+    let cfg = Config::builder()
+        .generate_provenance(false)
+        .generate_preludes(false)
+        .build();
+
+    pyo3::Python::initialize();
+    let live_codegen = pyo3::Python::attach(|py| {
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr("def f(*args, **kwargs):\n    return None\n").as_c_str(),
+            cstr("vmod/__init__.py").as_c_str(),
+            cstr("vmod").as_c_str(),
+        )
+        .unwrap();
+        Codegen::new(cfg.clone()).module(&module).unwrap()
+    });
+    let live_tokens = live_codegen.generate().unwrap().to_string();
+
+    // The IR omits the variadic annotations entirely; the kind alone must drive the
+    // type, matching the live path.
+    let ir = SchemaIr {
+        modules: vec![ModuleIr {
+            functions: vec![FunctionIr {
+                name: "vmod.f".to_owned(),
+                kind: FunctionKindIr::Function,
+                params: vec![
+                    ParameterIr {
+                        name: "args".to_owned(),
+                        kind: ParameterKindIr::VarPositional,
+                        annotation: String::new(),
+                        has_default: false,
+                    },
+                    ParameterIr {
+                        name: "kwargs".to_owned(),
+                        kind: ParameterKindIr::VarKeyword,
+                        annotation: String::new(),
+                        has_default: false,
+                    },
+                ],
+                return_type: "None".to_owned(),
+                docstring: None,
+            }],
+            ..empty_module("vmod", false)
+        }],
+    };
+    let ir_tokens = Codegen::new(cfg)
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        live_tokens, ir_tokens,
+        "variadic IR params must produce the same forced tuple/dict types as the live path"
+    );
+}
+
+/// A class-free module that uses a `Collection[...]` type must still emit the
+/// `PyCollection` wrapper it lowers to (otherwise the reference is undefined).
+#[test]
+fn collection_without_class_emits_wrapper() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.f".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "Collection[int]".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("struct PyCollection"),
+        "the `PyCollection` wrapper must be defined when a collection type is used \
+         even without any class: {tokens}"
+    );
+}
+
+/// A bare (non-dotted) module-level function name must be rejected with an error
+/// rather than panicking at generation on the missing parent module.
+#[test]
+fn bare_module_function_name_is_rejected() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        // Missing the `m.` prefix — a contract violation that used to panic.
+        name: "justfoo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    assert!(
+        result.is_err(),
+        "a bare module-level function name must be rejected, not panic"
+    );
+}

@@ -11,6 +11,11 @@ impl TypeVar {
         Self { name }
     }
 
+    /// Construct a [`TypeVar`] from a generic IR name string with zero `pyo3` usage.
+    pub fn from_ir(name: &str) -> Self {
+        Self::new(Path::from_py(name))
+    }
+
     pub fn generate(&self, _cfg: &Config) -> Result<proc_macro2::TokenStream> {
         let typevar_ident: syn::Ident = self.name.name().try_into()?;
         Ok(quote::quote! {

@@ -1,6 +1,6 @@
 use super::{
-    AttributeVariant, Class, Function, FunctionImplementation, FunctionType, Ident, Import, Path,
-    Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
+    AttributeVariant, Class, Function, FunctionImplementation, FunctionType, Ident, Import,
+    ImportMode, Path, Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
 use crate::{
     report::{GeneratedCounts, GenerationDiagnostic, ModuleReport},
@@ -25,6 +25,12 @@ pub struct Module {
     pub is_package: bool,
     pub source_code: Option<String>,
     pub diagnostics: Vec<GenerationDiagnostic>,
+    /// Content-derived hash of the source IR (external-IR path only).
+    ///
+    /// `Some` only when this module was built via [`Self::from_ir`]; the live
+    /// introspection path always leaves this `None`, so live `Hash`/`Eq` and the
+    /// resulting tokens are unchanged.
+    pub ir_input_hash: Option<String>,
 }
 
 impl Module {
@@ -55,7 +61,154 @@ impl Module {
             is_package: true,
             source_code: None,
             diagnostics: Vec::default(),
+            ir_input_hash: None,
         })
+    }
+
+    /// `pyo3`-free empty-parent constructor used while canonicalizing the IR tree.
+    ///
+    /// Unlike [`Self::empty`], this never imports anything: it produces a bare
+    /// package node with no docstring.
+    pub fn empty_local(name: Path) -> Self {
+        Self {
+            name,
+            prelude: Vec::default(),
+            imports: Vec::default(),
+            submodules: Vec::default(),
+            enums: Vec::default(),
+            classes: Vec::default(),
+            type_vars: Vec::default(),
+            functions: Vec::default(),
+            properties: Vec::default(),
+            docstring: None,
+            is_package: true,
+            source_code: None,
+            diagnostics: Vec::default(),
+            ir_input_hash: None,
+        }
+    }
+
+    /// Construct a [`Module`] from the generic IR with zero `pyo3` usage.
+    ///
+    /// Builds the same struct as [`Self::parse`] but from strings, recursing for
+    /// submodules. The IR `Vec` order is preserved exactly. `ir_input_hash` is set
+    /// to a content-derived hash of the source [`crate::schema::ModuleIr`], making
+    /// the drift gate deterministic and independent of any Python interpreter.
+    pub fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
+        let name = Path::from_py(&ir.name);
+
+        // Module-level functions and properties are dispatched via their parent module
+        // (`self.name.parent()`), so their names must be fully-qualified (dotted).
+        // Reject a bare name up front with a clear error instead of panicking on the
+        // missing parent deep in `generate`.
+        for function in &ir.functions {
+            if !matches!(function.kind, crate::schema::FunctionKindIr::Method { .. })
+                && Path::from_py(&function.name).len() < 2
+            {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "Module-level function '{}' must be a fully-qualified dotted name \
+                     (e.g. '{}.{}')",
+                    function.name, ir.name, function.name
+                )));
+            }
+        }
+        for property in &ir.properties {
+            if Path::from_py(&property.name).len() < 2 {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "Module-level property '{}' must be a fully-qualified dotted name \
+                     (e.g. '{}.{}')",
+                    property.name, ir.name, property.name
+                )));
+            }
+        }
+
+        let prelude = ir.prelude.iter().map(|item| Ident::from_py(item)).collect();
+        let imports = ir
+            .imports
+            .iter()
+            .map(|import| Import::new(Path::from_py(&import.origin), Path::from_py(&import.target)))
+            .collect();
+        let submodules = ir
+            .submodules
+            .iter()
+            .map(|submodule| Self::from_ir(cfg, submodule))
+            .collect::<Result<Vec<_>>>()?;
+        let enums = ir
+            .enums
+            .iter()
+            .map(|py_enum| PyEnum::from_ir(cfg, py_enum))
+            .collect::<Result<Vec<_>>>()?;
+        let classes = ir
+            .classes
+            .iter()
+            .map(|class| Class::from_ir(cfg, class))
+            .collect::<Result<Vec<_>>>()?;
+        let type_vars = ir
+            .type_vars
+            .iter()
+            .map(|type_var| TypeVar::from_ir(type_var))
+            .collect();
+        let mut diagnostics = Vec::new();
+        let functions = ir
+            .functions
+            .iter()
+            .filter_map(|function| match &function.kind {
+                // Methods are meaningless at module scope; match the live path, which
+                // warns and emits no binding for them, instead of silently generating
+                // a free function from a `Method` kind.
+                crate::schema::FunctionKindIr::Method { .. } => {
+                    crate::report::warn(
+                        &mut diagnostics,
+                        "module_method_skipped",
+                        function.name.clone(),
+                        format!(
+                            "Methods in modules are not supported: '{}'. Bindings will not be generated.",
+                            function.name
+                        ),
+                    );
+                    None
+                }
+                kind => Some(Function::from_ir(
+                    cfg,
+                    function,
+                    FunctionType::from_ir_kind(kind, None),
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let properties = ir
+            .properties
+            .iter()
+            .map(|property| Property::from_ir(cfg, property, PropertyOwner::Module))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Content-derived hash of the source IR (stable across regenerations).
+        let ir_input_hash = serde_json::to_vec(ir).ok().map(crate::report::stable_hash);
+
+        Ok(Self {
+            name,
+            prelude,
+            imports,
+            submodules,
+            enums,
+            classes,
+            type_vars,
+            functions,
+            properties,
+            docstring: ir.docstring.clone(),
+            is_package: ir.is_package,
+            source_code: None,
+            diagnostics,
+            ir_input_hash,
+        })
+    }
+
+    /// Whether this module (recursively, including submodules) references a
+    /// collection-protocol type that lowers to the generic `PyCollection<T>` wrapper.
+    pub(crate) fn mentions_collection(&self) -> bool {
+        self.functions.iter().any(Function::mentions_collection)
+            || self.properties.iter().any(Property::mentions_collection)
+            || self.classes.iter().any(Class::mentions_collection)
+            || self.submodules.iter().any(Self::mentions_collection)
     }
 
     pub fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
@@ -404,6 +557,7 @@ impl Module {
             is_package,
             source_code: None,
             diagnostics: diagnostics.into_inner(),
+            ir_input_hash: None,
         })
     }
 
@@ -412,7 +566,9 @@ impl Module {
         cfg: &Config,
         top_level_modules: &[Self],
         all_types: &[Path],
+        enum_types: &HashSet<Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
+        import_mode: &ImportMode,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -479,6 +635,17 @@ impl Module {
                         (imported_path, relative_path)
                     })
             }))
+            // On the external-IR path, expose the generic `PyCollection<T>`
+            // wrapper (emitted once at the generated root) under a reserved key so
+            // `typing::into_rs` can lower `Type::Collection` to a module-relative
+            // path, exactly like any other cross-type reference. Gated to the IR path
+            // so the live introspection output stays byte-identical (the live path
+            // never produces `Type::Collection`, but the entry is omitted regardless).
+            .chain(import_mode.is_static().then(|| {
+                let key = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
+                let relative_path = self.name.relative_to(&key, false);
+                (key, relative_path)
+            }))
             .collect();
 
         // Generate the module content
@@ -515,7 +682,7 @@ impl Module {
             module_content.extend(
                 self.enums
                     .iter()
-                    .map(|py_enum| py_enum.generate(cfg))
+                    .map(|py_enum| py_enum.generate(cfg, import_mode))
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -524,7 +691,9 @@ impl Module {
             module_content.extend(
                 self.classes
                     .iter()
-                    .map(|class| class.generate(cfg, &local_types, diagnostics))
+                    .map(|class| {
+                        class.generate(cfg, &local_types, enum_types, diagnostics, import_mode)
+                    })
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -535,7 +704,13 @@ impl Module {
                     .iter()
                     .map(|function| {
                         function
-                            .generate(cfg, &scoped_function_idents, &local_types, diagnostics)
+                            .generate(
+                                cfg,
+                                &scoped_function_idents,
+                                &local_types,
+                                diagnostics,
+                                import_mode,
+                            )
                             .map(|def| {
                                 if let FunctionImplementation::Function(impl_fn) = def {
                                     impl_fn
@@ -554,7 +729,7 @@ impl Module {
                     .iter()
                     .map(|property| {
                         property
-                            .generate(cfg, &scoped_function_idents, &local_types)
+                            .generate(cfg, &scoped_function_idents, &local_types, import_mode)
                             .map(|def| {
                                 if let FunctionImplementation::Function(impl_fn) = def {
                                     impl_fn
@@ -571,7 +746,16 @@ impl Module {
             module_content.extend(
                 self.submodules
                     .iter()
-                    .map(|module| module.generate(cfg, top_level_modules, all_types, diagnostics))
+                    .map(|module| {
+                        module.generate(
+                            cfg,
+                            top_level_modules,
+                            all_types,
+                            enum_types,
+                            diagnostics,
+                            import_mode,
+                        )
+                    })
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -644,7 +828,9 @@ impl Module {
     ) {
         modules.push(ModuleReport {
             name: self.name.to_py(),
-            input_kind: if self.source_code.is_some() {
+            input_kind: if self.ir_input_hash.is_some() {
+                "external_ir".to_owned()
+            } else if self.source_code.is_some() {
                 "embedded_source".to_owned()
             } else {
                 "imported_module".to_owned()
@@ -672,7 +858,9 @@ impl Module {
     }
 
     fn input_hash(&self) -> String {
-        if let Some(source_code) = &self.source_code {
+        if let Some(ir_input_hash) = &self.ir_input_hash {
+            ir_input_hash.clone()
+        } else if let Some(source_code) = &self.source_code {
             crate::report::stable_hash(source_code.as_bytes())
         } else {
             crate::report::stable_hash(self.name.to_py().as_bytes())

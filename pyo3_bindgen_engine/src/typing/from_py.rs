@@ -256,6 +256,57 @@ impl std::str::FromStr for Type {
             "" | "None" | "NoneType" => Self::PyNone,
 
             // Collections
+            // Generic collection-protocol container annotation. Only an external
+            // IR provider emits `Collection[<elem>]` (the live path emits `list[...]`),
+            // so this branch never fires on the live introspection path.
+            collection if collection.starts_with("Collection[") && collection.ends_with(']') => {
+                let inner_type = Self::from_str(
+                    collection
+                        .strip_prefix("Collection[")
+                        .unwrap_or_else(|| unreachable!())
+                        .strip_suffix(']')
+                        .unwrap_or_else(|| unreachable!()),
+                )?;
+                Self::Collection(Box::new(inner_type))
+            }
+            // Fixed-shape numeric array annotation `Array[<elem>; d1, d2, ...]`.
+            // Only an external IR provider emits this (the live path emits
+            // `list[...]` for arrays), so this branch never fires on the live
+            // introspection path and the live output stays byte-identical.
+            fixed_array
+                if fixed_array.starts_with("Array[")
+                    && fixed_array.ends_with(']')
+                    // The `;` separator is what makes this annotation IR-exclusive:
+                    // Python subscript syntax cannot contain it, so a live annotation
+                    // like `Array[float]` falls through to `Other` instead of aborting
+                    // generation here.
+                    && fixed_array.contains(';') =>
+            {
+                let inner = fixed_array
+                    .strip_prefix("Array[")
+                    .unwrap_or_else(|| unreachable!())
+                    .strip_suffix(']')
+                    .unwrap_or_else(|| unreachable!());
+                let (elem_str, dims_str) = inner.split_once(';').ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "Invalid fixed-array annotation '{value}' \
+                         (expected 'Array[<elem>; d1, d2, ...]')"
+                    ))
+                })?;
+                let dims = dims_str
+                    .split(',')
+                    .map(str::trim)
+                    .map(|dim| {
+                        dim.parse::<usize>().map_err(|_| {
+                            PyBindgenError::CodegenError(format!(
+                                "Invalid fixed-array dimension '{dim}' in annotation '{value}'"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<usize>>>()?;
+                let inner_type = Self::from_str(elem_str.trim())?;
+                Self::FixedArray(Box::new(inner_type), dims)
+            }
             dict if dict.starts_with("dict[") && dict.ends_with(']') => {
                 let mut inner_types = dict
                     .strip_prefix("dict[")

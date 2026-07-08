@@ -104,6 +104,17 @@ impl GenerationReport {
         diagnostics: Vec<GenerationDiagnostic>,
         outputs: Vec<OutputMetadata>,
     ) -> Self {
+        Self::new_with_python(modules, diagnostics, outputs, python_metadata())
+    }
+
+    /// Like [`Self::new`] but with an explicit `python` field. The external-IR path
+    /// passes `None` so it never attaches to a Python interpreter.
+    pub(crate) fn new_with_python(
+        modules: Vec<ModuleReport>,
+        diagnostics: Vec<GenerationDiagnostic>,
+        outputs: Vec<OutputMetadata>,
+        python: Option<PythonMetadata>,
+    ) -> Self {
         Self {
             generator: GeneratorMetadata {
                 name: "pyo3_bindgen".to_owned(),
@@ -111,7 +122,7 @@ impl GenerationReport {
                 pyo3_version: option_env!("PYO3_BINDGEN_PYO3_VERSION")
                     .map(std::borrow::ToOwned::to_owned),
             },
-            python: python_metadata(),
+            python,
             modules,
             diagnostics,
             outputs,

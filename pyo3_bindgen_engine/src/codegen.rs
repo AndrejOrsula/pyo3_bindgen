@@ -1,6 +1,7 @@
 use crate::{
     report::{GenerationDiagnostic, GenerationReport, ModuleReport, OutputMetadata},
-    syntax::{Ident, Import, Module, Path},
+    schema::{SchemaIr, SchemaSource},
+    syntax::{Ident, Import, ImportMode, Module, Path},
     Config, PyBindgenError, Result,
 };
 use itertools::Itertools;
@@ -48,6 +49,10 @@ pub struct Codegen {
     modules: Vec<Module>,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
+    /// When set, modules were sourced from an external IR (no live introspection).
+    /// Switches the python-coupled generation steps off and selects a static,
+    /// `pyo3`-free import-resolution mode.
+    from_ir: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +146,41 @@ impl Codegen {
         Ok(self)
     }
 
+    /// Add all modules from a pre-built external schema ([`SchemaIr`]) to the list
+    /// of modules for which to generate bindings, **without** any live Python
+    /// introspection.
+    ///
+    /// The caller-supplied module order is preserved verbatim. This selects a fully
+    /// `pyo3`-free generation path: no `Python::initialize`/`attach` is reached for
+    /// parsing, canonicalization, import resolution, or reporting.
+    pub fn modules_from_ir(mut self, schema: SchemaIr) -> Result<Self> {
+        self.modules.reserve(schema.modules.len());
+        for module_ir in &schema.modules {
+            self.modules.push(Module::from_ir(&self.cfg, module_ir)?);
+        }
+        self.from_ir = true;
+        Ok(self)
+    }
+
+    /// Add a single module from a pre-built external schema ([`crate::ModuleIr`]).
+    pub fn module_from_ir(mut self, module_ir: crate::schema::ModuleIr) -> Result<Self> {
+        self.modules.push(Module::from_ir(&self.cfg, &module_ir)?);
+        self.from_ir = true;
+        Ok(self)
+    }
+
+    /// Add modules from either a live source (module names) or a pre-built external
+    /// schema, via the [`SchemaSource`] discriminator.
+    pub fn schema_source(self, source: SchemaSource) -> Result<Self> {
+        match source {
+            SchemaSource::Live(names) => {
+                let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+                self.module_names(names)
+            }
+            SchemaSource::Ir(schema) => self.modules_from_ir(schema),
+        }
+    }
+
     /// Generate the Rust FFI bindings for all modules added to the engine.
     pub fn generate(self) -> Result<proc_macro2::TokenStream> {
         Ok(self.generate_with_report()?.tokens)
@@ -154,13 +194,21 @@ impl Codegen {
             ));
         }
 
-        // Parse external modules (if enabled)
-        if self.cfg.generate_dependencies {
+        // Parse external modules (if enabled). The external-IR path never imports
+        // dependencies (that would require a live interpreter).
+        if !self.from_ir && self.cfg.generate_dependencies {
             self.parse_dependencies()?;
         }
 
         // Canonicalize the module tree
         self.canonicalize();
+
+        // External-IR path: complete each class's ancestor list so the IR author only
+        // has to supply direct bases. The supertrait/ancestor-impl/upcast emission
+        // expects the full transitive closure.
+        if self.from_ir {
+            self.expand_ir_base_closures();
+        }
 
         // Embed the source code of the modules
         self.modules.iter_mut().for_each(|module| {
@@ -169,10 +217,28 @@ impl Codegen {
             }
         });
 
+        // Select the import-resolution mode. The external-IR path resolves imports
+        // purely against the set of module paths known to the IR (no `pyo3`).
+        let all_module_paths = if self.from_ir {
+            self.collect_module_paths()
+        } else {
+            // The live path never reads this set; skip the tree walk and per-module
+            // `Path` clones it would otherwise cost on every generation.
+            HashSet::default()
+        };
+        let import_mode = if self.from_ir {
+            ImportMode::Static(&all_module_paths)
+        } else {
+            ImportMode::Live
+        };
+
         // Generate the bindings for all modules
         let all_types = self.get_all_types();
+        // Full paths of every generated enum, used to keep base-class resolution
+        // kind-aware (an enum can never be a newtype supertrait/ancestor).
+        let enum_types = self.get_enum_types();
         let mut generation_diagnostics = Vec::new();
-        let tokens = self
+        let module_tokens: proc_macro2::TokenStream = self
             .modules
             .iter()
             .map(|module| {
@@ -180,12 +246,62 @@ impl Codegen {
                     &self.cfg,
                     &self.modules,
                     &all_types,
+                    &enum_types,
                     &mut generation_diagnostics,
+                    &import_mode,
                 )
             })
             .collect::<Result<_>>()?;
+
+        // External-IR path: emit the synthetic universal base trait exactly once, at
+        // the generated root (sibling of the top-level modules). Per-class supertrait
+        // bounds and impls resolve it via a module-relative path, and it also defines
+        // the generic `PyCollection<T>` wrapper. Emitted when at least one class exists
+        // *or* a collection type is used (otherwise `Type::Collection` would reference
+        // an undefined `PyCollection`). A class-free, collection-free IR module stays
+        // byte-identical to the live path. The live path never emits the root trait.
+        let tokens = if self.from_ir && (self.has_any_class() || self.has_any_collection()) {
+            let mut tokens = crate::syntax::class::generate_root_trait();
+            tokens.extend(module_tokens);
+            tokens
+        } else {
+            module_tokens
+        };
+
         let report = self.report_for_tokens(&tokens, generation_diagnostics);
         Ok(GeneratedBindings { tokens, report })
+    }
+
+    /// Whether any module (recursively) defines at least one class. Gates emission of
+    /// the synthetic universal base trait on the external-IR path.
+    fn has_any_class(&self) -> bool {
+        fn any_class(modules: &[Module]) -> bool {
+            modules
+                .iter()
+                .any(|module| !module.classes.is_empty() || any_class(&module.submodules))
+        }
+        any_class(&self.modules)
+    }
+
+    /// Whether any module (recursively) uses a collection-protocol type that lowers to
+    /// the generic `PyCollection<T>` wrapper. Gates emission of that wrapper on the
+    /// external-IR path even when no class exists.
+    fn has_any_collection(&self) -> bool {
+        self.modules.iter().any(Module::mentions_collection)
+    }
+
+    /// Collect every module name (recursively, including submodules) into a set,
+    /// used by the external-IR path to resolve imports without a live interpreter.
+    fn collect_module_paths(&self) -> HashSet<Path> {
+        fn collect(modules: &[Module], paths: &mut HashSet<Path>) {
+            for module in modules {
+                paths.insert(module.name.clone());
+                collect(&module.submodules, paths);
+            }
+        }
+        let mut paths = HashSet::default();
+        collect(&self.modules, &mut paths);
+        paths
     }
 
     /// Generate the Rust FFI bindings for all modules added to the engine and write them to the given file.
@@ -280,6 +396,32 @@ impl Codegen {
         // Canonicalize the module tree, such that no submodules remain at the top-level
         // Example: If `mod.submod.subsubmod` is currently top-level, it will be embedded as submodule into `mod.submod`
         //          and `mod.submod` will be embedded in top-level `mod`
+
+        // External-IR path: stay fully `pyo3`-free and preserve caller order.
+        // For well-formed IR (single-segment top-level names) the wrapping branch
+        // never fires; the python-free `Module::empty_local` keeps it safe regardless.
+        if self.from_ir {
+            self.modules.iter_mut().for_each(|module| {
+                if module.name.len() > 1 {
+                    *module =
+                        (0..module.name.len() - 1)
+                            .rev()
+                            .fold(module.clone(), |package, i| {
+                                let name = Path::from(&module.name[0..=i]);
+                                let mut parent_package = Module::empty_local(name);
+                                parent_package.submodules.push(package);
+                                parent_package
+                            });
+                }
+            });
+            // Collapse the synthetic parent packages that wrapping just produced (e.g.
+            // top-level `pkg.a` and `pkg.b` both yield a `pkg` root) so the tree does
+            // not emit duplicate `pub mod`s. Uses an order-preserving merge rather than
+            // `merge_duplicate_modules` (which sorts) so caller order is honored.
+            self.modules = Self::merge_modules_ordered(std::mem::take(&mut self.modules));
+            return;
+        }
+
         pyo3::Python::attach(|py| {
             self.modules.iter_mut().for_each(|module| {
                 if module.name.len() > 1 {
@@ -413,6 +555,121 @@ impl Codegen {
             });
     }
 
+    /// Order-preserving merge of same-named sibling modules (external-IR path).
+    ///
+    /// Unlike [`Self::merge_duplicate_modules`] — which sorts by name and is used by
+    /// the live path — this keeps first-seen order so the caller-supplied module
+    /// layout is honored. It collapses only genuinely duplicate names (the synthetic
+    /// parent packages produced by wrapping dotted top-level names), concatenating
+    /// their members in order and recursing into the combined submodule list.
+    fn merge_modules_ordered(modules: Vec<Module>) -> Vec<Module> {
+        let mut order: Vec<Path> = Vec::new();
+        let mut groups: HashMap<Path, Vec<Module>> = HashMap::default();
+        for module in modules {
+            if !groups.contains_key(&module.name) {
+                order.push(module.name.clone());
+            }
+            groups.entry(module.name.clone()).or_default().push(module);
+        }
+
+        order
+            .into_iter()
+            .map(|name| {
+                let mut group = groups.remove(&name).unwrap_or_else(|| unreachable!());
+                if group.len() == 1 {
+                    let mut only = group.pop().unwrap_or_else(|| unreachable!());
+                    only.submodules = Self::merge_modules_ordered(only.submodules);
+                    only
+                } else {
+                    let mut merged = group[0].clone();
+                    merged.submodules = Vec::new();
+                    merged.classes = Vec::new();
+                    merged.enums = Vec::new();
+                    merged.functions = Vec::new();
+                    merged.properties = Vec::new();
+                    merged.type_vars = Vec::new();
+                    merged.prelude = Vec::new();
+                    merged.imports = Vec::new();
+                    merged.diagnostics = Vec::new();
+                    merged.is_package = false;
+                    for module in &group {
+                        merged.submodules.extend(module.submodules.iter().cloned());
+                        merged.classes.extend(module.classes.iter().cloned());
+                        merged.enums.extend(module.enums.iter().cloned());
+                        merged.functions.extend(module.functions.iter().cloned());
+                        merged.properties.extend(module.properties.iter().cloned());
+                        merged.type_vars.extend(module.type_vars.iter().cloned());
+                        merged.prelude.extend(module.prelude.iter().cloned());
+                        merged.imports.extend(module.imports.iter().cloned());
+                        merged
+                            .diagnostics
+                            .extend(module.diagnostics.iter().cloned());
+                        merged.is_package = merged.is_package || module.is_package;
+                    }
+                    // Recurse so duplicate submodule names nested under the merged
+                    // package are collapsed too.
+                    merged.submodules = Self::merge_modules_ordered(merged.submodules);
+                    merged
+                }
+            })
+            .collect()
+    }
+
+    /// Expand every IR class's `base_classes` to its full nearest-first transitive
+    /// ancestor closure (cycle-guarded, deduplicated). Lets an IR author supply only
+    /// the direct bases: the emission of supertrait bounds, empty ancestor impls, and
+    /// zero-cost upcasts requires every ancestor to be present, so a partial list would
+    /// otherwise leave an ancestor trait unimplemented (compile error).
+    fn expand_ir_base_closures(&mut self) {
+        // Full class path -> its author-supplied direct base paths.
+        let mut direct: HashMap<Path, Vec<Path>> = HashMap::default();
+        fn collect_direct(modules: &[Module], direct: &mut HashMap<Path, Vec<Path>>) {
+            for module in modules {
+                for class in &module.classes {
+                    direct.insert(class.name.clone(), class.base_classes.clone());
+                }
+                collect_direct(&module.submodules, direct);
+            }
+        }
+        collect_direct(&self.modules, &mut direct);
+
+        fn visit(
+            bases: &[Path],
+            direct: &HashMap<Path, Vec<Path>>,
+            ordered: &mut Vec<Path>,
+            seen: &mut HashSet<Path>,
+        ) {
+            for base in bases {
+                if seen.insert(base.clone()) {
+                    ordered.push(base.clone());
+                    if let Some(next) = direct.get(base) {
+                        visit(next, direct, ordered, seen);
+                    }
+                }
+            }
+        }
+
+        fn closure(owner: &Path, start: &[Path], direct: &HashMap<Path, Vec<Path>>) -> Vec<Path> {
+            let mut ordered = Vec::new();
+            let mut seen = HashSet::default();
+            // Seed with the owner so a base that cycles back never lists the class as
+            // its own ancestor.
+            seen.insert(owner.clone());
+            visit(start, direct, &mut ordered, &mut seen);
+            ordered
+        }
+
+        fn apply(modules: &mut [Module], direct: &HashMap<Path, Vec<Path>>) {
+            for module in modules.iter_mut() {
+                for class in module.classes.iter_mut() {
+                    class.base_classes = closure(&class.name, &class.base_classes, direct);
+                }
+                apply(&mut module.submodules, direct);
+            }
+        }
+        apply(&mut self.modules, &direct);
+    }
+
     fn get_all_types(&self) -> Vec<Path> {
         fn get_types_recursive(input: &[Module]) -> Vec<Path> {
             let mut types = Vec::new();
@@ -436,6 +693,21 @@ impl Codegen {
             .collect()
     }
 
+    /// Collect the full paths of every generated enum (recursively). Used to keep
+    /// base-class resolution kind-aware: a base that resolves to an enum is not a
+    /// newtype and must not become a supertrait/ancestor of another class.
+    fn get_enum_types(&self) -> HashSet<Path> {
+        fn collect(modules: &[Module], enums: &mut HashSet<Path>) {
+            for module in modules {
+                enums.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
+                collect(&module.submodules, enums);
+            }
+        }
+        let mut enums = HashSet::default();
+        collect(&self.modules, &mut enums);
+        enums
+    }
+
     fn report_for_tokens(
         &self,
         tokens: &proc_macro2::TokenStream,
@@ -448,15 +720,17 @@ impl Codegen {
         }
         diagnostics.append(&mut generation_diagnostics);
         let token_text = tokens.to_string();
-        GenerationReport::new(
-            modules,
-            diagnostics,
-            vec![OutputMetadata {
-                kind: "token_stream".to_owned(),
-                path: None,
-                hash: crate::report::stable_hash(token_text.as_bytes()),
-                bytes: token_text.len(),
-            }],
-        )
+        let outputs = vec![OutputMetadata {
+            kind: "token_stream".to_owned(),
+            path: None,
+            hash: crate::report::stable_hash(token_text.as_bytes()),
+            bytes: token_text.len(),
+        }];
+        if self.from_ir {
+            // External-IR path: do not attach to a Python interpreter for metadata.
+            GenerationReport::new_with_python(modules, diagnostics, outputs, None)
+        } else {
+            GenerationReport::new(modules, diagnostics, outputs)
+        }
     }
 }

@@ -129,6 +129,52 @@ impl Type {
             }
 
             // Collections
+            // A collection-protocol container lowers to the generic
+            // `PyCollection<T>` wrapper emitted once on the external-IR path. The
+            // element type resolves through `local_types` exactly like any other class
+            // reference. The wrapper itself is referenced via a module-relative path
+            // injected into `local_types` under the reserved `PyCollection` key (see
+            // `Module::generate`); if that key is absent (it never is on the IR path,
+            // and this variant is never produced by the live path) fall back to the
+            // bare wrapper ident.
+            Self::Collection(inner_type) => {
+                // The generic `PyCollection<T>` wrapper exists only when the external-IR
+                // path emits it (its module-relative path is injected into `local_types`
+                // under the reserved key). When that key is absent — the live path never
+                // emits the wrapper, and never produces `Type::Collection` either — fall
+                // back to the untyped handle instead of referencing an undefined type.
+                let wrapper: Option<syn::Path> = local_types
+                    .get(&Path::from_rs(
+                        crate::syntax::class::COLLECTION_WRAPPER_NAME,
+                    ))
+                    .and_then(|relative_path| relative_path.try_into().ok());
+                match wrapper {
+                    Some(wrapper) => {
+                        let inner_type = inner_type.into_rs(local_types).owned;
+                        OutputType::new(
+                            quote!(#wrapper<#inner_type>),
+                            quote!(&#wrapper<#inner_type>),
+                        )
+                    }
+                    None => OutputType::new(
+                        quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
+                        quote!(impl ::pyo3::IntoPyObject<'py>),
+                    ),
+                }
+            }
+            // Lower a fixed-shape numeric array to a Rust fixed-size array.
+            // Row-major nesting: the first dimension is the outermost, so
+            // `dims == [M, N]` yields `[[T; N]; M]`. The element type maps exactly
+            // like a scalar of the same Python type.
+            Self::FixedArray(elem, dims) => {
+                let elem_ty = elem.into_rs(local_types).owned;
+                let mut owned = quote!(#elem_ty);
+                for &dim in dims.iter().rev() {
+                    let len = proc_macro2::Literal::usize_unsuffixed(dim);
+                    owned = quote!([#owned; #len]);
+                }
+                OutputType::new(quote!(#owned), quote!(&#owned))
+            }
             Self::PyDict {
                 key_type,
                 value_type,
@@ -166,6 +212,16 @@ impl Type {
                 OutputType::new(quote!(Vec<#inner_type>), quote!(&[#inner_type]))
             }
             Self::PySet(inner_type) => {
+                // Only lower to a typed `HashSet<T>` when the element is known to be
+                // Rust-hashable. A generated *class* newtype is not (it derives only
+                // `Debug`), so a `set[SomeClass]` must fall back to the untyped
+                // `Bound<PySet>` rather than an `HashSet<SomeClass>` that fails to
+                // compile (`SomeClass: Eq + Hash` unsatisfied). Lowering a
+                // `set[SomeEnum]` to `HashSet<Enum>` would be sound (enums do derive
+                // `Eq`/`Hash`) but requires kind-aware resolution — `local_types` is
+                // kind-blind, so we cannot tell an enum element from a class element
+                // here; that ergonomic sugar is deferred until the resolver carries
+                // type kinds.
                 if inner_type.is_hashable() {
                     let inner_type = inner_type.into_rs(local_types).owned;
                     OutputType::new(

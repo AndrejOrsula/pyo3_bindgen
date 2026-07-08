@@ -22,6 +22,24 @@ pub enum Type {
     PyNone,
 
     // Collections
+    /// Generic Python collection-protocol container: a homogeneous sequence
+    /// /mapping implementing `__len__` + `__iter__` + `__getitem__`, with element
+    /// type `T`. Lowers to the generic `PyCollection<T>` ergonomic wrapper emitted
+    /// once on the external-IR path. **Never produced by the live introspection
+    /// path** (which keeps emitting `PyList`/`Vec` for sequences), so the live
+    /// output stays byte-identical — only an IR provider that emits the
+    /// `Collection[...]` annotation reaches this variant.
+    Collection(Box<Type>),
+    /// Fixed-shape homogeneous numeric array: lowers to a Rust fixed-size
+    /// array `[T; N]` for `dims == [N]`, or a nested `[[T; N]; M]` for
+    /// `dims == [M, N]` (**row-major**: the first dimension is the outermost),
+    /// with deeper dimensions nesting analogously. The element type `T` resolves
+    /// through the SAME mapping as scalars (e.g. Python `float` → `f64`). Parsed
+    /// **only** from the `Array[<elem>; d1, d2, ...]` annotation, which the live
+    /// introspection path never emits (it keeps emitting `list[...]` for
+    /// sequences), so the live output stays byte-identical — only an external IR
+    /// provider that emits the `Array[...]` annotation reaches this variant.
+    FixedArray(Box<Type>, Vec<usize>),
     PyDict {
         key_type: Box<Type>,
         value_type: Box<Type>,
@@ -72,6 +90,35 @@ pub enum Type {
 }
 
 impl Type {
+    /// Whether this type (recursively) references a [`Self::Collection`], i.e. lowers
+    /// to the generic `PyCollection<T>` wrapper. Used to decide whether the external-IR
+    /// path must emit that wrapper even when no class exists.
+    pub(crate) fn mentions_collection(&self) -> bool {
+        match self {
+            Self::Collection(..) => true,
+            Self::Optional(inner)
+            | Self::PyList(inner)
+            | Self::PySet(inner)
+            | Self::PyFrozenSet(inner)
+            | Self::FixedArray(inner, _) => inner.mentions_collection(),
+            Self::Union(types) | Self::PyTuple(types) => {
+                types.iter().any(Self::mentions_collection)
+            }
+            Self::PyDict {
+                key_type,
+                value_type,
+            } => key_type.mentions_collection() || value_type.mentions_collection(),
+            Self::PyFunction {
+                param_types,
+                return_annotation,
+            } => {
+                return_annotation.mentions_collection()
+                    || param_types.iter().any(Self::mentions_collection)
+            }
+            _ => false,
+        }
+    }
+
     fn is_hashable(&self) -> bool {
         matches!(
             self,

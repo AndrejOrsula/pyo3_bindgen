@@ -1,4 +1,4 @@
-use super::{Ident, Path};
+use super::{Ident, ImportMode, Path};
 use crate::{
     report::{EnumAliasReport, EnumReport, EnumVariantReport},
     Config, Result,
@@ -20,6 +20,18 @@ enum PyEnumKind {
     Enum,
     IntEnum,
     StrEnum,
+}
+
+impl PyEnumKind {
+    /// Map a generic [`crate::schema::EnumKindIr`] to the internal kind.
+    fn from_ir(kind: crate::schema::EnumKindIr) -> Self {
+        use crate::schema::EnumKindIr;
+        match kind {
+            EnumKindIr::Enum => Self::Enum,
+            EnumKindIr::IntEnum => Self::IntEnum,
+            EnumKindIr::StrEnum => Self::StrEnum,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,11 +97,10 @@ impl PyEnum {
         let member_items = class
             .getattr(pyo3::intern!(py, "__members__"))?
             .call_method0(pyo3::intern!(py, "items"))?;
-        let mut variants = Vec::new();
-        let mut aliases = Vec::new();
-        let mut canonical_variant_idents = HashSet::default();
-        let mut used_rust_idents = HashSet::default();
 
+        // Extract the raw (py_name, canonical_py_name, value_repr) triples, then run
+        // the shared (pyo3-free) classification so the IR path stays byte-identical.
+        let mut items = Vec::new();
         for item in member_items.try_iter()? {
             let item = item?;
             let item = item
@@ -104,7 +115,89 @@ impl PyEnum {
                 .getattr(pyo3::intern!(py, "value"))?
                 .repr()?
                 .to_string();
+            items.push((py_name, canonical_py_name, value_repr));
+        }
+        let (variants, aliases) = Self::classify_variants(&name, items)?;
 
+        let docstring = if cfg.generate_docs {
+            let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
+            if docstring.is_empty() || docstring == "None" {
+                None
+            } else {
+                Some(docstring)
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            name,
+            kind,
+            variants,
+            aliases,
+            docstring,
+        })
+    }
+
+    /// Construct a [`PyEnum`] from the generic IR with zero `pyo3` usage.
+    ///
+    /// Builds the same struct as [`Self::parse`] but from strings: no
+    /// `py.import("enum")`, no `__members__`. Reuses the shared (pyo3-free)
+    /// [`Self::classify_variants`] so output matches the live path. The reserved
+    /// `is_flag`/`is_open` IR hooks are ignored in the current pass.
+    pub fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
+        let name = Path::from_py(&ir.name);
+        let kind = PyEnumKind::from_ir(ir.kind);
+
+        let items = ir
+            .variants
+            .iter()
+            .map(|variant| {
+                (
+                    variant.py_name.clone(),
+                    variant.py_name.clone(),
+                    variant.value_repr.clone(),
+                )
+            })
+            .chain(ir.aliases.iter().map(|alias| {
+                (
+                    alias.py_name.clone(),
+                    alias.target_py_name.clone(),
+                    alias.value_repr.clone(),
+                )
+            }))
+            .collect::<Vec<_>>();
+        let (variants, aliases) = Self::classify_variants(&name, items)?;
+
+        let docstring = if cfg.generate_docs {
+            ir.docstring.clone()
+        } else {
+            None
+        };
+
+        Ok(Self {
+            name,
+            kind,
+            variants,
+            aliases,
+            docstring,
+        })
+    }
+
+    /// Shared (pyo3-free) classification of raw `(py_name, canonical_py_name,
+    /// value_repr)` triples into canonical variants and aliases, with the same
+    /// ident sanitization and collision checks used by both [`Self::parse`] and
+    /// [`Self::from_ir`].
+    fn classify_variants(
+        name: &Path,
+        items: impl IntoIterator<Item = (String, String, String)>,
+    ) -> Result<(Vec<PyEnumVariant>, Vec<PyEnumAlias>)> {
+        let mut variants = Vec::new();
+        let mut aliases = Vec::new();
+        let mut canonical_variant_idents = HashSet::default();
+        let mut used_rust_idents = HashSet::default();
+
+        for (py_name, canonical_py_name, value_repr) in items {
             if py_name == canonical_py_name {
                 let rust_ident = sanitize_variant_ident(&py_name).ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
@@ -163,30 +256,17 @@ impl PyEnum {
             )));
         }
 
-        let docstring = if cfg.generate_docs {
-            let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
-            if docstring.is_empty() || docstring == "None" {
-                None
-            } else {
-                Some(docstring)
-            }
-        } else {
-            None
-        };
-
-        Ok(Self {
-            name,
-            kind,
-            variants,
-            aliases,
-            docstring,
-        })
+        Ok((variants, aliases))
     }
 
-    pub fn generate(&self, cfg: &Config) -> Result<proc_macro2::TokenStream> {
+    pub fn generate(
+        &self,
+        cfg: &Config,
+        import_mode: &ImportMode,
+    ) -> Result<proc_macro2::TokenStream> {
         let enum_ident: syn::Ident = self.name.name().try_into()?;
         let object_name = self.name.to_py();
-        let object_import = pyo3::Python::attach(|py| self.name.import_quote(py));
+        let object_import = import_mode.resolve(&self.name);
 
         let mut output = proc_macro2::TokenStream::new();
         if cfg.generate_docs {
@@ -211,9 +291,13 @@ impl PyEnum {
                 " Python enum member `{object_name}.{}` with value `{}`.",
                 variant.py_name, variant.value_repr
             );
+            // Only emit the alias when it differs from the variant identifier:
+            // rustc rejects `#[doc(alias = X)]` when X equals the item's own name.
+            let doc_alias = (py_name != &variant_ident.to_string())
+                .then(|| quote::quote! { #[doc(alias = #py_name)] });
             Result::Ok(quote::quote! {
                 #[doc = #doc]
-                #[doc(alias = #py_name)]
+                #doc_alias
                 #variant_ident,
             })
         });
@@ -227,9 +311,11 @@ impl PyEnum {
                 " Python enum alias `{object_name}.{}` for `{object_name}.{}` with value `{}`.",
                 alias.py_name, alias.target_py_name, alias.value_repr
             );
+            let doc_alias = (py_name != &alias_ident.to_string())
+                .then(|| quote::quote! { #[doc(alias = #py_name)] });
             Result::Ok(quote::quote! {
                 #[doc = #doc]
-                #[doc(alias = #py_name)]
+                #doc_alias
                 pub const #alias_ident: Self = Self::#target_ident;
             })
         });
@@ -297,8 +383,18 @@ impl PyEnum {
                     self,
                     py: ::pyo3::marker::Python<'py>,
                 ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-                    let enum_type = #object_import;
-                    ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
+                    // Real Python enum: return the member instance when the enum class is importable.
+                    let instance: ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> = (|| {
+                        let enum_type = #object_import;
+                        ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
+                    })();
+                    match instance {
+                        ::std::result::Result::Ok(member) => ::std::result::Result::Ok(member),
+                        // String-valued enum property (e.g. a runtime that exposes the bare member id).
+                        ::std::result::Result::Err(_) => ::std::result::Result::Ok(
+                            ::pyo3::types::PyString::new(py, self.as_py_name()).into_any(),
+                        ),
+                    }
                 }
             }
 
@@ -308,40 +404,50 @@ impl PyEnum {
 
                 fn extract(
                     obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
-                ) -> ::std::result::Result<Self, Self::Error> {
+                ) -> ::std::result::Result<Self, ::pyo3::PyErr> {
                     let py = obj.py();
-                    let expected_type = #object_import;
-                    if !::pyo3::types::PyAnyMethods::is_instance(
-                        obj.as_any(),
-                        expected_type.as_any(),
-                    )? {
-                        return ::std::result::Result::Err(
-                            ::pyo3::exceptions::PyTypeError::new_err(
-                                ::std::format!("expected Python enum instance of '{}'", #object_name),
-                            ),
-                        );
+                    // Python enum instance: prefer reading its `.name`. This maps a
+                    // genuine member to the correct variant even for a `StrEnum` whose
+                    // value differs from its name (extracting the value as a bare string
+                    // first would otherwise select the wrong variant).
+                    if let ::std::result::Result::Ok(name_attr) =
+                        ::pyo3::types::PyAnyMethods::getattr(obj.as_any(), ::pyo3::intern!(py, "name"))
+                    {
+                        if let ::std::result::Result::Ok(member_name) =
+                            ::pyo3::types::PyAnyMethods::extract::<::std::string::String>(&name_attr)
+                        {
+                            if let ::std::result::Result::Ok(value) = Self::from_py_name(&member_name) {
+                                return ::std::result::Result::Ok(value);
+                            }
+                        }
                     }
-                    let member_name: ::std::string::String =
-                        ::pyo3::types::PyAnyMethods::extract(
-                            &::pyo3::types::PyAnyMethods::getattr(
-                                obj.as_any(),
-                                ::pyo3::intern!(py, "name"),
-                            )?,
-                        )?;
-                    Self::from_py_name(&member_name)
+                    // String-valued fallback: some runtimes expose the member as a bare `str`.
+                    if let ::std::result::Result::Ok(name) =
+                        ::pyo3::types::PyAnyMethods::extract::<::std::string::String>(obj.as_any())
+                    {
+                        if let ::std::result::Result::Ok(value) = Self::from_py_name(&name) {
+                            return ::std::result::Result::Ok(value);
+                        }
+                    }
+                    ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
+                        ::std::format!(
+                            "expected a member (or member name) of Python enum '{}'",
+                            #object_name
+                        ),
+                    ))
                 }
             }
 
             #[automatically_derived]
             impl<'py> ::pyo3::IntoPyObject<'py> for #enum_ident {
                 type Target = ::pyo3::types::PyAny;
-                type Output = ::pyo3::Bound<'py, Self::Target>;
+                type Output = ::pyo3::Bound<'py, ::pyo3::types::PyAny>;
                 type Error = ::pyo3::PyErr;
 
                 fn into_pyobject(
                     self,
                     py: ::pyo3::marker::Python<'py>,
-                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                ) -> ::std::result::Result<::pyo3::Bound<'py, ::pyo3::types::PyAny>, ::pyo3::PyErr> {
                     self.into_py_any(py)
                 }
             }
@@ -349,13 +455,13 @@ impl PyEnum {
             #[automatically_derived]
             impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a #enum_ident {
                 type Target = ::pyo3::types::PyAny;
-                type Output = ::pyo3::Bound<'py, Self::Target>;
+                type Output = ::pyo3::Bound<'py, ::pyo3::types::PyAny>;
                 type Error = ::pyo3::PyErr;
 
                 fn into_pyobject(
                     self,
                     py: ::pyo3::marker::Python<'py>,
-                ) -> ::std::result::Result<Self::Output, Self::Error> {
+                ) -> ::std::result::Result<::pyo3::Bound<'py, ::pyo3::types::PyAny>, ::pyo3::PyErr> {
                     (*self).into_py_any(py)
                 }
             }

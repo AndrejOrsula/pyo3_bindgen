@@ -3,6 +3,7 @@
 mod codegen;
 mod config;
 mod report;
+mod schema;
 mod syntax;
 mod typing;
 mod utils;
@@ -18,6 +19,10 @@ pub use report::{
     stable_hash, DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport,
     GeneratedCounts, GenerationDiagnostic, GenerationReport, GeneratorMetadata, ModuleReport,
     OutputMetadata, PythonMetadata,
+};
+pub use schema::{
+    ClassIr, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ImportIr,
+    MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr, SchemaSource,
 };
 pub use utils::{error::PyBindgenError, result::PyBindgenResult};
 

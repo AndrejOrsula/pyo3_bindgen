@@ -1,7 +1,8 @@
-use super::{FunctionImplementation, Ident, Path, TraitMethod};
+use super::{FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
 use crate::{typing::Type, Config, Result};
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Property {
@@ -146,11 +147,46 @@ impl Property {
         })
     }
 
+    /// Construct a [`Property`] from the generic IR with zero `pyo3` usage.
+    ///
+    /// Builds the same struct as [`Self::parse`] but from strings: no
+    /// `inspect.signature()`, no `fget`/`fset` probing.
+    pub fn from_ir(
+        _cfg: &Config,
+        ir: &crate::schema::PropertyIr,
+        owner: PropertyOwner,
+    ) -> Result<Self> {
+        let name = Path::from_py(&ir.name);
+        let is_mutable = !ir.readonly;
+        let annotation = Type::from_str(&ir.py_type)?;
+        let setter_annotation =
+            Type::from_str(ir.setter_type.as_deref().unwrap_or(ir.py_type.as_str()))?;
+        let docstring = ir.docstring.clone();
+        let setter_docstring = ir.setter_docstring.clone();
+
+        Ok(Self {
+            name,
+            owner,
+            is_mutable,
+            annotation,
+            setter_annotation,
+            docstring,
+            setter_docstring,
+        })
+    }
+
+    /// Whether the getter or setter type references a collection-protocol type that
+    /// lowers to the generic `PyCollection<T>` wrapper.
+    pub(crate) fn mentions_collection(&self) -> bool {
+        self.annotation.mentions_collection() || self.setter_annotation.mentions_collection()
+    }
+
     pub fn generate(
         &self,
         cfg: &Config,
         scoped_function_idents: &[&Ident],
         local_types: &HashMap<Path, Path>,
+        import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
         Ok(match self.owner {
             PropertyOwner::Module => {
@@ -158,14 +194,14 @@ impl Property {
 
                 // Getter
                 let impl_fn = self
-                    .generate_getter(cfg, scoped_function_idents, local_types)?
+                    .generate_getter(cfg, scoped_function_idents, local_types, import_mode)?
                     .impl_fn;
                 functions.extend(quote::quote! { pub #impl_fn });
 
                 // Setter (if mutable)
                 if self.is_mutable {
                     let impl_fn = self
-                        .generate_setter(cfg, scoped_function_idents, local_types)?
+                        .generate_setter(cfg, scoped_function_idents, local_types, import_mode)?
                         .impl_fn;
                     functions.extend(quote::quote! { pub #impl_fn });
                 }
@@ -177,13 +213,19 @@ impl Property {
                 let mut impl_fn = proc_macro2::TokenStream::new();
 
                 // Getter
-                let getter = self.generate_getter(cfg, scoped_function_idents, local_types)?;
+                let getter =
+                    self.generate_getter(cfg, scoped_function_idents, local_types, import_mode)?;
                 trait_fn.extend(getter.trait_fn);
                 impl_fn.extend(getter.impl_fn);
 
                 // Setter (if mutable)
                 if self.is_mutable {
-                    let setter = self.generate_setter(cfg, scoped_function_idents, local_types)?;
+                    let setter = self.generate_setter(
+                        cfg,
+                        scoped_function_idents,
+                        local_types,
+                        import_mode,
+                    )?;
                     trait_fn.extend(setter.trait_fn);
                     impl_fn.extend(setter.impl_fn);
                 }
@@ -198,6 +240,7 @@ impl Property {
         cfg: &Config,
         scoped_function_idents: &[&Ident],
         local_types: &HashMap<Path, Path>,
+        import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
@@ -245,12 +288,8 @@ impl Property {
         let param_type = self.annotation.clone().into_rs_owned(local_types);
         match &self.owner {
             PropertyOwner::Module => {
-                let import = pyo3::Python::attach(|py| {
-                    self.name
-                        .parent()
-                        .unwrap_or_else(|| unreachable!())
-                        .import_quote(py)
-                });
+                let import =
+                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
                 impl_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -263,23 +302,39 @@ impl Property {
             }
             PropertyOwner::Class => {
                 let param_name = self.name.name().as_py();
-
-                trait_fn.extend(quote::quote! {
-                    fn #function_ident<'py>(
-                        &self,
-                        py: ::pyo3::marker::Python<'py>,
-                    ) -> ::pyo3::PyResult<#param_type>;
-                });
-                impl_fn.extend(quote::quote! {
+                // External-IR path: emit the getter as a *default-bodied* trait method
+                // reaching the handle generically via the synthetic root accessor
+                // (`Self` is generic in a default body); leave the per-type impl empty.
+                let is_ir = import_mode.is_static();
+                let obj_access = if is_ir {
+                    quote::quote! { self.__pyo3_obj().bind(py) }
+                } else {
+                    quote::quote! { self.bind(py) }
+                };
+                let method = quote::quote! {
                     fn #function_ident<'py>(
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
                         ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
-                            &::pyo3::types::PyAnyMethods::getattr(self.bind(py), ::pyo3::intern!(py, #param_name))?
+                            &::pyo3::types::PyAnyMethods::getattr(#obj_access, ::pyo3::intern!(py, #param_name))?
                         )?)
                     }
-                });
+                };
+                if is_ir {
+                    // Move the (already-emitted) docstring into the trait, then append
+                    // the default-bodied method.
+                    trait_fn.extend(std::mem::take(&mut impl_fn));
+                    trait_fn.extend(method);
+                } else {
+                    trait_fn.extend(quote::quote! {
+                        fn #function_ident<'py>(
+                            &self,
+                            py: ::pyo3::marker::Python<'py>,
+                        ) -> ::pyo3::PyResult<#param_type>;
+                    });
+                    impl_fn.extend(method);
+                }
             }
         }
 
@@ -291,6 +346,7 @@ impl Property {
         cfg: &Config,
         scoped_function_idents: &[&Ident],
         local_types: &HashMap<Path, Path>,
+        import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
@@ -317,19 +373,18 @@ impl Property {
             }
         };
         let param_name = self.name.name().as_py();
-        let param_preprocessing = self.annotation.preprocess_borrowed(
+        // Use the setter's own annotation (the live path derives it from `fset`; the IR
+        // path from `setter_type`, falling back to the getter type when absent) so the
+        // accepted value type matches the property's actual setter, not the getter.
+        let param_preprocessing = self.setter_annotation.preprocess_borrowed(
             &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
             local_types,
         );
-        let param_type = self.annotation.clone().into_rs_borrowed(local_types);
+        let param_type = self.setter_annotation.clone().into_rs_borrowed(local_types);
         match &self.owner {
             PropertyOwner::Module => {
-                let import = pyo3::Python::attach(|py| {
-                    self.name
-                        .parent()
-                        .unwrap_or_else(|| unreachable!())
-                        .import_quote(py)
-                });
+                let import =
+                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
                 impl_fn.extend(quote::quote! {
                     fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -341,23 +396,37 @@ impl Property {
                 });
             }
             PropertyOwner::Class => {
-                trait_fn.extend(quote::quote! {
-                    fn #function_ident<'py>(
-                        &self,
-                        py: ::pyo3::marker::Python<'py>,
-                        p_value: #param_type,
-                    ) -> ::pyo3::PyResult<()>;
-                });
-                impl_fn.extend(quote::quote! {
+                // External-IR path: emit the setter as a *default-bodied* trait method
+                // (see the getter above); leave the per-type impl empty.
+                let is_ir = import_mode.is_static();
+                let obj_access = if is_ir {
+                    quote::quote! { self.__pyo3_obj().bind(py) }
+                } else {
+                    quote::quote! { self.bind(py) }
+                };
+                let method = quote::quote! {
                     fn #function_ident<'py>(
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()> {
                         #param_preprocessing
-                        ::pyo3::types::PyAnyMethods::setattr(self.bind(py), ::pyo3::intern!(py, #param_name), p_value)
+                        ::pyo3::types::PyAnyMethods::setattr(#obj_access, ::pyo3::intern!(py, #param_name), p_value)
                     }
-                });
+                };
+                if is_ir {
+                    trait_fn.extend(std::mem::take(&mut impl_fn));
+                    trait_fn.extend(method);
+                } else {
+                    trait_fn.extend(quote::quote! {
+                        fn #function_ident<'py>(
+                            &self,
+                            py: ::pyo3::marker::Python<'py>,
+                            p_value: #param_type,
+                        ) -> ::pyo3::PyResult<()>;
+                    });
+                    impl_fn.extend(method);
+                }
             }
         }
 

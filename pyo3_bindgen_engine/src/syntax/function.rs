@@ -1,9 +1,10 @@
-use super::{FunctionImplementation, Ident, Path, TraitMethod};
+use super::{FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
 use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{prelude::*, types::IntoPyDict};
 use rustc_hash::FxHashMap as HashMap;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Function {
@@ -99,9 +100,6 @@ impl Function {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            // Retain only used parameters (discard unused `_` parameters)
-            parameters.retain(|param| param.name.as_rs() != "r#_");
-
             // Extract the return annotation of the function
             let return_annotation = {
                 let return_annotation =
@@ -171,134 +169,10 @@ impl Function {
                 _ => {}
             };
 
-            // As a final step in determining the method type, check parameters for all non-instance/callable methods
-            // Note: This is not 100% reliable, because Python does not enforce the first parameter to be named "self"
-            // TODO: See if there is a better way to infer the method type from parameters alone
-            match &typ {
-                FunctionType::Method {
-                    typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
-                    ..
-                } => {}
-                FunctionType::Method { class_path, typ: _ } => {
-                    if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
-                        typ = FunctionType::Method {
-                            class_path: class_path.clone(),
-                            typ: MethodType::InstanceMethod,
-                        };
-                    }
-                }
-                FunctionType::Function | FunctionType::Closure => {
-                    if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
-                        if [
-                            ParameterKind::PositionalOnly,
-                            ParameterKind::PositionalOrKeyword,
-                        ]
-                        .contains(&parameters[0].kind)
-                        {
-                            crate::report::warn(
-                                diagnostics,
-                                "function_self_parameter_renamed",
-                                name.to_py(),
-                                format!(
-                                    "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
-                                ),
-                            );
-                            parameters[0].name = Ident::from_rs("__unknown_self__");
-                            parameters[0].annotation = Type::Unknown;
-                        } else {
-                            crate::report::warn(
-                                diagnostics,
-                                "function_self_parameters_replaced",
-                                name.to_py(),
-                                format!(
-                                    "Function '{name}' has the first parameter named 'self', but is not marked as a method. All parameters are replaced with '*args' and '**kwargs'."
-                                ),
-                            );
-                            parameters = vec![
-                                Parameter {
-                                    name: Ident::from_rs("args"),
-                                    kind: ParameterKind::VarPositional,
-                                    annotation: Type::PyTuple(vec![Type::Unknown]),
-                                    has_default: false,
-                                },
-                                Parameter {
-                                    name: Ident::from_rs("kwargs"),
-                                    kind: ParameterKind::VarKeyword,
-                                    annotation: Type::Optional(Box::new(Type::PyDict {
-                                        key_type: Box::new(Type::Unknown),
-                                        value_type: Box::new(Type::Unknown),
-                                    })),
-                                    has_default: false,
-                                },
-                            ];
-                        }
-                    }
-                }
-            };
-
-            // Hack: Reassign InstanceMethod with no parameter to StaticMethod
-            // This should not be necessary as every InstanceMethod should have at least one parameter (self), but it does for certain complex Python modules
-            if let FunctionType::Method {
-                typ: MethodType::InstanceMethod,
-                ..
-            } = &typ
-            {
-                if parameters.is_empty() {
-                    crate::report::warn(
-                        diagnostics,
-                        "method_static_fallback",
-                        name.to_py(),
-                        format!(
-                            "Method '{name}' is marked as an instance method, but has no parameters. Changed to static method.",
-                        ),
-                    );
-                    typ = FunctionType::Method {
-                        class_path: name.clone(),
-                        typ: MethodType::StaticMethod,
-                    };
-                }
-            };
-
-            // Skip the first parameter if it's an instance method (or `__init__`/`__call__`)
-            if let FunctionType::Method {
-                typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
-                ..
-            } = typ
-            {
-                parameters.remove(0);
-            };
-
-            // If any of the parameters is still called 'self', do not handle the parameters
-            if parameters
-                .iter()
-                .any(|param| param.name.as_rs() == "r#self")
-            {
-                crate::report::warn(
-                    diagnostics,
-                    "method_self_parameters_replaced",
-                    name.to_py(),
-                    format!(
-                        "Method '{name}' has a non-first parameter named 'self'. All parameters are replaced with '*args' and '**kwargs'.",
-                    ),
-                );
-                parameters = vec![
-                    Parameter {
-                        name: Ident::from_rs("args"),
-                        kind: ParameterKind::VarPositional,
-                        annotation: Type::PyTuple(vec![Type::Unknown]),
-                        has_default: false,
-                    },
-                    Parameter {
-                        name: Ident::from_rs("kwargs"),
-                        kind: ParameterKind::VarKeyword,
-                        annotation: Type::Optional(Box::new(Type::PyDict {
-                            key_type: Box::new(Type::Unknown),
-                            value_type: Box::new(Type::Unknown),
-                        })),
-                        has_default: false,
-                    },
-                ];
-            }
+            // Run the shared post-extraction parameter finalize/validate logic
+            // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
+            // factored so the IR path (`from_ir`) produces byte-identical output.
+            Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
 
             Ok(Self {
                 name,
@@ -334,12 +208,227 @@ impl Function {
         }
     }
 
+    /// Construct a [`Function`] from the generic IR with zero `pyo3` usage.
+    ///
+    /// `typ` is the already-resolved [`FunctionType`] (the caller knows the owning
+    /// class, if any). Parameters are converted purely from strings and then run
+    /// through the exact same [`Self::finalize_parameters`] logic as [`Self::parse`],
+    /// so the output is byte-identical to the live path for an equivalent signature.
+    pub fn from_ir(
+        _cfg: &Config,
+        ir: &crate::schema::FunctionIr,
+        mut typ: FunctionType,
+    ) -> Result<Self> {
+        let name = Path::from_py(&ir.name);
+        let docstring = ir.docstring.clone();
+
+        let mut parameters = ir
+            .params
+            .iter()
+            .map(|param| {
+                let kind = ParameterKind::from_ir(param.kind);
+                // Variadic parameters carry a kind-fixed synthetic annotation in
+                // `Self::parse`; force the same here so the IR path stays byte-identical
+                // (an omitted `*args`/`**kwargs` annotation must not fall through to the
+                // string parser, which would yield a non-`PyTuple`/`PyDict` type).
+                let annotation = match kind {
+                    ParameterKind::VarPositional => Type::PyTuple(vec![Type::Unknown]),
+                    ParameterKind::VarKeyword => Type::Optional(Box::new(Type::PyDict {
+                        key_type: Box::new(Type::Unknown),
+                        value_type: Box::new(Type::Unknown),
+                    })),
+                    _ => Type::from_str(&param.annotation)?,
+                };
+                Result::Ok(Parameter {
+                    name: Ident::from_py(&param.name),
+                    kind,
+                    annotation,
+                    has_default: param.has_default,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let return_annotation = Type::from_str(&ir.return_type)?;
+
+        // Run the SAME post-extraction parameter finalize/validate logic as `parse`.
+        // For well-formed IR these heuristics do not fire, so the throwaway sink stays empty.
+        let mut diagnostics = Vec::new();
+        Self::finalize_parameters(&mut parameters, &mut typ, &name, &mut diagnostics);
+
+        Ok(Self {
+            name,
+            typ,
+            parameters,
+            return_annotation,
+            docstring,
+        })
+    }
+
+    /// Shared post-extraction parameter finalize/validate logic used by both
+    /// [`Self::parse`] (live introspection) and [`Self::from_ir`] (external IR).
+    ///
+    /// This is pure string/struct logic with zero `pyo3` usage; the live-only
+    /// method-type *inference* (which probes Python) stays in [`Self::parse`].
+    fn finalize_parameters(
+        parameters: &mut Vec<Parameter>,
+        typ: &mut FunctionType,
+        name: &Path,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+    ) {
+        // Retain only used parameters (discard unused `_` parameters)
+        parameters.retain(|param| param.name.as_rs() != "r#_");
+
+        // Check parameters for all non-instance/callable methods
+        // Note: This is not 100% reliable, because Python does not enforce the first parameter to be named "self"
+        match &*typ {
+            FunctionType::Method {
+                typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
+                ..
+            } => {}
+            FunctionType::Method { class_path, typ: _ } => {
+                if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
+                    *typ = FunctionType::Method {
+                        class_path: class_path.clone(),
+                        typ: MethodType::InstanceMethod,
+                    };
+                }
+            }
+            FunctionType::Function | FunctionType::Closure => {
+                if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
+                    if [
+                        ParameterKind::PositionalOnly,
+                        ParameterKind::PositionalOrKeyword,
+                    ]
+                    .contains(&parameters[0].kind)
+                    {
+                        crate::report::warn(
+                            diagnostics,
+                            "function_self_parameter_renamed",
+                            name.to_py(),
+                            format!(
+                                "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
+                            ),
+                        );
+                        parameters[0].name = Ident::from_rs("__unknown_self__");
+                        parameters[0].annotation = Type::Unknown;
+                    } else {
+                        crate::report::warn(
+                            diagnostics,
+                            "function_self_parameters_replaced",
+                            name.to_py(),
+                            format!(
+                                "Function '{name}' has the first parameter named 'self', but is not marked as a method. All parameters are replaced with '*args' and '**kwargs'."
+                            ),
+                        );
+                        *parameters = vec![
+                            Parameter {
+                                name: Ident::from_rs("args"),
+                                kind: ParameterKind::VarPositional,
+                                annotation: Type::PyTuple(vec![Type::Unknown]),
+                                has_default: false,
+                            },
+                            Parameter {
+                                name: Ident::from_rs("kwargs"),
+                                kind: ParameterKind::VarKeyword,
+                                annotation: Type::Optional(Box::new(Type::PyDict {
+                                    key_type: Box::new(Type::Unknown),
+                                    value_type: Box::new(Type::Unknown),
+                                })),
+                                has_default: false,
+                            },
+                        ];
+                    }
+                }
+            }
+        };
+
+        // Hack: Reassign InstanceMethod with no parameter to StaticMethod
+        // This should not be necessary as every InstanceMethod should have at least one parameter (self), but it does for certain complex Python modules
+        if let FunctionType::Method {
+            typ: MethodType::InstanceMethod,
+            ..
+        } = &*typ
+        {
+            if parameters.is_empty() {
+                crate::report::warn(
+                    diagnostics,
+                    "method_static_fallback",
+                    name.to_py(),
+                    format!(
+                        "Method '{name}' is marked as an instance method, but has no parameters. Changed to static method.",
+                    ),
+                );
+                *typ = FunctionType::Method {
+                    class_path: name.clone(),
+                    typ: MethodType::StaticMethod,
+                };
+            }
+        };
+
+        // Skip the first parameter if it's an instance method (or `__init__`/`__call__`)
+        if let FunctionType::Method {
+            typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
+            ..
+        } = &*typ
+        {
+            // Guard against malformed IR: a constructor/callable declared with no
+            // parameters (the live path always includes the receiver) must not panic on
+            // `Vec::remove(0)`.
+            if !parameters.is_empty() {
+                parameters.remove(0);
+            }
+        };
+
+        // If any of the parameters is still called 'self', do not handle the parameters
+        if parameters
+            .iter()
+            .any(|param| param.name.as_rs() == "r#self")
+        {
+            crate::report::warn(
+                diagnostics,
+                "method_self_parameters_replaced",
+                name.to_py(),
+                format!(
+                    "Method '{name}' has a non-first parameter named 'self'. All parameters are replaced with '*args' and '**kwargs'.",
+                ),
+            );
+            *parameters = vec![
+                Parameter {
+                    name: Ident::from_rs("args"),
+                    kind: ParameterKind::VarPositional,
+                    annotation: Type::PyTuple(vec![Type::Unknown]),
+                    has_default: false,
+                },
+                Parameter {
+                    name: Ident::from_rs("kwargs"),
+                    kind: ParameterKind::VarKeyword,
+                    annotation: Type::Optional(Box::new(Type::PyDict {
+                        key_type: Box::new(Type::Unknown),
+                        value_type: Box::new(Type::Unknown),
+                    })),
+                    has_default: false,
+                },
+            ];
+        }
+    }
+
+    /// Whether this function's signature (parameters or return) references a
+    /// collection-protocol type that lowers to the generic `PyCollection<T>` wrapper.
+    pub(crate) fn mentions_collection(&self) -> bool {
+        self.return_annotation.mentions_collection()
+            || self
+                .parameters
+                .iter()
+                .any(|param| param.annotation.mentions_collection())
+    }
+
     pub fn generate(
         &self,
         cfg: &Config,
         scoped_function_idents: &[&Ident],
         local_types: &HashMap<Path, Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
+        import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
         let mut impl_fn = proc_macro2::TokenStream::new();
 
@@ -496,22 +585,28 @@ impl Function {
 
         // Function body (function dispatcher)
         let function_dispatcher = match &self.typ {
-            FunctionType::Function | FunctionType::Closure => pyo3::Python::attach(|py| {
-                self.name
-                    .parent()
-                    .unwrap_or_else(|| unreachable!())
-                    .import_quote(py)
-            }),
+            FunctionType::Function | FunctionType::Closure => {
+                import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))
+            }
             FunctionType::Method {
                 class_path,
                 typ: MethodType::ClassMethod | MethodType::StaticMethod | MethodType::Constructor,
-            } => pyo3::Python::attach(|py| class_path.import_quote(py)),
+            } => import_mode.resolve(class_path),
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
                 ..
             } => {
-                quote::quote! {
-                    self.bind(py)
+                // External-IR path: the body becomes a trait *default* method, where
+                // `Self` is generic, so reach the handle via the synthetic root trait
+                // accessor instead of the concrete inherent `self.bind(py)`.
+                if import_mode.is_static() {
+                    quote::quote! {
+                        self.__pyo3_obj().bind(py)
+                    }
+                } else {
+                    quote::quote! {
+                        self.bind(py)
+                    }
                 }
             }
             FunctionType::Method {
@@ -684,10 +779,21 @@ impl Function {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
                 ..
-            } => FunctionImplementation::Method(TraitMethod {
-                trait_fn: quote::quote! { #fn_contract ; },
-                impl_fn,
-            }),
+            } => {
+                if import_mode.is_static() {
+                    // External-IR path: the full method (with body) becomes a
+                    // default-bodied trait method; the per-type impl stays empty.
+                    FunctionImplementation::Method(TraitMethod {
+                        trait_fn: impl_fn,
+                        impl_fn: TokenStream::new(),
+                    })
+                } else {
+                    FunctionImplementation::Method(TraitMethod {
+                        trait_fn: quote::quote! { #fn_contract ; },
+                        impl_fn,
+                    })
+                }
+            }
             _ => FunctionImplementation::Function(impl_fn),
         })
     }
@@ -721,6 +827,32 @@ impl std::hash::Hash for Parameter {
     }
 }
 
+impl FunctionType {
+    /// Resolve a generic [`crate::schema::FunctionKindIr`] into a [`FunctionType`],
+    /// supplying the owning class path for methods (ignored for free functions).
+    pub(crate) fn from_ir_kind(
+        kind: &crate::schema::FunctionKindIr,
+        class_path: Option<&Path>,
+    ) -> Self {
+        use crate::schema::{FunctionKindIr, MethodKindIr};
+        match kind {
+            FunctionKindIr::Function => Self::Function,
+            FunctionKindIr::Closure => Self::Closure,
+            FunctionKindIr::Method { method_type } => Self::Method {
+                class_path: class_path.cloned().unwrap_or_default(),
+                typ: match method_type {
+                    MethodKindIr::Instance => MethodType::InstanceMethod,
+                    MethodKindIr::Class => MethodType::ClassMethod,
+                    MethodKindIr::Static => MethodType::StaticMethod,
+                    MethodKindIr::Constructor => MethodType::Constructor,
+                    MethodKindIr::Callable => MethodType::Callable,
+                    MethodKindIr::Unknown => MethodType::Unknown,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ParameterKind {
     PositionalOnly,
@@ -739,6 +871,20 @@ impl From<u8> for ParameterKind {
             3 => Self::KeywordOnly,
             4 => Self::VarKeyword,
             _ => unreachable!(),
+        }
+    }
+}
+
+impl ParameterKind {
+    /// Map a generic [`crate::schema::ParameterKindIr`] to the internal kind.
+    fn from_ir(kind: crate::schema::ParameterKindIr) -> Self {
+        use crate::schema::ParameterKindIr;
+        match kind {
+            ParameterKindIr::PositionalOnly => Self::PositionalOnly,
+            ParameterKindIr::PositionalOrKeyword => Self::PositionalOrKeyword,
+            ParameterKindIr::VarPositional => Self::VarPositional,
+            ParameterKindIr::KeywordOnly => Self::KeywordOnly,
+            ParameterKindIr::VarKeyword => Self::VarKeyword,
         }
     }
 }

@@ -8,7 +8,7 @@ pub(crate) mod property;
 pub(crate) mod type_var;
 
 pub use class::Class;
-pub use common::{AttributeVariant, FunctionImplementation, Ident, Path, TraitMethod};
+pub use common::{AttributeVariant, FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
 pub use enumeration::{PyEnum, PyEnumParse};
 pub use function::{Function, FunctionType, MethodType};
 pub use import::Import;

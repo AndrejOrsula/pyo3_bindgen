@@ -34,23 +34,49 @@ fn run(args: Args) -> Result<(), String> {
         cfg.blocklist_names = args.blocklist_names.clone();
     }
 
-    // Generate the bindings for the module specified by the `--module-name` argument
+    // Generate the bindings either from a pre-built IR file (`--ir`) or by live
+    // introspection of the modules specified by `--module-name`.
     let mut codegen = pyo3_bindgen::Codegen::new(cfg);
-    for module_name in &args.module_names {
-        codegen = match codegen.module_name(module_name) {
+    if let Some(ir_path) = &args.ir {
+        let json = std::fs::read_to_string(ir_path).map_err(|err| {
+            let message = format!("Failed to read IR file {}: {err}", ir_path.display());
+            let _ = write_failure_report(&args.report, "ir_read_failed", None, &message);
+            message
+        })?;
+        let schema: pyo3_bindgen::SchemaIr = serde_json::from_str(&json).map_err(|err| {
+            let message = format!("Failed to parse IR file {}: {err}", ir_path.display());
+            let _ = write_failure_report(&args.report, "ir_parse_failed", None, &message);
+            message
+        })?;
+        codegen = match codegen.modules_from_ir(schema) {
             Ok(codegen) => codegen,
             Err(err) => {
-                let message =
-                    format!("Failed to parse the content of '{module_name}' Python module:\n{err}");
-                write_failure_report(
-                    &args.report,
-                    "module_parse_failed",
-                    Some(module_name.clone()),
-                    &message,
-                )?;
+                let message = format!(
+                    "Failed to build bindings from IR file {}:\n{err}",
+                    ir_path.display()
+                );
+                write_failure_report(&args.report, "ir_build_failed", None, &message)?;
                 return Err(message);
             }
         };
+    } else {
+        for module_name in &args.module_names {
+            codegen = match codegen.module_name(module_name) {
+                Ok(codegen) => codegen,
+                Err(err) => {
+                    let message = format!(
+                        "Failed to parse the content of '{module_name}' Python module:\n{err}"
+                    );
+                    write_failure_report(
+                        &args.report,
+                        "module_parse_failed",
+                        Some(module_name.clone()),
+                        &message,
+                    )?;
+                    return Err(message);
+                }
+            };
+        }
     }
     let generated = match codegen.generate_with_report() {
         Ok(generated) => generated,
@@ -225,9 +251,12 @@ fn write_report(path: &std::path::Path, report: &GenerationReport) -> Result<(),
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Args {
-    #[arg(short='m', long="module-name", required=true, num_args=1..)]
+    #[arg(short='m', long="module-name", required_unless_present="ir", num_args=1..)]
     /// Name of the Python module for which to generate the bindings
     pub module_names: Vec<String>,
+    #[arg(long, conflicts_with = "module_names")]
+    /// Path to a JSON SchemaIr file to drive generation instead of live introspection
+    pub ir: Option<std::path::PathBuf>,
     #[arg(short, long, conflicts_with = "output_dir")]
     /// Name of the output file to which to write the bindings [default: STDOUT]
     pub output: Option<std::path::PathBuf>,
@@ -321,5 +350,42 @@ mod tests {
 
         // Assert
         assert_eq!(args.module_names, ["os", "sys", "io"]);
+    }
+
+    #[test]
+    fn test_parser_ir_only() {
+        // Arrange
+        let input = ["", "--ir", "schema.json", "--output", "bindings.rs"];
+
+        // Act
+        let args = Args::parse_from(input);
+
+        // Assert
+        assert_eq!(args.ir, Some("schema.json".into()));
+        assert!(args.module_names.is_empty());
+    }
+
+    #[test]
+    fn test_parser_ir_and_module_conflict() {
+        // Arrange
+        let input = ["", "--ir", "schema.json", "-m", "os"];
+
+        // Act
+        let result = Args::try_parse_from(input);
+
+        // Assert (`--ir` and `-m` are mutually exclusive)
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parser_neither_ir_nor_module_errors() {
+        // Arrange
+        let input = ["", "--output", "bindings.rs"];
+
+        // Act
+        let result = Args::try_parse_from(input);
+
+        // Assert (one of `--ir` / `-m` is required)
+        assert!(result.is_err());
     }
 }

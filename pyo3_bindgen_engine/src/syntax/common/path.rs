@@ -207,6 +207,34 @@ impl Path {
             }
         }
 
+        self.import_quote_with_package(&package_path)
+    }
+
+    /// `pyo3`-free counterpart to [`Self::import_quote`] for the external IR path.
+    ///
+    /// Instead of probing `py.import()` for the longest importable prefix, it picks
+    /// the longest prefix present in the IR-known module set. The emitted token shape
+    /// is identical to [`Self::import_quote`], so for an equivalent module set the
+    /// output is byte-identical to the live path.
+    pub fn import_quote_static(
+        &self,
+        known_modules: &rustc_hash::FxHashSet<Path>,
+    ) -> proc_macro2::TokenStream {
+        // Find the longest prefix that is a known module, then get the rest via getattr()
+        let mut package_path = self.root().unwrap_or_else(|| unreachable!());
+        for i in (1..self.len()).rev() {
+            let module_name = Self::from(&self[..i]);
+            if known_modules.contains(&module_name) {
+                package_path = module_name;
+                break;
+            }
+        }
+
+        self.import_quote_with_package(&package_path)
+    }
+
+    /// Shared token emission for [`Self::import_quote`] / [`Self::import_quote_static`].
+    fn import_quote_with_package(&self, package_path: &Path) -> proc_macro2::TokenStream {
         // Resolve the remaining path
         let remaining_path = self
             .strip_prefix(package_path.segments.as_slice())
@@ -226,6 +254,36 @@ impl Path {
                 quote::quote! { ::pyo3::types::PyAnyMethods::getattr(#acc.as_any(), ::pyo3::intern!(py, #ident))? }
             },
         )
+    }
+}
+
+/// Selects how `import` code is resolved during generation.
+///
+/// [`ImportMode::Live`] reproduces the exact byte-identical behavior of the live
+/// introspection path (probing `py.import()` at codegen time). [`ImportMode::Static`]
+/// makes generation fully `pyo3`-free by resolving the module/attribute boundary
+/// purely from the set of modules known to the IR.
+pub enum ImportMode<'a> {
+    /// Resolve imports by probing the live Python interpreter.
+    Live,
+    /// Resolve imports against a static set of known module paths (IR path).
+    Static(&'a rustc_hash::FxHashSet<Path>),
+}
+
+impl ImportMode<'_> {
+    /// Resolve the import token stream for `path` under this mode.
+    pub fn resolve(&self, path: &Path) -> proc_macro2::TokenStream {
+        match self {
+            Self::Live => pyo3::Python::attach(|py| path.import_quote(py)),
+            Self::Static(known_modules) => path.import_quote_static(known_modules),
+        }
+    }
+
+    /// Whether this is the external-IR (`pyo3`-free) resolution mode. Gates the
+    /// IR-only codegen branches (default-bodied trait methods reaching the handle via
+    /// the synthetic root accessor, `#[repr(transparent)]` newtypes, etc.).
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
     }
 }
 

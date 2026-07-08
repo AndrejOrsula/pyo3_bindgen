@@ -1,16 +1,357 @@
 use super::{
-    AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, MethodType, Path,
-    Property, PropertyOwner, TraitMethod,
+    AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
+    MethodType, Path, Property, PropertyOwner, TraitMethod,
 };
 use crate::{report::GenerationDiagnostic, Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 
+/// Name of the synthetic, language-neutral universal base trait emitted once per
+/// generation on the external-IR path (see [`generate_root_trait`]).
+///
+/// It is the common base of every generated Python-object newtype (modelling the
+/// language/runtime universal object base). The name is deliberately **generic**:
+/// no domain/framework concept appears in it.
+pub(crate) const ROOT_TRAIT_NAME: &str = "PyObjectBase";
+
+/// Name of the generic type-marker trait emitted once per generation on the
+/// external-IR path (see [`generate_root_trait`]).
+///
+/// Each newtype implements it to expose its registered Python class name plus the
+/// unchecked wrap/unwrap of the underlying handle, powering the generic
+/// upcast/downcast machinery. The name is deliberately **generic**.
+pub(crate) const PY_TYPE_MARKER_NAME: &str = "PyTypeMarker";
+
+/// Name of the generic free helper that resolves a dotted Python class path
+/// (e.g. `"pkg.sub.Class"`) to its runtime type object. Emitted once per
+/// generation on the external-IR path, alongside the marker/root traits.
+pub(crate) const RESOLVE_PY_TYPE_FN_NAME: &str = "__pyo3_bindgen_resolve_py_type";
+
+/// Name of the generic, homogeneous collection-protocol wrapper struct emitted
+/// once per generation on the external-IR path (see [`generate_root_trait`]).
+///
+/// A collection property (`Type::Collection`, lowered in `typing::into_rs`) binds
+/// to `PyCollection<Element>`. The name is deliberately **generic**: it models any
+/// Python `__len__`/`__iter__`/`__getitem__` container, with no domain concept.
+/// `typing::into_rs` references it via a module-relative path injected into
+/// `local_types` under this reserved key by `Module::generate`.
+pub(crate) const COLLECTION_WRAPPER_NAME: &str = "PyCollection";
+
+/// Emit the shared, language-neutral infrastructure declared once per generation on
+/// the external-IR path: the synthetic universal base trait ([`ROOT_TRAIT_NAME`]),
+/// the generic type-marker trait ([`PY_TYPE_MARKER_NAME`]), and the dotted-path →
+/// runtime-type-object helper ([`RESOLVE_PY_TYPE_FN_NAME`]).
+///
+/// * The root trait exposes the wrapped Python handle via `__pyo3_obj()` so that the
+///   per-class `*Methods` traits can carry their members as **default-bodied**
+///   methods reaching the handle generically (`self.__pyo3_obj().bind(py)`); it also
+///   carries the generic checked-downcast default methods.
+/// * The marker trait records each newtype's registered Python class name and the
+///   unchecked wrap/unwrap used by the zero-cost upcast impls and the
+///   downcast rewrapping.
+///
+/// All three live at the generated root, so the default-method bodies reference the
+/// marker trait and the helper by their (root-scoped) bare names.
+pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
+    let trait_ident = quote::format_ident!("{}", ROOT_TRAIT_NAME);
+    let marker_ident = quote::format_ident!("{}", PY_TYPE_MARKER_NAME);
+    let resolve_fn = quote::format_ident!("{}", RESOLVE_PY_TYPE_FN_NAME);
+    let collection_ident = quote::format_ident!("{}", COLLECTION_WRAPPER_NAME);
+    quote::quote! {
+        #[doc = "Synthetic universal base trait of every generated Python-object newtype."]
+        #[doc = ""]
+        #[doc = "Exposes the wrapped Python handle so default-bodied accessor/method"]
+        #[doc = "traits can reach it generically. Also provides generic checked"]
+        #[doc = "downcasts to any concrete newtype. Emitted once per generation."]
+        pub trait #trait_ident {
+            #[doc = "Borrow the wrapped Python object handle."]
+            fn __pyo3_obj(&self) -> &::pyo3::Py<::pyo3::types::PyAny>;
+
+            #[doc = "Checked downcast to a concrete newtype `U` via `isinstance`."]
+            #[doc = ""]
+            #[doc = "Returns `Ok(Some(U))` when the wrapped object is an instance of"]
+            #[doc = "`U`'s Python class, `Ok(None)` otherwise."]
+            fn try_downcast<U: #marker_ident>(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+            ) -> ::pyo3::PyResult<::std::option::Option<U>> {
+                let expected_type = #resolve_fn(py, <U as #marker_ident>::PY_CLASS)?;
+                let obj = self.__pyo3_obj().bind(py);
+                if ::pyo3::types::PyAnyMethods::is_instance(obj, expected_type.as_any())? {
+                    ::std::result::Result::Ok(::std::option::Option::Some(
+                        <U as #marker_ident>::__from_obj(self.__pyo3_obj().clone_ref(py)),
+                    ))
+                } else {
+                    ::std::result::Result::Ok(::std::option::Option::None)
+                }
+            }
+
+            #[doc = "Checked downcast to a concrete newtype `U`, erroring on mismatch."]
+            #[doc = ""]
+            #[doc = "Like [`try_downcast`](Self::try_downcast) but maps a type mismatch"]
+            #[doc = "to a Python `TypeError`."]
+            fn downcast<U: #marker_ident>(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+            ) -> ::pyo3::PyResult<U> {
+                match self.try_downcast::<U>(py)? {
+                    ::std::option::Option::Some(value) => ::std::result::Result::Ok(value),
+                    ::std::option::Option::None => ::std::result::Result::Err(
+                        ::pyo3::exceptions::PyTypeError::new_err(
+                            "checked downcast failed: object is not an instance of the target Python class",
+                        ),
+                    ),
+                }
+            }
+        }
+
+        #[doc = "Generic type marker for every generated Python-object newtype."]
+        #[doc = ""]
+        #[doc = "Records the registered Python class name and the unchecked"]
+        #[doc = "wrap/unwrap of the underlying handle, powering the zero-cost upcast"]
+        #[doc = "impls and the checked downcasts. Emitted once per generation."]
+        pub trait #marker_ident: ::core::marker::Sized {
+            #[doc = "Fully-qualified, dotted Python class name of this newtype."]
+            const PY_CLASS: &'static str;
+            #[doc = "Wrap a Python handle as this newtype without any type check."]
+            fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self;
+            #[doc = "Unwrap this newtype back into its underlying Python handle."]
+            fn __into_obj(self) -> ::pyo3::Py<::pyo3::types::PyAny>;
+        }
+
+        #[doc = "Resolve a dotted Python class path to its runtime type object."]
+        #[doc = ""]
+        #[doc = "Imports the module prefix (everything before the final `.`) and"]
+        #[doc = "`getattr`s the final segment. Generic helper emitted once per"]
+        #[doc = "generation; powers the checked downcasts on [`PyObjectBase`]."]
+        pub fn #resolve_fn<'py>(
+            py: ::pyo3::marker::Python<'py>,
+            py_class: &str,
+        ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
+            match py_class.rsplit_once('.') {
+                ::std::option::Option::Some((module_path, attr)) => {
+                    let module = py.import(module_path)?;
+                    ::std::result::Result::Ok(
+                        ::pyo3::types::PyAnyMethods::getattr(module.as_any(), attr)?,
+                    )
+                }
+                ::std::option::Option::None => {
+                    ::std::result::Result::Ok(py.import(py_class)?.into_any())
+                }
+            }
+        }
+
+        #[doc = "Generic, typed wrapper over a homogeneous Python collection."]
+        #[doc = ""]
+        #[doc = "Models any Python container implementing the collection protocol"]
+        #[doc = "(`__len__` + `__iter__` + `__getitem__`) whose elements are all of"]
+        #[doc = "the newtype `T`. Provides length, integer indexing, string-keyed"]
+        #[doc = "lookup, and iteration. Emitted once per generation; a collection"]
+        #[doc = "property binds to `PyCollection<Element>`."]
+        #[derive(Debug)]
+        #[repr(transparent)]
+        pub struct #collection_ident<T> {
+            obj: ::pyo3::Py<::pyo3::types::PyAny>,
+            _marker: ::core::marker::PhantomData<T>,
+        }
+
+        impl<T> #collection_ident<T> {
+            #[doc = "Wrap a Python collection handle as this typed collection."]
+            pub fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
+                Self { obj, _marker: ::core::marker::PhantomData }
+            }
+
+            #[doc = "Borrow the wrapped Python collection handle."]
+            pub fn bind<'py>(
+                &self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                self.obj.bind(py)
+            }
+
+            #[doc = "Number of elements in the collection (`len(obj)`)."]
+            pub fn len(&self, py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<usize> {
+                ::pyo3::types::PyAnyMethods::len(self.obj.bind(py))
+            }
+
+            #[doc = "Whether the collection is empty."]
+            pub fn is_empty(&self, py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<bool> {
+                ::std::result::Result::Ok(self.len(py)? == 0)
+            }
+
+            #[doc = "Clone the typed collection, sharing the underlying handle."]
+            pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
+                Self { obj: self.obj.clone_ref(py), _marker: ::core::marker::PhantomData }
+            }
+        }
+
+        impl<T: #marker_ident> #collection_ident<T> {
+            #[doc = "Element at integer `index`, or `None` if out of range."]
+            #[doc = ""]
+            #[doc = "Swallows Python `IndexError`/`KeyError` into `None`; any other"]
+            #[doc = "Python error propagates."]
+            pub fn get(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+                index: usize,
+            ) -> ::pyo3::PyResult<::std::option::Option<T>> {
+                match ::pyo3::types::PyAnyMethods::get_item(self.obj.bind(py), index) {
+                    ::std::result::Result::Ok(item) => ::std::result::Result::Ok(
+                        ::std::option::Option::Some(<T as #marker_ident>::__from_obj(item.unbind())),
+                    ),
+                    ::std::result::Result::Err(err)
+                        if err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py)
+                            || err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py) =>
+                    {
+                        ::std::result::Result::Ok(::std::option::Option::None)
+                    }
+                    ::std::result::Result::Err(err) => ::std::result::Result::Err(err),
+                }
+            }
+
+            #[doc = "Element keyed by `key` (`obj[key]`), or `None` if absent."]
+            #[doc = ""]
+            #[doc = "Works for keyed (mapping-like) collections; swallows Python"]
+            #[doc = "`KeyError`/`IndexError`/`TypeError` into `None`, so calling it on a"]
+            #[doc = "non-keyed collection simply yields `None`. Any other Python error"]
+            #[doc = "propagates."]
+            pub fn get_by_key(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+                key: &str,
+            ) -> ::pyo3::PyResult<::std::option::Option<T>> {
+                match ::pyo3::types::PyAnyMethods::get_item(self.obj.bind(py), key) {
+                    ::std::result::Result::Ok(item) => ::std::result::Result::Ok(
+                        ::std::option::Option::Some(<T as #marker_ident>::__from_obj(item.unbind())),
+                    ),
+                    ::std::result::Result::Err(err)
+                        if err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py)
+                            || err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py)
+                            || err.is_instance_of::<::pyo3::exceptions::PyTypeError>(py) =>
+                    {
+                        ::std::result::Result::Ok(::std::option::Option::None)
+                    }
+                    ::std::result::Result::Err(err) => ::std::result::Result::Err(err),
+                }
+            }
+
+            #[doc = "Collect every element into a `Vec`, each wrapped as `T`."]
+            pub fn iter(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+            ) -> ::pyo3::PyResult<::std::vec::Vec<T>> {
+                let bound = self.obj.bind(py);
+                let mut items = ::std::vec::Vec::new();
+                for item in ::pyo3::types::PyAnyMethods::try_iter(bound)? {
+                    items.push(<T as #marker_ident>::__from_obj(item?.unbind()));
+                }
+                ::std::result::Result::Ok(items)
+            }
+        }
+
+        #[automatically_derived]
+        impl<'py, T> ::pyo3::FromPyObject<'_, 'py> for #collection_ident<T> {
+            type Error = ::pyo3::PyErr;
+
+            fn extract(
+                obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
+            ) -> ::std::result::Result<Self, Self::Error> {
+                ::std::result::Result::Ok(Self {
+                    obj: obj.to_owned().unbind(),
+                    _marker: ::core::marker::PhantomData,
+                })
+            }
+        }
+
+        #[automatically_derived]
+        impl<'py, T> ::pyo3::IntoPyObject<'py> for #collection_ident<T> {
+            type Target = ::pyo3::types::PyAny;
+            type Output = ::pyo3::Bound<'py, Self::Target>;
+            type Error = ::std::convert::Infallible;
+
+            fn into_pyobject(
+                self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> ::std::result::Result<Self::Output, Self::Error> {
+                ::std::result::Result::Ok(self.obj.into_bound(py))
+            }
+        }
+
+        #[automatically_derived]
+        impl<'a, 'py, T> ::pyo3::IntoPyObject<'py> for &'a #collection_ident<T> {
+            type Target = ::pyo3::types::PyAny;
+            type Output = ::pyo3::Borrowed<'a, 'py, Self::Target>;
+            type Error = ::std::convert::Infallible;
+
+            fn into_pyobject(
+                self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> ::std::result::Result<Self::Output, Self::Error> {
+                ::std::result::Result::Ok(self.obj.bind_borrowed(py))
+            }
+        }
+    }
+}
+
+/// Resolve a base-class [`Path`] to its `<Base>Methods` trait path, relative to the
+/// module currently being generated.
+///
+/// The base type's relative path is looked up in `local_types` (the same map used
+/// for all other cross-type resolution); the last segment is suffixed with
+/// `Methods`. Returns [`None`] when the base is not in scope (its caller drops it
+/// from the supertrait list / ancestor impls with a diagnostic).
+fn methods_trait_path(
+    base: &Path,
+    local_types: &HashMap<Path, Path>,
+    enum_types: &rustc_hash::FxHashSet<Path>,
+) -> Option<syn::Path> {
+    // A base that resolves to an enum (or anything that is not a generated class) has
+    // no `<Base>Methods` trait; skip it rather than emit a reference to a nonexistent
+    // trait.
+    if enum_types.contains(base) {
+        return None;
+    }
+    let mut segments = local_types.get(base)?.clone();
+    let n = segments.len();
+    if n == 0 {
+        return None;
+    }
+    let last_py = segments.name().as_py().to_owned();
+    segments[n - 1] = Ident::from_py(&format!("{last_py}Methods"));
+    (&segments).try_into().ok()
+}
+
+/// Resolve a base-class [`Path`] to its in-scope **newtype** path, relative to the
+/// module currently being generated.
+///
+/// Unlike [`methods_trait_path`], the last segment is left untouched: this yields the
+/// ancestor wrapper struct itself (consumed by the transitive upcast impls).
+/// Returns [`None`] when the base is not in scope.
+fn newtype_path(
+    base: &Path,
+    local_types: &HashMap<Path, Path>,
+    enum_types: &rustc_hash::FxHashSet<Path>,
+) -> Option<syn::Path> {
+    // Only a generated class newtype is `#[repr(transparent)]` over `Py<PyAny>`, which
+    // is what makes the upcast pointer-retag sound; never emit an unsafe cast to a
+    // non-class base (e.g. an enum).
+    if enum_types.contains(base) {
+        return None;
+    }
+    local_types.get(base)?.try_into().ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Class {
     pub name: Path,
-    // subclasses: Vec<Class>,
+    /// Base-class paths, ordered nearest-first (empty for a root).
+    ///
+    /// Populated only on the external IR path; the live introspection path leaves
+    /// this empty. Consumed by [`Self::generate`] to emit the supertrait bound, the
+    /// empty ancestor impls, and the zero-cost upcast impls (expected to hold the
+    /// full transitive ancestor closure).
+    pub base_classes: Vec<Path>,
     methods: Vec<Function>,
     properties: Vec<Property>,
     docstring: Option<String>,
@@ -26,7 +367,6 @@ impl Class {
         let py = class.py();
 
         // Initialize lists for all members of the class
-        // let mut subclasses = Vec::new();
         let mut methods = Vec::new();
         let mut properties = Vec::new();
 
@@ -160,18 +500,67 @@ impl Class {
 
         Ok(Self {
             name,
-            // subclasses,
+            base_classes: Vec::new(),
             methods,
             properties,
             docstring,
         })
     }
 
+    /// Construct a [`Class`] from the generic IR with zero `pyo3` usage.
+    ///
+    /// Builds the same struct as [`Self::parse`] but from strings: no `dir()`,
+    /// `getattr()`, or `AttributeVariant::determine()`.
+    pub fn from_ir(cfg: &Config, ir: &crate::schema::ClassIr) -> Result<Self> {
+        let name = Path::from_py(&ir.name);
+        let base_classes = ir
+            .base_classes
+            .iter()
+            .map(|base| Path::from_py(base))
+            .collect();
+        let methods = ir
+            .methods
+            .iter()
+            .map(|method| {
+                let typ = FunctionType::from_ir_kind(&method.kind, Some(&name));
+                Function::from_ir(cfg, method, typ)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let properties = ir
+            .properties
+            .iter()
+            .map(|property| Property::from_ir(cfg, property, PropertyOwner::Class))
+            .collect::<Result<Vec<_>>>()?;
+        let docstring = ir.docstring.clone();
+
+        Ok(Self {
+            name,
+            base_classes,
+            methods,
+            properties,
+            docstring,
+        })
+    }
+
+    /// Whether any method or property of this class references a collection-protocol
+    /// type that lowers to the generic `PyCollection<T>` wrapper.
+    pub(crate) fn mentions_collection(&self) -> bool {
+        self.methods
+            .iter()
+            .any(super::Function::mentions_collection)
+            || self
+                .properties
+                .iter()
+                .any(super::Property::mentions_collection)
+    }
+
     pub fn generate(
         &self,
         cfg: &Config,
         local_types: &HashMap<Path, Path>,
+        enum_types: &rustc_hash::FxHashSet<Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
+        import_mode: &ImportMode,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -223,9 +612,20 @@ impl Class {
             }
         };
         let object_name = self.name.to_py();
-        let object_import = pyo3::Python::attach(|py| self.name.import_quote(py));
+        let object_import = import_mode.resolve(&self.name);
+
+        // External-IR path only: the newtype is a `#[repr(transparent)]` wrapper over
+        // its single `Py<PyAny>` field, which is what makes the zero-cost upcast
+        // pointer-retag sound. The live path stays byte-identical (no attr).
+        let is_ir = import_mode.is_static();
+        let struct_repr_attr = if is_ir {
+            quote::quote! { #[repr(transparent)] }
+        } else {
+            proc_macro2::TokenStream::new()
+        };
         output.extend(quote::quote! {
             #[derive(Debug)]
+            #struct_repr_attr
             pub struct #struct_ident {
                 obj: ::pyo3::Py<::pyo3::types::PyAny>,
             }
@@ -329,7 +729,15 @@ impl Class {
         // Methods
         self.methods
             .iter()
-            .map(|method| method.generate(cfg, &scoped_function_idents, local_types, diagnostics))
+            .map(|method| {
+                method.generate(
+                    cfg,
+                    &scoped_function_idents,
+                    local_types,
+                    diagnostics,
+                    import_mode,
+                )
+            })
             .try_for_each(|def| {
                 match def? {
                     FunctionImplementation::Function(impl_fn) => {
@@ -370,7 +778,9 @@ impl Class {
             scoped_function_idents.extend(scoped_function_idents_extra.iter());
             self.properties
                 .iter()
-                .map(|property| property.generate(cfg, &scoped_function_idents, local_types))
+                .map(|property| {
+                    property.generate(cfg, &scoped_function_idents, local_types, import_mode)
+                })
                 .try_for_each(|def| {
                     match def? {
                         FunctionImplementation::Function(impl_fn) => {
@@ -397,18 +807,146 @@ impl Class {
         let trait_ident: syn::Ident =
             Ident::from_py(&format!("{struct_ident}Methods")).try_into()?;
         let struct_ident_str = struct_ident.to_string();
-        output.extend(quote::quote! {
-            /// These methods are defined on the owning Python object wrapper.
-            #[doc(alias = #struct_ident_str)]
-            #[automatically_derived]
-            pub trait #trait_ident {
-                #method_defs
-            }
-            #[automatically_derived]
-            impl #trait_ident for #struct_ident {
-                #method_impls
-            }
-        });
+
+        if import_mode.is_static() {
+            // External-IR path: emit a supertrait hierarchy so a descendant newtype
+            // inherits its ancestors' methods/properties. This type's OWN members are
+            // carried as default-bodied methods (emitted by `Function::generate` /
+            // `Property::generate` in this mode), reaching the Python handle
+            // generically via the synthetic root trait's `__pyo3_obj()` accessor.
+            // Every ancestor (the full transitive chain) plus the root receive an
+            // empty impl, satisfying all supertrait bounds with zero body
+            // duplication (`method_impls` is empty in this mode).
+
+            // Module-relative path to the synthetic universal base trait.
+            let root_trait_path: syn::Path = {
+                let module_path = self.name.parent().unwrap_or_default();
+                let relative = module_path.relative_to(&Path::from_rs(ROOT_TRAIT_NAME), false);
+                (&relative).try_into()?
+            };
+            // Module-relative path to the generic type-marker trait.
+            let marker_trait_path: syn::Path = {
+                let module_path = self.name.parent().unwrap_or_default();
+                let relative = module_path.relative_to(&Path::from_rs(PY_TYPE_MARKER_NAME), false);
+                (&relative).try_into()?
+            };
+
+            // Supertrait bound: the direct base's `Methods` trait, or the synthetic
+            // root for a base-less (root) class. The chain stays transitive via the
+            // direct base's own supertrait, so only the nearest base is bound here.
+            let supertrait: proc_macro2::TokenStream = match self.base_classes.first() {
+                Some(direct_base) => match methods_trait_path(direct_base, local_types, enum_types)
+                {
+                    Some(trait_path) => quote::quote! { #trait_path },
+                    None => {
+                        crate::report::warn(
+                            diagnostics,
+                            "base_class_out_of_scope",
+                            self.name.to_py(),
+                            format!(
+                                "Base class '{direct_base}' of '{}' is not a resolvable class (out of scope or not a class); dropping it from the supertrait list.",
+                                self.name
+                            ),
+                        );
+                        quote::quote! { #root_trait_path }
+                    }
+                },
+                None => quote::quote! { #root_trait_path },
+            };
+
+            // Empty per-ancestor impls for the full transitive chain.
+            let ancestor_impls: proc_macro2::TokenStream = self
+                .base_classes
+                .iter()
+                .filter_map(|base| methods_trait_path(base, local_types, enum_types))
+                .map(|trait_path| {
+                    quote::quote! {
+                        #[automatically_derived]
+                        impl #trait_path for #struct_ident {}
+                    }
+                })
+                .collect();
+
+            output.extend(quote::quote! {
+                /// These methods are defined on the owning Python object wrapper.
+                #[doc(alias = #struct_ident_str)]
+                #[automatically_derived]
+                pub trait #trait_ident: #supertrait {
+                    #method_defs
+                }
+                #[automatically_derived]
+                impl #root_trait_path for #struct_ident {
+                    fn __pyo3_obj(&self) -> &::pyo3::Py<::pyo3::types::PyAny> {
+                        &self.obj
+                    }
+                }
+                #[automatically_derived]
+                impl #trait_ident for #struct_ident {}
+                #ancestor_impls
+            });
+
+            // Generic type marker for this newtype. Records the registered
+            // Python class name and the unchecked wrap/unwrap of the underlying
+            // handle (sound because the newtype is `#[repr(transparent)]`).
+            output.extend(quote::quote! {
+                #[automatically_derived]
+                impl #marker_trait_path for #struct_ident {
+                    const PY_CLASS: &'static str = #object_name;
+                    fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
+                        Self { obj }
+                    }
+                    fn __into_obj(self) -> ::pyo3::Py<::pyo3::types::PyAny> {
+                        self.obj
+                    }
+                }
+            });
+
+            // Transitive zero-cost upcasts to EVERY ancestor in the full
+            // closure (resolved via `local_types`, the same source of truth as the
+            // supertrait chain). `AsRef` borrows across the cast; `From`
+            // consumes and re-wraps via the marker trait.
+            let upcast_impls: proc_macro2::TokenStream = self
+                .base_classes
+                .iter()
+                .filter_map(|base| newtype_path(base, local_types, enum_types))
+                .map(|ancestor_path| {
+                    quote::quote! {
+                        // SAFETY: both `#struct_ident` and the ancestor newtype are
+                        // `#[repr(transparent)]` wrappers around the same
+                        // `Py<PyAny>`, hence identical in layout; reinterpreting a
+                        // reference to one as a reference to the other is sound.
+                        #[automatically_derived]
+                        impl ::core::convert::AsRef<#ancestor_path> for #struct_ident {
+                            fn as_ref(&self) -> &#ancestor_path {
+                                unsafe { &*(self as *const Self as *const #ancestor_path) }
+                            }
+                        }
+                        #[automatically_derived]
+                        impl ::core::convert::From<#struct_ident> for #ancestor_path {
+                            fn from(value: #struct_ident) -> Self {
+                                <#ancestor_path as #marker_trait_path>::__from_obj(
+                                    <#struct_ident as #marker_trait_path>::__into_obj(value),
+                                )
+                            }
+                        }
+                    }
+                })
+                .collect();
+            output.extend(upcast_impls);
+        } else {
+            output.extend(quote::quote! {
+                /// These methods are defined on the owning Python object wrapper.
+                #[doc(alias = #struct_ident_str)]
+                #[automatically_derived]
+                pub trait #trait_ident {
+                    #method_defs
+                }
+                #[automatically_derived]
+                impl #trait_ident for #struct_ident {
+                    #method_impls
+                }
+            });
+        }
 
         Ok(output)
     }

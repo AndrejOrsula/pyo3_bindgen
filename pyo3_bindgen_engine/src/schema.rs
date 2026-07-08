@@ -1,0 +1,262 @@
+//! Generic, language-neutral intermediate representation (IR) for driving Rust
+//! binding generation from a pre-built schema instead of live Python introspection.
+//!
+//! These types are deliberately **generic**: they use only `String`/`bool`/`Vec`/
+//! `Option` primitives plus a handful of small `enum`s. They carry **zero** knowledge
+//! of any particular Python package, framework, or domain — a caller translates its
+//! own source of truth into this IR and feeds it to [`crate::Codegen::modules_from_ir`].
+//!
+//! Type annotations travel as plain Python-style strings (e.g. `"list[int]"`,
+//! `"pkg.Class"`, `"X | None"`) and are parsed at the `from_ir` boundary via
+//! [`std::str::FromStr`] for [`crate::typing`]'s `Type`, reusing the exact same
+//! fallback the live introspection path already relies on.
+
+use serde::{Deserialize, Serialize};
+
+/// Root wrapper for an externally supplied schema.
+///
+/// The order of [`Self::modules`] is preserved verbatim end-to-end (no reordering,
+/// no merging), so the caller controls the emitted module layout exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SchemaIr {
+    /// Top-level modules, in caller-supplied order.
+    pub modules: Vec<ModuleIr>,
+}
+
+/// A Python-style module (or package) to generate bindings for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModuleIr {
+    /// Fully-qualified dotted module name (e.g. `"pkg.sub"`).
+    pub name: String,
+    /// Optional module docstring.
+    #[serde(default)]
+    pub docstring: Option<String>,
+    /// Whether the module is a package that can contain submodules.
+    pub is_package: bool,
+    /// Classes defined directly in this module.
+    #[serde(default)]
+    pub classes: Vec<ClassIr>,
+    /// Enums defined directly in this module.
+    #[serde(default)]
+    pub enums: Vec<EnumIr>,
+    /// Free functions defined directly in this module.
+    #[serde(default)]
+    pub functions: Vec<FunctionIr>,
+    /// Module-level properties (attributes).
+    #[serde(default)]
+    pub properties: Vec<PropertyIr>,
+    /// Nested submodules.
+    #[serde(default)]
+    pub submodules: Vec<ModuleIr>,
+    /// Optional prelude re-export identifiers.
+    #[serde(default)]
+    pub prelude: Vec<String>,
+    /// Optional explicit imports (cross-module re-exports).
+    #[serde(default)]
+    pub imports: Vec<ImportIr>,
+    /// Optional type-variable names.
+    #[serde(default)]
+    pub type_vars: Vec<String>,
+}
+
+/// A class to emit as a Python-object newtype wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ClassIr {
+    /// Fully-qualified dotted class name (e.g. `"pkg.sub.MyClass"`).
+    pub name: String,
+    /// Base-class dotted names, ordered nearest-first (empty for a root).
+    ///
+    /// Consumed to emit the supertrait bound, the empty ancestor impls, and the
+    /// zero-cost upcast impls. This must list the **full transitive ancestor
+    /// closure** (not only the direct base), and every entry must resolve to
+    /// another `ClassIr` in scope — a base that resolves to a non-class (e.g. an
+    /// enum) produces references to a nonexistent `<Base>Methods` trait.
+    #[serde(default)]
+    pub base_classes: Vec<String>,
+    /// Optional class docstring.
+    #[serde(default)]
+    pub docstring: Option<String>,
+    /// Methods of the class. Each method's owning class path is supplied
+    /// automatically from this class — the IR author need not repeat it.
+    #[serde(default)]
+    pub methods: Vec<FunctionIr>,
+    /// Instance/class properties.
+    #[serde(default)]
+    pub properties: Vec<PropertyIr>,
+}
+
+/// A function or method.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FunctionIr {
+    /// Fully-qualified dotted function name.
+    pub name: String,
+    /// What kind of callable this is.
+    pub kind: FunctionKindIr,
+    /// Parameters, in declaration order. For instance methods, the leading
+    /// `self`/`cls` parameter is expected to be present and is stripped by the
+    /// same post-extraction logic the live path uses.
+    #[serde(default)]
+    pub params: Vec<ParameterIr>,
+    /// Python-style return annotation string (fed to `Type::from_str`).
+    pub return_type: String,
+    /// Optional docstring.
+    #[serde(default)]
+    pub docstring: Option<String>,
+}
+
+/// Discriminates the kind of a [`FunctionIr`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FunctionKindIr {
+    /// A free function.
+    Function,
+    /// A method bound to a class.
+    Method {
+        /// The method's binding kind.
+        method_type: MethodKindIr,
+    },
+    /// A closure-like callable.
+    Closure,
+}
+
+/// Mirrors the engine's internal method-binding kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MethodKindIr {
+    /// `self`-receiving instance method.
+    Instance,
+    /// `cls`-receiving class method.
+    Class,
+    /// Static method.
+    Static,
+    /// Constructor (`__init__`).
+    Constructor,
+    /// Callable (`__call__`).
+    Callable,
+    /// Unknown (let the engine apply its fallback heuristics).
+    Unknown,
+}
+
+/// A function/method parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ParameterIr {
+    /// Parameter name.
+    pub name: String,
+    /// Parameter passing kind.
+    pub kind: ParameterKindIr,
+    /// Python-style type annotation string (fed to `Type::from_str`).
+    #[serde(default)]
+    pub annotation: String,
+    /// Whether the parameter has a default value.
+    #[serde(default)]
+    pub has_default: bool,
+}
+
+/// Mirrors the engine's internal parameter kinds (Python `inspect` semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParameterKindIr {
+    /// Positional-only.
+    PositionalOnly,
+    /// Positional-or-keyword.
+    PositionalOrKeyword,
+    /// `*args`.
+    VarPositional,
+    /// Keyword-only.
+    KeywordOnly,
+    /// `**kwargs`.
+    VarKeyword,
+}
+
+/// A module-level or class-level property (attribute).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PropertyIr {
+    /// Property name.
+    pub name: String,
+    /// Python-style getter type annotation string (fed to `Type::from_str`).
+    pub py_type: String,
+    /// Optional setter type annotation; defaults to `py_type` when absent.
+    #[serde(default)]
+    pub setter_type: Option<String>,
+    /// Whether the property is read-only (no setter is emitted).
+    pub readonly: bool,
+    /// Optional getter docstring.
+    #[serde(default)]
+    pub docstring: Option<String>,
+    /// Optional setter docstring.
+    #[serde(default)]
+    pub setter_docstring: Option<String>,
+}
+
+/// An enum to mirror as a Rust enum.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumIr {
+    /// Fully-qualified dotted enum name.
+    pub name: String,
+    /// Enum backing kind.
+    pub kind: EnumKindIr,
+    /// Canonical variants, in order.
+    #[serde(default)]
+    pub variants: Vec<EnumVariantIr>,
+    /// Aliases pointing to canonical variants.
+    #[serde(default)]
+    pub aliases: Vec<EnumAliasIr>,
+    /// Optional docstring.
+    #[serde(default)]
+    pub docstring: Option<String>,
+    /// Reserved hook: flag-style enum (e.g. `Flag`/`IntFlag`). Ignored in the
+    /// current generation pass.
+    #[serde(default)]
+    pub is_flag: bool,
+    /// Reserved hook: open/runtime-populated enum. Ignored in the current pass.
+    #[serde(default)]
+    pub is_open: bool,
+}
+
+/// Mirrors the engine's internal enum backing kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EnumKindIr {
+    /// Plain `enum.Enum`.
+    Enum,
+    /// `enum.IntEnum`.
+    IntEnum,
+    /// `enum.StrEnum`.
+    StrEnum,
+}
+
+/// A canonical enum variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumVariantIr {
+    /// Python member identifier.
+    pub py_name: String,
+    /// `repr()` of the member value (used for documentation).
+    #[serde(default)]
+    pub value_repr: String,
+}
+
+/// An enum alias mapping a non-canonical name to a canonical variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumAliasIr {
+    /// Python member identifier of the alias.
+    pub py_name: String,
+    /// Python member identifier of the canonical variant it targets.
+    pub target_py_name: String,
+    /// `repr()` of the value (used for documentation).
+    #[serde(default)]
+    pub value_repr: String,
+}
+
+/// An explicit cross-module import / re-export.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImportIr {
+    /// Origin dotted path of the imported item.
+    pub origin: String,
+    /// Target dotted path where it is re-exported.
+    pub target: String,
+}
+
+/// Optional input discriminator for a unified codegen entry point.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SchemaSource {
+    /// Live introspection of the named modules.
+    Live(Vec<String>),
+    /// A pre-built external schema.
+    Ir(SchemaIr),
+}
