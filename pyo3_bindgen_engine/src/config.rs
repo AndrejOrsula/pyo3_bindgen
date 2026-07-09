@@ -62,10 +62,12 @@ pub struct Config {
     #[builder(default = false)]
     pub include_private: bool,
 
-    /// Flag that determines whether to generate code for all dependencies of the target modules.
-    /// The list of dependent modules is derived from the imports of the target modules.
+    /// Flag that determines whether to also generate code for the dependencies of the target
+    /// modules. The dependent modules are discovered from the (external) imports of the targets.
     ///
-    /// Warning: This feature is not fully supported yet.
+    /// Best-effort: a dependency whose module cannot be imported is skipped rather than aborting
+    /// generation, and cross-package re-export coverage is incomplete — treat generated dependency
+    /// bindings as a convenience, not a guarantee. Only applies to the live-introspection path.
     #[builder(default = false)]
     pub generate_dependencies: bool,
 

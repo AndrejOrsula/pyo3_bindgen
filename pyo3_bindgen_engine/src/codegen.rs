@@ -338,36 +338,39 @@ impl Codegen {
         pyo3::Python::attach(|py| {
             external_imports
                 .iter()
-                // Get the last valid module within the path of the import
-                .map(|import| {
-                    let mut last_module = py
-                        .import(
-                            import
-                                .root()
-                                .unwrap_or_else(|| unreachable!())
-                                .to_py()
-                                .as_str(),
-                        )
-                        .unwrap();
+                // Resolve each import to the last importable module on its path. This is
+                // best-effort dependency discovery: a dependency whose root cannot be
+                // imported is SKIPPED (not a panic) so it never aborts generation of the
+                // target modules.
+                .filter_map(|import| {
+                    let root = import.root().unwrap_or_else(|| unreachable!());
+                    let mut last_module = py.import(root.to_py().as_str()).ok()?;
                     for path in &import[1..] {
-                        if let Ok(attr) = last_module.getattr(path.as_py()) {
-                            if let Ok(module) = attr.cast_into::<pyo3::types::PyModule>() {
-                                last_module = module;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
+                        match last_module.getattr(path.as_py()) {
+                            Ok(attr) => match attr.cast_into::<pyo3::types::PyModule>() {
+                                Ok(module) => last_module = module,
+                                Err(_) => break,
+                            },
+                            Err(_) => break,
                         }
                     }
-                    last_module
+                    Some(last_module)
                 })
                 // Parse the module and add it to the module tree
-                .unique_by(|module| module.name().unwrap().to_string())
+                .unique_by(|module| {
+                    module
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default()
+                })
                 // Filter attributes based on various configurable conditions
                 .filter(|module| {
+                    let name = module
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default();
                     self.cfg.is_attr_allowed(
-                        &Ident::from_py(&module.name().unwrap().to_string()),
+                        &Ident::from_py(&name),
                         &Path::from_py(
                             &module
                                 .getattr(pyo3::intern!(py, "__module__"))

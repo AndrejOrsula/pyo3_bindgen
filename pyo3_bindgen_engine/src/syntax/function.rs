@@ -222,6 +222,28 @@ impl Function {
         let name = Path::from_py(&ir.name);
         let docstring = ir.docstring.clone();
 
+        // Reject malformed method IR at the ingestion boundary. A method that binds a
+        // receiver (instance method, constructor, or callable) must declare its leading
+        // `self`/`cls` parameter: the live introspection path always includes it, and the
+        // downstream generator strips exactly one parameter as the receiver. An empty
+        // parameter list here means the IR is inconsistent with the declared kind. Left
+        // unchecked, the constructor/callable case silently no-ops the receiver strip and
+        // the instance-method case is quietly rewritten to a static method, both of which
+        // hide the authoring error and emit a subtly wrong binding. Surface it instead.
+        if let FunctionType::Method {
+            typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
+            ..
+        } = &typ
+        {
+            if ir.params.is_empty() {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "Method '{}' binds a receiver but declares no parameters; its leading \
+                     'self'/'cls' parameter is missing from the IR",
+                    ir.name
+                )));
+            }
+        }
+
         let mut parameters = ir
             .params
             .iter()

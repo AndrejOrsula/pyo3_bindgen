@@ -97,6 +97,44 @@ impl Module {
     pub fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
 
+        // Every emitted item derives its Rust ident from the last segment of its dotted
+        // name via `Path::name()` (`segments.last()`), which panics on an empty path.
+        // A blank name in the IR (e.g. `""` or a stray `"."`) would otherwise crash deep
+        // in `generate` instead of surfacing here. Reject such names at the ingestion
+        // boundary with a clear error.
+        for class in &ir.classes {
+            if Path::from_py(&class.name).is_empty() {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "Class name must not be empty (in module '{}')",
+                    ir.name
+                )));
+            }
+            for method in &class.methods {
+                if Path::from_py(&method.name).is_empty() {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Method name must not be empty (in class '{}')",
+                        class.name
+                    )));
+                }
+            }
+            for property in &class.properties {
+                if Path::from_py(&property.name).is_empty() {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Property name must not be empty (in class '{}')",
+                        class.name
+                    )));
+                }
+            }
+        }
+        for py_enum in &ir.enums {
+            if Path::from_py(&py_enum.name).is_empty() {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "Enum name must not be empty (in module '{}')",
+                    ir.name
+                )));
+            }
+        }
+
         // Module-level functions and properties are dispatched via their parent module
         // (`self.name.parent()`), so their names must be fully-qualified (dotted).
         // Reject a bare name up front with a clear error instead of panicking on the

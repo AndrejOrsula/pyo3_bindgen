@@ -370,11 +370,13 @@ fn enum_base_is_skipped_not_emitted_as_trait() {
     );
 }
 
-/// A constructor declared with no parameters must not panic (`Vec::remove(0)` on an
-/// empty parameter list); the live path always includes the receiver, but the IR path
-/// must tolerate its absence.
+/// A constructor declared with no parameters is malformed IR: the live path always
+/// includes the receiver, and the downstream generator strips exactly one parameter as
+/// the receiver. It must be rejected at the ingestion boundary with a clear error rather
+/// than silently no-op'ing the strip and emitting a subtly wrong binding (and it must not
+/// panic on `Vec::remove(0)` over an empty parameter list).
 #[test]
-fn empty_constructor_does_not_panic() {
+fn empty_constructor_is_rejected() {
     let mut widget = class("pkg.Widget", vec![]);
     widget.methods = vec![FunctionIr {
         name: "pkg.Widget.__init__".to_owned(),
@@ -391,12 +393,116 @@ fn empty_constructor_does_not_panic() {
         modules: vec![module],
     };
 
-    // The assertion is that this does not panic.
+    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    assert!(
+        result.is_err(),
+        "a receiver-binding constructor with no parameters must be rejected, not silently accepted"
+    );
+}
+
+/// An instance method declared with no parameters (missing its leading `self`) is the
+/// same class of malformed IR as the empty constructor: the live path never produces it,
+/// so it must be surfaced as an error rather than quietly rewritten to a static method.
+#[test]
+fn empty_instance_method_is_rejected() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.do_thing".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Instance,
+        },
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    assert!(
+        result.is_err(),
+        "an instance method with no `self` parameter must be rejected, not silently accepted"
+    );
+}
+
+/// A static method legitimately has no receiver, so an empty parameter list is valid and
+/// must still generate. This pins the boundary of the empty-receiver rejection so it does
+/// not over-reach into non-receiver-binding kinds.
+#[test]
+fn empty_static_method_is_accepted() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.make".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
     let generated = Codegen::new(Config::default())
         .modules_from_ir(ir)
         .unwrap()
         .generate();
-    assert!(generated.is_ok(), "empty-constructor IR failed to generate");
+    assert!(
+        generated.is_ok(),
+        "a parameterless static method is valid and must still generate"
+    );
+}
+
+/// An empty item name (here an empty class name) would panic inside `Path::name()`
+/// (`segments.last().unwrap()`) during generation. It must instead be rejected at the
+/// ingestion boundary with a clear error.
+#[test]
+fn empty_class_name_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("", vec![])];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    assert!(
+        result.is_err(),
+        "an empty class name must be rejected at ingestion, not panic in generation"
+    );
+}
+
+/// An empty enum name is the same panic class as an empty class name and must likewise be
+/// rejected at ingestion.
+#[test]
+fn empty_enum_name_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: String::new(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "RED".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    assert!(
+        result.is_err(),
+        "an empty enum name must be rejected at ingestion, not panic in generation"
+    );
 }
 
 /// A property with a distinct `setter_type` must type the generated setter's parameter
@@ -544,5 +650,141 @@ fn bare_module_function_name_is_rejected() {
     assert!(
         result.is_err(),
         "a bare module-level function name must be rejected, not panic"
+    );
+}
+
+/// FREEZE GUARD — a representative external-IR schema (a module with a class that has a
+/// base class, an instance method, and a property; a standalone enum; and a free
+/// function) must generate all of the load-bearing binding shapes callers
+/// depend on. This locks the external-IR → Rust codegen contract so accidental drift is
+/// caught here before a downstream regeneration inherits it. It is intentionally
+/// deterministic (no live introspection, no interpreter) and asserts on the emitted
+/// token text rather than exact formatting.
+#[test]
+fn external_ir_codegen_contract_is_frozen() {
+    // Base class (root) so the derived class exercises the supertrait/ancestor path.
+    let base = class("pkg.Base", vec![]);
+
+    // Derived class with a base, one instance method, and one property.
+    let mut widget = class("pkg.Widget", vec!["pkg.Base".to_owned()]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.compute".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Instance,
+        },
+        params: vec![
+            // Leading receiver, stripped by the same logic as the live path.
+            ParameterIr {
+                name: "self".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: String::new(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "factor".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    widget.properties = vec![PropertyIr {
+        name: "label".to_owned(),
+        py_type: "str".to_owned(),
+        setter_type: None,
+        readonly: true,
+        docstring: None,
+        setter_docstring: None,
+    }];
+
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![base, widget];
+    module.enums = vec![EnumIr {
+        name: "pkg.Mode".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "FAST".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "SLOW".to_owned(),
+                value_repr: "2".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+    module.functions = vec![FunctionIr {
+        name: "pkg.helper".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // Class newtypes.
+    assert!(
+        tokens.contains("pub struct Base"),
+        "missing base class newtype `Base`: {tokens}"
+    );
+    assert!(
+        tokens.contains("pub struct Widget"),
+        "missing derived class newtype `Widget`: {tokens}"
+    );
+    // The derived class carries its base's methods-trait bound / impl.
+    assert!(
+        tokens.contains("BaseMethods for Widget"),
+        "missing base-class methods impl (`BaseMethods for Widget`): {tokens}"
+    );
+    // The instance method survives as a trait method on the class.
+    assert!(
+        tokens.contains("fn compute"),
+        "missing instance method `compute`: {tokens}"
+    );
+    // The read-only property surfaces as a getter.
+    assert!(
+        tokens.contains("fn label") || tokens.contains("fn get_label"),
+        "missing property getter for `label`: {tokens}"
+    );
+    // The enum is mirrored.
+    assert!(
+        tokens.contains("pub enum Mode"),
+        "missing enum `Mode`: {tokens}"
+    );
+    assert!(
+        tokens.contains("FAST") && tokens.contains("SLOW"),
+        "missing enum variants: {tokens}"
+    );
+    // The free function is emitted.
+    assert!(
+        tokens.contains("fn helper"),
+        "missing free function `helper`: {tokens}"
+    );
+    // The synthetic universal-base machinery (emitted once when any class exists) carries
+    // the generic `PyCollection` wrapper the external-IR path lowers collection types to.
+    assert!(
+        tokens.contains("struct PyCollection"),
+        "missing generic `PyCollection` wrapper emitted with the root trait: {tokens}"
     );
 }
