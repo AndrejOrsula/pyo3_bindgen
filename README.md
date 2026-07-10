@@ -149,6 +149,7 @@ As an alternative to build scripts, you can use procedural macros to generate th
 
 ```toml
 [dependencies]
+pyo3 = { version = "0.29", features = ["auto-initialize"] }
 pyo3_bindgen = { version = "0.6", features = ["macros"] }
 ```
 
@@ -185,6 +186,9 @@ Afterwards, run the `pyo3_bindgen` executable to generate Rust bindings for the 
 ```bash
 pyo3_bindgen -m os sys numpy -o bindings.rs
 ```
+
+> [!TIP]
+> Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
 
 ## Status
 

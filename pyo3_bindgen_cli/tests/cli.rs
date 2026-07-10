@@ -328,6 +328,146 @@ class Permission(Flag):
             .stderr(predicate::str::contains("warning budget"));
     }
 
+    // --- --ir end-to-end tests ---
+
+    /// Minimal valid SchemaIr JSON: one module ("mymod") with one class ("mymod.MyClass")
+    /// and one free function ("mymod.greet").  Written to a temp file and fed to the CLI
+    /// via `--ir`; no live Python introspection required.
+    fn minimal_ir_json() -> String {
+        serde_json::json!({
+            "modules": [{
+                "name": "mymod",
+                "is_package": false,
+                "classes": [{
+                    "name": "mymod.MyClass",
+                    "base_classes": [],
+                    "methods": [{
+                        "name": "mymod.MyClass.__init__",
+                        "kind": { "Method": { "method_type": "Constructor" } },
+                        "params": [
+                            { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false }
+                        ],
+                        "return_type": "",
+                        "docstring": null
+                    }]
+                }],
+                "functions": [{
+                    "name": "mymod.greet",
+                    "kind": "Function",
+                    "params": [
+                        { "name": "name", "kind": "PositionalOrKeyword", "annotation": "str", "has_default": false }
+                    ],
+                    "return_type": "str",
+                    "docstring": null
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_cli_ir_generates_rust_to_stdout() {
+        // Arrange: write a minimal SchemaIr JSON to a temp file
+        let temp_dir = temp_dir("ir_generates_rust_to_stdout");
+        let ir_path = temp_dir.join("schema.json");
+        fs::write(&ir_path, minimal_ir_json()).unwrap();
+
+        // Act: invoke CLI with --ir (no --module-name, no Python required)
+        let mut cmd = cli_command();
+        let assert = cmd.arg("--ir").arg(&ir_path).assert();
+
+        // Assert: exits 0 and stdout contains the expected Rust module and items
+        assert
+            .success()
+            .stdout(predicate::str::contains("pub mod mymod"))
+            .stdout(predicate::str::contains("pub struct MyClass"))
+            .stdout(predicate::str::contains("pub fn greet"));
+    }
+
+    #[test]
+    fn test_cli_ir_writes_output_file() {
+        // Arrange
+        let temp_dir = temp_dir("ir_writes_output_file");
+        let ir_path = temp_dir.join("schema.json");
+        let output_path = temp_dir.join("bindings.rs");
+        fs::write(&ir_path, minimal_ir_json()).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_path)
+            .arg("--output")
+            .arg(&output_path)
+            .assert()
+            .success();
+
+        // Assert: output file exists and contains expected Rust items
+        let bindings = fs::read_to_string(&output_path).unwrap();
+        assert!(bindings.contains("pub mod mymod"), "expected pub mod mymod");
+        assert!(
+            bindings.contains("pub struct MyClass"),
+            "expected MyClass wrapper"
+        );
+        assert!(bindings.contains("pub fn greet"), "expected greet fn");
+    }
+
+    #[test]
+    fn test_cli_ir_missing_file_exits_nonzero() {
+        // Arrange: path that does not exist
+        let temp_dir = temp_dir("ir_missing_file");
+        let ir_path = temp_dir.join("nonexistent.json");
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd.arg("--ir").arg(&ir_path).assert();
+
+        // Assert: non-zero exit with a helpful error message
+        assert
+            .failure()
+            .stderr(predicate::str::contains("Failed to read IR file"));
+    }
+
+    #[test]
+    fn test_cli_ir_malformed_json_exits_nonzero() {
+        // Arrange: syntactically invalid JSON
+        let temp_dir = temp_dir("ir_malformed_json");
+        let ir_path = temp_dir.join("bad.json");
+        fs::write(&ir_path, "{ not valid json }").unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd.arg("--ir").arg(&ir_path).assert();
+
+        // Assert: non-zero exit with a parse-error message
+        assert
+            .failure()
+            .stderr(predicate::str::contains("Failed to parse IR file"));
+    }
+
+    #[test]
+    fn test_cli_ir_with_report() {
+        // Arrange
+        let temp_dir = temp_dir("ir_with_report");
+        let ir_path = temp_dir.join("schema.json");
+        let report_path = temp_dir.join("report.json");
+        fs::write(&ir_path, minimal_ir_json()).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .success();
+
+        // Assert: report JSON is written
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        // The --ir path must not require any live module flag
+        assert!(report_json["outputs"].is_array());
+    }
+
     #[test]
     fn test_cli_parse_failure_writes_report() {
         // Arrange

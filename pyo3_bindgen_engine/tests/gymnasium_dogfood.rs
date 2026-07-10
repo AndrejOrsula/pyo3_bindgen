@@ -85,10 +85,26 @@ mod tests {
     .unwrap();
 }
 
+/// Name of the env var CI sets to enforce that gymnasium is present.
+/// When set (to any value), a missing gymnasium package causes the test to **fail**
+/// rather than skip.  In local development the variable is unset, so the test skips
+/// gracefully.
+const REQUIRE_GYMNASIUM_ENV: &str = "PYO3_BINDGEN_REQUIRE_GYMNASIUM";
+
 #[test]
 fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     if !gymnasium_available() {
-        eprintln!("skipping Gymnasium dogfood smoke because Python gymnasium is not installed");
+        eprintln!(
+            "SKIPPED: gymnasium not installed — \
+             set {REQUIRE_GYMNASIUM_ENV}=1 in CI to turn this into a hard failure"
+        );
+        if std::env::var(REQUIRE_GYMNASIUM_ENV).is_ok() {
+            panic!(
+                "{REQUIRE_GYMNASIUM_ENV} is set but the Python `gymnasium` package is not \
+                 importable; install it (e.g. `pip install gymnasium`) before running this test \
+                 suite"
+            );
+        }
         return;
     }
 
