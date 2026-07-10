@@ -212,7 +212,7 @@ impl Codegen {
 
         // Embed the source code of the modules
         self.modules.iter_mut().for_each(|module| {
-            if let Some(source_code) = self.embedded_source_code.get(&module.name.to_rs()) {
+            if let Some(source_code) = self.embedded_source_code.get(&module.name.to_py()) {
                 module.source_code = Some(source_code.clone());
             }
         });
@@ -234,9 +234,10 @@ impl Codegen {
 
         // Generate the bindings for all modules
         let all_types = self.get_all_types();
-        // Full paths of every generated enum, used to keep base-class resolution
-        // kind-aware (an enum can never be a newtype supertrait/ancestor).
-        let enum_types = self.get_enum_types();
+        // Full paths of every generated base that is not a class newtype (enums and
+        // type-vars), used to keep base-class resolution kind-aware (neither can be a
+        // newtype supertrait/ancestor). The parameter is threaded as `enum_types`.
+        let enum_types = self.get_non_newtype_base_types();
         let mut generation_diagnostics = Vec::new();
         let module_tokens: proc_macro2::TokenStream = self
             .modules
@@ -696,19 +697,27 @@ impl Codegen {
             .collect()
     }
 
-    /// Collect the full paths of every generated enum (recursively). Used to keep
-    /// base-class resolution kind-aware: a base that resolves to an enum is not a
-    /// newtype and must not become a supertrait/ancestor of another class.
-    fn get_enum_types(&self) -> HashSet<Path> {
-        fn collect(modules: &[Module], enums: &mut HashSet<Path>) {
+    /// Collect the full paths of every generated base that is NOT a class newtype —
+    /// enums and type-vars — recursively. Used to keep base-class resolution
+    /// kind-aware: such a base has no `<Base>Methods` trait and is not a
+    /// `#[repr(transparent)]` newtype, so it must not become a supertrait/ancestor
+    /// of another class.
+    fn get_non_newtype_base_types(&self) -> HashSet<Path> {
+        fn collect(modules: &[Module], acc: &mut HashSet<Path>) {
             for module in modules {
-                enums.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
-                collect(&module.submodules, enums);
+                acc.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
+                acc.extend(
+                    module
+                        .type_vars
+                        .iter()
+                        .map(|type_var| type_var.name.clone()),
+                );
+                collect(&module.submodules, acc);
             }
         }
-        let mut enums = HashSet::default();
-        collect(&self.modules, &mut enums);
-        enums
+        let mut acc = HashSet::default();
+        collect(&self.modules, &mut acc);
+        acc
     }
 
     fn report_for_tokens(

@@ -1,7 +1,24 @@
 use crate::syntax::{Ident, Path};
 
 /// Array of forbidden attribute names that are reserved for internal use by derived traits
-pub const FORBIDDEN_FUNCTION_NAMES: [&str; 5] = ["get_type", "obj", "py", "repr", "str"];
+/// and the generated inherent class API.
+///
+/// The trailing five (`as_any`, `bind`, `clone_ref`, `from_py_any`, `into_py_any`) are the
+/// inherent methods emitted on every generated class newtype (see `syntax::class`). A Python
+/// attribute sharing one of these names would emit a second `pub fn` in the same inherent
+/// `impl` block and fail to compile (`E0592`), so it must be skipped.
+pub const FORBIDDEN_FUNCTION_NAMES: [&str; 10] = [
+    "get_type",
+    "obj",
+    "py",
+    "repr",
+    "str",
+    "as_any",
+    "bind",
+    "clone_ref",
+    "from_py_any",
+    "into_py_any",
+];
 /// Array of forbidden type names
 pub const FORBIDDEN_TYPE_NAMES: [&str; 7] = [
     "_collections._tuplegetter",

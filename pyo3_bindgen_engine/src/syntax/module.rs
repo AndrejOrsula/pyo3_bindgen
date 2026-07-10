@@ -10,6 +10,35 @@ use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
 
+/// Sanitize a module name into a valid Rust `mod` identifier, mirroring the transform
+/// applied at the definition site in [`Module::generate`]. Returns [`None`] when even the
+/// sanitized (`m_`-prefixed) form is not a valid identifier.
+///
+/// Shared so the parent module can compute a submodule's would-be Rust identifier
+/// to detect a name clash with a sibling class/enum before emitting both.
+fn sanitized_module_ident(name: &Ident) -> Option<syn::Ident> {
+    if let Ok(ident) = name.try_into() {
+        return Some(ident);
+    }
+    let new_name = Ident::from_py(&format!(
+        "m_{}",
+        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    new_name.try_into().ok()
+}
+
+/// The valid Rust identifier a class would be generated under (its `s_`-sanitized
+/// newtype name), or [`None`] if it would be skipped.
+fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
+    super::class::sanitized_struct_ident(class.name.name())
+}
+
+/// The valid Rust identifier an enum would be generated under (its `e_`-sanitized name),
+/// or [`None`] if it would be skipped.
+fn enum_rust_ident(py_enum: &PyEnum) -> Option<syn::Ident> {
+    super::enumeration::sanitized_enum_ident(py_enum.name.name())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Module {
     pub name: Path,
@@ -711,7 +740,7 @@ impl Module {
             module_content.extend(
                 self.type_vars
                     .iter()
-                    .map(|type_var| type_var.generate(cfg))
+                    .map(|type_var| type_var.generate(cfg, diagnostics))
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -720,7 +749,7 @@ impl Module {
             module_content.extend(
                 self.enums
                     .iter()
-                    .map(|py_enum| py_enum.generate(cfg, import_mode))
+                    .map(|py_enum| py_enum.generate(cfg, import_mode, diagnostics))
                     .collect::<Result<proc_macro2::TokenStream>>()?,
             );
         }
@@ -781,9 +810,54 @@ impl Module {
         }
         // Submodules
         if cfg.traverse_submodules {
+            // A class/enum and a sibling submodule that resolve to the same Rust
+            // identifier would emit two conflicting items at module scope (e.g. both
+            // `pub struct Foo` and `pub mod Foo`), which fails to compile with `E0428`.
+            // Prior conflict handling only covered imports. Detect the clash here and drop
+            // the colliding submodule with a diagnostic (renaming a `mod` would silently
+            // break every path that references it), consistent with the item that already
+            // occupies the name winning.
+            let mut occupied_idents: HashSet<String> = HashSet::default();
+            if cfg.generate_classes {
+                occupied_idents.extend(
+                    self.classes
+                        .iter()
+                        .filter_map(class_rust_ident)
+                        .map(|ident| ident.to_string()),
+                );
+            }
+            if cfg.generate_enums {
+                occupied_idents.extend(
+                    self.enums
+                        .iter()
+                        .filter_map(enum_rust_ident)
+                        .map(|ident| ident.to_string()),
+                );
+            }
+
+            // Partition the submodules first (emitting clash diagnostics) so the mutable
+            // `diagnostics` borrow does not overlap the recursive `generate` calls below.
+            let mut submodules_to_emit = Vec::with_capacity(self.submodules.len());
+            for submodule in &self.submodules {
+                match sanitized_module_ident(submodule.name.name()) {
+                    Some(ident) if occupied_idents.contains(&ident.to_string()) => {
+                        crate::report::warn(
+                            diagnostics,
+                            "submodule_name_clash_skipped",
+                            submodule.name.to_py(),
+                            format!(
+                                "Submodule '{}' resolves to the Rust identifier '{ident}', which already names a class or enum in the same module; the submodule is skipped to avoid a conflicting item (E0428).",
+                                submodule.name,
+                            ),
+                        );
+                    }
+                    _ => submodules_to_emit.push(submodule),
+                }
+            }
+
             module_content.extend(
-                self.submodules
-                    .iter()
+                submodules_to_emit
+                    .into_iter()
                     .map(|module| {
                         module.generate(
                             cfg,
@@ -841,13 +915,35 @@ impl Module {
         };
 
         // Finalize the module with its content
-        let module_ident: syn::Ident = self.name.name().try_into().map_err(|err| {
-            crate::PyBindgenError::CodegenError(format!(
-                "Failed to convert module name `{}` to identifier: {}",
-                self.name.name(),
-                err
-            ))
-        })?;
+        let name = self.name.name();
+        let module_ident: syn::Ident = match sanitized_module_ident(name) {
+            Some(ident) => {
+                if TryInto::<syn::Ident>::try_into(name).is_err() {
+                    crate::report::warn(
+                        diagnostics,
+                        "module_invalid_ident_renamed",
+                        self.name.to_py(),
+                        format!(
+                            "Module '{}' is an invalid Rust ident for a module name. Renamed to '{ident}'.",
+                            self.name,
+                        ),
+                    );
+                }
+                ident
+            }
+            None => {
+                crate::report::warn(
+                    diagnostics,
+                    "module_invalid_ident_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Module '{}' is an invalid Rust ident for a module name. Renaming failed. Bindings will not be generated.",
+                        self.name
+                    ),
+                );
+                return Ok(proc_macro2::TokenStream::new());
+            }
+        };
         output.extend(quote::quote! {
             pub mod #module_ident {
                 #provenance

@@ -27,11 +27,17 @@ pub fn try_load_libpython_symbols() -> pyo3::PyResult<()> {
         let libpython_dir = fn_get_config_var.call1(("LIBDIR",))?.to_string();
         let libpython_so_name = fn_get_config_var.call1(("INSTSONAME",))?.to_string();
         let libpython_so_path = std::path::Path::new(&libpython_dir).join(libpython_so_name);
-        unsafe {
+        let handle = unsafe {
             libc::dlopen(
                 std::ffi::CString::new(libpython_so_path.to_string_lossy().as_ref())?.as_ptr(),
                 libc::RTLD_GLOBAL | libc::RTLD_NOW,
-            );
+            )
+        };
+        if handle.is_null() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "dlopen failed to load libpython from '{}'",
+                libpython_so_path.display()
+            )));
         }
         Ok(())
     })

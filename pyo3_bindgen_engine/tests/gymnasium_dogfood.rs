@@ -118,7 +118,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
 
     let crate_root = temp_dir("gymnasium_registration_dogfood");
     write_temp_crate(&crate_root, &bindings);
-    let output = Command::new("cargo")
+    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .arg("test")
         .arg("-q")
         .current_dir(&crate_root)

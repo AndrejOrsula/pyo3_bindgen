@@ -98,6 +98,7 @@ pub struct FunctionIr {
     #[serde(default)]
     pub params: Vec<ParameterIr>,
     /// Python-style return annotation string (fed to `Type::from_str`).
+    #[serde(default)]
     pub return_type: String,
     /// Optional docstring.
     #[serde(default)]

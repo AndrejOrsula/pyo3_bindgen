@@ -294,6 +294,26 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
     }
 }
 
+/// Sanitize a type name into a valid Rust struct/newtype identifier, mirroring the
+/// exact transform applied at the definition site in [`Class::generate`].
+///
+/// The sanitize-rename (`s_`-prefixing an otherwise-illegal Python name such as
+/// `Self`/`super`/`crate`) used to be applied ONLY at the definition site, so a
+/// cross-reference (a base class's `<Base>Methods` supertrait, or an ancestor upcast)
+/// resolved the raw Python name and emitted a dangling reference. Threading this single
+/// canonical transform through BOTH the definition and every reference site keeps them in
+/// lock-step. Returns [`None`] when even the sanitized form is not a valid identifier.
+pub(crate) fn sanitized_struct_ident(name: &Ident) -> Option<syn::Ident> {
+    if let Ok(ident) = name.try_into() {
+        return Some(ident);
+    }
+    let new_name = Ident::from_py(&format!(
+        "s_{}",
+        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    new_name.try_into().ok()
+}
+
 /// Resolve a base-class [`Path`] to its `<Base>Methods` trait path, relative to the
 /// module currently being generated.
 ///
@@ -317,8 +337,12 @@ fn methods_trait_path(
     if n == 0 {
         return None;
     }
-    let last_py = segments.name().as_py().to_owned();
-    segments[n - 1] = Ident::from_py(&format!("{last_py}Methods"));
+    // The trait name must be derived from the SANITIZED newtype identifier so it
+    // matches the definition site (which emits `<sanitized>Methods`); using the raw
+    // Python name here produced a dangling `<Base>Methods` reference for a class whose
+    // name was itself sanitized (e.g. `Self` -> `s_Self` -> `s_SelfMethods`).
+    let sanitized = sanitized_struct_ident(segments.name())?;
+    segments[n - 1] = Ident::from_rs(&format!("{sanitized}Methods"));
     (&segments).try_into().ok()
 }
 
@@ -339,7 +363,16 @@ fn newtype_path(
     if enum_types.contains(base) {
         return None;
     }
-    local_types.get(base)?.try_into().ok()
+    // Resolve to the SANITIZED newtype identifier so the reference matches the
+    // definition site for a class whose name required sanitization (`Self` -> `s_Self`).
+    let mut segments = local_types.get(base)?.clone();
+    let n = segments.len();
+    if n == 0 {
+        return None;
+    }
+    let sanitized = sanitized_struct_ident(segments.name())?;
+    segments[n - 1] = Ident::from_rs(&sanitized.to_string());
+    (&segments).try_into().ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -575,40 +608,38 @@ impl Class {
         }
 
         // Generate the struct
-        let struct_ident: syn::Ident = {
-            let name = self.name.name();
-            if let Ok(ident) = name.try_into() {
-                ident
-            } else {
-                // Sanitize the struct name
-                let new_name = Ident::from_py(&format!(
-                    "s_{}",
-                    name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-                ));
-                if let Ok(sanitized_ident) = new_name.clone().try_into() {
+        //
+        // The struct identifier is derived through the SHARED `sanitized_struct_ident`
+        // transform, the same one every cross-reference site uses, so the definition and its
+        // references (`<Base>Methods` supertraits, ancestor upcasts) stay in lock-step for a
+        // class whose Python name requires sanitization (`Self` -> `s_Self`).
+        let name = self.name.name();
+        let struct_ident: syn::Ident = match sanitized_struct_ident(name) {
+            Some(ident) => {
+                if TryInto::<syn::Ident>::try_into(name).is_err() {
                     crate::report::warn(
                         diagnostics,
                         "class_invalid_ident_renamed",
                         self.name.to_py(),
                         format!(
-                            "Struct '{}' is an invalid Rust ident for a struct name. Renamed to '{}'.",
+                            "Struct '{}' is an invalid Rust ident for a struct name. Renamed to '{ident}'.",
                             self.name,
-                            self.name.parent().unwrap_or_default().join(&new_name.into())
                         ),
                     );
-                    sanitized_ident
-                } else {
-                    crate::report::warn(
-                        diagnostics,
-                        "class_invalid_ident_skipped",
-                        self.name.to_py(),
-                        format!(
-                            "Struct '{}' is an invalid Rust ident for a struct name. Renaming failed. Bindings will not be generated.",
-                            self.name
-                        ),
-                    );
-                    return Ok(proc_macro2::TokenStream::new());
                 }
+                ident
+            }
+            None => {
+                crate::report::warn(
+                    diagnostics,
+                    "class_invalid_ident_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Struct '{}' is an invalid Rust ident for a struct name. Renaming failed. Bindings will not be generated.",
+                        self.name
+                    ),
+                );
+                return Ok(proc_macro2::TokenStream::new());
             }
         };
         let object_name = self.name.to_py();

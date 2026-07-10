@@ -34,7 +34,11 @@ mod utils;
 /// ```
 /// # use pyo3_bindgen_macros::import_python;
 /// import_python!("os.path");
+/// // `os.path` resolves to `posixpath` on Unix and `ntpath` on Windows.
+/// #[cfg(unix)]
 /// pub use posixpath::*;
+/// #[cfg(windows)]
+/// pub use ntpath::*;
 /// ```
 #[proc_macro]
 pub fn import_python(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -49,12 +53,14 @@ pub fn import_python(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
 /// Introspect the requested module and generate its bindings, mapping any engine error
 /// to a call-site-spanned [`syn::Error`].
 fn expand(args: &parser::Args) -> syn::Result<proc_macro2::TokenStream> {
-    // On Unix systems, ensure that the symbols of the libpython shared library are loaded globally
+    // On Unix, best-effort: (re)load libpython's symbols globally so C-extension modules
+    // can resolve them. A failure here is NOT fatal — many modules (builtins, pure-Python
+    // packages) need no global libpython symbols; if the requested module genuinely needs
+    // them, the introspection below fails with its own call-site-located error. Surface
+    // the preload failure as a warning rather than swallowing it silently or aborting.
     #[cfg(unix)]
     if let Err(err) = utils::try_load_libpython_symbols() {
-        eprintln!(
-            "Failed to load libpython symbols, code generation might not work as expected:\n{err}"
-        );
+        eprintln!("warning: pyo3_bindgen: failed to preload libpython symbols: {err}");
     }
 
     let module_name = &args.module_name;

@@ -593,6 +593,14 @@ fn var_args_ir_matches_live_forced_types() {
         .unwrap()
         .to_string();
 
+    // The synthetic `**kwargs` param must still MATERIALIZE to a real dict
+    // (`PyDict::new(py)`), NOT receive the Optional-preserving `.transpose()` treatment
+    // that genuine `Optional[dict]` params now get — its call path forwards a plain dict.
+    assert!(
+        ir_tokens.contains("PyDict :: new (py)"),
+        "**kwargs must still materialize to a PyDict, got: {ir_tokens}"
+    );
+
     assert_eq!(
         live_tokens, ir_tokens,
         "variadic IR params must produce the same forced tuple/dict types as the live path"
@@ -786,5 +794,423 @@ fn external_ir_codegen_contract_is_frozen() {
     assert!(
         tokens.contains("struct PyCollection"),
         "missing generic `PyCollection` wrapper emitted with the root trait: {tokens}"
+    );
+}
+
+/// IP-address annotations lower to Rust std-net types, not to the catch-all PyAny.
+/// Pinned because `ipaddress.IPv4Address` / `ipaddress.IPv6Address` used to fall through
+/// to `Other(...)` → `Bound<PyAny>` before the IpV4Addr / IpV6Addr variants were wired.
+#[test]
+fn ip_address_annotations_lower_to_std_net_types() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.get_v4".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "ipaddress.IPv4Address".to_owned(),
+        docstring: None,
+    });
+    module.functions.push(FunctionIr {
+        name: "m.get_v6".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "ipaddress.IPv6Address".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("Ipv4Addr"),
+        "ipaddress.IPv4Address must lower to ::std::net::Ipv4Addr, not PyAny: {tokens}"
+    );
+    assert!(
+        tokens.contains("Ipv6Addr"),
+        "ipaddress.IPv6Address must lower to ::std::net::Ipv6Addr, not PyAny: {tokens}"
+    );
+}
+
+/// A `dict` annotation whose key type is not Rust-Hashable (e.g. `frozenset`)
+/// must NOT emit a `HashMap` — that would fail to compile because `frozenset` /
+/// `PyFrozenSet` does not implement `Hash` + `Eq`. It must fall back to the untyped
+/// `Bound<PyDict>` form instead.
+#[test]
+fn dict_with_unhashable_key_falls_back_to_untyped_py_dict() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.get_dict".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "dict[frozenset, int]".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("HashMap"),
+        "dict[frozenset, int] must not emit HashMap (frozenset is not Hash): {tokens}"
+    );
+    assert!(
+        tokens.contains("PyDict"),
+        "dict[frozenset, int] must fall back to Bound<PyDict>, not disappear: {tokens}"
+    );
+}
+
+/// Positive control: a `dict` whose key type IS Rust-Hashable (`str` -> `String`)
+/// must emit the typed `HashMap` form. Pairs with the negative case above so a
+/// regression that over-restricts `is_hashable` (dropping a genuinely hashable key)
+/// would be caught too.
+#[test]
+fn dict_with_hashable_key_emits_typed_hash_map() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.get_dict".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "dict[str, int]".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("HashMap"),
+        "dict[str, int] must emit a typed HashMap (str/int are Hash+Eq): {tokens}"
+    );
+}
+
+/// A malformed `dict[int]` annotation (one type argument instead of two) must
+/// return an `Err` from the generation pipeline rather than silently emitting a binding
+/// with unknown key/value types (or panicking on an out-of-bounds index). This pins the
+/// boundary: valid two-argument dict annotations continue to work; a one-argument dict
+/// is structurally malformed and must be rejected.
+#[test]
+fn malformed_dict_annotation_with_one_arg_returns_err() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.bad".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "dict[int]".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    // The malformed annotation must surface as Err somewhere in the pipeline (it is
+    // caught while building the model from IR) rather than silently emitting a binding
+    // with unknown types.
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
+    assert!(
+        result.is_err(),
+        "a malformed dict[int] annotation (missing value type) must surface as Err, \
+         not silently emit a binding with unknown types"
+    );
+}
+
+/// Generate a single free function `m.f(x: <annotation>)` and return its token string.
+fn tokens_for_param_annotation(annotation: &str) -> String {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.f".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "x".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: annotation.to_owned(),
+            has_default: false,
+        }],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
+    Codegen::new(Config::default())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string()
+}
+
+/// An `Optional[dict[str, Any]]` parameter must forward a caller `None` as Python
+/// `None`, not materialize it into an empty `{}`. The generated preprocessing must keep
+/// the `Option` wrapper (`.transpose()`) rather than the old `if let Some .. else
+/// PyDict::new(py)` collapse that turned every `None` into an empty dict.
+#[test]
+fn optional_dict_param_preserves_none() {
+    let tokens = tokens_for_param_annotation("dict[str, Any] | None");
+    assert!(
+        tokens.contains("transpose"),
+        "Optional[dict] must keep the Option (via `.transpose()`), got: {tokens}"
+    );
+    assert!(
+        !tokens.contains("PyDict :: new (py)"),
+        "Optional[dict] must NOT collapse a caller `None` into an empty `{{}}`: {tokens}"
+    );
+}
+
+/// A variadic `tuple[X, ...]` parameter is forwarded to a tuple-strict Python
+/// callee, so it must be preconverted into a `PyTuple` (not passed as a list, which would
+/// raise `TypeError`).
+#[test]
+fn variadic_tuple_param_is_preconverted_to_py_tuple() {
+    let tokens = tokens_for_param_annotation("tuple[int, ...]");
+    assert!(
+        tokens.contains("PyTuple :: new (py , p_x)"),
+        "tuple[X, ...] must be preconverted into a PyTuple: {tokens}"
+    );
+}
+
+/// A class and a sibling submodule that resolve to the same Rust identifier would
+/// emit two conflicting items (`pub struct Foo` and `pub mod Foo`) → E0428. The clash
+/// must be resolved: the class wins and the submodule is dropped with a diagnostic.
+#[test]
+fn class_vs_submodule_name_clash_is_resolved() {
+    let mut root = empty_module("pkg", true);
+    root.classes = vec![class("pkg.Foo", vec![])];
+    let mut sub = empty_module("pkg.Foo", true);
+    sub.functions.push(FunctionIr {
+        name: "pkg.Foo.bar".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    root.submodules = vec![sub];
+    let ir = SchemaIr {
+        modules: vec![root],
+    };
+
+    let generated = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let tokens = generated.tokens.to_string();
+
+    assert_eq!(
+        tokens.matches("struct Foo ").count(),
+        1,
+        "the class newtype `Foo` must be emitted exactly once: {tokens}"
+    );
+    assert_eq!(
+        tokens.matches("mod Foo ").count(),
+        0,
+        "the clashing submodule `Foo` must be dropped to avoid E0428: {tokens}"
+    );
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "submodule_name_clash_skipped"),
+        "the dropped submodule must be surfaced as a diagnostic"
+    );
+}
+
+/// A class whose Python name requires sanitization (`Self` -> `s_Self`) that is used
+/// as a base class must have its `<Base>Methods` supertrait and upcast references resolve
+/// to the SANITIZED name, not the raw Python name (which would be a dangling reference,
+/// E0405/E0412). Definition and reference sites must stay in lock-step.
+#[test]
+fn sanitized_class_name_is_applied_at_reference_sites() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.Self", vec![]),
+        class("pkg.Child", vec!["pkg.Self".to_owned()]),
+    ];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // The trait defined for the sanitized base is `s_SelfMethods`; the child's supertrait
+    // and ancestor impl must reference that exact name.
+    assert!(
+        tokens.contains("ChildMethods : s_SelfMethods"),
+        "the child's supertrait must reference the sanitized `s_SelfMethods`: {tokens}"
+    );
+    assert!(
+        tokens.contains("impl s_SelfMethods for Child"),
+        "the ancestor impl must reference the sanitized `s_SelfMethods`: {tokens}"
+    );
+    // No dangling reference to a bare `SelfMethods` / `Self` newtype must survive.
+    assert!(
+        !tokens.contains("AsRef < Self >"),
+        "the upcast must target the sanitized newtype `s_Self`, not a dangling `Self`: {tokens}"
+    );
+}
+
+/// A parameter literally named `_` must be RETAINED (under a synthetic name) so it
+/// occupies its real positional slot; dropping it shifts every following parameter's index
+/// and breaks positional call arity.
+#[test]
+fn underscore_param_is_retained_to_preserve_arity() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.f".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "_".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "real".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // Both parameters must survive, in order: the `_` param under a synthetic name and the
+    // real one after it (two positional arguments forwarded to Python).
+    assert!(
+        tokens.contains("p__arg0") && tokens.contains("p_real"),
+        "the `_` param must be retained (synthetic name) alongside `real`: {tokens}"
+    );
+    // The forwarded positional argument tuple must carry both values.
+    assert!(
+        tokens.contains("into_bound_py_any (p__arg0")
+            && tokens.contains("into_bound_py_any (p_real"),
+        "both parameters must be forwarded as positional arguments: {tokens}"
+    );
+}
+
+/// A `_` parameter's synthetic name must not collide with a real parameter literally
+/// named like the synthetic (`_arg0`). Without the collision guard both would lower to
+/// `p__arg0` in the same signature → E0415; the synthetic must be bumped instead.
+#[test]
+fn underscore_param_synthetic_name_avoids_real_param_collision() {
+    let mut module = empty_module("m", false);
+    module.functions.push(FunctionIr {
+        name: "m.f".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "_".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "_arg0".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // The real `_arg0` keeps `p__arg0`; the `_` param's synthetic name is bumped to
+    // `_arg0_` (→ `p__arg0_`) so the two never share a binding. Without the guard the
+    // synthetic would also be `p__arg0` and this bumped form would never appear.
+    assert!(
+        tokens.contains("p__arg0_"),
+        "the `_` synthetic name must be bumped away from the real `_arg0`: {tokens}"
+    );
+}
+
+/// A Python static method whose name collides with a generated inherent-API method
+/// (`bind`, `as_any`, `clone_ref`, `into_py_any`, `from_py_any`) would emit a second
+/// `pub fn` in the same inherent `impl` block → E0592. It must be skipped.
+#[test]
+fn static_method_colliding_with_inherent_api_is_skipped() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.bind".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![ParameterIr {
+            name: "x".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // The generated static method would dispatch to Python via `intern!(py, "bind")` in
+    // its body; the inherent accessor never does. A skipped static method emits nothing,
+    // so no such dispatch must appear.
+    assert!(
+        !tokens.contains("intern ! (py , \"bind\")"),
+        "a static method named `bind` must be skipped, not emitted as a colliding fn: {tokens}"
     );
 }

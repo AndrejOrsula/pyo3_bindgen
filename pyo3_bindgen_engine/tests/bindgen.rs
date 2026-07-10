@@ -702,6 +702,7 @@ mod tests {{
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -819,4 +820,5 @@ mod tests {{
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let _ = std::fs::remove_dir_all(&crate_dir);
 }

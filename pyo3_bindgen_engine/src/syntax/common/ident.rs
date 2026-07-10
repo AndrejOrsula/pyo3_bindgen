@@ -60,7 +60,9 @@ impl std::cmp::PartialOrd for Ident {
 
 impl std::cmp::Ord for Ident {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_py().cmp(other.as_py())
+        // Compare the inner Rust string so that `Ord` agrees with the derived
+        // `Eq`/`Hash` (std requires `cmp == Equal` iff `==`).
+        self.0.cmp(&other.0)
     }
 }
 

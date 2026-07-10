@@ -379,6 +379,8 @@ impl Property {
         let param_preprocessing = self.setter_annotation.preprocess_borrowed(
             &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
             local_types,
+            // A property setter value is never the synthetic `**kwargs` parameter.
+            false,
         );
         let param_type = self.setter_annotation.clone().into_rs_borrowed(local_types);
         match &self.owner {

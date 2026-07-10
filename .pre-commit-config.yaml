@@ -65,13 +65,13 @@ repos:
       - id: cargo-fmt
       - id: cargo-update
       - id: cargo-clippy
-        args: ["--workspace", "--all-targets", "--", "--deny=warnings"]
+        args: ["--workspace", "--all-targets", "--all-features", "--", "--deny=warnings"]
       - id: cargo-check
-        args: ["--workspace", "--all-targets"]
+        args: ["--workspace", "--all-targets", "--all-features"]
       - id: cargo-test
-        args: ["--workspace", "--all-targets"]
+        args: ["--workspace", "--all-targets", "--all-features"]
       - id: cargo-test-doc
-        args: ["--workspace"]
+        args: ["--workspace", "--all-features"]
       - id: cargo-doc
-        args: ["--workspace", "--no-deps", "--document-private-items"]
+        args: ["--workspace", "--all-features", "--no-deps", "--document-private-items"]
       - id: cargo-deny-check

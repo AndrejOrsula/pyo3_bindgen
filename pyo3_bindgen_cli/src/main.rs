@@ -55,7 +55,7 @@ fn run(args: Args) -> Result<(), String> {
                     "Failed to build bindings from IR file {}:\n{err}",
                     ir_path.display()
                 );
-                write_failure_report(&args.report, "ir_build_failed", None, &message)?;
+                let _ = write_failure_report(&args.report, "ir_build_failed", None, &message);
                 return Err(message);
             }
         };
@@ -67,12 +67,12 @@ fn run(args: Args) -> Result<(), String> {
                     let message = format!(
                         "Failed to parse the content of '{module_name}' Python module:\n{err}"
                     );
-                    write_failure_report(
+                    let _ = write_failure_report(
                         &args.report,
                         "module_parse_failed",
                         Some(module_name.clone()),
                         &message,
-                    )?;
+                    );
                     return Err(message);
                 }
             };
@@ -82,7 +82,7 @@ fn run(args: Args) -> Result<(), String> {
         Ok(generated) => generated,
         Err(err) => {
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
-            write_failure_report(&args.report, "generation_failed", None, &message)?;
+            let _ = write_failure_report(&args.report, "generation_failed", None, &message);
             return Err(message);
         }
     };
@@ -95,7 +95,8 @@ fn run(args: Args) -> Result<(), String> {
             let message = format!("Failed to parse generated Rust bindings:\n{err}");
             report.push_error("generated_rust_parse_failed", None, message.clone());
             if let Some(report_path) = &args.report {
-                write_report(report_path, &report)?;
+                // A report-write failure must not mask the original parse error.
+                let _ = write_report(report_path, &report);
             }
             return Err(message);
         }

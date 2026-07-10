@@ -16,10 +16,19 @@ impl Type {
         Rc::into_inner(borrowed).unwrap_or_else(|| unreachable!())
     }
 
+    /// Emit any per-parameter preconversion needed before the value is forwarded to
+    /// Python.
+    ///
+    /// `is_var_keyword` marks the synthetic `**kwargs` parameter, whose downstream call
+    /// path (`Some(&kwargs)`) requires a materialized `Bound<PyDict>` rather than an
+    /// `Option`. It carries the same `Optional<PyDict>` type as a genuine
+    /// `Optional[dict]` parameter but must NOT receive the `None`-preserving
+    /// rewrite, which would leave it an `Option` and break the call.
     pub fn preprocess_borrowed(
         &self,
         ident: &syn::Ident,
         local_types: &HashMap<Path, Path>,
+        is_var_keyword: bool,
     ) -> proc_macro2::TokenStream {
         match self {
             Self::PyDict {
@@ -41,6 +50,19 @@ impl Type {
                 quote! {
                     let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?
                         .cast_into::<::pyo3::types::PyTuple>()?;
+                }
+            }
+            // A variadic `tuple[X, ...]` lowers its Rust type to a slice (`&[X]`)
+            // via the `PyList` path, but the Python callee is tuple-strict: forwarding a
+            // list raises `TypeError`. Preconvert the slice into a `PyTuple` here so the
+            // argument reaches Python as a genuine tuple.
+            Self::PyTuple(inner_types)
+                if inner_types.len() == 2
+                    && *inner_types.last().unwrap_or_else(|| unreachable!())
+                        == Self::PyEllipsis =>
+            {
+                quote! {
+                    let #ident = ::pyo3::types::PyTuple::new(py, #ident)?;
                 }
             }
             Self::PyAny
@@ -79,12 +101,28 @@ impl Type {
                         .to_string()
                         .contains("PyAny") =>
                 {
-                    quote! {
-                        let #ident = if let Some(#ident) = #ident {
-                            ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
-                        } else {
-                            ::pyo3::types::PyDict::new(py)
-                        };
+                    if is_var_keyword {
+                        // The synthetic `**kwargs` param is forwarded as `Some(&kwargs)`,
+                        // which needs a materialized dict; a missing value becomes an
+                        // empty `{}` (a call with no keyword arguments).
+                        quote! {
+                            let #ident = if let Some(#ident) = #ident {
+                                ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
+                            } else {
+                                ::pyo3::types::PyDict::new(py)
+                            };
+                        }
+                    } else {
+                        // A caller-supplied `None` must stay `None`, not be
+                        // materialized into an empty `{}` (which changes call semantics
+                        // for any callee that distinguishes "omitted" from "empty").
+                        // Convert only the `Some` case and keep the `Option` wrapper;
+                        // `Option<T: IntoPyObject>` forwards `None` to Python `None`.
+                        quote! {
+                            let #ident = #ident
+                                .map(|#ident| ::pyo3::types::IntoPyDict::into_py_dict(#ident, py))
+                                .transpose()?;
+                        }
                     }
                 }
                 _ => proc_macro2::TokenStream::new(),
@@ -255,8 +293,8 @@ impl Type {
             }
 
             // Additional types - std
-            Self::IpV4Addr => OutputType::new_identical(quote!(::std::net::IpV4Addr)),
-            Self::IpV6Addr => OutputType::new_identical(quote!(::std::net::IpV6Addr)),
+            Self::IpV4Addr => OutputType::new_identical(quote!(::std::net::Ipv4Addr)),
+            Self::IpV6Addr => OutputType::new_identical(quote!(::std::net::Ipv6Addr)),
             Self::Path => OutputType::new(quote!(::std::path::PathBuf), quote!(&::std::path::Path)),
             // TODO: Map `PySlice` to `std::ops::Range` if possible
             Self::PySlice => OutputType::new(

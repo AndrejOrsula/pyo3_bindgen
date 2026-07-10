@@ -1,10 +1,24 @@
 use super::{Ident, ImportMode, Path};
 use crate::{
-    report::{EnumAliasReport, EnumReport, EnumVariantReport},
+    report::{EnumAliasReport, EnumReport, EnumVariantReport, GenerationDiagnostic},
     Config, Result,
 };
 use pyo3::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
+
+/// Sanitize an enum name into a valid Rust `enum` identifier, mirroring the transform
+/// applied at the definition site in [`PyEnum::generate`]. Returns [`None`] when even the
+/// sanitized (`e_`-prefixed) form is not a valid identifier.
+pub(crate) fn sanitized_enum_ident(name: &Ident) -> Option<syn::Ident> {
+    if let Ok(ident) = name.try_into() {
+        return Some(ident);
+    }
+    let new_name = Ident::from_py(&format!(
+        "e_{}",
+        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    new_name.try_into().ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PyEnum {
@@ -263,8 +277,37 @@ impl PyEnum {
         &self,
         cfg: &Config,
         import_mode: &ImportMode,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
-        let enum_ident: syn::Ident = self.name.name().try_into()?;
+        let name = self.name.name();
+        let enum_ident: syn::Ident = match sanitized_enum_ident(name) {
+            Some(ident) => {
+                if TryInto::<syn::Ident>::try_into(name).is_err() {
+                    crate::report::warn(
+                        diagnostics,
+                        "enum_invalid_ident_renamed",
+                        self.name.to_py(),
+                        format!(
+                            "Enum '{}' is an invalid Rust ident for an enum name. Renamed to '{ident}'.",
+                            self.name,
+                        ),
+                    );
+                }
+                ident
+            }
+            None => {
+                crate::report::warn(
+                    diagnostics,
+                    "enum_invalid_ident_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Enum '{}' is an invalid Rust ident for an enum name. Renaming failed. Bindings will not be generated.",
+                        self.name
+                    ),
+                );
+                return Ok(proc_macro2::TokenStream::new());
+            }
+        };
         let object_name = self.name.to_py();
         let object_import = import_mode.resolve(&self.name);
 

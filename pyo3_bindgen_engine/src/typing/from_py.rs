@@ -159,9 +159,16 @@ impl Type {
                         }
                         Self::PyDict { .. } => {
                             // debug_assert_eq!(inner_types.len(), 2);
-                            Self::PyDict {
-                                key_type: Box::new(inner_types[0].clone()),
-                                value_type: Box::new(inner_types[1].clone()),
+                            if inner_types.len() == 2 {
+                                Self::PyDict {
+                                    key_type: Box::new(inner_types[0].clone()),
+                                    value_type: Box::new(inner_types[1].clone()),
+                                }
+                            } else {
+                                Self::PyDict {
+                                    key_type: Box::new(Self::Unknown),
+                                    value_type: Box::new(Self::Unknown),
+                                }
                             }
                         }
                         Self::PyFrozenSet(..) => {
@@ -228,29 +235,33 @@ impl std::str::FromStr for Type {
             "str" => Self::PyString,
 
             // Enums
-            optional
-                if optional.matches('|').count() == 1 && optional.matches("None").count() == 1 =>
-            {
-                let inner_type = Self::from_str(
-                    optional
-                        .split('|')
-                        .map(str::trim)
-                        .find(|x| *x != "None")
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
-                Self::Optional(Box::new(inner_type))
-            }
-            r#union if r#union.contains('|') => {
-                let mut inner_types = r#union
-                    .split('|')
-                    .map(|x| x.trim().to_owned())
-                    .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',');
-                let inner_types = inner_types
+            //
+            // PEP 604 unions (`X | Y`). The split must be bracket-aware and operate on
+            // **top-level** `|` only, so that a `|` nested inside a container's type
+            // arguments (e.g. `dict[str, int | float]`) is left for the container arm
+            // below to recurse into — splitting it here would mangle the container
+            // (`["dict[str, int", "float]"]`) and abort generation. A `X | None` shape
+            // lowers to `Optional<X>`; a genuine multi-type union (no `None`) has no
+            // faithful Rust type, so it falls back to the untyped `Union` (which lowers
+            // to `PyAny`) rather than aborting.
+            r#union if has_top_level(r#union, '|') => {
+                let parts = split_top_level(r#union, '|');
+                let non_none = parts
                     .iter()
-                    .map(|x| Self::from_str(x))
-                    .collect::<Result<_>>()?;
-                Self::Union(inner_types)
+                    .filter(|part| !matches!(part.as_str(), "None" | "NoneType"))
+                    .cloned()
+                    .collect_vec();
+                let has_none = non_none.len() < parts.len();
+                if has_none && non_none.len() == 1 {
+                    let inner_type = Self::from_str(&non_none[0])?;
+                    Self::Optional(Box::new(inner_type))
+                } else {
+                    let inner_types = parts
+                        .iter()
+                        .map(|part| Self::from_str(part))
+                        .collect::<Result<_>>()?;
+                    Self::Union(inner_types)
+                }
             }
             "Union" => Self::Union(vec![Self::Unknown]),
             "" | "None" | "NoneType" => Self::PyNone,
@@ -316,15 +327,26 @@ impl std::str::FromStr for Type {
                     .split(',')
                     .map(|x| x.trim().to_owned())
                     .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',');
+                repair_complex_sequence(&mut inner_types, ',')?;
                 // debug_assert_eq!(inner_types.len(), 2);
                 let inner_types = inner_types
                     .iter()
                     .map(|x| Self::from_str(x))
                     .collect::<Result<Vec<_>>>()?;
-                Self::PyDict {
-                    key_type: Box::new(inner_types[0].clone()),
-                    value_type: Box::new(inner_types[1].clone()),
+                if inner_types.len() == 2 {
+                    Self::PyDict {
+                        key_type: Box::new(inner_types[0].clone()),
+                        value_type: Box::new(inner_types[1].clone()),
+                    }
+                } else {
+                    // A subscripted `dict[...]` with other than two arguments is
+                    // malformed; surface it rather than silently emitting an untyped
+                    // dict (mirrors the crate's "surface malformed IR" stance). A bare
+                    // `dict` is still accepted as untyped by the arm below.
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "Invalid dict annotation '{value}' \
+                         (expected two type arguments, 'dict[<key>, <value>]')"
+                    )));
                 }
             }
             "dict" | "Dict" | "Mapping" => Self::PyDict {
@@ -361,27 +383,15 @@ impl std::str::FromStr for Type {
                 )?;
                 Self::PyList(Box::new(inner_type))
             }
-            "Sequence" | "Iterable" | "Iterator" => Self::PyList(Box::new(Self::Unknown)),
-            iterable if iterable.starts_with("Iterable[") && iterable.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    iterable
-                        .strip_prefix("Iterable[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
-                Self::PyList(Box::new(inner_type))
-            }
-            iterator if iterator.starts_with("Iterator[") && iterator.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    iterator
-                        .strip_prefix("Iterator[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
-                Self::PyList(Box::new(inner_type))
-            }
+            "Sequence" => Self::PyList(Box::new(Self::Unknown)),
+            // `Iterable`/`Iterator` (subscripted or bare) map to `PyAny`, NOT
+            // `Vec`/`PyList`: pyo3's `Vec` extraction rejects a generator (the canonical
+            // iterator value), so lowering to `Vec` produced bindings that fail at
+            // runtime on any real iterator. `PyAny` is the faithful, always-extractable
+            // handle; the consumer can `try_iter()` it as needed.
+            "Iterable" | "Iterator" => Self::PyAny,
+            iterable if iterable.starts_with("Iterable[") && iterable.ends_with(']') => Self::PyAny,
+            iterator if iterator.starts_with("Iterator[") && iterator.ends_with(']') => Self::PyAny,
             set if set.starts_with("set[") && set.ends_with(']') => {
                 let inner_type = Self::from_str(
                     set.strip_prefix("set[")
@@ -400,7 +410,7 @@ impl std::str::FromStr for Type {
                     .split(',')
                     .map(|x| x.trim().to_owned())
                     .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',');
+                repair_complex_sequence(&mut inner_types, ',')?;
                 let inner_types = inner_types
                     .iter()
                     .map(|x| Self::from_str(x))
@@ -450,7 +460,7 @@ impl std::str::FromStr for Type {
                     .split(',')
                     .map(|x| x.trim().to_owned())
                     .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',');
+                repair_complex_sequence(&mut inner_types, ',')?;
                 // debug_assert!(!inner_types.is_empty());
                 let inner_types = inner_types
                     .iter()
@@ -477,12 +487,12 @@ impl std::str::FromStr for Type {
             #[cfg(not(PyPy))]
             "super" => Self::PySuper,
             "traceback" => Self::PyTraceback,
-            typ if typ.starts_with("type[") && typ.ends_with(']') => Self::from_str(
-                typ.strip_prefix("type[")
-                    .unwrap_or_else(|| unreachable!())
-                    .strip_suffix(']')
-                    .unwrap_or_else(|| unreachable!()),
-            )?,
+            // `type[X]` is a Python *type object* (a class), not an instance of
+            // `X`. Unwrapping it to `X` made return-position extraction always fail (a
+            // class object cannot be extracted as an instance) and forward-position
+            // callers pass an instance where a class is expected. Map it to the Python
+            // type object instead; the inner `X` carries no faithful Rust type here.
+            typ if typ.starts_with("type[") && typ.ends_with(']') => Self::PyType,
 
             // classes
             class if class.starts_with("<class '") && class.ends_with("'>") => Self::from_str(
@@ -531,27 +541,51 @@ impl std::str::FromStr for Type {
     }
 }
 
+/// Net `[`/`]` bracket depth of `element`, as a signed count.
+///
+/// Signed so an element with more `]` than `[` (an unbalanced fragment) yields a
+/// negative value instead of underflowing an unsigned subtraction (which panicked
+/// under overflow checks — see the unbalanced-bracket regression).
+fn bracket_depth(element: &str) -> isize {
+    element.matches('[').count() as isize - element.matches(']').count() as isize
+}
+
 // TODO: Refactor `repair_complex_sequence()` into something more sensible
 /// Repairs complex wrapped sequences.
-fn repair_complex_sequence(sequence: &mut Vec<String>, separator: char) {
-    // debug_assert!(!sequence.is_empty());
-    // debug_assert!({
-    //     let merged_sequence = sequence.iter().join("");
-    //     merged_sequence.matches('[').count() == merged_sequence.matches(']').count()
-    // });
+///
+/// A subscript such as `dict[str, int]` is naively split on `,` into
+/// `["dict[str", " int]"]`; this rejoins the fragments so each element is again a
+/// self-contained (bracket-balanced) type. Returns an [`Err`] on structurally
+/// unbalanced brackets (e.g. an excess `]`) rather than panicking on a signed/unsigned
+/// mismatch.
+fn repair_complex_sequence(sequence: &mut Vec<String>, separator: char) -> Result<()> {
+    if sequence.is_empty() {
+        return Ok(());
+    }
 
     let mut traversed_all_elements = false;
     let mut start_index = 0;
     'outer: while !traversed_all_elements {
         traversed_all_elements = true;
         'inner: for i in start_index..(sequence.len() - 1) {
-            let mut n_scopes = sequence[i].matches('[').count() - sequence[i].matches(']').count();
+            let mut n_scopes = bracket_depth(&sequence[i]);
+            if n_scopes < 0 {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "Unbalanced brackets in type annotation fragment '{}'",
+                    sequence[i]
+                )));
+            }
             if n_scopes == 0 {
                 continue;
             }
             for j in (i + 1)..sequence.len() {
-                n_scopes += sequence[j].matches('[').count();
-                n_scopes -= sequence[j].matches(']').count();
+                n_scopes += bracket_depth(&sequence[j]);
+                if n_scopes < 0 {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "Unbalanced brackets in type annotation fragment '{}'",
+                        sequence[j]
+                    )));
+                }
                 if n_scopes == 0 {
                     let mut new_element = sequence[i].clone();
                     for relevant_element in sequence.iter().take(j + 1).skip(i + 1) {
@@ -570,6 +604,54 @@ fn repair_complex_sequence(sequence: &mut Vec<String>, separator: char) {
             }
         }
     }
+    Ok(())
+}
+
+/// Whether `s` contains `sep` at bracket-nesting depth zero (i.e. outside any `[...]`).
+///
+/// Used to detect a **top-level** PEP 604 union `|` so a `|` nested inside a
+/// container's type arguments (`dict[str, int | float]`) is not mistaken for a
+/// top-level union operator.
+fn has_top_level(s: &str, sep: char) -> bool {
+    let mut depth: isize = 0;
+    for c in s.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ if c == sep && depth <= 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Split `s` on `sep` occurrences at bracket-nesting depth zero, trimming each part.
+///
+/// Nested separators inside `[...]` are preserved intact so the container arms can
+/// recurse into them.
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth: isize = 0;
+    let mut current = String::new();
+    for c in s.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ']' => {
+                depth -= 1;
+                current.push(c);
+            }
+            _ if c == sep && depth <= 0 => {
+                parts.push(current.trim().to_owned());
+                current = String::new();
+            }
+            _ => current.push(c),
+        }
+    }
+    parts.push(current.trim().to_owned());
+    parts
 }
 
 #[cfg(test)]
@@ -582,9 +664,89 @@ mod tests {
         let mut sequence = vec!["dict[str".to_string(), "Any]".to_string()];
 
         // Act
-        repair_complex_sequence(&mut sequence, ',');
+        repair_complex_sequence(&mut sequence, ',').unwrap();
 
         // Assert
         assert_eq!(sequence, vec!["dict[str,Any]".to_string()]);
+    }
+
+    // An element carrying an excess `]` (net-negative bracket depth) must be
+    // reported as an error, not panic on an unsigned underflow under overflow checks.
+    #[test]
+    fn repair_complex_sequence_rejects_unbalanced_brackets() {
+        // `int]` carries a net-negative bracket depth (excess `]`), the exact shape the
+        // `tuple[int], str]` annotation fragments into after the outer `tuple[...]` strip.
+        let mut sequence = vec!["int]".to_string(), "str".to_string()];
+        assert!(
+            repair_complex_sequence(&mut sequence, ',').is_err(),
+            "an excess `]` must surface as Err, not panic"
+        );
+    }
+
+    // An annotation whose fragmentation yields an excess `]` (`tuple[int], str]`)
+    // must return Err from `from_str` rather than panicking.
+    #[test]
+    fn from_str_unbalanced_bracket_annotation_returns_err() {
+        assert!(
+            Type::from_str("tuple[int], str]").is_err(),
+            "unbalanced-bracket annotation must be Err, not panic"
+        );
+    }
+
+    // A `|` nested inside a container's type arguments must NOT be split at the
+    // top level; the container arm handles it (the nested union lowering to PyAny).
+    #[test]
+    fn nested_union_inside_container_is_not_top_level_split() {
+        let parsed = Type::from_str("dict[str, int | float]").unwrap();
+        match parsed {
+            Type::PyDict {
+                key_type,
+                value_type,
+            } => {
+                assert_eq!(*key_type, Type::PyString);
+                // The nested `int | float` union is a genuine multi-type union.
+                assert!(
+                    matches!(*value_type, Type::Union(_)),
+                    "nested `int | float` should parse as a union, got {value_type:?}"
+                );
+            }
+            other => panic!("expected PyDict, got {other:?}"),
+        }
+    }
+
+    // `X | None` at the top level lowers to Optional<X>.
+    #[test]
+    fn top_level_optional_union() {
+        assert_eq!(
+            Type::from_str("int | None").unwrap(),
+            Type::Optional(Box::new(Type::PyInt))
+        );
+    }
+
+    // A genuine multi-type union (no None) is a `Union` (lowers to PyAny) rather
+    // than aborting generation.
+    #[test]
+    fn top_level_multi_type_union_is_union_not_abort() {
+        let parsed = Type::from_str("int | str | bytes").unwrap();
+        assert!(
+            matches!(parsed, Type::Union(ref v) if v.len() == 3),
+            "a 3-way union must parse as Union(3), got {parsed:?}"
+        );
+    }
+
+    // `type[X]` maps to a Python type object, not to `X`.
+    #[test]
+    fn type_subscript_maps_to_py_type() {
+        assert_eq!(Type::from_str("type[int]").unwrap(), Type::PyType);
+    }
+
+    // Iterator/Iterable annotations map to PyAny (a generator is not extractable
+    // as a `Vec`), not to `PyList`.
+    #[test]
+    fn iterator_iterable_map_to_py_any_not_list() {
+        assert_eq!(Type::from_str("Iterator[int]").unwrap(), Type::PyAny);
+        assert_eq!(Type::from_str("Iterable[int]").unwrap(), Type::PyAny);
+        assert_eq!(Type::from_str("Iterator").unwrap(), Type::PyAny);
+        assert_eq!(Type::from_str("Iterable").unwrap(), Type::PyAny);
     }
 }

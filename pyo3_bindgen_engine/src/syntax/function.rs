@@ -297,8 +297,30 @@ impl Function {
         name: &Path,
         diagnostics: &mut Vec<GenerationDiagnostic>,
     ) {
-        // Retain only used parameters (discard unused `_` parameters)
-        parameters.retain(|param| param.name.as_rs() != "r#_");
+        // A parameter literally named `_` must be RETAINED, not dropped: dropping
+        // it before the receiver strip and positional emission shifts every subsequent
+        // parameter's index, breaking positional call arity. Give each a distinct
+        // synthetic name (`_arg{N}`) so it occupies its real position while remaining a
+        // valid, non-clashing Rust identifier. Renaming (rather than stripping) here also
+        // keeps the leading-receiver logic below correct, since the receiver is never a
+        // `_` parameter.
+        // Names already used by real (non-`_`) parameters, so a synthetic name can
+        // never collide with one — e.g. a signature mixing `_` with a real parameter
+        // literally named `_arg1` (both would otherwise become `_arg1` → E0415).
+        let mut taken: std::collections::HashSet<String> = parameters
+            .iter()
+            .filter(|p| p.name.as_rs() != "r#_")
+            .map(|p| p.name.as_rs().to_string())
+            .collect();
+        for (index, param) in parameters.iter_mut().enumerate() {
+            if param.name.as_rs() == "r#_" {
+                let mut candidate = format!("_arg{index}");
+                while !taken.insert(candidate.clone()) {
+                    candidate.push('_');
+                }
+                param.name = Ident::from_rs(&candidate);
+            }
+        }
 
         // Check parameters for all non-instance/callable methods
         // Note: This is not 100% reliable, because Python does not enforce the first parameter to be named "self"
@@ -516,9 +538,11 @@ impl Function {
             .iter()
             .zip(param_idents.iter())
             .map(|(param, param_ident)| {
-                param
-                    .annotation
-                    .preprocess_borrowed(param_ident, local_types)
+                param.annotation.preprocess_borrowed(
+                    param_ident,
+                    local_types,
+                    param.kind == ParameterKind::VarKeyword,
+                )
             })
             .collect();
         let param_types: Vec<proc_macro2::TokenStream> = self

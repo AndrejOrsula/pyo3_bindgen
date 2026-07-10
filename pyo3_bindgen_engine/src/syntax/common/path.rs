@@ -313,7 +313,11 @@ impl std::cmp::PartialOrd for Path {
 
 impl std::cmp::Ord for Path {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.to_py().cmp(&other.to_py())
+        // Compare the same fields as the derived `Eq`/`Hash` so that `Ord` stays
+        // consistent (std requires `cmp == Equal` iff `==`). Ordering over `to_py()`
+        // would strip `r#`, map `super` -> "", and ignore `leading_colon`, breaking
+        // that invariant.
+        (self.leading_colon, &self.segments).cmp(&(other.leading_colon, &other.segments))
     }
 }
 

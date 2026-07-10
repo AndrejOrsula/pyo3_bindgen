@@ -1,4 +1,3 @@
-#[cfg(target_arch = "x86_64")]
 mod test_cli {
     use assert_cmd::cargo::cargo_bin_cmd;
     use predicates::prelude::*;
@@ -77,8 +76,10 @@ mod test_cli {
         // Act
         let assert = cmd.arg("-m").arg("os").assert();
 
-        // Assert
-        assert.success();
+        // Assert: success and stdout contains expected generated item
+        assert
+            .success()
+            .stdout(predicate::str::contains("pub mod os"));
     }
 
     #[test]
@@ -89,8 +90,10 @@ mod test_cli {
         // Act
         let assert = cmd.arg("-m").arg("sys").assert();
 
-        // Assert
-        assert.success();
+        // Assert: success and stdout contains expected generated item
+        assert
+            .success()
+            .stdout(predicate::str::contains("pub mod sys"));
     }
 
     #[test]
@@ -286,6 +289,43 @@ def child_visible():
             serde_json::from_str(&fs::read_to_string(&filtered_report).unwrap()).unwrap();
         assert_eq!(report_json["modules"].as_array().unwrap().len(), 1);
         assert_eq!(report_json["modules"][0]["name"], "filterpkg");
+    }
+
+    #[test]
+    fn test_cli_warning_budget() {
+        // Arrange: a Python module that triggers at least one codegen warning
+        // (Flag enums fall back to a generic binding, emitting enum_flag_fallback)
+        let temp_dir = temp_dir("warning_budget");
+        let python_dir = temp_dir.join("python");
+        fs::create_dir_all(&python_dir).unwrap();
+        fs::write(
+            python_dir.join("budgetmod.py"),
+            r#"
+from enum import Flag, auto
+
+class Permission(Flag):
+    READ = auto()
+    WRITE = auto()
+"#,
+        )
+        .unwrap();
+
+        // A generous budget must pass
+        let mut pass_cmd = cli_command();
+        pass_cmd
+            .env("PYTHONPATH", &python_dir)
+            .args(["-m", "budgetmod", "--warning-budget", "100"])
+            .assert()
+            .success();
+
+        // A budget of 0 must fail because the module generates at least one warning
+        let mut fail_cmd = cli_command();
+        fail_cmd
+            .env("PYTHONPATH", &python_dir)
+            .args(["-m", "budgetmod", "--warning-budget", "0"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("warning budget"));
     }
 
     #[test]
