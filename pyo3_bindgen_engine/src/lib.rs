@@ -4,6 +4,7 @@ mod codegen;
 mod config;
 mod report;
 mod schema;
+mod schema_validation;
 mod syntax;
 mod typing;
 mod utils;

@@ -1,0 +1,317 @@
+use crate::{schema::SchemaIr, PyBindgenError, Result};
+
+/// External schema proven safe to lower into syntax modules.
+///
+/// Validation is centralized here so every IR entry point observes the same
+/// invariants before `Path::from_py` can normalize malformed input.
+pub(crate) struct ValidatedSchema(SchemaIr);
+
+impl ValidatedSchema {
+    pub(crate) fn into_schema(self) -> SchemaIr {
+        self.0
+    }
+}
+
+pub(crate) fn validate_schema(schema: SchemaIr) -> Result<ValidatedSchema> {
+    let mut module_paths = rustc_hash::FxHashSet::default();
+    let mut definition_paths = rustc_hash::FxHashMap::default();
+    let mut class_paths = rustc_hash::FxHashSet::default();
+    validate_modules(
+        &schema.modules,
+        None,
+        &mut module_paths,
+        &mut definition_paths,
+        &mut class_paths,
+    )?;
+    validate_class_bases(&schema.modules, &class_paths)?;
+    validate_acyclic_inheritance(&schema.modules)?;
+    Ok(ValidatedSchema(schema))
+}
+
+fn validate_modules(
+    modules: &[crate::schema::ModuleIr],
+    parent_module: Option<&str>,
+    module_paths: &mut rustc_hash::FxHashSet<String>,
+    definition_paths: &mut rustc_hash::FxHashMap<String, &'static str>,
+    class_paths: &mut rustc_hash::FxHashSet<String>,
+) -> Result<()> {
+    for module in modules {
+        let mut rust_type_symbols = rustc_hash::FxHashMap::default();
+        validate_dotted_path("module", &module.name)?;
+        if let Some(parent_module) = parent_module {
+            validate_owner("module", &module.name, "module", parent_module)?;
+        }
+        if !module_paths.insert(module.name.clone()) {
+            return Err(PyBindgenError::CodegenError(format!(
+                "duplicate module path '{}' in external IR",
+                module.name
+            )));
+        }
+        register_definition(definition_paths, &module.name, "module")?;
+        for class in &module.classes {
+            let mut rust_value_symbols = rustc_hash::FxHashMap::default();
+            validate_dotted_path("class", &class.name)?;
+            validate_owner("class", &class.name, "module", &module.name)?;
+            register_definition(definition_paths, &class.name, "class")?;
+            class_paths.insert(class.name.clone());
+            let python_ident = crate::syntax::Ident::from_py(
+                class
+                    .name
+                    .rsplit_once('.')
+                    .map_or(&class.name, |(_, name)| name),
+            );
+            let rust_ident = crate::syntax::class::sanitized_struct_ident(&python_ident)
+                .ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "external IR class '{}' cannot be represented as a Rust type symbol",
+                        class.name
+                    ))
+                })?;
+            register_rust_type_symbol(
+                &mut rust_type_symbols,
+                &rust_ident.to_string(),
+                &class.name,
+            )?;
+            for method in &class.methods {
+                let method_path = owned_member_path("method", &method.name, &class.name)?;
+                register_definition(definition_paths, &method_path, "method")?;
+                let method_name = method_path
+                    .rsplit_once('.')
+                    .map_or(method_path.as_str(), |(_, name)| name);
+                register_rust_value_symbol(&mut rust_value_symbols, method_name, &method_path)?;
+            }
+            for property in &class.properties {
+                let property_path = owned_member_path("property", &property.name, &class.name)?;
+                register_definition(definition_paths, &property_path, "property")?;
+                let property_name = property_path
+                    .rsplit_once('.')
+                    .map_or(property_path.as_str(), |(_, name)| name);
+                register_rust_value_symbol(&mut rust_value_symbols, property_name, &property_path)?;
+                if !property.readonly {
+                    register_rust_value_symbol(
+                        &mut rust_value_symbols,
+                        &format!("set_{property_name}"),
+                        &property_path,
+                    )?;
+                }
+            }
+        }
+        for py_enum in &module.enums {
+            validate_dotted_path("enum", &py_enum.name)?;
+            validate_owner("enum", &py_enum.name, "module", &module.name)?;
+            if py_enum.is_flag || py_enum.is_open {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented",
+                    py_enum.name, py_enum.is_flag, py_enum.is_open
+                )));
+            }
+            register_definition(definition_paths, &py_enum.name, "enum")?;
+            let python_ident = crate::syntax::Ident::from_py(
+                py_enum
+                    .name
+                    .rsplit_once('.')
+                    .map_or(&py_enum.name, |(_, name)| name),
+            );
+            let rust_ident = crate::syntax::enumeration::sanitized_enum_ident(&python_ident)
+                .ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "external IR enum '{}' cannot be represented as a Rust type symbol",
+                        py_enum.name
+                    ))
+                })?;
+            register_rust_type_symbol(
+                &mut rust_type_symbols,
+                &rust_ident.to_string(),
+                &py_enum.name,
+            )?;
+        }
+        for function in &module.functions {
+            validate_dotted_path("function", &function.name)?;
+            validate_owner("function", &function.name, "module", &module.name)?;
+            register_definition(definition_paths, &function.name, "function")?;
+        }
+        for property in &module.properties {
+            validate_dotted_path("property", &property.name)?;
+            validate_owner("property", &property.name, "module", &module.name)?;
+            register_definition(definition_paths, &property.name, "property")?;
+        }
+        for submodule in &module.submodules {
+            let python_ident = crate::syntax::Ident::from_py(
+                submodule
+                    .name
+                    .rsplit_once('.')
+                    .map_or(&submodule.name, |(_, name)| name),
+            );
+            let rust_ident = crate::syntax::module::sanitized_module_ident(&python_ident)
+                .ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "external IR module '{}' cannot be represented as a Rust type symbol",
+                        submodule.name
+                    ))
+                })?;
+            register_rust_type_symbol(
+                &mut rust_type_symbols,
+                &rust_ident.to_string(),
+                &submodule.name,
+            )?;
+        }
+        validate_modules(
+            &module.submodules,
+            Some(&module.name),
+            module_paths,
+            definition_paths,
+            class_paths,
+        )?;
+    }
+    Ok(())
+}
+
+fn owned_member_path(kind: &str, path: &str, owner: &str) -> Result<String> {
+    validate_dotted_path(kind, path)?;
+    if path.contains('.') {
+        validate_owner(kind, path, "class", owner)?;
+        Ok(path.to_owned())
+    } else {
+        Ok(format!("{owner}.{path}"))
+    }
+}
+
+fn register_rust_type_symbol(
+    symbols: &mut rustc_hash::FxHashMap<String, String>,
+    rust_ident: &str,
+    python_path: &str,
+) -> Result<()> {
+    if let Some(previous_path) = symbols.insert(rust_ident.to_owned(), python_path.to_owned()) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "Rust type symbol collision '{rust_ident}' in external IR between '{previous_path}' and '{python_path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn register_rust_value_symbol(
+    symbols: &mut rustc_hash::FxHashMap<String, String>,
+    rust_ident: &str,
+    python_path: &str,
+) -> Result<()> {
+    if let Some(previous_path) = symbols.insert(rust_ident.to_owned(), python_path.to_owned()) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "Rust value symbol collision '{rust_ident}' in external IR between '{previous_path}' and '{python_path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_class_bases(
+    modules: &[crate::schema::ModuleIr],
+    class_paths: &rustc_hash::FxHashSet<String>,
+) -> Result<()> {
+    for module in modules {
+        for class in &module.classes {
+            for base in &class.base_classes {
+                validate_dotted_path("class base", base)?;
+                if !class_paths.contains(base) {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "base '{base}' of class '{}' does not resolve to a class in external IR",
+                        class.name
+                    )));
+                }
+            }
+        }
+        validate_class_bases(&module.submodules, class_paths)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Complete,
+}
+
+fn validate_acyclic_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
+    fn collect(
+        modules: &[crate::schema::ModuleIr],
+        graph: &mut rustc_hash::FxHashMap<String, Vec<String>>,
+    ) {
+        for module in modules {
+            for class in &module.classes {
+                graph.insert(class.name.clone(), class.base_classes.clone());
+            }
+            collect(&module.submodules, graph);
+        }
+    }
+
+    fn visit(
+        node: &str,
+        graph: &rustc_hash::FxHashMap<String, Vec<String>>,
+        states: &mut rustc_hash::FxHashMap<String, VisitState>,
+        stack: &mut Vec<String>,
+    ) -> Result<()> {
+        match states.get(node) {
+            Some(VisitState::Complete) => return Ok(()),
+            Some(VisitState::Visiting) => {
+                let cycle_start = stack.iter().position(|item| item == node).unwrap_or(0);
+                let mut cycle = stack[cycle_start..].to_vec();
+                cycle.push(node.to_owned());
+                return Err(PyBindgenError::CodegenError(format!(
+                    "external IR inheritance cycle: {}",
+                    cycle.join(" -> ")
+                )));
+            }
+            None => {}
+        }
+
+        states.insert(node.to_owned(), VisitState::Visiting);
+        stack.push(node.to_owned());
+        if let Some(bases) = graph.get(node) {
+            for base in bases {
+                visit(base, graph, states, stack)?;
+            }
+        }
+        stack.pop();
+        states.insert(node.to_owned(), VisitState::Complete);
+        Ok(())
+    }
+
+    let mut graph = rustc_hash::FxHashMap::default();
+    collect(modules, &mut graph);
+    let mut states = rustc_hash::FxHashMap::default();
+    let mut stack = Vec::new();
+    for class in graph.keys() {
+        visit(class, &graph, &mut states, &mut stack)?;
+    }
+    Ok(())
+}
+
+fn validate_owner(kind: &str, path: &str, owner_kind: &str, expected_owner: &str) -> Result<()> {
+    let actual_owner = path.rsplit_once('.').map(|(owner, _)| owner);
+    if actual_owner != Some(expected_owner) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "external IR {kind} path '{path}' must be owned by {owner_kind} '{expected_owner}'"
+        )));
+    }
+    Ok(())
+}
+
+fn register_definition(
+    definitions: &mut rustc_hash::FxHashMap<String, &'static str>,
+    path: &str,
+    kind: &'static str,
+) -> Result<()> {
+    if let Some(previous_kind) = definitions.insert(path.to_owned(), kind) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "duplicate definition path '{path}' in external IR ({previous_kind} and {kind})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dotted_path(kind: &str, path: &str) -> Result<()> {
+    if path.is_empty() || path.split('.').any(str::is_empty) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "external IR {kind} path '{path}' must be a non-empty dotted path with no empty segments"
+        )));
+    }
+    Ok(())
+}

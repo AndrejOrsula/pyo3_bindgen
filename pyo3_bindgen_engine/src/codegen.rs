@@ -1,12 +1,21 @@
 use crate::{
     report::{GenerationDiagnostic, GenerationReport, ModuleReport, OutputMetadata},
     schema::{SchemaIr, SchemaSource},
-    syntax::{Ident, Import, ImportMode, Module, Path},
+    schema_validation::validate_schema,
+    syntax::{GenerationState, GenerationStats, Ident, Import, ImportMode, Module, Path},
     Config, PyBindgenError, Result,
 };
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SourceMode {
+    #[default]
+    Unset,
+    Live,
+    ExternalIr,
+}
 
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
 ///
@@ -49,10 +58,12 @@ pub struct Codegen {
     modules: Vec<Module>,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
-    /// When set, modules were sourced from an external IR (no live introspection).
-    /// Switches the python-coupled generation steps off and selects a static,
-    /// `pyo3`-free import-resolution mode.
-    from_ir: bool,
+    /// A generation run has exactly one source adapter. Mixing live Python objects
+    /// with external IR would apply one global import strategy to incompatible modules.
+    source_mode: SourceMode,
+    /// Raw external schemas accumulated across builder calls. Retained so validation
+    /// always sees one complete definition graph before lowering new modules.
+    external_ir_schema: Option<SchemaIr>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +73,24 @@ pub struct GeneratedBindings {
 }
 
 impl Codegen {
+    fn select_source_mode(&mut self, requested: SourceMode) -> Result<()> {
+        match self.source_mode {
+            SourceMode::Unset => {
+                self.source_mode = requested;
+                Ok(())
+            }
+            current if current == requested => Ok(()),
+            _ => Err(PyBindgenError::CodegenError(
+                "cannot mix live Python introspection and external IR in one Codegen; use separate Codegen instances"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    fn uses_external_ir(&self) -> bool {
+        self.source_mode == SourceMode::ExternalIr
+    }
+
     /// Create a new `Codegen` engine with the given configuration.
     #[must_use]
     pub fn new(cfg: Config) -> Self {
@@ -73,6 +102,7 @@ impl Codegen {
 
     /// Add a Python module to the list of modules for which to generate bindings.
     pub fn module(mut self, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
+        self.select_source_mode(SourceMode::Live)?;
         crate::io_utils::with_suppressed_python_output(
             module.py(),
             self.cfg.suppress_python_stdout,
@@ -86,7 +116,8 @@ impl Codegen {
     }
 
     /// Add a Python module by its name to the list of modules for which to generate bindings.
-    pub fn module_name(self, module_name: &str) -> Result<Self> {
+    pub fn module_name(mut self, module_name: &str) -> Result<Self> {
+        self.select_source_mode(SourceMode::Live)?;
         #[cfg(not(any(PyPy, GraalPy)))]
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
@@ -106,6 +137,7 @@ impl Codegen {
     /// generated in the Rust bindings. This function must be called before attempting to use any functions
     /// of classes from the module.
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
+        self.select_source_mode(SourceMode::Live)?;
         self.embedded_source_code
             .insert(module_name.to_owned(), source_code.to_owned());
         #[cfg(not(any(PyPy, GraalPy)))]
@@ -128,6 +160,7 @@ impl Codegen {
         mut self,
         modules: impl AsRef<[pyo3::Bound<'py, pyo3::types::PyModule>]>,
     ) -> Result<Self> {
+        self.select_source_mode(SourceMode::Live)?;
         let modules = modules.as_ref();
         self.modules.reserve(modules.len());
         for module in modules {
@@ -138,6 +171,7 @@ impl Codegen {
 
     /// Add multiple Python modules by their names to the list of modules for which to generate bindings.
     pub fn module_names<'a>(mut self, module_names: impl AsRef<[&'a str]>) -> Result<Self> {
+        self.select_source_mode(SourceMode::Live)?;
         let module_names = module_names.as_ref();
         self.modules.reserve(module_names.len());
         for module_name in module_names {
@@ -150,23 +184,29 @@ impl Codegen {
     /// of modules for which to generate bindings, **without** any live Python
     /// introspection.
     ///
-    /// The caller-supplied module order is preserved verbatim. This selects a fully
-    /// `pyo3`-free generation path: no `Python::initialize`/`attach` is reached for
-    /// parsing, canonicalization, import resolution, or reporting.
+    /// The caller-supplied module order is preserved verbatim. This path performs no
+    /// Python interpreter initialization, attachment, import, or introspection. The
+    /// engine crate itself still uses PyO3 types and build configuration.
     pub fn modules_from_ir(mut self, schema: SchemaIr) -> Result<Self> {
+        self.select_source_mode(SourceMode::ExternalIr)?;
+        let mut combined = self.external_ir_schema.take().unwrap_or(SchemaIr {
+            modules: Vec::new(),
+        });
+        combined.modules.extend(schema.modules.iter().cloned());
+        let combined = validate_schema(combined)?.into_schema();
         self.modules.reserve(schema.modules.len());
         for module_ir in &schema.modules {
             self.modules.push(Module::from_ir(&self.cfg, module_ir)?);
         }
-        self.from_ir = true;
+        self.external_ir_schema = Some(combined);
         Ok(self)
     }
 
     /// Add a single module from a pre-built external schema ([`crate::ModuleIr`]).
-    pub fn module_from_ir(mut self, module_ir: crate::schema::ModuleIr) -> Result<Self> {
-        self.modules.push(Module::from_ir(&self.cfg, &module_ir)?);
-        self.from_ir = true;
-        Ok(self)
+    pub fn module_from_ir(self, module_ir: crate::schema::ModuleIr) -> Result<Self> {
+        self.modules_from_ir(SchemaIr {
+            modules: vec![module_ir],
+        })
     }
 
     /// Add modules from either a live source (module names) or a pre-built external
@@ -196,7 +236,7 @@ impl Codegen {
 
         // Parse external modules (if enabled). The external-IR path never imports
         // dependencies (that would require a live interpreter).
-        if !self.from_ir && self.cfg.generate_dependencies {
+        if !self.uses_external_ir() && self.cfg.generate_dependencies {
             self.parse_dependencies()?;
         }
 
@@ -206,7 +246,7 @@ impl Codegen {
         // External-IR path: complete each class's ancestor list so the IR author only
         // has to supply direct bases. The supertrait/ancestor-impl/upcast emission
         // expects the full transitive closure.
-        if self.from_ir {
+        if self.uses_external_ir() {
             self.expand_ir_base_closures();
         }
 
@@ -219,14 +259,14 @@ impl Codegen {
 
         // Select the import-resolution mode. The external-IR path resolves imports
         // purely against the set of module paths known to the IR (no `pyo3`).
-        let all_module_paths = if self.from_ir {
+        let all_module_paths = if self.uses_external_ir() {
             self.collect_module_paths()
         } else {
             // The live path never reads this set; skip the tree walk and per-module
             // `Path` clones it would otherwise cost on every generation.
             HashSet::default()
         };
-        let import_mode = if self.from_ir {
+        let import_mode = if self.uses_external_ir() {
             ImportMode::Static(&all_module_paths)
         } else {
             ImportMode::Live
@@ -239,20 +279,24 @@ impl Codegen {
         // newtype supertrait/ancestor). The parameter is threaded as `enum_types`.
         let enum_types = self.get_non_newtype_base_types();
         let mut generation_diagnostics = Vec::new();
-        let module_tokens: proc_macro2::TokenStream = self
-            .modules
-            .iter()
-            .map(|module| {
-                module.generate(
-                    &self.cfg,
-                    &self.modules,
-                    &all_types,
-                    &enum_types,
-                    &mut generation_diagnostics,
-                    &import_mode,
-                )
-            })
-            .collect::<Result<_>>()?;
+        let mut generation_stats = GenerationStats::default();
+        let module_tokens: proc_macro2::TokenStream = {
+            let mut generation_state =
+                GenerationState::new(&mut generation_diagnostics, &mut generation_stats);
+            self.modules
+                .iter()
+                .map(|module| {
+                    module.generate(
+                        &self.cfg,
+                        &self.modules,
+                        &all_types,
+                        &enum_types,
+                        &import_mode,
+                        &mut generation_state,
+                    )
+                })
+                .collect::<Result<_>>()?
+        };
 
         // External-IR path: emit the synthetic universal base trait exactly once, at
         // the generated root (sibling of the top-level modules). Per-class supertrait
@@ -261,15 +305,16 @@ impl Codegen {
         // *or* a collection type is used (otherwise `Type::Collection` would reference
         // an undefined `PyCollection`). A class-free, collection-free IR module stays
         // byte-identical to the live path. The live path never emits the root trait.
-        let tokens = if self.from_ir && (self.has_any_class() || self.has_any_collection()) {
-            let mut tokens = crate::syntax::class::generate_root_trait();
-            tokens.extend(module_tokens);
-            tokens
-        } else {
-            module_tokens
-        };
+        let tokens =
+            if self.uses_external_ir() && (self.has_any_class() || self.has_any_collection()) {
+                let mut tokens = crate::syntax::class::generate_root_trait();
+                tokens.extend(module_tokens);
+                tokens
+            } else {
+                module_tokens
+            };
 
-        let report = self.report_for_tokens(&tokens, generation_diagnostics);
+        let report = self.report_for_tokens(&tokens, generation_diagnostics, &generation_stats);
         Ok(GeneratedBindings { tokens, report })
     }
 
@@ -404,7 +449,7 @@ impl Codegen {
         // External-IR path: stay fully `pyo3`-free and preserve caller order.
         // For well-formed IR (single-segment top-level names) the wrapping branch
         // never fires; the python-free `Module::empty_local` keeps it safe regardless.
-        if self.from_ir {
+        if self.uses_external_ir() {
             self.modules.iter_mut().for_each(|module| {
                 if module.name.len() > 1 {
                     *module =
@@ -630,7 +675,7 @@ impl Codegen {
         fn collect_direct(modules: &[Module], direct: &mut HashMap<Path, Vec<Path>>) {
             for module in modules {
                 for class in &module.classes {
-                    direct.insert(class.name.clone(), class.base_classes.clone());
+                    direct.insert(class.name.clone(), class.direct_base_classes.clone());
                 }
                 collect_direct(&module.submodules, direct);
             }
@@ -666,7 +711,7 @@ impl Codegen {
         fn apply(modules: &mut [Module], direct: &HashMap<Path, Vec<Path>>) {
             for module in modules.iter_mut() {
                 for class in module.classes.iter_mut() {
-                    class.base_classes = closure(&class.name, &class.base_classes, direct);
+                    class.base_classes = closure(&class.name, &class.direct_base_classes, direct);
                 }
                 apply(&mut module.submodules, direct);
             }
@@ -724,11 +769,18 @@ impl Codegen {
         &self,
         tokens: &proc_macro2::TokenStream,
         mut generation_diagnostics: Vec<GenerationDiagnostic>,
+        generation_stats: &GenerationStats,
     ) -> GenerationReport {
         let mut modules = Vec::<ModuleReport>::new();
         let mut diagnostics = Vec::<GenerationDiagnostic>::new();
         for module in &self.modules {
-            module.collect_report_entries(&mut modules, &mut diagnostics);
+            module.collect_report_entries(
+                &self.cfg,
+                generation_stats,
+                true,
+                &mut modules,
+                &mut diagnostics,
+            );
         }
         diagnostics.append(&mut generation_diagnostics);
         let token_text = tokens.to_string();
@@ -738,7 +790,7 @@ impl Codegen {
             hash: crate::report::stable_hash(token_text.as_bytes()),
             bytes: token_text.len(),
         }];
-        if self.from_ir {
+        if self.uses_external_ir() {
             // External-IR path: do not attach to a Python interpreter for metadata.
             GenerationReport::new_with_python(modules, diagnostics, outputs, None)
         } else {

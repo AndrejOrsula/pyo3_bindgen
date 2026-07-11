@@ -261,8 +261,8 @@ impl Path {
 ///
 /// [`ImportMode::Live`] reproduces the exact byte-identical behavior of the live
 /// introspection path (probing `py.import()` at codegen time). [`ImportMode::Static`]
-/// makes generation fully `pyo3`-free by resolving the module/attribute boundary
-/// purely from the set of modules known to the IR.
+/// avoids interpreter execution by resolving the module/attribute seam purely from
+/// the set of modules known to the IR.
 pub enum ImportMode<'a> {
     /// Resolve imports by probing the live Python interpreter.
     Live,

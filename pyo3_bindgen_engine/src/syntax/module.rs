@@ -8,7 +8,28 @@ use crate::{
 };
 use itertools::Itertools;
 use pyo3::prelude::*;
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+#[derive(Default)]
+pub(crate) struct GenerationStats {
+    counts: HashMap<Path, GeneratedCounts>,
+    emitted_modules: HashSet<Path>,
+    emitted_enums: HashSet<Path>,
+}
+
+pub(crate) struct GenerationState<'a> {
+    diagnostics: &'a mut Vec<GenerationDiagnostic>,
+    stats: &'a mut GenerationStats,
+}
+
+impl<'a> GenerationState<'a> {
+    pub(crate) fn new(
+        diagnostics: &'a mut Vec<GenerationDiagnostic>,
+        stats: &'a mut GenerationStats,
+    ) -> Self {
+        Self { diagnostics, stats }
+    }
+}
 
 /// Sanitize a module name into a valid Rust `mod` identifier, mirroring the transform
 /// applied at the definition site in [`Module::generate`]. Returns [`None`] when even the
@@ -16,7 +37,7 @@ use rustc_hash::FxHashSet as HashSet;
 ///
 /// Shared so the parent module can compute a submodule's would-be Rust identifier
 /// to detect a name clash with a sibling class/enum before emitting both.
-fn sanitized_module_ident(name: &Ident) -> Option<syn::Ident> {
+pub(crate) fn sanitized_module_ident(name: &Ident) -> Option<syn::Ident> {
     if let Ok(ident) = name.try_into() {
         return Some(ident);
     }
@@ -56,9 +77,8 @@ pub struct Module {
     pub diagnostics: Vec<GenerationDiagnostic>,
     /// Content-derived hash of the source IR (external-IR path only).
     ///
-    /// `Some` only when this module was built via [`Self::from_ir`]; the live
-    /// introspection path always leaves this `None`, so live `Hash`/`Eq` and the
-    /// resulting tokens are unchanged.
+    /// `Some` only when this module was built via [`Self::from_ir`]. Live imported
+    /// modules instead derive their drift hash from the complete inspected structure.
     pub ir_input_hash: Option<String>,
 }
 
@@ -466,7 +486,7 @@ impl Module {
                         let type_var = TypeVar::new(attr_name_full);
                         type_vars.push(type_var);
                     }
-                    AttributeVariant::Function => {
+                    AttributeVariant::Function | AttributeVariant::Method => {
                         let function = Function::parse(
                             cfg,
                             &attr,
@@ -475,16 +495,6 @@ impl Module {
                             &mut diagnostics.borrow_mut(),
                         )?;
                         functions.push(function);
-                    }
-                    AttributeVariant::Method => {
-                        crate::report::warn(
-                            &mut diagnostics.borrow_mut(),
-                            "module_method_skipped",
-                            attr_name_full.to_py(),
-                            format!(
-                                "Methods in modules are not supported: '{name}.{attr_name}'. Bindings will not be generated."
-                            ),
-                        );
                     }
                     AttributeVariant::Closure => {
                         let function = Function::parse(
@@ -634,9 +644,10 @@ impl Module {
         top_level_modules: &[Self],
         all_types: &[Path],
         enum_types: &HashSet<Path>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
         import_mode: &ImportMode,
+        state: &mut GenerationState<'_>,
     ) -> Result<proc_macro2::TokenStream> {
+        let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
 
         // Extra configuration for top-level modules
@@ -719,17 +730,17 @@ impl Module {
         let mut module_content = proc_macro2::TokenStream::new();
         // Imports
         if cfg.generate_imports {
-            module_content.extend(
-                self.imports
+            for import in self.imports.iter().filter(|import| {
+                top_level_modules
                     .iter()
-                    .filter(|import| {
-                        top_level_modules
-                            .iter()
-                            .any(|module| module.check_path_exists_recursive(&import.origin, false))
-                    })
-                    .map(|import| import.generate(cfg))
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+                    .any(|module| module.check_path_exists_recursive(&import.origin, false))
+            }) {
+                let generated = import.generate(cfg)?;
+                if !generated.is_empty() {
+                    counts.imports += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
         // Prelude
         if cfg.generate_preludes {
@@ -737,76 +748,73 @@ impl Module {
         }
         // Type variables
         if cfg.generate_type_vars {
-            module_content.extend(
-                self.type_vars
-                    .iter()
-                    .map(|type_var| type_var.generate(cfg, diagnostics))
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for type_var in &self.type_vars {
+                let generated = type_var.generate(cfg, state.diagnostics)?;
+                if !generated.is_empty() {
+                    counts.type_vars += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
         // Enums
         if cfg.generate_enums {
-            module_content.extend(
-                self.enums
-                    .iter()
-                    .map(|py_enum| py_enum.generate(cfg, import_mode, diagnostics))
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for py_enum in &self.enums {
+                let generated = py_enum.generate(cfg, import_mode, state.diagnostics)?;
+                if !generated.is_empty() {
+                    counts.enums += 1;
+                    state.stats.emitted_enums.insert(py_enum.name.clone());
+                    module_content.extend(generated);
+                }
+            }
         }
         // Classes
         if cfg.generate_classes {
-            module_content.extend(
-                self.classes
-                    .iter()
-                    .map(|class| {
-                        class.generate(cfg, &local_types, enum_types, diagnostics, import_mode)
-                    })
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for class in &self.classes {
+                let generated = class.generate(
+                    cfg,
+                    &local_types,
+                    enum_types,
+                    state.diagnostics,
+                    import_mode,
+                )?;
+                if !generated.is_empty() {
+                    counts.classes += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
         // Functions
         if cfg.generate_functions {
-            module_content.extend(
-                self.functions
-                    .iter()
-                    .map(|function| {
-                        function
-                            .generate(
-                                cfg,
-                                &scoped_function_idents,
-                                &local_types,
-                                diagnostics,
-                                import_mode,
-                            )
-                            .map(|def| {
-                                if let FunctionImplementation::Function(impl_fn) = def {
-                                    impl_fn
-                                } else {
-                                    unreachable!("Methods in modules are not possible")
-                                }
-                            })
-                    })
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for function in &self.functions {
+                let generated = function.generate(
+                    cfg,
+                    &scoped_function_idents,
+                    &local_types,
+                    state.diagnostics,
+                    import_mode,
+                )?;
+                let FunctionImplementation::Function(generated) = generated else {
+                    unreachable!("Methods in modules are not possible")
+                };
+                if !generated.is_empty() {
+                    counts.functions += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
         // Properties
         if cfg.generate_properties {
-            module_content.extend(
-                self.properties
-                    .iter()
-                    .map(|property| {
-                        property
-                            .generate(cfg, &scoped_function_idents, &local_types, import_mode)
-                            .map(|def| {
-                                if let FunctionImplementation::Function(impl_fn) = def {
-                                    impl_fn
-                                } else {
-                                    unreachable!("Methods in modules are not possible")
-                                }
-                            })
-                    })
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for property in &self.properties {
+                let generated =
+                    property.generate(cfg, &scoped_function_idents, &local_types, import_mode)?;
+                let FunctionImplementation::Function(generated) = generated else {
+                    unreachable!("Methods in modules are not possible")
+                };
+                if !generated.is_empty() {
+                    counts.properties += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
         // Submodules
         if cfg.traverse_submodules {
@@ -842,7 +850,7 @@ impl Module {
                 match sanitized_module_ident(submodule.name.name()) {
                     Some(ident) if occupied_idents.contains(&ident.to_string()) => {
                         crate::report::warn(
-                            diagnostics,
+                            state.diagnostics,
                             "submodule_name_clash_skipped",
                             submodule.name.to_py(),
                             format!(
@@ -855,21 +863,20 @@ impl Module {
                 }
             }
 
-            module_content.extend(
-                submodules_to_emit
-                    .into_iter()
-                    .map(|module| {
-                        module.generate(
-                            cfg,
-                            top_level_modules,
-                            all_types,
-                            enum_types,
-                            diagnostics,
-                            import_mode,
-                        )
-                    })
-                    .collect::<Result<proc_macro2::TokenStream>>()?,
-            );
+            for module in submodules_to_emit {
+                let generated = module.generate(
+                    cfg,
+                    top_level_modules,
+                    all_types,
+                    enum_types,
+                    import_mode,
+                    state,
+                )?;
+                if !generated.is_empty() {
+                    counts.submodules += 1;
+                    module_content.extend(generated);
+                }
+            }
         }
 
         // Embed the source code if the module was parsed directly from source code
@@ -920,7 +927,7 @@ impl Module {
             Some(ident) => {
                 if TryInto::<syn::Ident>::try_into(name).is_err() {
                     crate::report::warn(
-                        diagnostics,
+                        state.diagnostics,
                         "module_invalid_ident_renamed",
                         self.name.to_py(),
                         format!(
@@ -933,7 +940,7 @@ impl Module {
             }
             None => {
                 crate::report::warn(
-                    diagnostics,
+                    state.diagnostics,
                     "module_invalid_ident_skipped",
                     self.name.to_py(),
                     format!(
@@ -952,14 +959,21 @@ impl Module {
             }
         });
 
+        state.stats.emitted_modules.insert(self.name.clone());
+        state.stats.counts.insert(self.name.clone(), counts);
+
         Ok(output)
     }
 
     pub(crate) fn collect_report_entries(
         &self,
+        cfg: &Config,
+        stats: &GenerationStats,
+        parent_emitted: bool,
         modules: &mut Vec<ModuleReport>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
     ) {
+        let emitted = parent_emitted && stats.emitted_modules.contains(&self.name);
         modules.push(ModuleReport {
             name: self.name.to_py(),
             input_kind: if self.ir_input_hash.is_some() {
@@ -974,20 +988,26 @@ impl Module {
                 .source_code
                 .as_ref()
                 .map(|source_code| crate::report::stable_hash(source_code.as_bytes())),
-            enums: self.enums.iter().map(PyEnum::report).collect(),
-            counts: GeneratedCounts {
-                imports: self.imports.len(),
-                submodules: self.submodules.len(),
-                enums: self.enums.len(),
-                classes: self.classes.len(),
-                type_vars: self.type_vars.len(),
-                functions: self.functions.len(),
-                properties: self.properties.len(),
+            enums: if emitted {
+                self.enums
+                    .iter()
+                    .filter(|py_enum| stats.emitted_enums.contains(&py_enum.name))
+                    .map(PyEnum::report)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            counts: if emitted {
+                stats.counts.get(&self.name).cloned().unwrap_or_default()
+            } else {
+                GeneratedCounts::default()
             },
         });
         diagnostics.extend(self.diagnostics.iter().cloned());
-        for submodule in &self.submodules {
-            submodule.collect_report_entries(modules, diagnostics);
+        if cfg.traverse_submodules {
+            for submodule in &self.submodules {
+                submodule.collect_report_entries(cfg, stats, emitted, modules, diagnostics);
+            }
         }
     }
 
@@ -997,7 +1017,7 @@ impl Module {
         } else if let Some(source_code) = &self.source_code {
             crate::report::stable_hash(source_code.as_bytes())
         } else {
-            crate::report::stable_hash(self.name.to_py().as_bytes())
+            crate::report::stable_hash_value(self)
         }
     }
 

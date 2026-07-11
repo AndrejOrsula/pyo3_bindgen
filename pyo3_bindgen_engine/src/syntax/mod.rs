@@ -13,5 +13,6 @@ pub use enumeration::{PyEnum, PyEnumParse};
 pub use function::{Function, FunctionType, MethodType};
 pub use import::Import;
 pub use module::Module;
+pub(crate) use module::{GenerationState, GenerationStats};
 pub use property::{Property, PropertyOwner};
 pub use type_var::TypeVar;

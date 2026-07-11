@@ -89,9 +89,29 @@ The workspace contains these packages:
 Features of `pyo3_bindgen`:
 
 - **`macros` \[experimental\]:** Enables `import_python!` macro from `pyo3_bindgen_macros` crate
-- **`numpy` \[experimental\]:** Enables type mapping between Python [`numpy::ndarray`](https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html) and Rust [`numpy::PyArray`](https://docs.rs/numpy/latest/numpy/array/struct.PyArray.html)
+- **`numpy` \[experimental\]:** Maps Python [`numpy::ndarray`](https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html) annotations of unknown dtype to Rust [`numpy::PyUntypedArray`](https://docs.rs/numpy/latest/numpy/struct.PyUntypedArray.html)
+- **`num-complex` \[experimental\]:** Maps Python `complex` annotations to [`num_complex::Complex64`](https://docs.rs/num-complex/latest/num_complex/type.Complex64.html)
+
+These features change the generated Rust types. The crate compiling the generated
+bindings must therefore declare the corresponding runtime dependencies directly:
+
+```toml
+[dependencies]
+pyo3 = { version = "0.29", features = ["auto-initialize", "num-complex"] }
+numpy = "0.29"       # required by generated `numpy` mappings
+num-complex = "0.4"  # required by generated `num-complex` mappings
+```
+
+Without these generator features, `complex` remains a `Bound<PyComplex>` and an
+`ndarray` annotation falls back to `PyAny`.
 
 ## Instructions
+
+> [!WARNING]
+> Live generation imports and introspects the requested Python modules. Imports,
+> descriptors, and package initialization can execute arbitrary code with the
+> generator process's privileges. Only introspect trusted Python environments;
+> use a reviewed external `SchemaIr` for untrusted or isolated inputs.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
@@ -181,6 +201,12 @@ For a quick start and testing purposes, you can use the `pyo3_bindgen` executabl
 cargo install --locked pyo3_bindgen_cli
 ```
 
+Install the CLI with mapping features when those generated types are desired:
+
+```bash
+cargo install --locked pyo3_bindgen_cli --features numpy,num-complex
+```
+
 Afterwards, run the `pyo3_bindgen` executable to generate Rust bindings for the selected Python modules. The generated bindings are printed to STDOUT by default, but they can also be written to a file via the `-o` option (see `pyo3_bindgen --help` for more options).
 
 ```bash
@@ -189,6 +215,10 @@ pyo3_bindgen -m os sys numpy -o bindings.rs
 
 > [!TIP]
 > Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
+
+The IR path does not initialize, attach to, or execute a Python interpreter. The
+generator itself still builds on PyO3 and may retain the platform's normal
+`libpython` link/load requirement.
 
 ## Status
 

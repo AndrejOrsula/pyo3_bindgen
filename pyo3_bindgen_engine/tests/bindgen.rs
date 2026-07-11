@@ -102,6 +102,77 @@ fn bindgen_generated_output_contains_matching_provenance() {
 }
 
 #[test]
+fn imported_module_input_hash_tracks_inspected_api_shape() {
+    pyo3::Python::initialize();
+    let ((first_hash, first_tokens), (second_hash, second_tokens)) = pyo3::Python::attach(|py| {
+        let first = pyo3::types::PyModule::from_code(
+            py,
+            pyo3::ffi::c_str!("def alpha(value: int) -> int:\n    return value\n"),
+            pyo3::ffi::c_str!("hash_probe.py"),
+            pyo3::ffi::c_str!("hash_probe"),
+        )
+        .unwrap();
+        let hash = |module: &pyo3::Bound<'_, pyo3::types::PyModule>| {
+            let generated = pyo3_bindgen_engine::Codegen::default()
+                .module(module)
+                .unwrap()
+                .generate_with_report()
+                .unwrap();
+            (
+                generated.report.modules[0].input_hash.clone(),
+                generated.tokens.to_string(),
+            )
+        };
+        let first = hash(&first);
+        let second = pyo3::types::PyModule::from_code(
+            py,
+            pyo3::ffi::c_str!("def beta(value: str) -> str:\n    return value\n"),
+            pyo3::ffi::c_str!("hash_probe.py"),
+            pyo3::ffi::c_str!("hash_probe"),
+        )
+        .unwrap();
+        (first, hash(&second))
+    });
+
+    assert_ne!(first_tokens, second_tokens, "test modules must differ");
+
+    assert_ne!(
+        first_hash, second_hash,
+        "imported-module drift hashes must change when the inspected API changes",
+    );
+}
+
+#[test]
+fn generation_report_counts_only_enabled_outputs() {
+    let cfg = pyo3_bindgen_engine::Config {
+        generate_functions: false,
+        generate_enums: false,
+        ..Default::default()
+    };
+    let generated = pyo3_bindgen_engine::Codegen::new(cfg)
+        .module_from_str(
+            indoc::indoc! { r#"
+                from enum import Enum
+
+                class Color(Enum):
+                    RED = 1
+
+                def hidden() -> int:
+                    return 1
+            "# },
+            "report_enabled_outputs",
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    let module = &generated.report.modules[0];
+    assert_eq!(module.counts.functions, 0);
+    assert_eq!(module.counts.enums, 0);
+    assert!(module.enums.is_empty());
+}
+
+#[test]
 fn bindgen_report_tracks_generation_time_renames() {
     let cfg = pyo3_bindgen_engine::Config {
         generate_provenance: false,
@@ -715,6 +786,9 @@ fn generated_enum_fixture_compiles_and_runs() {
             GREEN = "green"
             SCARLET = RED
 
+        class OtherColor(Enum):
+            RED = "other-red"
+
         class Mode(IntEnum):
             FAST = 1
             SLOW = 2
@@ -785,6 +859,19 @@ mod tests {{
             assert_eq!(py_alias.getattr(pyo3::intern!(py, "name"))?.extract::<String>()?, "RED");
             assert_eq!(py_alias.extract::<Color>()?, Color::Red);
 
+            let wrong_enum_member = py
+                .import("mod_bindgen_enum_runtime")?
+                .getattr("OtherColor")?
+                .getattr("RED")?;
+            assert!(
+                wrong_enum_member.extract::<Color>().is_err(),
+                "a member of a different Python enum must not extract as Color",
+            );
+            assert!(
+                pyo3::types::PyString::new(py, "RED").extract::<Color>().is_err(),
+                "a bare member-name string must not extract as Color",
+            );
+
             assert_eq!(Mode::from_py_name("SLOW")?, Mode::Slow);
             assert_eq!(mod_bindgen_enum_runtime::mode_value(py, &Mode::Fast)?, 1);
 
@@ -795,6 +882,12 @@ mod tests {{
                     .getattr(pyo3::intern!(py, "name"))?
                     .extract::<String>()?,
                 "READ",
+            );
+
+            py.import("mod_bindgen_enum_runtime")?.delattr("Color")?;
+            assert!(
+                Color::Red.into_pyobject(py).is_err(),
+                "failure to resolve the mirrored Python enum must remain an error",
             );
             Ok(())
         }})

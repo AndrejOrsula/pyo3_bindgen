@@ -26,5 +26,10 @@ pyo3 = { workspace = true }
 [build-dependencies]
 pyo3-build-config = { workspace = true }
 
+[features]
+default = []
+numpy = ["pyo3_bindgen_engine/numpy"]
+num-complex = ["pyo3_bindgen_engine/num-complex"]
+
 [lib]
 proc-macro = true

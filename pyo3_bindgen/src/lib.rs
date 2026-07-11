@@ -8,7 +8,21 @@
 //!
 //! Automatic generation of Rust FFI bindings to Python modules via [PyO3](https://pyo3.rs). Python modules are analyzed recursively to generate Rust bindings with an identical structure for all public classes, functions, properties, and constants. Any available docstrings and type annotations are also preserved in their Rust equivalents.
 //!
+//! ## Optional generated types
+//!
+//! The `numpy` feature maps unknown-dtype `numpy.ndarray` annotations to
+//! `numpy::PyUntypedArray`; the
+//! `num-complex` feature maps Python `complex` to `num_complex::Complex64`. Because
+//! these names appear in generated code, the consuming crate must declare `numpy =
+//! "0.29"` and/or `num-complex = "0.4"` directly. Complex consumers must also enable
+//! PyO3's `num-complex` feature.
+//!
 //! ## Instructions
+//!
+//! **Security:** live generation imports and introspects Python modules, so module
+//! initialization and descriptors execute with the generator's privileges. Only
+//! introspect trusted environments; use reviewed external `SchemaIr` input when code
+//! execution is not acceptable.
 //!
 //! ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 //!

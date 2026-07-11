@@ -1,5 +1,6 @@
 use pyo3::types::PyAnyMethods;
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
@@ -30,7 +31,9 @@ pub struct ModuleReport {
     pub input_kind: String,
     pub input_hash: String,
     pub source_hash: Option<String>,
+    /// Enum details for mirrors actually emitted into the Rust artifact.
     pub enums: Vec<EnumReport>,
+    /// Items actually emitted after configuration, validation, renaming, and skips.
     pub counts: GeneratedCounts,
 }
 
@@ -188,15 +191,84 @@ pub(crate) fn warn(
 
 #[must_use]
 pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hasher = StableFnv1a64::default();
+    hasher.write(input.as_ref());
+    format!("fnv1a64:{:016x}", hasher.finish())
+}
 
-    let mut hash = FNV_OFFSET;
-    for byte in input.as_ref() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
+pub(crate) fn stable_hash_value(value: &impl Hash) -> String {
+    let mut hasher = StableFnv1a64::default();
+    value.hash(&mut hasher);
+    format!("fnv1a64:{:016x}", hasher.finish())
+}
+
+struct StableFnv1a64(u64);
+
+impl Default for StableFnv1a64 {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
     }
-    format!("fnv1a64:{hash:016x}")
+}
+
+impl Hasher for StableFnv1a64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_i8(&mut self, value: i8) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_i16(&mut self, value: i16) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, value: i128) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_i64(value as i64);
+    }
 }
 
 fn python_metadata() -> Option<PythonMetadata> {

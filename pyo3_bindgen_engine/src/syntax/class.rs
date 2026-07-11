@@ -378,6 +378,9 @@ fn newtype_path(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Class {
     pub name: Path,
+    /// Author-supplied direct bases. Kept separate from the expanded ancestor
+    /// closure so multiple direct interfaces remain visible on `*Methods`.
+    pub direct_base_classes: Vec<Path>,
     /// Base-class paths, ordered nearest-first (empty for a root).
     ///
     /// Populated only on the external IR path; the live introspection path leaves
@@ -533,6 +536,7 @@ impl Class {
 
         Ok(Self {
             name,
+            direct_base_classes: Vec::new(),
             base_classes: Vec::new(),
             methods,
             properties,
@@ -546,7 +550,7 @@ impl Class {
     /// `getattr()`, or `AttributeVariant::determine()`.
     pub fn from_ir(cfg: &Config, ir: &crate::schema::ClassIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
-        let base_classes = ir
+        let base_classes: Vec<Path> = ir
             .base_classes
             .iter()
             .map(|base| Path::from_py(base))
@@ -568,6 +572,7 @@ impl Class {
 
         Ok(Self {
             name,
+            direct_base_classes: base_classes.clone(),
             base_classes,
             methods,
             properties,
@@ -862,14 +867,15 @@ impl Class {
                 (&relative).try_into()?
             };
 
-            // Supertrait bound: the direct base's `Methods` trait, or the synthetic
-            // root for a base-less (root) class. The chain stays transitive via the
-            // direct base's own supertrait, so only the nearest base is bound here.
-            let supertrait: proc_macro2::TokenStream = match self.base_classes.first() {
-                Some(direct_base) => match methods_trait_path(direct_base, local_types, enum_types)
-                {
-                    Some(trait_path) => quote::quote! { #trait_path },
-                    None => {
+            // Every direct base contributes its `Methods` interface. Ancestors remain
+            // transitively available through those traits and are separately used for
+            // concrete impls/upcasts below.
+            let direct_supertraits = self
+                .direct_base_classes
+                .iter()
+                .filter_map(|direct_base| {
+                    let resolved = methods_trait_path(direct_base, local_types, enum_types);
+                    if resolved.is_none() {
                         crate::report::warn(
                             diagnostics,
                             "base_class_out_of_scope",
@@ -879,10 +885,14 @@ impl Class {
                                 self.name
                             ),
                         );
-                        quote::quote! { #root_trait_path }
                     }
-                },
-                None => quote::quote! { #root_trait_path },
+                    resolved
+                })
+                .collect::<Vec<_>>();
+            let supertrait = if direct_supertraits.is_empty() {
+                quote::quote! { #root_trait_path }
+            } else {
+                quote::quote! { #(#direct_supertraits)+* }
             };
 
             // Empty per-ancestor impls for the full transitive chain.

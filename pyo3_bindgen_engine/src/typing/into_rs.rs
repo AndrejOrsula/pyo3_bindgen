@@ -303,7 +303,9 @@ impl Type {
             ),
 
             // Additional types - num-complex
-            // TODO: Support conversion of `PyComplex` to `num_complex::Complex` if enabled via `num-complex` feature
+            #[cfg(feature = "num-complex")]
+            Self::PyComplex => OutputType::new_identical(quote!(::num_complex::Complex64)),
+            #[cfg(not(feature = "num-complex"))]
             Self::PyComplex => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyComplex>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyComplex>),
@@ -437,18 +439,8 @@ impl Type {
                     == "ndarray" =>
             {
                 Some(OutputType::new(
-                    quote!(
-                        ::pyo3::Bound<
-                            'py,
-                            ::numpy::PyArray<::pyo3::Py<::pyo3::types::PyAny>, ::numpy::IxDyn>,
-                        >
-                    ),
-                    quote!(
-                        &::pyo3::Bound<
-                            'py,
-                            ::numpy::PyArray<::pyo3::Py<::pyo3::types::PyAny>, ::numpy::IxDyn>,
-                        >
-                    ),
+                    quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                    quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
                 ))
             }
             _ => None,
@@ -476,5 +468,36 @@ impl OutputType {
             owned: output_type.clone(),
             borrowed: output_type,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "num-complex")]
+    #[test]
+    fn num_complex_feature_maps_python_complex_to_complex64() {
+        let output = Type::PyComplex.into_rs(&HashMap::default());
+        assert!(
+            output
+                .owned
+                .to_string()
+                .contains("num_complex :: Complex64"),
+            "unexpected owned type: {}",
+            output.owned,
+        );
+        assert_eq!(output.owned.to_string(), output.borrowed.to_string());
+    }
+
+    #[cfg(feature = "numpy")]
+    #[test]
+    fn numpy_feature_maps_ndarray_to_untyped_array() {
+        let output = Type::Other("numpy.ndarray".to_owned()).into_rs(&HashMap::default());
+        assert!(
+            output.owned.to_string().contains("numpy :: PyUntypedArray"),
+            "unexpected owned type: {}",
+            output.owned,
+        );
     }
 }

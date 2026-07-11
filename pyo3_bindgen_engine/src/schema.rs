@@ -202,11 +202,12 @@ pub struct EnumIr {
     /// Optional docstring.
     #[serde(default)]
     pub docstring: Option<String>,
-    /// Reserved hook: flag-style enum (e.g. `Flag`/`IntFlag`). Ignored in the
-    /// current generation pass.
+    /// Flag-style enum marker (e.g. `Flag`/`IntFlag`). The current validator
+    /// rejects this unsupported semantic instead of emitting a closed Rust enum.
     #[serde(default)]
     pub is_flag: bool,
-    /// Reserved hook: open/runtime-populated enum. Ignored in the current pass.
+    /// Open/runtime-populated enum marker. The current validator rejects this
+    /// unsupported semantic instead of discarding unknown runtime values.
     #[serde(default)]
     pub is_open: bool,
 }

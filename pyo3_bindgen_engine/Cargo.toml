@@ -34,7 +34,7 @@ pyo3-build-config = { workspace = true }
 [features]
 default = []
 numpy = []
-num-complex = []
+num-complex = ["pyo3/num-complex"]
 
 [[bench]]
 name = "bindgen"

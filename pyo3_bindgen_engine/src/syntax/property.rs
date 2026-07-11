@@ -97,12 +97,17 @@ impl Property {
                                     .call_method0(pyo3::intern!(py, "values"))?
                                     .try_iter()?
                                     .nth(1)
-                                    .unwrap()?;
-                                let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
-                                if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
-                                    Type::Unknown
+                                    .transpose()?;
+                                if let Some(param) = param {
+                                    let annotation =
+                                        param.getattr(pyo3::intern!(py, "annotation"))?;
+                                    if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
+                                        Type::Unknown
+                                    } else {
+                                        annotation.try_into()?
+                                    }
                                 } else {
-                                    annotation.try_into()?
+                                    Type::Unknown
                                 }
                             };
                         } else {

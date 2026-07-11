@@ -3,7 +3,9 @@ mod test_cli {
     use predicates::prelude::*;
     use std::{
         fs,
-        time::{SystemTime, UNIX_EPOCH},
+        process::Stdio,
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     const BIN_NAME: &str = "pyo3_bindgen";
@@ -25,6 +27,38 @@ mod test_cli {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn wait_for_path(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn write_slow_python_module(python_dir: &std::path::Path) {
+        fs::create_dir_all(python_dir).unwrap();
+        fs::write(
+            python_dir.join("slow_bindgen_module.py"),
+            r#"
+import os
+import time
+
+with open(os.environ["PYO3_BINDGEN_TEST_MARKER"], "w", encoding="utf-8") as marker:
+    marker.write("importing")
+
+time.sleep(float(os.environ.get("PYO3_BINDGEN_TEST_DELAY", "0")))
+
+def ready():
+    return True
+"#,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -102,6 +136,8 @@ mod test_cli {
         let temp_dir = temp_dir("file_report_and_check_mode");
         let output = temp_dir.join("bindings.rs");
         let report = temp_dir.join("report.json");
+        fs::write(&output, "old bindings\n").unwrap();
+        fs::write(&report, "old report\n").unwrap();
 
         // Act
         let mut generate_cmd = cli_command();
@@ -152,6 +188,288 @@ mod test_cli {
     }
 
     #[test]
+    fn test_cli_rejects_concurrent_writer_for_same_artifact_set() {
+        // Arrange
+        let temp_dir = temp_dir("rejects_concurrent_writer_for_same_artifact_set");
+        let python_dir = temp_dir.join("python");
+        let marker = temp_dir.join("import-started");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        write_slow_python_module(&python_dir);
+
+        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let first = first
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path(&marker);
+
+        // Act: the first process is inside Python import and still owns both artifacts.
+        let mut second = cli_command();
+        let second_assert = second
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", temp_dir.join("second-marker"))
+            .env("PYO3_BINDGEN_TEST_DELAY", "0")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .assert();
+
+        // Assert
+        second_assert
+            .failure()
+            .stderr(predicate::str::contains("locked by active process"));
+        let first_output = first.wait_with_output().unwrap();
+        assert!(
+            first_output.status.success(),
+            "first writer failed: {}",
+            String::from_utf8_lossy(&first_output.stderr)
+        );
+        let bindings = fs::read(&output).unwrap();
+        let report_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(
+            report_json["outputs"][0]["hash"],
+            pyo3_bindgen::stable_hash(&bindings)
+        );
+    }
+
+    #[test]
+    fn test_cli_recovers_artifact_locks_after_owner_dies() {
+        // Arrange: terminate a writer while Python import is in progress, before
+        // normal Drop cleanup can remove either artifact lock.
+        let temp_dir = temp_dir("recovers_artifact_locks_after_owner_dies");
+        let python_dir = temp_dir.join("python");
+        let first_marker = temp_dir.join("first-import-started");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        write_slow_python_module(&python_dir);
+
+        let mut abandoned =
+            std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut abandoned = abandoned
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &first_marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "30")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_path(&first_marker);
+        abandoned.kill().unwrap();
+        abandoned.wait().unwrap();
+
+        // Act
+        let mut replacement = cli_command();
+        let replacement_assert = replacement
+            .env("PYTHONPATH", &python_dir)
+            .env(
+                "PYO3_BINDGEN_TEST_MARKER",
+                temp_dir.join("replacement-import-started"),
+            )
+            .env("PYO3_BINDGEN_TEST_DELAY", "0")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .assert();
+
+        // Assert
+        replacement_assert.success();
+        assert!(fs::read_to_string(output).unwrap().contains("pub fn ready"));
+        let _report_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_cli_check_error_is_not_masked_by_report_write_failure() {
+        // Arrange: stale output guarantees a check failure; a directory cannot be
+        // replaced by the report file on any supported platform.
+        let temp_dir = temp_dir("check_error_is_not_masked_by_report_write_failure");
+        let output = temp_dir.join("bindings.rs");
+        let report_directory = temp_dir.join("report-directory");
+        fs::write(&output, "stale bindings\n").unwrap();
+        fs::create_dir(&report_directory).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .args(["-m", "sys", "--output"])
+            .arg(&output)
+            .args(["--check", "--report"])
+            .arg(&report_directory)
+            .assert();
+
+        // Assert: the primary check diagnostic remains the leading failure.
+        assert.failure().stderr(
+            predicate::str::contains("generated output drift detected")
+                .and(predicate::str::contains("Failed to write report")),
+        );
+        assert!(report_directory.is_dir());
+    }
+
+    #[test]
+    fn test_cli_rejects_output_report_alias_before_writing() {
+        // Arrange
+        let temp_dir = temp_dir("rejects_output_report_alias_before_writing");
+        let output = temp_dir.join("bindings.rs");
+        let original = "existing bindings\n";
+        fs::write(&output, original).unwrap();
+
+        // Act: both paths name the same file through different relative spellings.
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "bindings.rs",
+                "--report",
+                "./bindings.rs",
+            ])
+            .assert();
+
+        // Assert: validation happens before either artifact can be changed.
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert_eq!(fs::read_to_string(output).unwrap(), original);
+    }
+
+    #[test]
+    fn test_cli_check_rejects_output_dir_report_alias_before_writing() {
+        // Arrange
+        let temp_dir = temp_dir("check_rejects_output_dir_report_alias_before_writing");
+        let output_dir = temp_dir.join("generated");
+        fs::create_dir_all(&output_dir).unwrap();
+        let output = output_dir.join("bindings.rs");
+        let original = "existing bindings\n";
+        fs::write(&output, original).unwrap();
+
+        // Act: --output-dir resolves its target to generated/bindings.rs.
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output-dir",
+                "generated",
+                "--check",
+                "--report",
+                "generated/./bindings.rs",
+            ])
+            .assert();
+
+        // Assert: --check does not weaken collision validation or write a report.
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert_eq!(fs::read_to_string(output).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_case_insensitive_output_report_alias_before_writing() {
+        // Arrange: neither spelling exists, so collision detection cannot rely on
+        // canonicalizing a pre-existing final component.
+        let temp_dir = temp_dir("rejects_case_insensitive_output_report_alias");
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "Bindings.rs",
+                "--report",
+                "bindings.rs",
+            ])
+            .assert();
+
+        // Assert
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert!(!temp_dir.join("bindings.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_symlinked_output_report_alias_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let temp_dir = temp_dir("rejects_symlinked_output_report_alias_before_writing");
+        let real_dir = temp_dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, temp_dir.join("alias")).unwrap();
+        let output = real_dir.join("bindings.rs");
+
+        // Act: real/ and alias/ are different relative paths to one directory.
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "real/bindings.rs",
+                "--report",
+                "alias/bindings.rs",
+            ])
+            .assert();
+
+        // Assert
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert!(!output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_dangling_output_symlink_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let temp_dir = temp_dir("rejects_dangling_output_symlink_before_writing");
+        let target = temp_dir.join("missing-target.rs");
+        let output = temp_dir.join("bindings.rs");
+        symlink(&target, &output).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd.args(["-m", "sys", "--output"]).arg(&output).assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("symbolic link destination"));
+        assert!(fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn test_cli_output_dir() {
         // Arrange
         let temp_dir = temp_dir("output_dir");
@@ -166,6 +484,88 @@ mod test_cli {
         // Assert
         assert.success();
         assert!(temp_dir.join("bindings.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_atomic_replacement_preserves_destination_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange
+        let temp_dir = temp_dir("atomic_replacement_preserves_destination_permissions");
+        let output = temp_dir.join("bindings.rs");
+        fs::write(&output, "old bindings\n").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        cmd.args(["-m", "sys", "--output"])
+            .arg(&output)
+            .assert()
+            .success();
+
+        // Assert
+        assert!(fs::read_to_string(&output).unwrap().contains("pub mod sys"));
+        assert_eq!(
+            fs::metadata(output).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_existing_output_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let temp_dir = temp_dir("rejects_existing_output_symlink");
+        let target = temp_dir.join("real-bindings.rs");
+        let output = temp_dir.join("bindings.rs");
+        let original = "existing bindings\n";
+        fs::write(&target, original).unwrap();
+        symlink(&target, &output).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd.args(["-m", "sys", "--output"]).arg(&output).assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("symbolic link destination"));
+        assert_eq!(fs::read_to_string(target).unwrap(), original);
+        assert!(fs::symlink_metadata(output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_existing_report_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let temp_dir = temp_dir("rejects_existing_report_symlink");
+        let target = temp_dir.join("real-report.json");
+        let report = temp_dir.join("report.json");
+        let original = "existing report\n";
+        fs::write(&target, original).unwrap();
+        symlink(&target, &report).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd.args(["-m", "sys", "--report"]).arg(&report).assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("symbolic link destination"));
+        assert_eq!(fs::read_to_string(target).unwrap(), original);
+        assert!(fs::symlink_metadata(report)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
@@ -493,5 +893,27 @@ class Permission(Flag):
             .iter()
             .any(|diagnostic| diagnostic["code"] == "module_parse_failed"
                 && diagnostic["path"] == "definitely_missing_bindgen_module"));
+    }
+
+    #[test]
+    fn test_cli_generation_error_is_not_masked_by_report_write_failure() {
+        // Arrange
+        let temp_dir = temp_dir("generation_error_is_not_masked_by_report_write_failure");
+        let report_directory = temp_dir.join("report-directory");
+        fs::create_dir(&report_directory).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .args(["-m", "definitely_missing_bindgen_module", "--report"])
+            .arg(&report_directory)
+            .assert();
+
+        // Assert: both facts are visible, with the generation error retained.
+        assert.failure().stderr(
+            predicate::str::contains("Failed to parse the content")
+                .and(predicate::str::contains("Failed to write report")),
+        );
+        assert!(report_directory.is_dir());
     }
 }

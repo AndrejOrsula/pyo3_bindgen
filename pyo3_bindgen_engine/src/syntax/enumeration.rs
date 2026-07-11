@@ -157,8 +157,8 @@ impl PyEnum {
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no
     /// `py.import("enum")`, no `__members__`. Reuses the shared (pyo3-free)
-    /// [`Self::classify_variants`] so output matches the live path. The reserved
-    /// `is_flag`/`is_open` IR hooks are ignored in the current pass.
+    /// [`Self::classify_variants`] so output matches the live path. The schema
+    /// validator rejects unsupported `is_flag`/`is_open` semantics before this seam.
     pub fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let kind = PyEnumKind::from_ir(ir.kind);
@@ -426,18 +426,11 @@ impl PyEnum {
                     self,
                     py: ::pyo3::marker::Python<'py>,
                 ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-                    // Real Python enum: return the member instance when the enum class is importable.
-                    let instance: ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> = (|| {
-                        let enum_type = #object_import;
-                        ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
-                    })();
-                    match instance {
-                        ::std::result::Result::Ok(member) => ::std::result::Result::Ok(member),
-                        // String-valued enum property (e.g. a runtime that exposes the bare member id).
-                        ::std::result::Result::Err(_) => ::std::result::Result::Ok(
-                            ::pyo3::types::PyString::new(py, self.as_py_name()).into_any(),
-                        ),
-                    }
+                    // A mirrored enum represents the real Python enum class. Import/member
+                    // failures must remain visible instead of silently changing the argument
+                    // type to `str`.
+                    let enum_type = #object_import;
+                    ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
                 }
             }
 
@@ -449,35 +442,25 @@ impl PyEnum {
                     obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
                 ) -> ::std::result::Result<Self, ::pyo3::PyErr> {
                     let py = obj.py();
-                    // Python enum instance: prefer reading its `.name`. This maps a
-                    // genuine member to the correct variant even for a `StrEnum` whose
-                    // value differs from its name (extracting the value as a bare string
-                    // first would otherwise select the wrong variant).
-                    if let ::std::result::Result::Ok(name_attr) =
-                        ::pyo3::types::PyAnyMethods::getattr(obj.as_any(), ::pyo3::intern!(py, "name"))
-                    {
-                        if let ::std::result::Result::Ok(member_name) =
-                            ::pyo3::types::PyAnyMethods::extract::<::std::string::String>(&name_attr)
-                        {
-                            if let ::std::result::Result::Ok(value) = Self::from_py_name(&member_name) {
-                                return ::std::result::Result::Ok(value);
-                            }
-                        }
+                    let expected_type = #object_import;
+                    if !::pyo3::types::PyAnyMethods::is_instance(
+                        obj.as_any(),
+                        expected_type.as_any(),
+                    )? {
+                        return ::std::result::Result::Err(
+                            ::pyo3::exceptions::PyTypeError::new_err(
+                                ::std::format!("expected Python enum member of '{}'", #object_name),
+                            ),
+                        );
                     }
-                    // String-valued fallback: some runtimes expose the member as a bare `str`.
-                    if let ::std::result::Result::Ok(name) =
-                        ::pyo3::types::PyAnyMethods::extract::<::std::string::String>(obj.as_any())
-                    {
-                        if let ::std::result::Result::Ok(value) = Self::from_py_name(&name) {
-                            return ::std::result::Result::Ok(value);
-                        }
-                    }
-                    ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
-                        ::std::format!(
-                            "expected a member (or member name) of Python enum '{}'",
-                            #object_name
-                        ),
-                    ))
+                    let name_attr = ::pyo3::types::PyAnyMethods::getattr(
+                        obj.as_any(),
+                        ::pyo3::intern!(py, "name"),
+                    )?;
+                    let member_name = ::pyo3::types::PyAnyMethods::extract::<
+                        ::std::string::String,
+                    >(&name_attr)?;
+                    Self::from_py_name(&member_name)
                 }
             }
 

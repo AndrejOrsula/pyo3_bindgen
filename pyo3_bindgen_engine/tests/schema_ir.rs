@@ -255,6 +255,357 @@ fn schema_ir_serde_round_trip() {
     assert_eq!(schema, restored);
 }
 
+/// Malformed root module paths must be rejected at the external-IR seam. They must
+/// never reach generation, where an empty path segment can trigger a panic.
+#[test]
+fn malformed_root_module_paths_are_rejected_without_panicking() {
+    let mut failures = Vec::new();
+
+    for malformed in ["", ".", ".pkg", "pkg.", "pkg..child"] {
+        let outcome = std::panic::catch_unwind(|| {
+            Codegen::new(Config::default()).modules_from_ir(SchemaIr {
+                modules: vec![empty_module(malformed, false)],
+            })
+        });
+
+        match outcome {
+            Ok(Err(_)) => {}
+            Ok(Ok(_)) => failures.push(format!("{malformed:?}: accepted")),
+            Err(_) => failures.push(format!("{malformed:?}: panicked")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "malformed root module paths must return Err: {}",
+        failures.join(", ")
+    );
+}
+
+#[test]
+fn duplicate_external_ir_module_paths_are_rejected() {
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![empty_module("pkg", true), empty_module("pkg", true)],
+        })
+        .expect_err("duplicate source modules must not be silently merged");
+
+    assert!(
+        error.to_string().contains("duplicate module path 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn duplicate_external_ir_definition_paths_are_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.Widget", vec![]), class("pkg.Widget", vec![])];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("duplicate definitions must not reach Rust code generation");
+
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate definition path 'pkg.Widget'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_class_must_belong_to_its_owning_module() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("other.Widget", vec![])];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a class outside its owning module must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("class path 'other.Widget' must be owned by module 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_enum_must_belong_to_its_owning_module() {
+    let mut module = empty_module("pkg", true);
+    module.enums.push(EnumIr {
+        name: "other.Color".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "RED".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("an enum outside its owning module must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("enum path 'other.Color' must be owned by module 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_function_must_belong_to_its_owning_module() {
+    let mut module = empty_module("pkg", true);
+    module.functions.push(FunctionIr {
+        name: "other.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a function outside its owning module must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("function path 'other.run' must be owned by module 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_property_must_belong_to_its_owning_module() {
+    let mut module = empty_module("pkg", true);
+    module.properties.push(PropertyIr {
+        name: "other.value".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: None,
+        readonly: true,
+        docstring: None,
+        setter_docstring: None,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a property outside its owning module must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("property path 'other.value' must be owned by module 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_nested_module_must_belong_to_its_parent_module() {
+    let mut module = empty_module("pkg", true);
+    module.submodules = vec![empty_module("other.child", false)];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a nested module outside its declared parent must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("module path 'other.child' must be owned by module 'pkg'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_method_must_belong_to_its_owning_class() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods.push(FunctionIr {
+        name: "other.Widget.run".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a method outside its owning class must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("method path 'other.Widget.run' must be owned by class 'pkg.Widget'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_method_can_use_owner_relative_name() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods.push(FunctionIr {
+        name: "make".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("ClassIr permits owner-relative method names")
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn make"),
+        "missing relative method: {tokens}"
+    );
+}
+
+#[test]
+fn external_ir_method_property_name_collision_is_rejected() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods.push(FunctionIr {
+        name: "pkg.Widget.value".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    widget.properties.push(PropertyIr {
+        name: "value".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: None,
+        readonly: true,
+        docstring: None,
+        setter_docstring: None,
+    });
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("method/property Rust symbol collisions must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate definition path 'pkg.Widget.value'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn external_ir_property_setter_method_collision_is_rejected() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods.push(FunctionIr {
+        name: "pkg.Widget.set_value".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    widget.properties.push(PropertyIr {
+        name: "value".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: None,
+        readonly: false,
+        docstring: None,
+        setter_docstring: None,
+    });
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("generated setter/method collisions must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust value symbol collision 'set_value'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn sanitized_external_ir_type_name_collisions_are_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.Self", vec![]), class("pkg.s_Self", vec![])];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("distinct Python names must not emit one Rust type symbol");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust type symbol collision 's_Self'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn sanitized_external_ir_class_submodule_collisions_are_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.Self", vec![])];
+    module.submodules = vec![empty_module("pkg.s_Self", false)];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("sanitized class/submodule symbols must not collide");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust type symbol collision 's_Self'"),
+        "unexpected error: {error}",
+    );
+}
+
 /// Two dotted-named top-level modules sharing a root must collapse into a single
 /// `pub mod` for that root, not emit it twice (which would be `E0428`).
 #[test]
@@ -329,11 +680,38 @@ fn direct_bases_expand_to_full_ancestor_impls() {
     );
 }
 
-/// A base that resolves to an enum is not a class newtype: no `<Enum>Methods` trait
-/// exists and no `#[repr(transparent)]` upcast is sound, so it must be dropped rather
-/// than emitted.
 #[test]
-fn enum_base_is_skipped_not_emitted_as_trait() {
+fn multiple_inheritance_exposes_every_direct_base_trait() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.Left", vec![]),
+        class("pkg.Right", vec![]),
+        class(
+            "pkg.Child",
+            vec!["pkg.Left".to_owned(), "pkg.Right".to_owned()],
+        ),
+    ];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("trait ChildMethods : LeftMethods + RightMethods"),
+        "ChildMethods must expose both direct base interfaces: {tokens}",
+    );
+}
+
+/// A base that resolves to an enum is not a class newtype: no `<Enum>Methods` trait
+/// exists and no `#[repr(transparent)]` upcast is sound, so malformed ancestry must be
+/// rejected rather than silently weakened.
+#[test]
+fn enum_base_is_rejected_at_ir_validation() {
     let mut module = empty_module("pkg", true);
     module.enums = vec![EnumIr {
         name: "pkg.Color".to_owned(),
@@ -352,22 +730,75 @@ fn enum_base_is_skipped_not_emitted_as_trait() {
         modules: vec![module],
     };
 
-    // Generation must succeed (no panic) and must not reference a nonexistent trait.
-    let tokens = Codegen::new(Config::default())
+    let error = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
-        .generate()
-        .unwrap()
-        .to_string();
+        .expect_err("an enum cannot satisfy a generated class-trait base");
 
     assert!(
-        !tokens.contains("ColorMethods"),
-        "an enum base must not be emitted as a `<Enum>Methods` supertrait/impl: {tokens}"
+        error
+            .to_string()
+            .contains("base 'pkg.Color' of class 'pkg.Widget' does not resolve to a class"),
+        "unexpected error: {error}"
     );
-    assert!(
-        !tokens.contains("AsRef < Color >"),
-        "an enum base must not receive an unsound `AsRef`/upcast impl: {tokens}"
-    );
+}
+
+#[test]
+fn unsupported_flag_and_open_enums_are_rejected_in_external_ir() {
+    for (is_flag, is_open) in [(true, false), (false, true), (true, true)] {
+        let mut module = empty_module("pkg", true);
+        module.enums.push(EnumIr {
+            name: "pkg.Permission".to_owned(),
+            kind: EnumKindIr::Enum,
+            variants: vec![EnumVariantIr {
+                py_name: "READ".to_owned(),
+                value_repr: "1".to_owned(),
+            }],
+            aliases: vec![],
+            docstring: None,
+            is_flag,
+            is_open,
+        });
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("unsupported enum semantics must not be silently ignored");
+        assert!(
+            error.to_string().contains("unsupported enum semantics"),
+            "unexpected error: {error}",
+        );
+    }
+}
+
+#[test]
+fn cyclic_external_ir_inheritance_is_rejected() {
+    let cases = [
+        vec![class("pkg.A", vec!["pkg.A".to_owned()])],
+        vec![
+            class("pkg.A", vec!["pkg.B".to_owned()]),
+            class("pkg.B", vec!["pkg.A".to_owned()]),
+        ],
+        vec![
+            class("pkg.A", vec!["pkg.B".to_owned()]),
+            class("pkg.B", vec!["pkg.C".to_owned()]),
+            class("pkg.C", vec!["pkg.A".to_owned()]),
+        ],
+    ];
+
+    for classes in cases {
+        let mut module = empty_module("pkg", true);
+        module.classes = classes;
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("inheritance cycles must be rejected before trait generation");
+        assert!(
+            error.to_string().contains("inheritance cycle"),
+            "unexpected error: {error}",
+        );
+    }
 }
 
 /// A constructor declared with no parameters is malformed IR: the live path always
@@ -990,11 +1421,10 @@ fn variadic_tuple_param_is_preconverted_to_py_tuple() {
     );
 }
 
-/// A class and a sibling submodule that resolve to the same Rust identifier would
-/// emit two conflicting items (`pub struct Foo` and `pub mod Foo`) → E0428. The clash
-/// must be resolved: the class wins and the submodule is dropped with a diagnostic.
+/// A class and sibling submodule cannot occupy the same Python/Rust symbol. External IR
+/// is authoritative input, so silently dropping either definition would corrupt it.
 #[test]
-fn class_vs_submodule_name_clash_is_resolved() {
+fn class_vs_submodule_name_clash_is_rejected() {
     let mut root = empty_module("pkg", true);
     root.classes = vec![class("pkg.Foo", vec![])];
     let mut sub = empty_module("pkg.Foo", true);
@@ -1010,30 +1440,13 @@ fn class_vs_submodule_name_clash_is_resolved() {
         modules: vec![root],
     };
 
-    let generated = Codegen::new(Config::default())
+    let error = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
-        .generate_with_report()
-        .unwrap();
-    let tokens = generated.tokens.to_string();
+        .expect_err("class/submodule collisions must fail IR validation");
 
-    assert_eq!(
-        tokens.matches("struct Foo ").count(),
-        1,
-        "the class newtype `Foo` must be emitted exactly once: {tokens}"
-    );
-    assert_eq!(
-        tokens.matches("mod Foo ").count(),
-        0,
-        "the clashing submodule `Foo` must be dropped to avoid E0428: {tokens}"
-    );
     assert!(
-        generated
-            .report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "submodule_name_clash_skipped"),
-        "the dropped submodule must be surfaced as a diagnostic"
+        error.to_string().contains("collision") && error.to_string().contains("pkg.Foo"),
+        "unexpected error: {error}",
     );
 }
 
