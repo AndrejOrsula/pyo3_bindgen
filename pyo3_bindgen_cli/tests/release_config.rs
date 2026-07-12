@@ -22,6 +22,42 @@ fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
     );
 }
 
+fn assert_actions_are_sha_pinned(name: &str, workflow: &str) {
+    for line in workflow.lines().map(str::trim) {
+        let Some(reference) = line.strip_prefix("uses:") else {
+            continue;
+        };
+        let (_, revision) = reference
+            .trim()
+            .split_once('@')
+            .unwrap_or_else(|| panic!("{name} action should include a revision: {line}"));
+        let revision = revision
+            .split_whitespace()
+            .next()
+            .expect("action revision should not be empty");
+        assert!(
+            revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{name} action must be pinned to a full commit SHA: {line}"
+        );
+    }
+}
+
+fn assert_pre_commit_revisions_are_sha_pinned(config: &str) {
+    for line in config.lines().map(str::trim) {
+        let Some(revision) = line.strip_prefix("rev:") else {
+            continue;
+        };
+        let revision = revision
+            .split_whitespace()
+            .next()
+            .expect("pre-commit revision should not be empty");
+        assert!(
+            revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "pre-commit hooks must be pinned to full commit SHAs: {line}"
+        );
+    }
+}
+
 fn workspace_manifest(root: &Path) -> String {
     std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace Cargo.toml should exist")
 }
@@ -148,37 +184,122 @@ fn release_version_examples_track_workspace_package_version() {
 }
 
 #[test]
-fn dependabot_metadata_action_tracks_current_release_gate_lines() {
+fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let root = workspace_root();
-    let dependabot_workflow =
-        std::fs::read_to_string(root.join(".github/workflows/dependabot.yml"))
-            .expect("dependabot workflow should exist");
     let rust_workflow = std::fs::read_to_string(root.join(".github/workflows/rust.yml"))
         .expect("rust workflow should exist");
     let pre_commit_workflow =
         std::fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
             .expect("pre-commit workflow should exist");
+    let security_workflow = std::fs::read_to_string(root.join(".github/workflows/security.yml"))
+        .expect("scheduled security workflow should exist");
+    let publish_workflow = std::fs::read_to_string(root.join(".github/workflows/publish.yml"))
+        .expect("manual publish workflow should exist");
+    let security_policy = std::fs::read_to_string(root.join("SECURITY.md"))
+        .expect("repository security policy should exist");
+    let pre_commit_config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
+        .expect("pre-commit configuration should exist");
+    let release_preflight = std::fs::read_to_string(root.join("scripts/release-preflight.sh"))
+        .expect("release preflight should exist");
+    let workspace_publisher = std::fs::read_to_string(root.join("scripts/publish-workspace.sh"))
+        .expect("workspace publisher should exist");
 
+    for (name, workflow) in [
+        ("Rust", rust_workflow.as_str()),
+        ("pre-commit", pre_commit_workflow.as_str()),
+        ("security", security_workflow.as_str()),
+        ("publish", publish_workflow.as_str()),
+    ] {
+        assert_actions_are_sha_pinned(name, workflow);
+        assert!(
+            workflow.contains("permissions:") && workflow.contains("contents: read"),
+            "{name} workflow should default to read-only repository access"
+        );
+        assert!(
+            !workflow.contains("persist-credentials: true"),
+            "{name} workflow must not persist checkout credentials"
+        );
+    }
+    assert_pre_commit_revisions_are_sha_pinned(&pre_commit_config);
     assert!(
-        dependabot_workflow.contains("dependabot/fetch-metadata@v3"),
-        "dependabot automation should use the current fetch-metadata action major"
+        !root.join(".github/workflows/dependabot.yml").exists(),
+        "Dependabot should propose updates without bypassing human review"
     );
     assert!(
-        !dependabot_workflow.contains("dependabot/fetch-metadata@v2"),
-        "dependabot automation should not keep the stale fetch-metadata v2 major"
+        !rust_workflow.contains("release:") && !rust_workflow.contains("cargo publish"),
+        "publishing must not be coupled to publishing GitHub release metadata"
     );
-    assert_eq!(
-        rust_workflow.matches("actions/setup-python@v6").count()
-            + pre_commit_workflow
-                .matches("actions/setup-python@v6")
-                .count(),
-        2,
-        "release workflows should use the current setup-python action major"
+    for required in [
+        "windows-2025",
+        "macos-15",
+        "x86_64-pc-windows-gnu",
+        "\"3.8\"",
+        "\"3.14\"",
+        "\"3.14t\"",
+        "pypy3.11",
+        "pyo3/abi3-py310",
+        "--locked",
+    ] {
+        assert!(
+            rust_workflow.contains(required),
+            "Rust workflow should cover {required}"
+        );
+    }
+    assert!(
+        publish_workflow.contains("RELEASE_RUST_TOOLCHAIN: \"1.97.0\"")
+            && release_preflight.contains("RELEASE_RUST_TOOLCHAIN:-1.97.0")
+            && workspace_publisher.contains("RELEASE_RUST_TOOLCHAIN:-1.97.0")
+            && !release_preflight.contains("+stable")
+            && !workspace_publisher.contains("+stable"),
+        "release packaging and publication should use one exact Rust toolchain"
     );
     assert!(
-        !rust_workflow.contains("actions/setup-python@v5")
-            && !pre_commit_workflow.contains("actions/setup-python@v5"),
-        "release workflows should not keep the stale setup-python v5 major"
+        publish_workflow.contains("RELEASE_PYTHON_VERSION: \"3.10.20\"")
+            && release_preflight.contains("RELEASE_PYTHON_VERSION:-3.10.20")
+            && workspace_publisher.contains("RELEASE_PYTHON_VERSION:-3.10.20")
+            && release_preflight.contains("export PYO3_PYTHON")
+            && workspace_publisher.contains("export PYO3_PYTHON"),
+        "release packaging should use one exact Python interpreter"
+    );
+    assert!(
+        release_preflight.contains("--locked")
+            && workspace_publisher.contains("--locked")
+            && !workspace_publisher.contains("--no-verify"),
+        "release scripts must preserve lockfile and package verification gates"
+    );
+    for required in [
+        "workflow_dispatch:",
+        "environment: crates-io",
+        "id-token: write",
+        "rust-lang/crates-io-auth-action@",
+        "scripts/release-preflight.sh",
+        "scripts/publish-workspace.sh",
+    ] {
+        assert!(
+            publish_workflow.contains(required),
+            "publish workflow should contain {required}"
+        );
+    }
+    assert!(
+        security_workflow.contains("schedule:") && security_workflow.contains("cargo-deny-action@"),
+        "security workflow should refresh advisory evidence on a schedule"
+    );
+    assert!(
+        security_policy.contains("security/advisories/new")
+            && security_policy.contains("Do not open a public issue"),
+        "security policy should provide a private disclosure route"
+    );
+    assert!(
+        !publish_workflow.contains("--no-verify")
+            && !publish_workflow.contains("CARGO_REGISTRY_TOKEN: ${{ secrets."),
+        "publishing should verify packages and use short-lived trusted credentials"
+    );
+    assert!(
+        !publish_workflow
+            .lines()
+            .filter(|line| line.trim_start().starts_with("run:"))
+            .any(|line| line.contains("${{ inputs.")),
+        "untrusted workflow inputs must reach shell commands through environment variables"
     );
     assert_workflow_runs_on_default_branch("Rust", &rust_workflow);
     assert_workflow_runs_on_default_branch("pre-commit", &pre_commit_workflow);

@@ -1,95 +1,153 @@
 # pyo3_bindgen 0.6 Release Notes
 
-These notes cover the `0.6` restoration release and its PyO3 and CPython
-compatibility.
+Version 0.6 restores the generator around PyO3 0.29, makes generated artifacts
+and reports reproducible, and adds a Python-free external-IR input path. Generated
+code checked in from an older release must be regenerated.
+
+## Compatibility
+
+- Generated bindings target the PyO3 `0.29` API and the workspace pins
+  `pyo3 = 0.29.0`.
+- The Rust MSRV is 1.83. Release CI checks Rust 1.83, stable, and beta; package
+  publication is reproducibly pinned to Rust/Cargo 1.97.0 and CPython 3.10.20.
+- The live-introspection surface targets CPython 3.8 through 3.14. Release CI
+  exercises 3.8, 3.10, 3.14, the 3.14 free-threaded build, and native Linux,
+  Windows, and macOS jobs.
+- The `abi3-py310` configuration has its own test and warning-denying Clippy
+  gate.
+- PyPy cannot embed an interpreter, so live module introspection and
+  `import_python!` are not supported there. CI compiles the supported library
+  surface and executes the Python-free `--ir` CLI path with PyPy 3.11.
+- Gymnasium dogfood is compatibility evidence, not product policy. The release gate imports the pinned
+  Gymnasium 1.3.0 surface on CPython 3.10; the generator remains generic and
+  package-agnostic.
 
 ## Generated API breakage
 
-The 0.6 generated output targets the selected PyO3 `0.29` API shape. Users with
-checked-in generated code should expect generated API breakage from older
-patterns and regenerate before comparing compile failures.
+The output now follows PyO3 0.29's `Bound`, `Borrowed`, `FromPyObject`, and
+`IntoPyObject` APIs. Regeneration can therefore change imports, conversion impls,
+method signatures, helper names, enum types, and formatted bytes. Treat a
+regenerated diff as an API migration and compile downstream crates before
+accepting it.
 
 ## Wrapper semantics
 
-Generated wrappers keep ownership, borrowing, and fallible conversion
-behavior explicit in call-site signatures, return wrappers, and generated
-error propagation.
+Each generated Python class is an owning newtype around `Py<PyAny>`.
+`from_py_any` and `FromPyObject` verify the concrete Python class at runtime and
+return `PyTypeError` on mismatch. `bind`/`as_any` borrow the object under a
+`Python<'py>` token, `clone_ref` performs an explicit Python reference-counted
+clone, and `into_py_any` transfers ownership. Owned and borrowed wrappers
+implement PyO3 0.29 `IntoPyObject`; generated constructors, methods, and property
+accessors preserve Python exceptions as `PyResult` instead of hiding failures.
+
+The external-IR class wrapper is `#[repr(transparent)]`, which supports its
+generated zero-cost ancestor upcasts. External IR must provide the full ordered
+transitive class ancestry and every base must resolve to another generated
+class. Invalid ancestry is rejected before code emission.
 
 ## Enum mirror behavior
 
-Enum classes remain first-class output when Python inspection can describe them
-reliably. Mirror output preserves usable Rust naming and documents
-where Python runtime details force a fallback.
+Closed `Enum`, `IntEnum`, and `StrEnum` classes become Rust enums. Canonical
+Python members become variants; Python aliases become associated constants that
+point at the canonical variant. `as_py_name` and `from_py_name` preserve the
+Python spelling, including aliases, and PyO3 conversions import the actual enum
+class and validate its runtime type. Conversion never silently substitutes a
+string.
 
-## Generated names
+`Flag` and `IntFlag` are not closed enums. Live introspection emits the
+`enum_flag_fallback` warning and generates the owning Python-object wrapper.
+`Config::enum_raw_fallback_paths` forces the same wrapper for named supported
+enums and emits `enum_configured_raw_fallback`. External IR with `is_flag` or
+`is_open` is rejected and must describe the value as a class wrapper instead.
+If an otherwise supported live enum cannot be mirrored safely, generation emits
+`enum_mirror_fallback` and keeps the raw wrapper.
 
-Rust names are now planned consistently across definitions, references, preludes,
-generated helpers, imports, and validation. Python functions or methods that collide
-with generated support receive deterministic `py_...` aliases instead of disappearing;
-irreconcilable type/value namespace collisions fail generation with a diagnostic.
+Enum reports include canonical Python/Rust names, aliases and their canonical
+targets, the backing kind, and deterministic value descriptions. Live values
+retain exact stable scalars, recursively normalized tuples, and sorted frozen
+sets. Other objects use `<module.qualified_type instance>`; aliases reuse their
+canonical value. External-IR `value_repr` remains caller-controlled.
 
-## Type lowering
+## Names and type lowering
 
-Dictionary lowering now tracks dynamic `PyAny` content semantically, so local types whose
-names merely contain `PyAny` remain typed. Local generated types take precedence over
-optional external adapters; the NumPy adapter matches `numpy.ndarray` explicitly.
+Definitions and references share one collision-aware naming plan. Python
+callables that collide with generated helpers receive deterministic `py_...`
+names; irreconcilable type/value namespace collisions are errors. Dynamic
+dictionary content is tracked semantically, local generated types outrank
+optional adapters, and the NumPy adapter matches `numpy.ndarray` exactly.
+Opaque live annotation objects lower to the untyped fallback instead of
+injecting address-bearing `repr` text; real Python types, strings, `typing`, and
+PEP 585/604 annotations keep structural lowering. Bare `typing` collection
+aliases normalize to untyped containers consistently across CPython 3.8 and
+newer instead of exposing 3.8's synthetic `~T` parameter.
+
+Python `bytes` is hashable in typed external-IR containers. `dict[bytes, V]`
+therefore lowers to `HashMap<Vec<u8>, V>` when `V` is typed, and `set[bytes]`
+lowers to `HashSet<Vec<u8>>`, for both parameters and returns. This changes
+generated signatures for those shapes. `bytearray` and containers with dynamic
+content retain their native `PyDict`/`PySet` fallback.
 
 ## Report format
 
-CLI reports are part of the public release surface. The report format
-keeps enough detail to explain generated modules, skipped symbols, fallback
-paths, and PyO3 compatibility decisions.
+`Codegen::generate_with_report` and `Codegen::build_with_report` expose
+`GenerationReport`. The CLI writes the same structure as pretty JSON when
+`--report PATH` is present. Its schema-version-1 top level contains `generator`,
+optional `python`, `modules`, `diagnostics`, and `outputs`.
 
-Imported-module `input_hash` values now use a deterministic JSON
-fingerprint over the ordered inspected module tree. This intentionally changes
-existing imported-module hashes once; regenerate checked-in provenance and drift
-baselines. Embedded-source hashes and external-IR hashes keep their existing
-semantics: raw source bytes for embedded modules and deterministic serialized
-parsed-IR bytes for external schemas.
+Each module records its source kind, stable input fingerprint, optional source
+hash, emitted item counts, and emitted enum details. Each diagnostic records
+severity, stable code, optional Python path, and message. Each output records
+kind, display path, byte count, and stable hash. Paths are human-readable and
+may be lossy for non-Unicode OS paths.
 
-## Generated artifacts
+The input hash covers the ordered
+inspected tree, direct class bases, exact Python/Rust identifiers, and property
+getter presence. Embedded-source hashes remain raw-source hashes. Authored-IR
+hashes use deterministic parsed JSON. Composite parent hashes include ordered
+child hashes, preserving child changes and sibling reordering. See the
+[generation report schema](../schemas/generation_report.json).
 
-Build-script and CLI output now share canonical Rust formatting, content hashing,
-drift checks, and atomic replacement. `Codegen::build` creates missing parent
-directories, preserves existing file permissions and Windows ACLs, and rejects
-final symlink destinations instead of writing token-stream text directly. New
-Unix artifacts are published with private `0600` permissions; pre-create the
-destination when another mode is required. `Codegen::build_with_report` returns
-the generation report with one `file` output whose path, hash, and byte count
-describe the exact canonical bytes written; generation-only reports continue to
-describe their unformatted `token_stream` output. Failed CLI policies and checks
-leave `outputs` empty rather than claiming delivery. Output paths are explicitly
-human-readable display strings and may be lossy for non-Unicode OS paths.
+## Artifact delivery
+
+Build-script and CLI output use the same canonical Rust formatting, stable hash,
+drift check, and atomic replacement implementation. Missing parent directories
+are created. Existing Unix permissions and Windows ACLs are retained; new Unix
+files use `0600`. Final symlink destinations are rejected. Windows artifact
+paths reject Win32 aliases, reserved device names, forbidden/control characters,
+trailing dots/spaces, and UTF-16 NUL before any filesystem call. Output and report
+paths must resolve to distinct artifacts, and per-artifact locks serialize
+concurrent writers.
+
+## Warning policy and known fallbacks
+
+Warnings are always present in `diagnostics` and do not fail generation by
+default. `--deny-warnings` fails when at least one warning exists and appends a
+`warning_policy` error. `--warning-budget N` fails only when the warning count is
+greater than `N` and appends `warning_budget_exceeded`. When either policy fails,
+the report is still written when possible, generated code is not delivered, and
+`outputs` stays empty.
+
+Warnings identify deliberate degradation: invalid names that were renamed or
+skipped, dynamic or ambiguous annotations lowered to `PyAny`, incomplete
+signatures, unsupported live enum semantics, and best-effort dependency imports.
+External IR is stricter: malformed ownership, duplicate or colliding symbols,
+unsupported enum semantics, and invalid ancestry are errors rather than inferred
+behavior.
 
 ## Live-source boundaries
 
 Live module paths may be registered only once per `Codegen`; duplicate embedded
-sources are rejected before the second source executes. Invalid C-string inputs
-and Python introspection/import failures now return errors instead of panicking.
-Discovered submodules are sorted and merged members retain first-seen order so
-live generation does not depend on hash-table iteration order. Requested Python
-import aliases keep their resolved `__name__`, while embedded sources must retain
-their registered identity. Live introspection calls coordinate Python's
-process-global output streams; cross-thread contention is bounded and returns an
-error instead of risking redirected output or a cyclic deadlock.
-Live enum values retain Python representations for stable built-in scalars and
-recursively normalize tuples and frozen sets. Other objects use a deterministic
-`<module.qualified_type instance>` placeholder, and aliases reuse their canonical
-member's representation. External-IR `value_repr` strings remain caller-controlled.
-Opaque live annotation objects now lower to the untyped fallback instead of using
-address-bearing display text; Python types, strings, `typing`, and PEP 585/604
-annotations keep their dedicated structural lowering.
+sources are rejected before the second source executes. Invalid C-string inputs,
+imports, and introspection failures return errors instead of panicking.
+Submodules and members have deterministic ordering. Requested import aliases keep
+their resolved `__name__`, while embedded sources must retain their registered
+identity. Python stdout/stderr redirection is process-global: calls coordinate
+access, same-thread nesting is reentrant, and cross-thread contention returns a
+bounded error instead of racing or deadlocking.
 
-## Known fallbacks
-
-Known fallbacks include unsupported dynamic Python shapes, ambiguous signatures,
-runtime-only objects without inspectable metadata, and symbols that cannot be
-represented safely in Rust. They are reported rather than silently
-invented.
-
-## Gymnasium dogfood
-
-Gymnasium dogfood is compatibility evidence for a real Python package surface,
-not a product-specific policy. `pyo3_bindgen` remains generic and does not
-inherit Gymnasium-specific Python compatibility policy.
-
+On Unix CPython, `import_python!` caches one best-effort `RTLD_GLOBAL` preload of
+the interpreter library. The path comes from `sysconfig` and covers ordinary
+shared-library installs, absolute install names, and macOS framework layouts.
+Static-only Python builds and incomplete metadata produce an explicit compiler
+warning; the requested module introspection still supplies the final success or
+located compile error.

@@ -8,26 +8,29 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: true
 
 env:
   PYTHON_VERSION: "3.10"
-  SKIP: cargo-fmt,cargo-update,cargo-clippy,cargo-check,cargo-test,cargo-test-doc,cargo-doc,cargo-miri-test,cargo-miri-run,cargo-deny-check
+  SKIP: cargo-fmt,cargo-clippy,cargo-check,cargo-test,cargo-test-doc,cargo-doc,cargo-deny-check
 
 jobs:
   pre-commit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      ## Run pre-commit and try to apply fixes
+      - name: Install pre-commit
+        run: python -m pip install "pre-commit==4.6.0"
       - name: Run pre-commit
-        uses: pre-commit/action@v3.0.1
-      - name: Apply fixes from pre-commit
-        uses: pre-commit-ci/lite-action@v1.1.0
-        if: always()
+        run: pre-commit run --all-files --show-diff-on-failure
