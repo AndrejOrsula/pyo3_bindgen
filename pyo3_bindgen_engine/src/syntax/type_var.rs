@@ -1,7 +1,7 @@
 use super::{Ident, Path};
 use crate::{report::GenerationDiagnostic, Config, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct TypeVar {
     pub name: Path,
 }

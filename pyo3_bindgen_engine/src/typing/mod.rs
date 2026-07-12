@@ -2,7 +2,7 @@ pub(crate) mod from_py;
 pub(crate) mod into_rs;
 
 /// Enum that maps Python types to Rust types.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Type {
     PyAny,
     Other(String),

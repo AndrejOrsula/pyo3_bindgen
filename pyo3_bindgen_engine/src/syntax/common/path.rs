@@ -1,7 +1,7 @@
 use super::Ident;
 use itertools::Itertools;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Path {
     pub leading_colon: bool,
     segments: Vec<Ident>,
@@ -44,6 +44,28 @@ impl Path {
         }
     }
 
+    /// Parse an absolute live-module identity without lossy normalization.
+    pub fn from_live_module(value: &str) -> crate::Result<Self> {
+        if let Some(offset) = value.find('\0') {
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "Python module name contains a NUL byte at offset {offset}"
+            )));
+        }
+        if value.contains("::") || value.split('.').any(str::is_empty) {
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "invalid live module path '{value}'"
+            )));
+        }
+        let path = Self::from_py(value);
+        if path.is_empty() || path.to_py() != value {
+            Err(crate::PyBindgenError::CodegenError(format!(
+                "invalid live module path '{value}'"
+            )))
+        } else {
+            Ok(path)
+        }
+    }
+
     pub fn into_rs(self) -> String {
         std::iter::repeat_n(String::new(), usize::from(self.leading_colon))
             .chain(self.segments.into_iter().map(Ident::into_rs))
@@ -61,8 +83,16 @@ impl Path {
     pub fn to_py(&self) -> String {
         self.segments
             .iter()
-            .map(Ident::as_py)
-            .map(|s| if s == "super" { "" } else { s })
+            // Synthetic relative-parent markers use the Rust spelling `super`.
+            // A literal Python module segment named `super` is stored as
+            // `r#super`, so it must remain visible in the Python path.
+            .map(|ident| {
+                if ident.as_rs() == "super" {
+                    ""
+                } else {
+                    ident.as_py()
+                }
+            })
             .collect_vec()
             .join(".")
     }
@@ -392,6 +422,14 @@ mod tests {
         let path = Path::from_py("mod.struct");
         assert_eq!(path.to_py(), "mod.struct");
         assert_eq!(path.to_rs(), "r#mod::r#struct");
+    }
+
+    #[test]
+    fn live_module_literal_super_segments_roundtrip() {
+        for module_name in ["super", "pkg.super"] {
+            let path = Path::from_live_module(module_name).unwrap();
+            assert_eq!(path.to_py(), module_name);
+        }
     }
 
     #[test]

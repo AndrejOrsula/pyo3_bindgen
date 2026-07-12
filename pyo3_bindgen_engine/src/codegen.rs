@@ -17,6 +17,15 @@ enum SourceMode {
     ExternalIr,
 }
 
+fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(value).map_err(|err| {
+        PyBindgenError::CodegenError(format!(
+            "Python {description} contains a NUL byte at offset {}",
+            err.nul_position()
+        ))
+    })
+}
+
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
 ///
 /// # Examples
@@ -91,6 +100,60 @@ impl Codegen {
         self.source_mode == SourceMode::ExternalIr
     }
 
+    fn ensure_live_module_path_available(&self, module_path: &Path) -> Result<()> {
+        fn contains(modules: &[Module], module_path: &Path) -> bool {
+            modules.iter().any(|module| {
+                &module.name == module_path || contains(&module.submodules, module_path)
+            })
+        }
+
+        if contains(&self.modules, module_path) {
+            Err(PyBindgenError::CodegenError(format!(
+                "duplicate live module path '{module_path}'"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_live_module_tree_available(&self, module: &Module) -> Result<()> {
+        fn check(codegen: &Codegen, module: &Module, seen: &mut HashSet<Path>) -> Result<()> {
+            if !seen.insert(module.name.clone()) {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "duplicate live module path '{}'",
+                    module.name
+                )));
+            }
+            codegen.ensure_live_module_path_available(&module.name)?;
+            for submodule in &module.submodules {
+                check(codegen, submodule, seen)?;
+            }
+            Ok(())
+        }
+
+        check(self, module, &mut HashSet::default())
+    }
+
+    fn add_live_module(
+        mut self,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        expected_path: Option<&Path>,
+    ) -> Result<Self> {
+        let actual_path = Path::from_live_module(&module.name()?.to_string())?;
+        if let Some(expected_path) = expected_path {
+            if &actual_path != expected_path {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "live module resolved to '{actual_path}', expected '{expected_path}'"
+                )));
+            }
+        }
+        self.ensure_live_module_path_available(&actual_path)?;
+        let parsed = Module::parse_named(&self.cfg, module, actual_path)?;
+        self.ensure_live_module_tree_available(&parsed)?;
+        self.modules.push(parsed);
+        Ok(self)
+    }
+
     /// Create a new `Codegen` engine with the given configuration.
     #[must_use]
     pub fn new(cfg: Config) -> Self {
@@ -103,26 +166,39 @@ impl Codegen {
     /// Add a Python module to the list of modules for which to generate bindings.
     pub fn module(mut self, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
+        let suppress_stdout = self.cfg.suppress_python_stdout;
+        let suppress_stderr = self.cfg.suppress_python_stderr;
         crate::io_utils::with_suppressed_python_output(
             module.py(),
-            self.cfg.suppress_python_stdout,
-            self.cfg.suppress_python_stderr,
-            || {
-                self.modules.push(Module::parse(&self.cfg, module)?);
-                Ok(())
-            },
-        )?;
-        Ok(self)
+            suppress_stdout,
+            suppress_stderr,
+            || self.add_live_module(module, None),
+        )
     }
 
     /// Add a Python module by its name to the list of modules for which to generate bindings.
     pub fn module_name(mut self, module_name: &str) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
+        let expected_path = Path::from_live_module(module_name)?;
+        self.ensure_live_module_path_available(&expected_path)?;
+        let suppress_stdout = self.cfg.suppress_python_stdout;
+        let suppress_stderr = self.cfg.suppress_python_stderr;
         #[cfg(not(any(PyPy, GraalPy)))]
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
-            let module = py.import(module_name)?;
-            self.module(&module)
+            crate::io_utils::with_suppressed_python_output(
+                py,
+                suppress_stdout,
+                suppress_stderr,
+                || {
+                    let module = py.import(expected_path.to_py().as_str())?;
+                    // Python may expose an imported module through an alias
+                    // whose requested path differs from `module.__name__`
+                    // (for example, `os.path` resolves to `posixpath`). The
+                    // resolved canonical path owns duplicate detection.
+                    self.add_live_module(&module, None)
+                },
+            )
         })
     }
 
@@ -138,21 +214,37 @@ impl Codegen {
     /// of classes from the module.
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
-        self.embedded_source_code
-            .insert(module_name.to_owned(), source_code.to_owned());
+        let expected_path = Path::from_live_module(module_name)?;
+        self.ensure_live_module_path_available(&expected_path)?;
+        let canonical_name = expected_path.to_py();
+        let source_code_c = python_c_string(source_code, "source")?;
+        let module_name_c = python_c_string(canonical_name.as_str(), "module name")?;
+        let file_name_c =
+            python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
+        let suppress_stdout = self.cfg.suppress_python_stdout;
+        let suppress_stderr = self.cfg.suppress_python_stderr;
         #[cfg(not(any(PyPy, GraalPy)))]
         pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
-            let module = pyo3::types::PyModule::from_code(
+        let mut codegen = pyo3::Python::attach(|py| {
+            crate::io_utils::with_suppressed_python_output(
                 py,
-                std::ffi::CString::new(source_code).unwrap().as_c_str(),
-                std::ffi::CString::new(format!("{module_name}/__init__.py"))
-                    .unwrap()
-                    .as_c_str(),
-                std::ffi::CString::new(module_name).unwrap().as_c_str(),
-            )?;
-            self.module(&module)
-        })
+                suppress_stdout,
+                suppress_stderr,
+                || {
+                    let module = pyo3::types::PyModule::from_code(
+                        py,
+                        source_code_c.as_c_str(),
+                        file_name_c.as_c_str(),
+                        module_name_c.as_c_str(),
+                    )?;
+                    self.add_live_module(&module, Some(&expected_path))
+                },
+            )
+        })?;
+        codegen
+            .embedded_source_code
+            .insert(canonical_name, source_code.to_owned());
+        Ok(codegen)
     }
 
     /// Add multiple Python modules to the list of modules for which to generate bindings.
@@ -240,8 +332,16 @@ impl Codegen {
             self.parse_dependencies()?;
         }
 
+        // Tag directly registered source modules before dotted paths are wrapped
+        // under synthetic parents during canonicalization.
+        self.modules.iter_mut().for_each(|module| {
+            if let Some(source_code) = self.embedded_source_code.get(&module.name.to_py()) {
+                module.source_code = Some(source_code.clone());
+            }
+        });
+
         // Canonicalize the module tree
-        self.canonicalize();
+        self.canonicalize()?;
 
         // External-IR path: complete each class's ancestor list so the IR author only
         // has to supply direct bases. The supertrait/ancestor-impl/upcast emission
@@ -250,13 +350,6 @@ impl Codegen {
             self.expand_ir_base_closures();
         }
         self.validate_root_type_namespace()?;
-
-        // Embed the source code of the modules
-        self.modules.iter_mut().for_each(|module| {
-            if let Some(source_code) = self.embedded_source_code.get(&module.name.to_py()) {
-                module.source_code = Some(source_code.clone());
-            }
-        });
 
         // Select the import-resolution mode. The external-IR path resolves imports
         // purely against the set of module paths known to the IR (no `pyo3`).
@@ -315,7 +408,7 @@ impl Codegen {
                 module_tokens
             };
 
-        let report = self.report_for_tokens(&tokens, generation_diagnostics, &generation_stats);
+        let report = self.report_for_tokens(&tokens, generation_diagnostics, &generation_stats)?;
         Ok(GeneratedBindings { tokens, report })
     }
 
@@ -373,10 +466,28 @@ impl Codegen {
         paths
     }
 
-    /// Generate the Rust FFI bindings for all modules added to the engine and write them to the given file.
-    /// This is a convenience method that combines `generate` and `std::fs::write`.
+    /// Generate the Rust FFI bindings and atomically write their canonical formatting.
     pub fn build(self, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        Ok(std::fs::write(output_path, self.generate()?.to_string())?)
+        self.build_with_report(output_path)?;
+        Ok(())
+    }
+
+    /// Generate the Rust FFI bindings, atomically write their canonical formatting,
+    /// and report the exact bytes written to the caller-provided path.
+    pub fn build_with_report(
+        self,
+        output_path: impl AsRef<std::path::Path>,
+    ) -> Result<GenerationReport> {
+        let output_path = output_path.as_ref();
+        let GeneratedBindings { tokens, mut report } = self.generate_with_report()?;
+        let artifact = crate::RustArtifact::from_tokens(tokens)?;
+        artifact.write(output_path)?;
+        report.outputs = vec![OutputMetadata::from_bytes(
+            "file",
+            Some(output_path.display().to_string()),
+            artifact.bytes(),
+        )];
+        Ok(report)
     }
 
     fn parse_dependencies(&mut self) -> Result<()> {
@@ -402,69 +513,75 @@ impl Codegen {
             .map(|import| import.origin.clone())
             .unique()
             .collect_vec();
+        if external_imports.iter().any(|origin| origin.is_empty()) {
+            return Err(PyBindgenError::CodegenError(
+                "cannot resolve an empty external import origin".to_owned(),
+            ));
+        }
 
         // Parse the external imports and add them to the module tree
+        let suppress_stdout = self.cfg.suppress_python_stdout;
+        let suppress_stderr = self.cfg.suppress_python_stderr;
         pyo3::Python::attach(|py| {
-            external_imports
-                .iter()
-                // Resolve each import to the last importable module on its path. This is
-                // best-effort dependency discovery: a dependency whose root cannot be
-                // imported is SKIPPED (not a panic) so it never aborts generation of the
-                // target modules.
-                .filter_map(|import| {
-                    let root = import.root().unwrap_or_else(|| unreachable!());
-                    let mut last_module = py.import(root.to_py().as_str()).ok()?;
-                    for path in &import[1..] {
-                        match last_module.getattr(path.as_py()) {
-                            Ok(attr) => match attr.cast_into::<pyo3::types::PyModule>() {
-                                Ok(module) => last_module = module,
-                                Err(_) => break,
-                            },
-                            Err(_) => break,
-                        }
-                    }
-                    Some(last_module)
-                })
-                // Parse the module and add it to the module tree
-                .unique_by(|module| {
-                    module
-                        .name()
-                        .map(|name| name.to_string())
-                        .unwrap_or_default()
-                })
-                // Filter attributes based on various configurable conditions
-                .filter(|module| {
-                    let name = module
-                        .name()
-                        .map(|name| name.to_string())
-                        .unwrap_or_default();
-                    self.cfg.is_attr_allowed(
-                        &Ident::from_py(&name),
-                        &Path::from_py(
-                            &module
-                                .getattr(pyo3::intern!(py, "__module__"))
-                                .map(|a| a.to_string())
-                                .unwrap_or_default(),
-                        ),
-                        &py.get_type::<pyo3::types::PyModule>(),
-                    )
-                })
-                .try_for_each(|module| {
-                    crate::io_utils::with_suppressed_python_output(
-                        module.py(),
-                        self.cfg.suppress_python_stdout,
-                        self.cfg.suppress_python_stderr,
-                        || {
+            crate::io_utils::with_suppressed_python_output(
+                py,
+                suppress_stdout,
+                suppress_stderr,
+                || {
+                    external_imports
+                        .iter()
+                        // Resolve each import to the last importable module on its path. This is
+                        // best-effort dependency discovery: a dependency whose root cannot be
+                        // imported is SKIPPED (not a panic) so it never aborts generation of the
+                        // target modules.
+                        .filter_map(|import| {
+                            let root = import.root().unwrap_or_else(|| unreachable!());
+                            let mut last_module = py.import(root.to_py().as_str()).ok()?;
+                            for path in &import[1..] {
+                                match last_module.getattr(path.as_py()) {
+                                    Ok(attr) => match attr.cast_into::<pyo3::types::PyModule>() {
+                                        Ok(module) => last_module = module,
+                                        Err(_) => break,
+                                    },
+                                    Err(_) => break,
+                                }
+                            }
+                            Some(last_module)
+                        })
+                        // Parse the module and add it to the module tree
+                        .unique_by(|module| {
+                            module
+                                .name()
+                                .map(|name| name.to_string())
+                                .unwrap_or_default()
+                        })
+                        // Filter attributes based on various configurable conditions
+                        .filter(|module| {
+                            let name = module
+                                .name()
+                                .map(|name| name.to_string())
+                                .unwrap_or_default();
+                            self.cfg.is_attr_allowed(
+                                &Ident::from_py(&name),
+                                &Path::from_py(
+                                    &module
+                                        .getattr(pyo3::intern!(py, "__module__"))
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default(),
+                                ),
+                                &py.get_type::<pyo3::types::PyModule>(),
+                            )
+                        })
+                        .try_for_each(|module| {
                             self.modules.push(Module::parse(&self.cfg, &module)?);
                             Ok(())
-                        },
-                    )
-                })?;
-            Ok(())
+                        })
+                },
+            )
         })
     }
 
-    fn canonicalize(&mut self) {
+    fn canonicalize(&mut self) -> Result<()> {
         // Canonicalize the module tree, such that no submodules remain at the top-level
         // Example: If `mod.submod.subsubmod` is currently top-level, it will be embedded as submodule into `mod.submod`
         //          and `mod.submod` will be embedded in top-level `mod`
@@ -491,28 +608,39 @@ impl Codegen {
             // not emit duplicate `pub mod`s. Uses an order-preserving merge rather than
             // `merge_duplicate_modules` (which sorts) so caller order is honored.
             self.modules = Self::merge_modules_ordered(std::mem::take(&mut self.modules));
-            return;
+            return Ok(());
         }
 
+        let suppress_stdout = self.cfg.suppress_python_stdout;
+        let suppress_stderr = self.cfg.suppress_python_stderr;
         pyo3::Python::attach(|py| {
-            self.modules.iter_mut().for_each(|module| {
-                if module.name.len() > 1 {
-                    *module =
-                        (0..module.name.len() - 1)
-                            .rev()
-                            .fold(module.clone(), |package, i| {
-                                let name = Path::from(&module.name[0..=i]);
-                                let mut parent_package =
-                                    Module::empty(py, name).unwrap_or_else(|_| unreachable!());
-                                parent_package.submodules.push(package);
-                                parent_package
-                            });
-                }
-            });
-        });
+            crate::io_utils::with_suppressed_python_output(
+                py,
+                suppress_stdout,
+                suppress_stderr,
+                || {
+                    for module in &mut self.modules {
+                        if module.name.len() > 1 {
+                            let module_name = module.name.clone();
+                            *module = (0..module_name.len() - 1).rev().try_fold(
+                                module.clone(),
+                                |package, i| {
+                                    let name = Path::from(&module_name[0..=i]);
+                                    let mut parent_package = Module::empty(py, name)?;
+                                    parent_package.submodules.push(package);
+                                    Ok::<_, PyBindgenError>(parent_package)
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })?;
 
         // Merge duplicate modules in the tree
         self.merge_duplicate_modules();
+        Ok(())
     }
 
     fn merge_duplicate_modules(&mut self) {
@@ -539,19 +667,13 @@ impl Codegen {
             Module {
                 prelude: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.prelude.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.prelude.iter().cloned())
+                    .unique()
                     .collect(),
                 imports: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.imports.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.imports.iter().cloned())
+                    .unique()
                     .collect(),
                 submodules: {
                     let mut submodules =
@@ -571,43 +693,28 @@ impl Codegen {
                 },
                 enums: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.enums.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.enums.iter().cloned())
+                    .unique()
                     .collect(),
                 classes: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.classes.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.classes.iter().cloned())
+                    .unique()
                     .collect(),
                 functions: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.functions.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.functions.iter().cloned())
+                    .unique()
                     .collect(),
                 type_vars: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.type_vars.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.type_vars.iter().cloned())
+                    .unique()
                     .collect(),
                 properties: input
                     .iter()
-                    .fold(HashSet::default(), |mut prelude, module| {
-                        prelude.extend(module.properties.iter().cloned());
-                        prelude
-                    })
-                    .into_iter()
+                    .flat_map(|module| module.properties.iter().cloned())
+                    .unique()
                     .collect(),
                 diagnostics: input
                     .iter()
@@ -793,7 +900,7 @@ impl Codegen {
         tokens: &proc_macro2::TokenStream,
         mut generation_diagnostics: Vec<GenerationDiagnostic>,
         generation_stats: &GenerationStats,
-    ) -> GenerationReport {
+    ) -> Result<GenerationReport> {
         let mut modules = Vec::<ModuleReport>::new();
         let mut diagnostics = Vec::<GenerationDiagnostic>::new();
         for module in &self.modules {
@@ -803,21 +910,71 @@ impl Codegen {
                 true,
                 &mut modules,
                 &mut diagnostics,
-            );
+            )?;
         }
         diagnostics.append(&mut generation_diagnostics);
         let token_text = tokens.to_string();
-        let outputs = vec![OutputMetadata {
-            kind: "token_stream".to_owned(),
-            path: None,
-            hash: crate::report::stable_hash(token_text.as_bytes()),
-            bytes: token_text.len(),
-        }];
+        let outputs = vec![OutputMetadata::from_bytes(
+            "token_stream",
+            None,
+            token_text.as_bytes(),
+        )];
         if self.uses_external_ir() {
             // External-IR path: do not attach to a Python interpreter for metadata.
-            GenerationReport::new_with_python(modules, diagnostics, outputs, None)
+            Ok(GenerationReport::new_with_python(
+                modules,
+                diagnostics,
+                outputs,
+                None,
+            ))
         } else {
-            GenerationReport::new(modules, diagnostics, outputs)
+            Ok(GenerationReport::new(modules, diagnostics, outputs))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn empty_external_import_origin_is_an_error_instead_of_a_panic() {
+        pyo3::Python::initialize();
+        let mut module = Module::empty_local(Path::from_py("empty_import_origin"));
+        module
+            .imports
+            .push(Import::new(Path::default(), Path::from_py("external.Type")));
+        let mut codegen = Codegen {
+            modules: vec![module],
+            source_mode: SourceMode::Live,
+            ..Codegen::default()
+        };
+
+        let result = catch_unwind(AssertUnwindSafe(|| codegen.parse_dependencies()));
+        let error = result
+            .expect("empty import origin must not panic")
+            .expect_err("empty import origin must be rejected");
+        assert!(
+            error.to_string().contains("empty external import origin"),
+            "unexpected error: {error}",
+        );
+    }
+
+    #[test]
+    fn candidate_live_tree_rejects_internal_duplicate_paths() {
+        let duplicate = Module::empty_local(Path::from_py("candidate.shared"));
+        let mut candidate = Module::empty_local(Path::from_py("candidate"));
+        candidate.submodules = vec![duplicate.clone(), duplicate];
+
+        let error = Codegen::default()
+            .ensure_live_module_tree_available(&candidate)
+            .expect_err("candidate tree must reject duplicate paths");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate live module path 'candidate.shared'"),
+            "unexpected error: {error}",
+        );
     }
 }

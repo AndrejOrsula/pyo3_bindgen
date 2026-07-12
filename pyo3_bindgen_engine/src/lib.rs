@@ -1,5 +1,6 @@
 //! Engine for automatic generation of Rust FFI bindings to Python modules.
 
+mod artifact;
 mod codegen;
 mod config;
 mod report;
@@ -14,6 +15,7 @@ use utils::io as io_utils;
 use utils::result::Result;
 
 // Public API re-exports
+pub use artifact::{ArtifactStatus, RustArtifact, TextArtifact};
 pub use codegen::{Codegen, GeneratedBindings};
 pub use config::Config;
 pub use report::{

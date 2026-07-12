@@ -150,21 +150,43 @@ def ready():
 
         // Assert
         generate_assert.success();
-        assert!(fs::read_to_string(&output).unwrap().contains("pub mod sys"));
+        let output_bytes = fs::read(&output).unwrap();
+        assert!(String::from_utf8_lossy(&output_bytes).contains("pub mod sys"));
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(report_json["outputs"][0]["kind"], "file");
         assert_eq!(
             report_json["outputs"][0]["path"],
             output.display().to_string()
         );
+        assert_eq!(report_json["outputs"][0]["bytes"], output_bytes.len());
+        assert_eq!(
+            report_json["outputs"][0]["hash"],
+            pyo3_bindgen::stable_hash(&output_bytes)
+        );
 
+        let check_report = temp_dir.join("check_report.json");
         let mut check_cmd = cli_command();
         check_cmd
             .args(["-m", "sys", "--output"])
             .arg(&output)
             .arg("--check")
+            .arg("--report")
+            .arg(&check_report)
             .assert()
             .success();
+        let check_report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&check_report).unwrap()).unwrap();
+        assert_eq!(check_report_json["outputs"][0]["kind"], "file");
+        assert_eq!(
+            check_report_json["outputs"][0]["path"],
+            output.display().to_string()
+        );
+        assert_eq!(check_report_json["outputs"][0]["bytes"], output_bytes.len());
+        assert_eq!(
+            check_report_json["outputs"][0]["hash"],
+            pyo3_bindgen::stable_hash(&output_bytes)
+        );
 
         fs::write(&output, "stale\n").unwrap();
         let drift_report = temp_dir.join("drift_report.json");
@@ -185,6 +207,111 @@ def ready():
             .unwrap()
             .iter()
             .any(|diagnostic| diagnostic["code"] == "output_drift"));
+        assert_eq!(drift_report_json["outputs"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn test_cli_imported_enum_object_values_are_reproducible_across_processes() {
+        let temp_dir = temp_dir("imported_enum_object_values_are_reproducible");
+        let python_dir = temp_dir.join("python");
+        fs::create_dir_all(&python_dir).unwrap();
+        fs::write(
+            python_dir.join("enum_object_values.py"),
+            r#"
+from enum import Enum
+
+class Token:
+    pass
+
+class Choice(Enum):
+    PRIMARY = Token()
+    ALIAS = PRIMARY
+"#,
+        )
+        .unwrap();
+
+        let generate = |suffix: &str| {
+            let output = temp_dir.join(format!("bindings-{suffix}.rs"));
+            let report = temp_dir.join(format!("report-{suffix}.json"));
+            let mut cmd = cli_command();
+            cmd.env("PYTHONPATH", &python_dir)
+                .args(["-m", "enum_object_values", "--output"])
+                .arg(&output)
+                .args(["--report"])
+                .arg(&report)
+                .assert()
+                .success();
+
+            let report_json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+            let module = report_json["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|module| module["name"] == "enum_object_values")
+                .unwrap();
+            let enumeration = module["enums"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|enumeration| enumeration["name"] == "enum_object_values.Choice")
+                .unwrap();
+            (
+                fs::read(output).unwrap(),
+                module["input_hash"].as_str().unwrap().to_owned(),
+                enumeration["variants"][0]["value_repr"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                enumeration["aliases"][0]["value_repr"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+
+        let first = generate("first");
+        let second = generate("second");
+
+        assert_eq!(first.0, second.0);
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.2, "<enum_object_values.Token instance>");
+        assert_eq!(first.3, first.2);
+        let bindings = String::from_utf8(first.0).unwrap();
+        assert!(bindings.contains("<enum_object_values.Token instance>"));
+        assert!(!bindings.contains("Token object at 0x"));
+    }
+
+    #[test]
+    fn test_cli_check_reports_non_utf8_output_as_unreadable() {
+        let temp_dir = temp_dir("check_non_utf8_output");
+        let ir_path = temp_dir.join("schema.json");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        fs::write(&ir_path, minimal_ir_json()).unwrap();
+        fs::write(&output, [0xff]).unwrap();
+
+        let mut cmd = cli_command();
+        cmd.args(["--ir"])
+            .arg(&ir_path)
+            .args(["--output"])
+            .arg(&output)
+            .args(["--check", "--report"])
+            .arg(&report)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "failed to read existing generated output",
+            ));
+
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "output_missing"));
+        assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 
     #[test]
@@ -240,6 +367,48 @@ def ready():
         assert_eq!(
             report_json["outputs"][0]["hash"],
             pyo3_bindgen::stable_hash(&bindings)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_shares_artifact_lock_across_unicode_case_aliases() {
+        let temp_dir = temp_dir("shares_lock_across_unicode_case_aliases");
+        let python_dir = temp_dir.join("python");
+        let marker = temp_dir.join("import-started");
+        let sigma_output = temp_dir.join("Σ.rs");
+        let final_sigma_output = temp_dir.join("ς.rs");
+        write_slow_python_module(&python_dir);
+
+        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let first = first
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&sigma_output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path(&marker);
+
+        let mut second = cli_command();
+        second
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", temp_dir.join("second-marker"))
+            .env("PYO3_BINDGEN_TEST_DELAY", "0")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&final_sigma_output)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("locked by active process"));
+
+        let first_output = first.wait_with_output().unwrap();
+        assert!(
+            first_output.status.success(),
+            "first writer failed: {}",
+            String::from_utf8_lossy(&first_output.stderr)
         );
     }
 
@@ -408,6 +577,130 @@ def ready():
             "--output/--output-dir and --report must refer to different files",
         ));
         assert!(!temp_dir.join("bindings.rs").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_unicode_output_report_alias_before_writing() {
+        let temp_dir = temp_dir("rejects_unicode_output_report_alias");
+
+        let mut cmd = cli_command();
+        cmd.current_dir(&temp_dir)
+            .args(["-m", "sys", "--output", "Σ.rs", "--report", "ς.rs"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--output/--output-dir and --report must refer to different files",
+            ));
+
+        assert!(!temp_dir.join("Σ.rs").exists());
+        assert!(!temp_dir.join("ς.rs").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_trailing_dot_output_report_alias_before_writing() {
+        // Arrange: Win32 strips the report's trailing dot, making both arguments
+        // name the existing output file.
+        let temp_dir = temp_dir("rejects_trailing_dot_output_report_alias");
+        let output = temp_dir.join("bindings.rs");
+        let original = "existing bindings\n";
+        fs::write(&output, original).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "bindings.rs",
+                "--report",
+                "bindings.rs.",
+            ])
+            .assert();
+
+        // Assert: lexical validation runs before identity, locks, or writes.
+        assert
+            .failure()
+            .stderr(predicate::str::contains("not valid on Windows"));
+        assert_eq!(fs::read_to_string(output).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_missing_parent_win32_alias_before_writing() {
+        // Arrange: neither parent exists. Canonicalization therefore cannot expose
+        // that Win32 aliases `generated.` to `generated`.
+        let temp_dir = temp_dir("rejects_missing_parent_win32_alias");
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                r"generated\bindings.rs",
+                "--report",
+                r"generated.\bindings.rs",
+            ])
+            .assert();
+
+        // Assert
+        assert
+            .failure()
+            .stderr(predicate::str::contains("not valid on Windows"));
+        assert!(!temp_dir.join("generated").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_reserved_device_artifact_paths() {
+        let temp_dir = temp_dir("rejects_reserved_device_artifact_paths");
+
+        for arguments in [
+            ["-m", "sys", "--output", "NUL.rs"],
+            ["-m", "sys", "--report", "CON.json"],
+        ] {
+            let mut cmd = cli_command();
+            cmd.current_dir(&temp_dir)
+                .args(arguments)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("reserved DOS device name"));
+        }
+
+        assert!(fs::read_dir(temp_dir).unwrap().next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_cli_rejects_unsupported_windows_namespaces_before_writing() {
+        let temp_dir = temp_dir("rejects_unsupported_windows_namespaces");
+
+        for arguments in [
+            ["-m", "sys", "--output", r"\\.\NUL"],
+            [
+                "-m",
+                "sys",
+                "--report",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\report.json",
+            ],
+        ] {
+            let mut cmd = cli_command();
+            cmd.current_dir(&temp_dir)
+                .args(arguments)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "unsupported Windows path namespace",
+                ));
+        }
+
+        assert!(fs::read_dir(temp_dir).unwrap().next().is_none());
     }
 
     #[cfg(unix)]
@@ -611,6 +904,7 @@ class Permission(Flag):
             .unwrap()
             .iter()
             .any(|diagnostic| diagnostic["code"] == "warning_policy"));
+        assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 
     #[test]
@@ -854,18 +1148,25 @@ class Permission(Flag):
 
         // Act
         let mut cmd = cli_command();
-        cmd.arg("--ir")
+        let assert = cmd
+            .arg("--ir")
             .arg(&ir_path)
             .arg("--report")
             .arg(&report_path)
             .assert()
             .success();
+        let stdout = &assert.get_output().stdout;
 
-        // Assert: report JSON is written
+        // Assert: report JSON describes the exact bytes delivered to stdout.
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
-        // The --ir path must not require any live module flag
-        assert!(report_json["outputs"].is_array());
+        assert_eq!(report_json["outputs"][0]["kind"], "stdout");
+        assert!(report_json["outputs"][0]["path"].is_null());
+        assert_eq!(report_json["outputs"][0]["bytes"], stdout.len());
+        assert_eq!(
+            report_json["outputs"][0]["hash"],
+            pyo3_bindgen::stable_hash(stdout)
+        );
     }
 
     #[test]

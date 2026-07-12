@@ -1,0 +1,230 @@
+use pyo3_bindgen_engine::{
+    stable_hash, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata, RustArtifact, SchemaIr,
+};
+use quote::quote;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(test_name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_engine_{test_name}_{}_{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn empty_schema() -> SchemaIr {
+    SchemaIr {
+        modules: vec![ModuleIr {
+            name: "example".to_owned(),
+            docstring: None,
+            is_package: false,
+            classes: vec![],
+            enums: vec![],
+            functions: vec![],
+            properties: vec![],
+            submodules: vec![],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        }],
+    }
+}
+
+fn codegen() -> Codegen {
+    Codegen::new(
+        Config::builder()
+            .generate_provenance(false)
+            .generate_preludes(false)
+            .build(),
+    )
+    .modules_from_ir(empty_schema())
+    .unwrap()
+}
+
+#[test]
+fn rust_artifact_formats_hashes_and_checks_generated_code() {
+    let artifact = RustArtifact::from_tokens(quote! {
+        pub fn answer()->i32{42}
+    })
+    .unwrap();
+
+    assert_eq!(artifact.contents(), "pub fn answer() -> i32 {\n    42\n}\n");
+    assert_eq!(artifact.hash(), stable_hash(artifact.bytes()));
+
+    let directory = temp_dir("artifact_check");
+    let output = directory.join("nested/bindings.rs");
+    artifact.write(&output).unwrap();
+    assert_eq!(artifact.check(&output).unwrap(), ArtifactStatus::Current);
+
+    std::fs::write(&output, "stale").unwrap();
+    assert_eq!(artifact.check(&output).unwrap(), ArtifactStatus::Drifted);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn text_check_rejects_non_utf8_existing_content() {
+    let directory = temp_dir("artifact_non_utf8");
+    let output = directory.join("bindings.rs");
+    std::fs::write(&output, [0xff]).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let error = artifact.check(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn codegen_build_writes_the_canonical_formatted_artifact() {
+    let expected = RustArtifact::from_tokens(codegen().generate().unwrap()).unwrap();
+    let directory = temp_dir("codegen_build");
+    let output = directory.join("nested/bindings.rs");
+
+    codegen().build(&output).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        expected.contents()
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn codegen_build_report_describes_the_exact_canonical_file_bytes() {
+    let directory = temp_dir("codegen_build_report");
+    let output = directory.join("nested/bindings.rs");
+
+    let report = codegen().build_with_report(&output).unwrap();
+    let bytes = std::fs::read(&output).unwrap();
+
+    assert_eq!(
+        report.outputs,
+        vec![OutputMetadata::from_bytes(
+            "file",
+            Some(output.to_string_lossy().into_owned()),
+            &bytes,
+        )]
+    );
+    assert_eq!(report.outputs[0].hash, stable_hash(&bytes));
+    assert_eq!(report.outputs[0].bytes, bytes.len());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn codegen_build_report_documents_non_utf8_paths_as_display_only() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = temp_dir("codegen_build_report_non_utf8_path");
+    let output = directory.join(std::ffi::OsString::from_vec(b"bindings-\xff.rs".to_vec()));
+
+    let report = codegen().build_with_report(&output).unwrap();
+
+    assert!(output.exists());
+    assert_eq!(
+        report.outputs[0].path.as_deref(),
+        Some(output.display().to_string().as_str())
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn codegen_generation_report_describes_unformatted_token_text() {
+    let generated = codegen().generate_with_report().unwrap();
+    let token_text = generated.tokens.to_string();
+    let canonical = RustArtifact::from_tokens(generated.tokens.clone()).unwrap();
+
+    assert_ne!(token_text.as_bytes(), canonical.bytes());
+    assert_eq!(
+        generated.report.outputs,
+        vec![OutputMetadata::from_bytes(
+            "token_stream",
+            None,
+            token_text.as_bytes(),
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_artifact_refuses_a_symlink_destination() {
+    use std::os::unix::fs::symlink;
+
+    let directory = temp_dir("artifact_symlink");
+    let target = directory.join("target.rs");
+    let output = directory.join("bindings.rs");
+    std::fs::write(&target, "must stay unchanged").unwrap();
+    symlink(&target, &output).unwrap();
+
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+    let error = artifact.write(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "must stay unchanged"
+    );
+    assert!(std::fs::symlink_metadata(&output)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_artifact_preserves_special_destination_mode_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_dir("artifact_special_mode");
+    let output = directory.join("bindings.rs");
+    std::fs::write(&output, "old").unwrap();
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o4750)).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+
+    artifact.write(&output).unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&output).unwrap().permissions().mode() & 0o7777,
+        0o4750
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_artifact_publishes_new_files_with_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_dir("artifact_private_mode");
+    let output = directory.join("bindings.rs");
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    artifact.write(&output).unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}

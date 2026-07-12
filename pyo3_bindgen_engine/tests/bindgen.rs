@@ -554,6 +554,83 @@ fn bindgen_enum_mirror_contract() {
 }
 
 #[test]
+fn bindgen_live_enum_value_repr_preserves_stable_immutable_shapes() {
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(
+            indoc::indoc! { r#"
+                from enum import Enum
+
+                class Marker:
+                    pass
+
+                class Value(Enum):
+                    STABLE = ("text", 7, True, None, b"bytes", ("only",), frozenset({"z", "a"}), Marker())
+                    SAME = STABLE
+            "# },
+            "mod_bindgen_enum_repr",
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let enum_report = generated
+        .report
+        .modules
+        .iter()
+        .find(|module| module.name == "mod_bindgen_enum_repr")
+        .unwrap()
+        .enums
+        .iter()
+        .find(|enumeration| enumeration.name == "mod_bindgen_enum_repr.Value")
+        .unwrap();
+    let expected = "('text', 7, True, None, b'bytes', ('only',), frozenset({'a', 'z'}), <mod_bindgen_enum_repr.Marker instance>)";
+
+    assert_eq!(enum_report.variants[0].value_repr, expected);
+    assert_eq!(enum_report.aliases[0].value_repr, expected);
+    assert!(generated.tokens.to_string().contains(expected));
+}
+
+#[test]
+fn bindgen_live_enum_value_repr_handles_type_without_module() {
+    let generate = || {
+        pyo3_bindgen_engine::Codegen::default()
+            .module_from_str(
+                indoc::indoc! { r#"
+                    from enum import Enum
+
+                    class Marker:
+                        __module__ = None
+
+                    class Value(Enum):
+                        MARKER = Marker()
+                "# },
+                "mod_bindgen_enum_repr_missing_module",
+            )
+            .unwrap()
+            .generate_with_report()
+            .unwrap()
+    };
+    let generated = generate();
+    let regenerated = generate();
+
+    assert_eq!(generated.tokens.to_string(), regenerated.tokens.to_string());
+    let value_repr = &generated
+        .report
+        .modules
+        .iter()
+        .find(|module| module.name == "mod_bindgen_enum_repr_missing_module")
+        .unwrap()
+        .enums
+        .iter()
+        .find(|enumeration| enumeration.name == "mod_bindgen_enum_repr_missing_module.Value")
+        .unwrap()
+        .variants[0]
+        .value_repr;
+
+    assert_eq!(value_repr, "<Marker instance>");
+    assert!(generated.tokens.to_string().contains("<Marker instance>"));
+}
+
+#[test]
 fn bindgen_flag_enum_falls_back_to_class_wrapper() {
     let generated_code = generate_bindings(
         indoc::indoc! { r#"

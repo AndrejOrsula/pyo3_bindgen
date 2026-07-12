@@ -1,7 +1,10 @@
 //! CLI tool for automatic generation of Rust FFI bindings to Python modules.
 
 use clap::Parser;
-use pyo3_bindgen::{DiagnosticSeverity, GenerationReport, OutputMetadata};
+use pyo3_bindgen::{
+    ArtifactStatus, DiagnosticSeverity, GenerationReport, OutputMetadata, RustArtifact,
+    TextArtifact,
+};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
@@ -11,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static LOCK_OWNER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     // Parse the CLI arguments
@@ -103,10 +106,13 @@ fn run(args: Args) -> Result<(), String> {
         }
     };
 
-    // Format the bindings with prettyplease
     let mut report = generated.report;
-    let parsed_bindings = match syn::parse2(generated.tokens) {
-        Ok(parsed_bindings) => parsed_bindings,
+    // CLI reports describe delivered artifacts, not internal generation stages.
+    // Clear token-stream metadata before canonicalization so every later failure
+    // report remains explicit that nothing reached its destination.
+    report.outputs.clear();
+    let artifact = match RustArtifact::from_tokens(generated.tokens) {
+        Ok(artifact) => artifact,
         Err(err) => {
             let message = format!("Failed to parse generated Rust bindings:\n{err}");
             report.push_error("generated_rust_parse_failed", None, message.clone());
@@ -118,19 +124,15 @@ fn run(args: Args) -> Result<(), String> {
             return Err(message);
         }
     };
-    let bindings = prettyplease::unparse(&parsed_bindings);
-    report.outputs = vec![OutputMetadata {
-        kind: output_target
-            .as_ref()
-            .map(|_| "file")
-            .unwrap_or("stdout")
-            .to_owned(),
-        path: output_target
-            .as_ref()
-            .map(|path| path.display().to_string()),
-        hash: pyo3_bindgen::stable_hash(bindings.as_bytes()),
-        bytes: bindings.len(),
-    }];
+    let delivered_output = || {
+        OutputMetadata::from_bytes(
+            output_target.as_ref().map(|_| "file").unwrap_or("stdout"),
+            output_target
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            artifact.bytes(),
+        )
+    };
 
     let mut failed = false;
     apply_warning_policy(&args, &mut report, &mut failed);
@@ -138,23 +140,28 @@ fn run(args: Args) -> Result<(), String> {
     if args.check {
         check_output(
             output_target.as_ref().unwrap(),
-            &bindings,
+            &artifact,
             &mut report,
             &mut failed,
         );
+        if !failed {
+            report.outputs.push(delivered_output());
+        }
     }
 
     if !args.check && !failed {
         // Write the bindings to a file if the `--output` argument is provided
         if let Some(output) = &output_target {
-            write_file_atomically(output, bindings.as_bytes())
+            artifact
+                .write(output)
                 .map_err(|err| format!("Failed to write to file {}: {err}", output.display()))?;
         } else {
             // Otherwise, print the bindings to STDOUT
             std::io::stdout()
-                .write_all(bindings.as_bytes())
+                .write_all(artifact.bytes())
                 .map_err(|err| format!("Failed to write generated bindings to stdout: {err}"))?;
         }
+        report.outputs.push(delivered_output());
     }
 
     let primary_error = failed.then(|| {
@@ -187,6 +194,8 @@ fn run(args: Args) -> Result<(), String> {
 
 fn validate_artifact_paths(output: Option<&Path>, report: Option<&Path>) -> Result<(), String> {
     for path in [output, report].into_iter().flatten() {
+        #[cfg(windows)]
+        validate_windows_artifact_path(path)?;
         reject_final_symlink(path)?;
     }
 
@@ -196,7 +205,7 @@ fn validate_artifact_paths(output: Option<&Path>, report: Option<&Path>) -> Resu
 
     let output_identity = artifact_identity_path(output)?;
     let report_identity = artifact_identity_path(report)?;
-    if artifact_identity_key(&output_identity) == artifact_identity_key(&report_identity) {
+    if artifact_identity_key(&output_identity)? == artifact_identity_key(&report_identity)? {
         return Err(format!(
             "--output/--output-dir and --report must refer to different files (both resolve to {})",
             output_identity.display()
@@ -206,16 +215,225 @@ fn validate_artifact_paths(output: Option<&Path>, report: Option<&Path>) -> Resu
     Ok(())
 }
 
-fn artifact_identity_key(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    #[cfg(windows)]
-    {
-        path.to_lowercase()
+#[cfg(windows)]
+fn validate_windows_artifact_path(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Prefix;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) if path.has_root() => {}
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    return Err(format!(
+                        "artifact path prefix {:?} is drive-relative; use an absolute drive path",
+                        prefix.as_os_str()
+                    ));
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    for (kind, value) in [("server", server), ("share", share)] {
+                        let value_units = value.encode_wide().collect::<Vec<_>>();
+                        validate_windows_component_syntax(&value_units).map_err(|reason| {
+                            format!(
+                                "UNC {kind} component {value:?} is not valid on Windows: {reason}"
+                            )
+                        })?;
+                    }
+                }
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                    return Err(format!(
+                        "artifact path prefix {:?} uses an unsupported Windows path namespace",
+                        prefix.as_os_str()
+                    ));
+                }
+            },
+            Component::Normal(component) => {
+                let component_units = component.encode_wide().collect::<Vec<_>>();
+                validate_windows_artifact_component(&component_units).map_err(|reason| {
+                    format!(
+                        "artifact path component {component:?} is not valid on Windows: {reason}"
+                    )
+                })?;
+            }
+            Component::RootDir | Component::CurDir | Component::ParentDir => {}
+        }
     }
-    #[cfg(not(windows))]
-    {
-        path.into_owned()
+
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_artifact_component(component: &[u16]) -> Result<(), &'static str> {
+    validate_windows_component_syntax(component)?;
+    let stem = component
+        .split(|unit| *unit == 0x2e)
+        .next()
+        .unwrap_or(component);
+    if windows_reserved_device_name(stem) {
+        return Err("uses a reserved DOS device name");
     }
+
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_component_syntax(component: &[u16]) -> Result<(), &'static str> {
+    if component.is_empty() {
+        return Err("is empty");
+    }
+    if component.iter().any(|unit| *unit <= 0x1f) {
+        return Err("contains a control character");
+    }
+    if component
+        .iter()
+        .any(|unit| matches!(*unit, 0x3c | 0x3e | 0x3a | 0x22 | 0x7c | 0x3f | 0x2a))
+    {
+        return Err("contains a Win32-forbidden character");
+    }
+    if matches!(component.last(), Some(0x2e | 0x20)) {
+        return Err("ends in a dot or space");
+    }
+
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn windows_reserved_device_name(stem: &[u16]) -> bool {
+    [
+        &b"CON"[..],
+        &b"PRN"[..],
+        &b"AUX"[..],
+        &b"NUL"[..],
+        &b"CONIN$"[..],
+        &b"CONOUT$"[..],
+    ]
+    .iter()
+    .any(|reserved| wide_eq_ignore_ascii_case(stem, reserved))
+        || (stem.len() == 4
+            && (wide_eq_ignore_ascii_case(&stem[..3], b"COM")
+                || wide_eq_ignore_ascii_case(&stem[..3], b"LPT"))
+            && matches!(stem[3], 0x31..=0x39 | 0x00b9 | 0x00b2 | 0x00b3))
+}
+
+#[cfg(any(windows, test))]
+fn wide_eq_ignore_ascii_case(value: &[u16], expected: &[u8]) -> bool {
+    value.len() == expected.len()
+        && value.iter().zip(expected).all(|(left, right)| {
+            let left = if matches!(*left, 0x61..=0x7a) {
+                *left - 0x20
+            } else {
+                *left
+            };
+            left == u16::from(*right)
+        })
+}
+
+#[cfg(windows)]
+fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let encoded = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    let uppercase = windows_file_system_uppercase(&encoded).map_err(|err| {
+        format!(
+            "Failed to normalize Windows artifact identity {}: {err}",
+            path.display()
+        )
+    })?;
+    Ok(uppercase.into_iter().flat_map(u16::to_le_bytes).collect())
+}
+
+#[cfg(windows)]
+fn windows_file_system_uppercase(input: &[u16]) -> io::Result<Vec<u16>> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut segment_start = 0;
+    let mut index = 0;
+    while index < input.len() {
+        let segment_len = match input[index] {
+            0xd800..=0xdbff if matches!(input.get(index + 1), Some(0xdc00..=0xdfff)) => 2,
+            0xd800..=0xdfff => {
+                append_windows_uppercase_segment(&input[segment_start..index], &mut output)?;
+                output.push(input[index]);
+                index += 1;
+                segment_start = index;
+                continue;
+            }
+            _ => 1,
+        };
+        index += segment_len;
+    }
+    append_windows_uppercase_segment(&input[segment_start..], &mut output)?;
+    Ok(output)
+}
+
+#[cfg(windows)]
+fn append_windows_uppercase_segment(input: &[u16], output: &mut Vec<u16>) -> io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Globalization::{
+        LCMapStringEx, LCMAP_UPPERCASE, LOCALE_NAME_INVARIANT,
+    };
+
+    if input.is_empty() {
+        return Ok(());
+    }
+    let input_len = i32::try_from(input.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows artifact identity exceeds the NLS API length limit",
+        )
+    })?;
+    // With LCMAP_LINGUISTIC_CASING absent, LCMapStringEx uses Windows file-system
+    // casing rules. This produces one stable identity for names Win32 compares
+    // case-insensitively while retaining raw UTF-16 for non-Unicode OS strings.
+    let required = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_UPPERCASE,
+            input.as_ptr(),
+            input_len,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if required == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let start = output.len();
+    output.resize(start + required as usize, 0);
+    let written = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_UPPERCASE,
+            input.as_ptr(),
+            input_len,
+            output[start..].as_mut_ptr(),
+            required,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if written == 0 {
+        output.truncate(start);
+        return Err(io::Error::last_os_error());
+    }
+    output.truncate(start + written as usize);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    Ok(path.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
+    Ok(path.to_string_lossy().into_owned().into_bytes())
 }
 
 struct ArtifactLockSet {
@@ -227,15 +445,18 @@ impl ArtifactLockSet {
         let mut identities = [output, report]
             .into_iter()
             .flatten()
-            .map(artifact_identity_path)
+            .map(|path| -> Result<(Vec<u8>, PathBuf), String> {
+                let identity = artifact_identity_path(path)?;
+                let key = artifact_identity_key(&identity)?;
+                Ok((key, identity))
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        identities.sort_by_key(|identity| artifact_identity_key(identity));
-        identities
-            .dedup_by(|left, right| artifact_identity_key(left) == artifact_identity_key(right));
+        identities.sort_by(|(left, _), (right, _)| left.cmp(right));
+        identities.dedup_by(|(left, _), (right, _)| left == right);
 
         let mut locks = Vec::with_capacity(identities.len());
-        for identity in identities {
-            locks.push(ArtifactLock::acquire(&identity)?);
+        for (key, identity) in identities {
+            locks.push(ArtifactLock::acquire(&identity, &key)?);
         }
         Ok(Self { _locks: locks })
     }
@@ -246,14 +467,14 @@ struct ArtifactLock {
 }
 
 impl ArtifactLock {
-    fn acquire(identity: &Path) -> Result<Self, String> {
-        let path = artifact_lock_path(identity)?;
+    fn acquire(identity: &Path, identity_key: &[u8]) -> Result<Self, String> {
+        let path = artifact_lock_path(identity_key)?;
         let owner = format!(
             "pid={}\ncreated_unix_ms={}\ntoken={}\nidentity={}\n",
             std::process::id(),
             unix_time_millis(),
-            ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed),
-            artifact_identity_key(identity)
+            LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
+            identity.display()
         );
 
         let mut file = open_artifact_lock(&path).map_err(|err| {
@@ -284,7 +505,7 @@ impl ArtifactLock {
     }
 }
 
-fn artifact_lock_path(identity: &Path) -> Result<PathBuf, String> {
+fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
     let directory = artifact_lock_directory();
     std::fs::create_dir_all(&directory).map_err(|err| {
         format!(
@@ -309,7 +530,7 @@ fn artifact_lock_path(identity: &Path) -> Result<PathBuf, String> {
     }
     secure_lock_directory(&directory)?;
 
-    let hash = pyo3_bindgen::stable_hash(artifact_identity_key(identity));
+    let hash = pyo3_bindgen::stable_hash(identity_key);
     Ok(directory.join(format!("{hash}.lock")))
 }
 
@@ -391,15 +612,26 @@ fn open_artifact_lock(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 fn open_artifact_lock(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
 
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .share_mode(0)
-        .open(path)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "artifact lock files must not be Windows reparse points",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -488,129 +720,6 @@ fn artifact_identity_path(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
-fn write_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let destination_permissions = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "artifact path {} must not be a symbolic link destination",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let file_name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("artifact path {} has no file name", path.display()),
-        )
-    })?;
-    let (temp_path, mut temp_file) = loop {
-        let nonce = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            nonce
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(temp_file) => break (temp_path, temp_file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    };
-
-    let staged = temp_file.write_all(contents).and_then(|()| {
-        if let Some(permissions) = destination_permissions {
-            std::fs::set_permissions(&temp_path, permissions)?;
-        }
-        temp_file.sync_all()
-    });
-    if let Err(err) = staged {
-        drop(temp_file);
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    drop(temp_file);
-
-    if let Err(err) = replace_file(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
-    }
-    sync_parent_directory(parent)?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file(staged: &Path, destination: &Path) -> io::Result<()> {
-    std::fs::rename(staged, destination)
-}
-
-#[cfg(windows)]
-fn replace_file(staged: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "Kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            existing_file_name: *const u16,
-            new_file_name: *const u16,
-            flags: u32,
-        ) -> i32;
-    }
-
-    let staged = staged
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let moved = unsafe {
-        MoveFileExW(
-            staged.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> io::Result<()> {
-    std::fs::File::open(parent)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 fn apply_warning_policy(args: &Args, report: &mut GenerationReport, failed: &mut bool) {
     let warning_count = report.warning_count();
     if args.deny_warnings && warning_count > 0 {
@@ -663,13 +772,13 @@ fn failure_with_report(
 
 fn check_output(
     output: &std::path::Path,
-    bindings: &str,
+    artifact: &RustArtifact,
     report: &mut GenerationReport,
     failed: &mut bool,
 ) {
-    match std::fs::read_to_string(output) {
-        Ok(existing) if existing == bindings => {}
-        Ok(_) => {
+    match artifact.check(output) {
+        Ok(ArtifactStatus::Current) => {}
+        Ok(ArtifactStatus::Drifted) => {
             report.push_error(
                 "output_drift",
                 Some(output.display().to_string()),
@@ -694,7 +803,8 @@ fn check_output(
 fn write_report(path: &std::path::Path, report: &GenerationReport) -> Result<(), String> {
     let report_json = serde_json::to_string_pretty(report)
         .map_err(|err| format!("Failed to serialize generation report: {err}"))?;
-    write_file_atomically(path, report_json.as_bytes())
+    TextArtifact::new(report_json)
+        .write(path)
         .map_err(|err| format!("Failed to write report {}: {err}", path.display()))
 }
 
@@ -753,6 +863,183 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_artifact_component_rejects_forbidden_characters() {
+        let component = "bad<name.rs".encode_utf16().collect::<Vec<_>>();
+
+        assert_eq!(
+            validate_windows_artifact_component(&component),
+            Err("contains a Win32-forbidden character")
+        );
+    }
+
+    #[test]
+    fn windows_artifact_component_rejects_control_characters() {
+        for control in [0, 1, 0x1f] {
+            let component = [b'o' as u16, b'k' as u16, control];
+
+            assert_eq!(
+                validate_windows_artifact_component(&component),
+                Err("contains a control character")
+            );
+        }
+    }
+
+    #[test]
+    fn windows_artifact_component_rejects_trailing_dot_or_space() {
+        for component in ["bindings.rs.", "bindings.rs "] {
+            let component = component.encode_utf16().collect::<Vec<_>>();
+
+            assert_eq!(
+                validate_windows_artifact_component(&component),
+                Err("ends in a dot or space")
+            );
+        }
+    }
+
+    #[test]
+    fn windows_artifact_component_rejects_reserved_device_names() {
+        for component in [
+            "CON",
+            "prn.txt",
+            "Aux.tar.gz",
+            "NUL.json",
+            "COM1.rs",
+            "com9",
+            "COM¹.rs",
+            "com²",
+            "COM³.log",
+            "LPT1.log",
+            "lpt9",
+            "LPT¹.rs",
+            "lpt²",
+            "LPT³.log",
+            "CONIN$",
+            "conout$.txt",
+        ] {
+            let component = component.encode_utf16().collect::<Vec<_>>();
+
+            assert_eq!(
+                validate_windows_artifact_component(&component),
+                Err("uses a reserved DOS device name")
+            );
+        }
+
+        for component in ["console.rs", "COM0.rs", "COM10.rs", "LPT0", "LPT10"] {
+            let component = component.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(validate_windows_artifact_component(&component), Ok(()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_path_validates_missing_parent_components() {
+        assert!(validate_windows_artifact_path(Path::new(r"valid\invalid.\bindings.rs")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_path_rejects_non_filesystem_namespaces() {
+        for path in [
+            r"\\.\NUL",
+            r"\\.\pipe\bindings.rs",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\bindings.rs",
+        ] {
+            let error = validate_windows_artifact_path(Path::new(path)).unwrap_err();
+            assert!(
+                error.contains("unsupported Windows path namespace"),
+                "unexpected error for {path}: {error}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_path_allows_absolute_disk_and_unc_namespaces() {
+        for path in [
+            r"C:\generated\bindings.rs",
+            r"\\?\C:\generated\bindings.rs",
+            r"\\server\share\generated\bindings.rs",
+            r"\\?\UNC\server\share\generated\bindings.rs",
+        ] {
+            assert_eq!(
+                validate_windows_artifact_path(Path::new(path)),
+                Ok(()),
+                "unexpected rejection for {path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_path_rejects_drive_relative_names() {
+        let error =
+            validate_windows_artifact_path(Path::new(r"C:generated\bindings.rs")).unwrap_err();
+        assert!(
+            error.contains("drive-relative"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_path_validates_unc_authority_components() {
+        for path in [
+            r"\\server.\share\bindings.rs",
+            r"\\server\share.\bindings.rs",
+        ] {
+            let error = validate_windows_artifact_path(Path::new(path)).unwrap_err();
+            assert!(
+                error.contains("UNC") && error.contains("ends in a dot or space"),
+                "unexpected error for {path}: {error}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_artifact_identity_uses_ordinal_upcase_without_loss() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let sigma = Path::new(r"C:\generated\Σ.rs");
+        let final_sigma = Path::new(r"C:\generated\ς.rs");
+        assert_eq!(
+            artifact_identity_key(sigma).unwrap(),
+            artifact_identity_key(final_sigma).unwrap()
+        );
+
+        let dotted_capital_i = Path::new("C:\\generated\\İ.rs");
+        let decomposed_lower_i = Path::new("C:\\generated\\i\u{307}.rs");
+        assert_ne!(
+            artifact_identity_key(dotted_capital_i).unwrap(),
+            artifact_identity_key(decomposed_lower_i).unwrap()
+        );
+
+        let first = PathBuf::from(OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0xd800,
+            b'.' as u16,
+            b'r' as u16,
+            b's' as u16,
+        ]));
+        let second = PathBuf::from(OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0xd801,
+            b'.' as u16,
+            b'r' as u16,
+            b's' as u16,
+        ]));
+        assert_ne!(
+            artifact_identity_key(&first).unwrap(),
+            artifact_identity_key(&second).unwrap()
+        );
+    }
 
     #[test]
     fn test_parser_all() {
@@ -848,13 +1135,43 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "pyo3_bindgen_lock_symlink_test_{}_{}",
             std::process::id(),
-            ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed),
+            LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let target = directory.join("target");
         let lock = directory.join("lock");
         std::fs::write(&target, "must stay unchanged").unwrap();
         symlink(&target, &lock).unwrap();
+
+        assert!(open_artifact_lock(&lock).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "must stay unchanged",
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn artifact_lock_refuses_windows_reparse_points() {
+        use std::os::windows::fs::symlink_file;
+
+        let directory = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_lock_symlink_test_{}_{}",
+            std::process::id(),
+            LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("target");
+        let lock = directory.join("lock");
+        std::fs::write(&target, "must stay unchanged").unwrap();
+        if let Err(error) = symlink_file(&target, &lock) {
+            let _ = std::fs::remove_dir_all(directory);
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("failed to create Windows symlink fixture: {error}");
+        }
 
         assert!(open_artifact_lock(&lock).is_err());
         assert_eq!(

@@ -6,7 +6,7 @@ use pyo3::{prelude::*, types::IntoPyDict};
 use rustc_hash::FxHashMap as HashMap;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Function {
     pub name: Path,
     pub typ: FunctionType,
@@ -15,14 +15,14 @@ pub struct Function {
     docstring: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum FunctionType {
     Function,
     Method { class_path: Path, typ: MethodType },
     Closure,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum MethodType {
     InstanceMethod,
     ClassMethod,
@@ -855,7 +855,7 @@ impl Function {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct Parameter {
     name: Ident,
     kind: ParameterKind,
@@ -909,7 +909,7 @@ impl FunctionType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 enum ParameterKind {
     PositionalOnly,
     PositionalOrKeyword,

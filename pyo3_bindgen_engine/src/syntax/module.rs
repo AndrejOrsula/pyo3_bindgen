@@ -10,6 +10,15 @@ use crate::{
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use serde::Serialize;
+
+const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
+
+#[derive(Serialize)]
+struct ImportedModuleFingerprint<'a> {
+    kind: &'static str,
+    module: &'a Module,
+}
 
 #[derive(Default)]
 pub(crate) struct GenerationStats {
@@ -44,7 +53,7 @@ fn enum_rust_ident(py_enum: &PyEnum) -> Option<syn::Ident> {
     rust_ident(py_enum.name.name(), SymbolKind::Enum)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Module {
     pub name: Path,
     pub prelude: Vec<Ident>,
@@ -57,12 +66,15 @@ pub struct Module {
     pub properties: Vec<Property>,
     pub docstring: Option<String>,
     pub is_package: bool,
+    #[serde(skip)]
     pub source_code: Option<String>,
+    #[serde(skip)]
     pub diagnostics: Vec<GenerationDiagnostic>,
     /// Content-derived hash of the source IR (external-IR path only).
     ///
     /// `Some` only when this module was built via [`Self::from_ir`]. Live imported
     /// modules instead derive their drift hash from the complete inspected structure.
+    #[serde(skip)]
     pub ir_input_hash: Option<String>,
 }
 
@@ -253,7 +265,13 @@ impl Module {
             .collect::<Result<Vec<_>>>()?;
 
         // Content-derived hash of the source IR (stable across regenerations).
-        let ir_input_hash = serde_json::to_vec(ir).ok().map(crate::report::stable_hash);
+        let ir_bytes = serde_json::to_vec(ir).map_err(|error| {
+            crate::PyBindgenError::CodegenError(format!(
+                "failed to serialize external IR input for module '{}': {error}",
+                ir.name
+            ))
+        })?;
+        let ir_input_hash = Some(crate::report::stable_hash(ir_bytes));
 
         Ok(Self {
             name,
@@ -283,14 +301,37 @@ impl Module {
     }
 
     pub fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
+        let name = Path::from_live_module(&module.name()?.to_string())?;
+        Self::parse_named(cfg, module, name)
+    }
+
+    pub(crate) fn parse_named(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        name: Path,
+    ) -> Result<Self> {
         let py = module.py();
 
-        // Extract the name of the module
-        let name = Path::from_py(&module.name().unwrap().to_string());
+        // Resolve `dir()` once. Custom modules may implement a stateful `__dir__`,
+        // and prelude comparison must describe the same attribute snapshot that is
+        // subsequently parsed.
+        let attr_names = module
+            .dir()?
+            .iter()
+            .map(|attr_name| {
+                let attr_name = attr_name.to_string();
+                Ident::try_from_py(&attr_name, || {
+                    format!("module '{name}' __dir__ returned an empty attribute name")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unique()
+            .collect_vec();
 
         // Extract the index of the module as prelude (if enabled)
         let prelude = if cfg.generate_preludes {
-            Self::extract_prelude(cfg, module, &name)
+            Self::extract_prelude(cfg, module, &name, &attr_names)?
         } else {
             Vec::new()
         };
@@ -300,7 +341,7 @@ impl Module {
 
         // Extract the list of all submodules for packages
         let mut submodules_to_process = if is_package {
-            Self::extract_submodules(cfg, module)?
+            Self::extract_submodules(cfg, module, &name)?
         } else {
             HashSet::default()
         };
@@ -316,13 +357,8 @@ impl Module {
         let diagnostics = std::cell::RefCell::new(Vec::new());
 
         // Extract the list of all attribute names in the module
-        module
-            .dir()?
-            .iter()
-            // Convert each attribute name to an identifier
-            .map(|attr_name| Ident::from_py(&attr_name.to_string()))
-            // Remove duplicates
-            .unique()
+        attr_names
+            .into_iter()
             // TODO: Try to first access the attribute via __dict__ because Python's descriptor protocol might change the attributes obtained via getattr()
             //       - For example, classmethod and staticmethod are converted to method/function
             //       - However, this might also change some of the parsing and it would need to be fixed
@@ -506,6 +542,8 @@ impl Module {
 
         // Process submodules
         let submodules = if cfg.traverse_submodules {
+            let mut submodules_to_process = submodules_to_process.into_iter().collect_vec();
+            submodules_to_process.sort_unstable();
             submodules_to_process
                 .into_iter()
                 .filter_map(|submodule_name| {
@@ -828,7 +866,7 @@ impl Module {
 
         // Embed the source code if the module was parsed directly from source code
         let embed_source_code_fn = if let Some(source_code) = &self.source_code {
-            let module_name = self.name.to_rs();
+            let module_name = self.name.to_py();
             let file_name = format!("{module_name}/__init__.py");
             quote::quote! {
                 /// Embed the Python source code of the module into the Python interpreter
@@ -855,7 +893,7 @@ impl Module {
         let provenance = if cfg.generate_provenance {
             let generator_version = env!("CARGO_PKG_VERSION");
             let module_name = self.name.to_py();
-            let input_hash = self.input_hash();
+            let input_hash = self.input_hash()?;
             quote::quote! {
                 #[doc(hidden)]
                 pub const PYO3_BINDGEN_GENERATOR_VERSION: &str = #generator_version;
@@ -973,7 +1011,7 @@ impl Module {
         parent_emitted: bool,
         modules: &mut Vec<ModuleReport>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
-    ) {
+    ) -> Result<()> {
         let emitted = parent_emitted && stats.emitted_modules.contains(&self.name);
         modules.push(ModuleReport {
             name: self.name.to_py(),
@@ -984,7 +1022,7 @@ impl Module {
             } else {
                 "imported_module".to_owned()
             },
-            input_hash: self.input_hash(),
+            input_hash: self.input_hash()?,
             source_hash: self
                 .source_code
                 .as_ref()
@@ -1007,24 +1045,40 @@ impl Module {
         diagnostics.extend(self.diagnostics.iter().cloned());
         if cfg.traverse_submodules {
             for submodule in &self.submodules {
-                submodule.collect_report_entries(cfg, stats, emitted, modules, diagnostics);
+                submodule.collect_report_entries(cfg, stats, emitted, modules, diagnostics)?;
             }
+        }
+        Ok(())
+    }
+
+    fn input_hash(&self) -> Result<String> {
+        if let Some(ir_input_hash) = &self.ir_input_hash {
+            Ok(ir_input_hash.clone())
+        } else if let Some(source_code) = &self.source_code {
+            Ok(crate::report::stable_hash(source_code.as_bytes()))
+        } else {
+            self.imported_module_fingerprint()
         }
     }
 
-    fn input_hash(&self) -> String {
-        if let Some(ir_input_hash) = &self.ir_input_hash {
-            ir_input_hash.clone()
-        } else if let Some(source_code) = &self.source_code {
-            crate::report::stable_hash(source_code.as_bytes())
-        } else {
-            crate::report::stable_hash_value(self)
-        }
+    fn imported_module_fingerprint(&self) -> Result<String> {
+        let fingerprint = ImportedModuleFingerprint {
+            kind: IMPORTED_MODULE_FINGERPRINT_KIND,
+            module: self,
+        };
+        let bytes = serde_json::to_vec(&fingerprint).map_err(|error| {
+            crate::PyBindgenError::CodegenError(format!(
+                "failed to serialize imported-module fingerprint for '{}': {error}",
+                self.name
+            ))
+        })?;
+        Ok(crate::report::stable_hash(bytes))
     }
 
     fn extract_submodules(
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
+        module_name: &Path,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
         let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
@@ -1037,24 +1091,28 @@ impl Module {
             .collect::<Result<Vec<_>>>()?;
 
         // Extract the names of all submodules via `pkgutil.iter_modules`
-        let module_name = Path::from_py(&module.name().unwrap().to_string());
         pkgutil
             .call_method1(pyo3::intern!(py, "iter_modules"), (module_paths,))?
             .try_iter()?
             .map(|submodule| {
-                Ok(Ident::from_py(
-                    &submodule?.getattr(pyo3::intern!(py, "name"))?.to_string(),
-                ))
+                let submodule_name = submodule?.getattr(pyo3::intern!(py, "name"))?.to_string();
+                Ident::try_from_py(&submodule_name, || {
+                    format!("pkgutil returned an empty submodule name for module '{module_name}'")
+                })
             })
             // Filter based on various configurable conditions
-            .filter(|submodule_name| {
-                submodule_name.as_ref().is_ok_and(|submodule_name| {
-                    cfg.is_attr_allowed(
-                        submodule_name,
-                        &module_name,
+            .filter_map(|submodule_name| match submodule_name {
+                Ok(submodule_name)
+                    if cfg.is_attr_allowed(
+                        &submodule_name,
+                        module_name,
                         &py.get_type::<pyo3::types::PyModule>(),
-                    )
-                })
+                    ) =>
+                {
+                    Some(Ok(submodule_name))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
             })
             .collect()
     }
@@ -1063,12 +1121,20 @@ impl Module {
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         module_name: &Path,
-    ) -> Vec<Ident> {
+        attr_names: &[Ident],
+    ) -> Result<Vec<Ident>> {
         // Extract the index (__all__) of the module if it exists
         let mut index_attr_names = if let Ok(index) = module.index() {
             index
                 .iter()
-                .map(|x| Ident::from_py(&x.to_string()))
+                .map(|x| {
+                    let attr_name = x.to_string();
+                    Ident::try_from_py(&attr_name, || {
+                        format!("module '{module_name}' __all__ contains an empty attribute name")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
                 .unique()
                 .collect()
         } else {
@@ -1078,17 +1144,15 @@ impl Module {
         // Compare the index with public attrs of the module
         // Return an empty vector if they are identical (no need to generate a prelude)
         {
-            let public_attr_names_set: HashSet<_> = module
-                .dir()
-                .unwrap_or_else(|_| unreachable!())
+            let public_attr_names_set: HashSet<_> = attr_names
                 .iter()
-                .map(|attr_name| Ident::from_py(&attr_name.to_string()))
                 .filter(|attr_name| !attr_name.as_py().starts_with('_'))
+                .cloned()
                 .collect();
             let index_attr_names_set: HashSet<_> = index_attr_names.iter().cloned().collect();
 
             if index_attr_names_set == public_attr_names_set {
-                return Vec::new();
+                return Ok(Vec::new());
             }
         }
 
@@ -1122,7 +1186,7 @@ impl Module {
             }
         });
 
-        index_attr_names
+        Ok(index_attr_names)
     }
 
     fn generate_prelude(
@@ -1267,5 +1331,175 @@ impl Module {
                 .submodules
                 .iter()
                 .any(|module| module.check_path_exists_recursive(path, consider_imports))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imported_fingerprint_fixture() -> Module {
+        let ir = serde_json::from_value(serde_json::json!({
+            "name": "fingerprint_fixture",
+            "docstring": "fixed fixture",
+            "is_package": true,
+            "prelude": ["Widget", "Mode"],
+            "imports": [{
+                "origin": "fingerprint_fixture.child.Item",
+                "target": "fingerprint_fixture.Item"
+            }],
+            "type_vars": ["fingerprint_fixture.T"],
+            "enums": [{
+                "name": "fingerprint_fixture.Mode",
+                "kind": "StrEnum",
+                "variants": [{"py_name": "FAST", "value_repr": "'fast'"}],
+                "aliases": [{
+                    "py_name": "QUICK",
+                    "target_py_name": "FAST",
+                    "value_repr": "'fast'"
+                }]
+            }],
+            "classes": [{
+                "name": "fingerprint_fixture.Widget",
+                "docstring": "fixture class",
+                "methods": [{
+                    "name": "fingerprint_fixture.Widget.render",
+                    "kind": {"Method": {"method_type": "Instance"}},
+                    "params": [
+                        {
+                            "name": "self",
+                            "kind": "PositionalOrKeyword",
+                            "annotation": "fingerprint_fixture.Widget"
+                        },
+                        {
+                            "name": "values",
+                            "kind": "PositionalOrKeyword",
+                            "annotation": "list[int]",
+                            "has_default": true
+                        }
+                    ],
+                    "return_type": "str",
+                    "docstring": "render values"
+                }],
+                "properties": [{
+                    "name": "fingerprint_fixture.Widget.enabled",
+                    "py_type": "bool",
+                    "setter_type": "bool",
+                    "readonly": false,
+                    "docstring": "enabled state",
+                    "setter_docstring": "set enabled state"
+                }]
+            }],
+            "functions": [{
+                "name": "fingerprint_fixture.make_widget",
+                "kind": "Function",
+                "params": [{
+                    "name": "name",
+                    "kind": "KeywordOnly",
+                    "annotation": "str"
+                }],
+                "return_type": "fingerprint_fixture.Widget"
+            }],
+            "properties": [{
+                "name": "fingerprint_fixture.version",
+                "py_type": "int",
+                "readonly": true
+            }],
+            "submodules": [{
+                "name": "fingerprint_fixture.child",
+                "is_package": false,
+                "type_vars": ["fingerprint_fixture.child.Item"]
+            }]
+        }))
+        .unwrap();
+        let mut module = Module::from_ir(&Config::default(), &ir).unwrap();
+
+        fn mark_imported(module: &mut Module) {
+            module.ir_input_hash = None;
+            module.submodules.iter_mut().for_each(mark_imported);
+        }
+        mark_imported(&mut module);
+        module
+    }
+
+    #[test]
+    fn imported_module_fingerprint_has_golden_value() {
+        let module = imported_fingerprint_fixture();
+
+        assert_eq!(
+            module.input_hash().unwrap(),
+            "fnv1a64:a57225823a4fa0e7",
+            "changing the imported-module fingerprint alters input hashes",
+        );
+    }
+
+    #[test]
+    fn imported_module_fingerprint_ignores_non_shape_fields() {
+        let module = imported_fingerprint_fixture();
+        let expected = module.imported_module_fingerprint().unwrap();
+
+        let mut changed = module.clone();
+        changed.source_code = Some("print('not part of imported shape')".to_owned());
+        changed.ir_input_hash = Some("fnv1a64:ffffffffffffffff".to_owned());
+        changed.diagnostics.push(GenerationDiagnostic {
+            severity: crate::DiagnosticSeverity::Warning,
+            code: "fixture_warning".to_owned(),
+            path: Some("fingerprint_fixture".to_owned()),
+            message: "not part of imported shape".to_owned(),
+        });
+
+        assert_eq!(changed.imported_module_fingerprint().unwrap(), expected);
+    }
+
+    #[test]
+    fn imported_module_fingerprint_tracks_shape_fields() {
+        let module = imported_fingerprint_fixture();
+        let expected = module.imported_module_fingerprint().unwrap();
+
+        let mut changed = module.clone();
+        changed.docstring = Some("changed fixture".to_owned());
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut changed = module.clone();
+        let mut import = changed.imports[0].clone();
+        import.target = Path::from_py("fingerprint_fixture.OtherItem");
+        changed.imports.push(import);
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut changed = module.clone();
+        let mut submodule = changed.submodules[0].clone();
+        submodule.name = Path::from_py("fingerprint_fixture.other_child");
+        changed.submodules.push(submodule);
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut changed = module.clone();
+        let mut py_enum = changed.enums[0].clone();
+        py_enum.name = Path::from_py("fingerprint_fixture.OtherMode");
+        changed.enums.push(py_enum);
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut changed = module.clone();
+        let mut class = changed.classes[0].clone();
+        class.name = Path::from_py("fingerprint_fixture.OtherWidget");
+        changed.classes.push(class);
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut changed = module.clone();
+        let mut function = changed.functions[0].clone();
+        function.name = Path::from_py("fingerprint_fixture.other_widget");
+        changed.functions.push(function);
+        assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+
+        let mut reordered = module.clone();
+        let mut function = reordered.functions[0].clone();
+        function.name = Path::from_py("fingerprint_fixture.other_widget");
+        reordered.functions.push(function);
+        let ordered_hash = reordered.imported_module_fingerprint().unwrap();
+        reordered.functions.swap(0, 1);
+        assert_ne!(
+            reordered.imported_module_fingerprint().unwrap(),
+            ordered_hash,
+            "fingerprints must preserve generation-relevant vector order",
+        );
     }
 }

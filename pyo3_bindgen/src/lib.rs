@@ -120,11 +120,12 @@ pub use pyo3;
 
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
-    stable_hash, ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr, EnumAliasReport,
-    EnumIr, EnumKindIr, EnumReport, EnumVariantIr, EnumVariantReport, FunctionIr, FunctionKindIr,
-    GeneratedBindings, GeneratedCounts, GenerationDiagnostic, GenerationReport, GeneratorMetadata,
-    ImportIr, MethodKindIr, ModuleIr, ModuleReport, OutputMetadata, ParameterIr, ParameterKindIr,
-    PropertyIr, PyBindgenError, PyBindgenResult, PythonMetadata, SchemaIr, SchemaSource,
+    stable_hash, ArtifactStatus, ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr,
+    EnumAliasReport, EnumIr, EnumKindIr, EnumReport, EnumVariantIr, EnumVariantReport, FunctionIr,
+    FunctionKindIr, GeneratedBindings, GeneratedCounts, GenerationDiagnostic, GenerationReport,
+    GeneratorMetadata, ImportIr, MethodKindIr, ModuleIr, ModuleReport, OutputMetadata, ParameterIr,
+    ParameterKindIr, PropertyIr, PyBindgenError, PyBindgenResult, PythonMetadata, RustArtifact,
+    SchemaIr, SchemaSource, TextArtifact,
 };
 
 // Public API re-exports from macros

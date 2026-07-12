@@ -1,5 +1,5 @@
 #[repr(transparent)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Ident(String);
 
 impl Ident {
@@ -11,6 +11,17 @@ impl Ident {
     pub fn from_py(value: &str) -> Self {
         debug_assert!(!value.is_empty());
         Self(Self::py_to_rs(value))
+    }
+
+    pub(crate) fn try_from_py(
+        value: &str,
+        empty_error: impl FnOnce() -> String,
+    ) -> crate::Result<Self> {
+        if value.is_empty() {
+            Err(crate::PyBindgenError::CodegenError(empty_error()))
+        } else {
+            Ok(Self::from_py(value))
+        }
     }
 
     pub fn into_rs(self) -> String {
@@ -103,6 +114,12 @@ mod tests {
         let ident = Ident::from_py("struct");
         assert_eq!(ident.as_rs(), "r#struct");
         assert_eq!(ident.as_py(), "struct");
+    }
+
+    #[test]
+    fn live_empty_identifier_is_rejected() {
+        let error = Ident::try_from_py("", || "empty live identifier".to_owned()).unwrap_err();
+        assert!(error.to_string().contains("empty live identifier"));
     }
 
     #[test]

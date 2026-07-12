@@ -355,7 +355,7 @@ fn newtype_path(
     (&segments).try_into().ok()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Class {
     pub name: Path,
     /// Author-supplied direct bases. Kept separate from the expanded ancestor
@@ -390,7 +390,14 @@ impl Class {
         let attr_names = class
             .dir()?
             .iter()
-            .map(|attr_name| Ident::from_py(&attr_name.to_string()))
+            .map(|attr_name| {
+                let attr_name = attr_name.to_string();
+                Ident::try_from_py(&attr_name, || {
+                    format!("class '{name}' __dir__ returned an empty attribute name")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .unique()
             .collect_vec();
 

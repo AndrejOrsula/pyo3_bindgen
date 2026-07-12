@@ -1,6 +1,6 @@
 use pyo3::types::PyAnyMethods;
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
@@ -91,9 +91,24 @@ pub enum DiagnosticSeverity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputMetadata {
     pub kind: String,
+    /// Human-readable OS path. This is display-only and may be lossy when the
+    /// underlying path is not valid Unicode.
     pub path: Option<String>,
     pub hash: String,
     pub bytes: usize,
+}
+
+impl OutputMetadata {
+    /// Describe an output from the exact bytes delivered to its consumer.
+    #[must_use]
+    pub fn from_bytes(kind: impl Into<String>, path: Option<String>, bytes: &[u8]) -> Self {
+        Self {
+            kind: kind.into(),
+            path,
+            hash: stable_hash(bytes),
+            bytes: bytes.len(),
+        }
+    }
 }
 
 impl GenerationReport {
@@ -193,12 +208,6 @@ pub(crate) fn warn(
 pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
     let mut hasher = StableFnv1a64::default();
     hasher.write(input.as_ref());
-    format!("fnv1a64:{:016x}", hasher.finish())
-}
-
-pub(crate) fn stable_hash_value(value: &impl Hash) -> String {
-    let mut hasher = StableFnv1a64::default();
-    value.hash(&mut hasher);
     format!("fnv1a64:{:016x}", hasher.finish())
 }
 

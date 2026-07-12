@@ -520,7 +520,7 @@ impl OutputType {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "num-complex", feature = "numpy")))]
 mod tests {
     use super::*;
 

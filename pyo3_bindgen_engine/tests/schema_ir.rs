@@ -1,8 +1,9 @@
 //! Tests for the external schema-source (IR) seam.
 
 use pyo3_bindgen_engine::{
-    ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
-    ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr,
+    FunctionKindIr, ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr,
+    SchemaIr,
 };
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
@@ -269,6 +270,45 @@ fn ir_path_is_python_free() {
     assert!(
         tokens.contains("PyResult < Inner >"),
         "typed getter should resolve to the Inner newtype: {tokens}"
+    );
+}
+
+#[test]
+fn external_ir_enum_value_repr_remains_caller_controlled() {
+    let mut module = empty_module("pkg", false);
+    module.enums.push(EnumIr {
+        name: "pkg.Value".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "PRIMARY".to_owned(),
+            value_repr: "<CallerValue object at 0xCAFE>".to_owned(),
+        }],
+        aliases: vec![EnumAliasIr {
+            py_name: "ALIAS".to_owned(),
+            target_py_name: "PRIMARY".to_owned(),
+            value_repr: "caller-supplied alias repr".to_owned(),
+        }],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let enumeration = &generated.report.modules[0].enums[0];
+
+    assert_eq!(
+        enumeration.variants[0].value_repr,
+        "<CallerValue object at 0xCAFE>"
+    );
+    assert_eq!(
+        enumeration.aliases[0].value_repr,
+        "caller-supplied alias repr"
     );
 }
 

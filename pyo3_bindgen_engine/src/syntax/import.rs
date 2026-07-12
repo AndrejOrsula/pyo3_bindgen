@@ -1,7 +1,7 @@
 use super::Path;
 use crate::{Config, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Import {
     pub origin: Path,
     pub target: Path,
@@ -66,7 +66,7 @@ impl Import {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum ImportType {
     ExternalImport,
     PackageReexport,

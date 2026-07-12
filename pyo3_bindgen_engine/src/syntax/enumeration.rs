@@ -4,9 +4,9 @@ use crate::{
     Config, Result,
 };
 use pyo3::prelude::*;
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct PyEnum {
     pub name: Path,
     kind: PyEnumKind,
@@ -15,7 +15,7 @@ pub struct PyEnum {
     docstring: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 enum PyEnumKind {
     Enum,
     IntEnum,
@@ -34,14 +34,14 @@ impl PyEnumKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 struct PyEnumVariant {
     py_name: String,
     rust_ident: Ident,
     value_repr: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 struct PyEnumAlias {
     py_name: String,
     rust_ident: Ident,
@@ -101,6 +101,7 @@ impl PyEnum {
         // Extract the raw (py_name, canonical_py_name, value_repr) triples, then run
         // the shared (pyo3-free) classification so the IR path stays byte-identical.
         let mut items = Vec::new();
+        let mut canonical_value_reprs: HashMap<String, String> = HashMap::default();
         for item in member_items.try_iter()? {
             let item = item?;
             let item = item
@@ -111,10 +112,15 @@ impl PyEnum {
             let canonical_py_name = member
                 .getattr(pyo3::intern!(py, "name"))?
                 .extract::<String>()?;
-            let value_repr = member
-                .getattr(pyo3::intern!(py, "value"))?
-                .repr()?
-                .to_string();
+            let value_repr = match canonical_value_reprs.get(&canonical_py_name) {
+                Some(value_repr) => value_repr.clone(),
+                None => {
+                    let value = member.getattr(pyo3::intern!(py, "value"))?;
+                    let value_repr = stable_live_value_repr(&value)?;
+                    canonical_value_reprs.insert(canonical_py_name.clone(), value_repr.clone());
+                    value_repr
+                }
+            };
             items.push((py_name, canonical_py_name, value_repr));
         }
         let (variants, aliases) = Self::classify_variants(&name, items)?;
@@ -528,4 +534,77 @@ impl PyEnum {
             Ok(PyEnumKind::Enum)
         }
     }
+}
+
+fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<String> {
+    if value.is_exact_instance_of::<pyo3::types::PyNone>()
+        || value.is_exact_instance_of::<pyo3::types::PyBool>()
+        || value.is_exact_instance_of::<pyo3::types::PyInt>()
+        || value.is_exact_instance_of::<pyo3::types::PyFloat>()
+        || value.is_exact_instance_of::<pyo3::types::PyComplex>()
+        || value.is_exact_instance_of::<pyo3::types::PyString>()
+        || value.is_exact_instance_of::<pyo3::types::PyBytes>()
+        || value.is_exact_instance_of::<pyo3::types::PyEllipsis>()
+        || value.is_exact_instance_of::<pyo3::types::PyNotImplemented>()
+    {
+        return Ok(value.repr()?.to_string());
+    }
+
+    if value.is_exact_instance_of::<pyo3::types::PyTuple>() {
+        let tuple = value
+            .cast::<pyo3::types::PyTuple>()
+            .map_err(pyo3::PyErr::from)?;
+        let values = tuple
+            .iter()
+            .map(|item| stable_live_value_repr(&item))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(match values.as_slice() {
+            [value] => format!("({value},)"),
+            values => format!("({})", values.join(", ")),
+        });
+    }
+
+    if value.is_exact_instance_of::<pyo3::types::PyFrozenSet>() {
+        let frozen_set = value
+            .cast::<pyo3::types::PyFrozenSet>()
+            .map_err(pyo3::PyErr::from)?;
+        let mut values = frozen_set
+            .iter()
+            .map(|item| stable_live_value_repr(&item))
+            .collect::<Result<Vec<_>>>()?;
+        values.sort();
+        return Ok(if values.is_empty() {
+            "frozenset()".to_owned()
+        } else {
+            format!("frozenset({{{}}})", values.join(", "))
+        });
+    }
+
+    Ok(format!("<{} instance>", stable_live_type_label(value)))
+}
+
+fn stable_live_type_label(value: &pyo3::Bound<pyo3::types::PyAny>) -> String {
+    let value_type = value.get_type();
+    let module = stable_type_string_attr(&value_type, "__module__");
+    let qualname = stable_type_string_attr(&value_type, "__qualname__");
+
+    if let (Some(module), Some(qualname)) = (&module, &qualname) {
+        return format!("{module}.{qualname}");
+    }
+    if let Some(qualname) = qualname {
+        return qualname;
+    }
+    stable_type_string_attr(&value_type, "__name__").unwrap_or_else(|| "opaque".to_owned())
+}
+
+fn stable_type_string_attr(
+    value_type: &pyo3::Bound<pyo3::types::PyType>,
+    name: &str,
+) -> Option<String> {
+    value_type
+        .getattr(name)
+        .ok()?
+        .extract::<String>()
+        .ok()
+        .filter(|value| !value.is_empty())
 }
