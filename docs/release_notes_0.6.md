@@ -21,6 +21,13 @@ Enum classes remain first-class output when Python inspection can describe them
 reliably. Mirror output preserves usable Rust naming and documents
 where Python runtime details force a fallback.
 
+## Generated names
+
+Rust names are now planned consistently across definitions, references, preludes,
+generated helpers, imports, and validation. Python functions or methods that collide
+with generated support receive deterministic `py_...` aliases instead of disappearing;
+irreconcilable type/value namespace collisions fail generation with a diagnostic.
+
 ## Report format
 
 CLI reports are part of the public release surface. The report format

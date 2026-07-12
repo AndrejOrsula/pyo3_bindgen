@@ -294,26 +294,6 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
     }
 }
 
-/// Sanitize a type name into a valid Rust struct/newtype identifier, mirroring the
-/// exact transform applied at the definition site in [`Class::generate`].
-///
-/// The sanitize-rename (`s_`-prefixing an otherwise-illegal Python name such as
-/// `Self`/`super`/`crate`) used to be applied ONLY at the definition site, so a
-/// cross-reference (a base class's `<Base>Methods` supertrait, or an ancestor upcast)
-/// resolved the raw Python name and emitted a dangling reference. Threading this single
-/// canonical transform through BOTH the definition and every reference site keeps them in
-/// lock-step. Returns [`None`] when even the sanitized form is not a valid identifier.
-pub(crate) fn sanitized_struct_ident(name: &Ident) -> Option<syn::Ident> {
-    if let Ok(ident) = name.try_into() {
-        return Some(ident);
-    }
-    let new_name = Ident::from_py(&format!(
-        "s_{}",
-        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-    ));
-    new_name.try_into().ok()
-}
-
 /// Resolve a base-class [`Path`] to its `<Base>Methods` trait path, relative to the
 /// module currently being generated.
 ///
@@ -341,7 +321,7 @@ fn methods_trait_path(
     // matches the definition site (which emits `<sanitized>Methods`); using the raw
     // Python name here produced a dangling `<Base>Methods` reference for a class whose
     // name was itself sanitized (e.g. `Self` -> `s_Self` -> `s_SelfMethods`).
-    let sanitized = sanitized_struct_ident(segments.name())?;
+    let sanitized = super::naming::rust_ident(segments.name(), super::naming::SymbolKind::Class)?;
     segments[n - 1] = Ident::from_rs(&format!("{sanitized}Methods"));
     (&segments).try_into().ok()
 }
@@ -370,7 +350,7 @@ fn newtype_path(
     if n == 0 {
         return None;
     }
-    let sanitized = sanitized_struct_ident(segments.name())?;
+    let sanitized = super::naming::rust_ident(segments.name(), super::naming::SymbolKind::Class)?;
     segments[n - 1] = Ident::from_rs(&sanitized.to_string());
     (&segments).try_into().ok()
 }
@@ -619,7 +599,10 @@ impl Class {
         // references (`<Base>Methods` supertraits, ancestor upcasts) stay in lock-step for a
         // class whose Python name requires sanitization (`Self` -> `s_Self`).
         let name = self.name.name();
-        let struct_ident: syn::Ident = match sanitized_struct_ident(name) {
+        let struct_ident: syn::Ident = match super::naming::rust_ident(
+            name,
+            super::naming::SymbolKind::Class,
+        ) {
             Some(ident) => {
                 if TryInto::<syn::Ident>::try_into(name).is_err() {
                     crate::report::warn(
@@ -752,11 +735,11 @@ impl Class {
         });
 
         // Get the names of all methods to avoid name clashes
-        let mut scoped_function_idents = self
-            .methods
-            .iter()
-            .map(|method| method.name.name())
-            .collect::<Vec<_>>();
+        let mut scoped_function_names = super::naming::NameAllocator::from_python_names(
+            self.methods.iter().map(|method| method.name.name()),
+            super::naming::SymbolKind::Function,
+        );
+        scoped_function_names.reserve_inherent_class_methods();
 
         // Generate the struct implementation blocks
         let mut struct_impl = proc_macro2::TokenStream::new();
@@ -768,7 +751,7 @@ impl Class {
             .map(|method| {
                 method.generate(
                     cfg,
-                    &scoped_function_idents,
+                    &mut scoped_function_names,
                     local_types,
                     diagnostics,
                     import_mode,
@@ -788,34 +771,10 @@ impl Class {
             })?;
         // Properties
         {
-            let mut scoped_function_idents_extra = Vec::with_capacity(2);
-            if self.methods.iter().any(|method| {
-                matches!(
-                    method.typ,
-                    FunctionType::Method {
-                        typ: MethodType::Constructor,
-                        ..
-                    }
-                )
-            }) {
-                scoped_function_idents_extra.push(Ident::from_py("new"));
-            }
-            if self.methods.iter().any(|method| {
-                matches!(
-                    method.typ,
-                    FunctionType::Method {
-                        typ: MethodType::Callable,
-                        ..
-                    }
-                )
-            }) {
-                scoped_function_idents_extra.push(Ident::from_py("call"));
-            }
-            scoped_function_idents.extend(scoped_function_idents_extra.iter());
             self.properties
                 .iter()
                 .map(|property| {
-                    property.generate(cfg, &scoped_function_idents, local_types, import_mode)
+                    property.generate(cfg, &mut scoped_function_names, local_types, import_mode)
                 })
                 .try_for_each(|def| {
                     match def? {
@@ -830,6 +789,7 @@ impl Class {
                     Result::Ok(())
                 })?;
         }
+        scoped_function_names.validate_resolutions()?;
 
         // Add the implementation block for the struct
         output.extend(quote::quote! {

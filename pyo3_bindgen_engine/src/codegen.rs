@@ -249,6 +249,7 @@ impl Codegen {
         if self.uses_external_ir() {
             self.expand_ir_base_closures();
         }
+        self.validate_root_type_namespace()?;
 
         // Embed the source code of the modules
         self.modules.iter_mut().for_each(|module| {
@@ -334,6 +335,28 @@ impl Codegen {
     /// external-IR path even when no class exists.
     fn has_any_collection(&self) -> bool {
         self.modules.iter().any(Module::mentions_collection)
+    }
+
+    fn validate_root_type_namespace(&self) -> Result<()> {
+        let mut symbols = crate::syntax::naming::SymbolTable::new("type");
+        if self.uses_external_ir() && (self.has_any_class() || self.has_any_collection()) {
+            for generated_name in [
+                crate::syntax::class::ROOT_TRAIT_NAME,
+                crate::syntax::class::PY_TYPE_MARKER_NAME,
+                crate::syntax::class::COLLECTION_WRAPPER_NAME,
+            ] {
+                symbols.register(generated_name, "generated root support")?;
+            }
+        }
+        for module in &self.modules {
+            if let Some(ident) = crate::syntax::naming::rust_ident(
+                module.name.name(),
+                crate::syntax::naming::SymbolKind::Module,
+            ) {
+                symbols.register(&ident.to_string(), module.name.to_py())?;
+            }
+        }
+        Ok(())
     }
 
     /// Collect every module name (recursively, including submodules) into a set,

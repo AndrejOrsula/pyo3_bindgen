@@ -23,15 +23,13 @@ impl TypeVar {
     ) -> Result<proc_macro2::TokenStream> {
         let typevar_ident: syn::Ident = {
             let name = self.name.name();
-            if let Ok(ident) = name.try_into() {
-                ident
-            } else {
-                // Sanitize the type variable name
-                let new_name = Ident::from_py(&format!(
-                    "t_{}",
-                    name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-                ));
-                if let Ok(sanitized_ident) = new_name.clone().try_into() {
+            if let Some(ident) = super::naming::rust_ident(name, super::naming::SymbolKind::TypeVar)
+            {
+                if TryInto::<syn::Ident>::try_into(name).is_ok() {
+                    ident
+                } else {
+                    // Sanitize the type variable name
+                    let new_name = Ident::from_rs(&ident.to_string());
                     crate::report::warn(
                         diagnostics,
                         "type_var_invalid_ident_renamed",
@@ -42,9 +40,10 @@ impl TypeVar {
                             self.name.parent().unwrap_or_default().join(&new_name.into())
                         ),
                     );
-                    sanitized_ident
-                } else {
-                    crate::report::warn(
+                    ident
+                }
+            } else {
+                crate::report::warn(
                         diagnostics,
                         "type_var_invalid_ident_skipped",
                         self.name.to_py(),
@@ -53,8 +52,7 @@ impl TypeVar {
                             self.name
                         ),
                     );
-                    return Ok(proc_macro2::TokenStream::new());
-                }
+                return Ok(proc_macro2::TokenStream::new());
             }
         };
         Ok(quote::quote! {

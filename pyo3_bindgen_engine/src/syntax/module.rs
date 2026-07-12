@@ -1,3 +1,4 @@
+use super::naming::{rust_ident, NameAllocator, SymbolKind, SymbolTable};
 use super::{
     AttributeVariant, Class, Function, FunctionImplementation, FunctionType, Ident, Import,
     ImportMode, Path, Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
@@ -31,33 +32,16 @@ impl<'a> GenerationState<'a> {
     }
 }
 
-/// Sanitize a module name into a valid Rust `mod` identifier, mirroring the transform
-/// applied at the definition site in [`Module::generate`]. Returns [`None`] when even the
-/// sanitized (`m_`-prefixed) form is not a valid identifier.
-///
-/// Shared so the parent module can compute a submodule's would-be Rust identifier
-/// to detect a name clash with a sibling class/enum before emitting both.
-pub(crate) fn sanitized_module_ident(name: &Ident) -> Option<syn::Ident> {
-    if let Ok(ident) = name.try_into() {
-        return Some(ident);
-    }
-    let new_name = Ident::from_py(&format!(
-        "m_{}",
-        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-    ));
-    new_name.try_into().ok()
-}
-
 /// The valid Rust identifier a class would be generated under (its `s_`-sanitized
 /// newtype name), or [`None`] if it would be skipped.
 fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
-    super::class::sanitized_struct_ident(class.name.name())
+    rust_ident(class.name.name(), SymbolKind::Class)
 }
 
 /// The valid Rust identifier an enum would be generated under (its `e_`-sanitized name),
 /// or [`None`] if it would be skipped.
 fn enum_rust_ident(py_enum: &PyEnum) -> Option<syn::Ident> {
-    super::enumeration::sanitized_enum_ident(py_enum.name.name())
+    rust_ident(py_enum.name.name(), SymbolKind::Enum)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -647,6 +631,7 @@ impl Module {
         import_mode: &ImportMode,
         state: &mut GenerationState<'_>,
     ) -> Result<proc_macro2::TokenStream> {
+        self.validate_type_namespace(cfg, top_level_modules)?;
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
 
@@ -677,11 +662,12 @@ impl Module {
         }
 
         // Get the names of all functions to avoid name clashes
-        let scoped_function_idents = self
-            .functions
-            .iter()
-            .map(|function| function.name.name())
-            .collect::<Vec<_>>();
+        let mut scoped_function_names = NameAllocator::from_python_names(
+            self.functions.iter().map(|function| function.name.name()),
+            SymbolKind::Function,
+        );
+        scoped_function_names
+            .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
 
         // Get all local types mapped to the full path
         let local_types = all_types
@@ -742,10 +728,6 @@ impl Module {
                 }
             }
         }
-        // Prelude
-        if cfg.generate_preludes {
-            module_content.extend(self.generate_prelude());
-        }
         // Type variables
         if cfg.generate_type_vars {
             for type_var in &self.type_vars {
@@ -788,7 +770,7 @@ impl Module {
             for function in &self.functions {
                 let generated = function.generate(
                     cfg,
-                    &scoped_function_idents,
+                    &mut scoped_function_names,
                     &local_types,
                     state.diagnostics,
                     import_mode,
@@ -805,8 +787,12 @@ impl Module {
         // Properties
         if cfg.generate_properties {
             for property in &self.properties {
-                let generated =
-                    property.generate(cfg, &scoped_function_idents, &local_types, import_mode)?;
+                let generated = property.generate(
+                    cfg,
+                    &mut scoped_function_names,
+                    &local_types,
+                    import_mode,
+                )?;
                 let FunctionImplementation::Function(generated) = generated else {
                     unreachable!("Methods in modules are not possible")
                 };
@@ -816,54 +802,15 @@ impl Module {
                 }
             }
         }
+        scoped_function_names.validate_resolutions()?;
+        // Prelude. Generated after functions/properties so aliases allocated by the
+        // naming plan are re-exported instead of their original colliding names.
+        if cfg.generate_preludes {
+            module_content.extend(self.generate_prelude(cfg, &scoped_function_names)?);
+        }
         // Submodules
         if cfg.traverse_submodules {
-            // A class/enum and a sibling submodule that resolve to the same Rust
-            // identifier would emit two conflicting items at module scope (e.g. both
-            // `pub struct Foo` and `pub mod Foo`), which fails to compile with `E0428`.
-            // Prior conflict handling only covered imports. Detect the clash here and drop
-            // the colliding submodule with a diagnostic (renaming a `mod` would silently
-            // break every path that references it), consistent with the item that already
-            // occupies the name winning.
-            let mut occupied_idents: HashSet<String> = HashSet::default();
-            if cfg.generate_classes {
-                occupied_idents.extend(
-                    self.classes
-                        .iter()
-                        .filter_map(class_rust_ident)
-                        .map(|ident| ident.to_string()),
-                );
-            }
-            if cfg.generate_enums {
-                occupied_idents.extend(
-                    self.enums
-                        .iter()
-                        .filter_map(enum_rust_ident)
-                        .map(|ident| ident.to_string()),
-                );
-            }
-
-            // Partition the submodules first (emitting clash diagnostics) so the mutable
-            // `diagnostics` borrow does not overlap the recursive `generate` calls below.
-            let mut submodules_to_emit = Vec::with_capacity(self.submodules.len());
-            for submodule in &self.submodules {
-                match sanitized_module_ident(submodule.name.name()) {
-                    Some(ident) if occupied_idents.contains(&ident.to_string()) => {
-                        crate::report::warn(
-                            state.diagnostics,
-                            "submodule_name_clash_skipped",
-                            submodule.name.to_py(),
-                            format!(
-                                "Submodule '{}' resolves to the Rust identifier '{ident}', which already names a class or enum in the same module; the submodule is skipped to avoid a conflicting item (E0428).",
-                                submodule.name,
-                            ),
-                        );
-                    }
-                    _ => submodules_to_emit.push(submodule),
-                }
-            }
-
-            for module in submodules_to_emit {
+            for module in &self.submodules {
                 let generated = module.generate(
                     cfg,
                     top_level_modules,
@@ -923,7 +870,7 @@ impl Module {
 
         // Finalize the module with its content
         let name = self.name.name();
-        let module_ident: syn::Ident = match sanitized_module_ident(name) {
+        let module_ident: syn::Ident = match rust_ident(name, SymbolKind::Module) {
             Some(ident) => {
                 if TryInto::<syn::Ident>::try_into(name).is_err() {
                     crate::report::warn(
@@ -963,6 +910,60 @@ impl Module {
         state.stats.counts.insert(self.name.clone(), counts);
 
         Ok(output)
+    }
+
+    fn validate_type_namespace(&self, cfg: &Config, top_level_modules: &[Self]) -> Result<()> {
+        let mut symbols = SymbolTable::new("type");
+
+        if cfg.generate_classes {
+            for class in &self.classes {
+                if let Some(ident) = class_rust_ident(class) {
+                    symbols.register(&ident.to_string(), class.name.to_py())?;
+                    symbols.register(
+                        &format!("{ident}Methods"),
+                        format!("{} methods trait", class.name.to_py()),
+                    )?;
+                }
+            }
+        }
+        if cfg.generate_enums {
+            for py_enum in &self.enums {
+                if let Some(ident) = enum_rust_ident(py_enum) {
+                    symbols.register(&ident.to_string(), py_enum.name.to_py())?;
+                }
+            }
+        }
+        if cfg.generate_type_vars {
+            for type_var in &self.type_vars {
+                if let Some(ident) = rust_ident(type_var.name.name(), SymbolKind::TypeVar) {
+                    symbols.register(&ident.to_string(), type_var.name.to_py())?;
+                }
+            }
+        }
+        if cfg.generate_imports {
+            for import in self.imports.iter().filter(|import| {
+                top_level_modules
+                    .iter()
+                    .any(|module| module.check_path_exists_recursive(&import.origin, false))
+            }) {
+                if !import.generate(cfg)?.is_empty() {
+                    let alias: syn::Ident = import.target.name().try_into()?;
+                    symbols.register(
+                        &alias.to_string(),
+                        format!("import {} as {}", import.origin, import.target),
+                    )?;
+                }
+            }
+        }
+        if cfg.traverse_submodules {
+            for submodule in &self.submodules {
+                if let Some(ident) = rust_ident(submodule.name.name(), SymbolKind::Module) {
+                    symbols.register(&ident.to_string(), submodule.name.to_py())?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(crate) fn collect_report_entries(
@@ -1124,7 +1125,11 @@ impl Module {
         index_attr_names
     }
 
-    fn generate_prelude(&self) -> Result<proc_macro2::TokenStream> {
+    fn generate_prelude(
+        &self,
+        cfg: &Config,
+        name_plan: &NameAllocator,
+    ) -> Result<proc_macro2::TokenStream> {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
             return Ok(proc_macro2::TokenStream::new());
@@ -1134,15 +1139,13 @@ impl Module {
         let exports = self
             .prelude
             .iter()
-            // Retain only attributes that are within self.modules, self.classes, self.functions, self.type_vars, self.properties
-            .filter(|&ident| self.check_ident_exists_immediate(ident, false))
+            .filter_map(|ident| self.prelude_rust_ident(ident, cfg, name_plan))
             .map(|ident| {
-                let ident: syn::Ident = ident.try_into()?;
-                Ok(quote::quote! {
+                quote::quote! {
                     #ident,
-                })
+                }
             })
-            .collect::<Result<proc_macro2::TokenStream>>()?;
+            .collect::<proc_macro2::TokenStream>();
 
         // Return empty prelude if there are no exports
         if exports.is_empty() {
@@ -1150,25 +1153,103 @@ impl Module {
         }
 
         // Finalize the prelude with its content
-        let prelude_ident: syn::Ident = {
-            let mut i = 0;
-            loop {
-                let ident = Ident::from_py(&format!(
-                    "call{}",
-                    if i > 0 { i.to_string() } else { String::new() }
-                ));
-                if !self.check_ident_exists_immediate(&ident, true) {
-                    break ident;
-                }
-                i += 1;
+        let mut names = super::naming::NameAllocator::default();
+        for (name, kind) in self
+            .submodules
+            .iter()
+            .map(|item| (item.name.name(), SymbolKind::Module))
+            .chain(
+                self.classes
+                    .iter()
+                    .map(|item| (item.name.name(), SymbolKind::Class)),
+            )
+            .chain(
+                self.enums
+                    .iter()
+                    .map(|item| (item.name.name(), SymbolKind::Enum)),
+            )
+            .chain(
+                self.functions
+                    .iter()
+                    .map(|item| (item.name.name(), SymbolKind::Function)),
+            )
+            .chain(
+                self.properties
+                    .iter()
+                    .map(|item| (item.name.name(), SymbolKind::Function)),
+            )
+            .chain(
+                self.type_vars
+                    .iter()
+                    .map(|item| (item.name.name(), SymbolKind::TypeVar)),
+            )
+            .chain(
+                self.imports
+                    .iter()
+                    .map(|item| (item.target.name(), SymbolKind::Function)),
+            )
+        {
+            if let Some(ident) = rust_ident(name, kind) {
+                names.reserve_ident(&ident);
             }
         }
-        .try_into()?;
+        let prelude_ident = names.allocate("prelude");
         Ok(quote::quote! {
             pub mod #prelude_ident {
                 pub use super::{#exports};
             }
         })
+    }
+
+    fn prelude_rust_ident(
+        &self,
+        name: &Ident,
+        cfg: &Config,
+        name_plan: &NameAllocator,
+    ) -> Option<syn::Ident> {
+        if cfg.traverse_submodules
+            && self
+                .submodules
+                .iter()
+                .any(|module| module.name.name() == name)
+        {
+            return rust_ident(name, SymbolKind::Module);
+        }
+        if cfg.generate_enums && self.enums.iter().any(|py_enum| py_enum.name.name() == name) {
+            return rust_ident(name, SymbolKind::Enum);
+        }
+        if cfg.generate_classes && self.classes.iter().any(|class| class.name.name() == name) {
+            return rust_ident(name, SymbolKind::Class);
+        }
+        if cfg.generate_functions
+            && self
+                .functions
+                .iter()
+                .any(|function| function.name.name() == name)
+        {
+            return name_plan
+                .resolved(name)
+                .or_else(|| rust_ident(name, SymbolKind::Function));
+        }
+        if cfg.generate_type_vars
+            && self
+                .type_vars
+                .iter()
+                .any(|type_var| type_var.name.name() == name)
+        {
+            return rust_ident(name, SymbolKind::TypeVar);
+        }
+        if cfg.generate_properties
+            && self
+                .properties
+                .iter()
+                .any(|property| property.name.name() == name)
+        {
+            return name_plan
+                .resolved(name)
+                .or_else(|| rust_ident(name, SymbolKind::Function));
+        }
+        None
     }
 
     fn check_path_exists_recursive(&self, path: &Path, consider_imports: bool) -> bool {
@@ -1186,34 +1267,5 @@ impl Module {
                 .submodules
                 .iter()
                 .any(|module| module.check_path_exists_recursive(path, consider_imports))
-    }
-
-    fn check_ident_exists_immediate(&self, ident: &Ident, consider_imports: bool) -> bool {
-        (consider_imports
-            && self
-                .imports
-                .iter()
-                .any(|import| import.target.name() == ident))
-            || self
-                .submodules
-                .iter()
-                .any(|module| module.name.name() == ident)
-            || self
-                .enums
-                .iter()
-                .any(|py_enum| py_enum.name.name() == ident)
-            || self.classes.iter().any(|class| class.name.name() == ident)
-            || self
-                .functions
-                .iter()
-                .any(|function| function.name.name() == ident)
-            || self
-                .type_vars
-                .iter()
-                .any(|type_var| type_var.name.name() == ident)
-            || self
-                .properties
-                .iter()
-                .any(|property| property.name.name() == ident)
     }
 }

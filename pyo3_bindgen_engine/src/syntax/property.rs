@@ -1,4 +1,4 @@
-use super::{FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
+use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
 use crate::{typing::Type, Config, Result};
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
@@ -189,7 +189,7 @@ impl Property {
     pub fn generate(
         &self,
         cfg: &Config,
-        scoped_function_idents: &[&Ident],
+        name_allocator: &mut super::naming::NameAllocator,
         local_types: &HashMap<Path, Path>,
         import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
@@ -199,14 +199,14 @@ impl Property {
 
                 // Getter
                 let impl_fn = self
-                    .generate_getter(cfg, scoped_function_idents, local_types, import_mode)?
+                    .generate_getter(cfg, name_allocator, local_types, import_mode)?
                     .impl_fn;
                 functions.extend(quote::quote! { pub #impl_fn });
 
                 // Setter (if mutable)
                 if self.is_mutable {
                     let impl_fn = self
-                        .generate_setter(cfg, scoped_function_idents, local_types, import_mode)?
+                        .generate_setter(cfg, name_allocator, local_types, import_mode)?
                         .impl_fn;
                     functions.extend(quote::quote! { pub #impl_fn });
                 }
@@ -218,19 +218,14 @@ impl Property {
                 let mut impl_fn = proc_macro2::TokenStream::new();
 
                 // Getter
-                let getter =
-                    self.generate_getter(cfg, scoped_function_idents, local_types, import_mode)?;
+                let getter = self.generate_getter(cfg, name_allocator, local_types, import_mode)?;
                 trait_fn.extend(getter.trait_fn);
                 impl_fn.extend(getter.impl_fn);
 
                 // Setter (if mutable)
                 if self.is_mutable {
-                    let setter = self.generate_setter(
-                        cfg,
-                        scoped_function_idents,
-                        local_types,
-                        import_mode,
-                    )?;
+                    let setter =
+                        self.generate_setter(cfg, name_allocator, local_types, import_mode)?;
                     trait_fn.extend(setter.trait_fn);
                     impl_fn.extend(setter.impl_fn);
                 }
@@ -243,7 +238,7 @@ impl Property {
     pub fn generate_getter(
         &self,
         cfg: &Config,
-        scoped_function_idents: &[&Ident],
+        name_allocator: &mut super::naming::NameAllocator,
         local_types: &HashMap<Path, Path>,
         import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
@@ -263,32 +258,17 @@ impl Property {
         // Function
         let function_ident: syn::Ident = {
             let name = self.name.name();
-            if let Ok(ident) = name.try_into() {
-                if scoped_function_idents.contains(&name)
-                    || crate::config::FORBIDDEN_FUNCTION_NAMES.contains(&name.as_py())
-                {
-                    let getter_name = Ident::from_py(&format!("get_{}", name.as_py()));
-                    if scoped_function_idents.contains(&&getter_name)
-                        || crate::config::FORBIDDEN_FUNCTION_NAMES.contains(&getter_name.as_py())
-                    {
-                        return Ok(TraitMethod::empty());
-                    } else {
-                        getter_name.try_into()?
-                    }
-                } else {
-                    ident
-                }
-            } else {
-                let getter_name = Ident::from_py(&format!("get_{}", name.as_py()));
-                if scoped_function_idents.contains(&&getter_name)
-                    || crate::config::FORBIDDEN_FUNCTION_NAMES.contains(&getter_name.as_py())
-                {
-                    return Ok(TraitMethod::empty());
-                } else {
-                    getter_name.try_into()?
-                }
+            match super::naming::rust_ident(name, super::naming::SymbolKind::Function) {
+                Some(ident) if name_allocator.claim(&ident) => ident,
+                Some(_) => name_allocator
+                    .allocate_prefixed("get_", name)
+                    .ok_or_else(|| {
+                        syn::Error::new(proc_macro2::Span::call_site(), "invalid property name")
+                    })?,
+                None => return Ok(TraitMethod::empty()),
             }
         };
+        name_allocator.record_resolution(self.name.name(), &function_ident);
         let param_name = self.name.name().as_py();
         let param_type = self.annotation.clone().into_rs_owned(local_types);
         match &self.owner {
@@ -349,7 +329,7 @@ impl Property {
     pub fn generate_setter(
         &self,
         cfg: &Config,
-        scoped_function_idents: &[&Ident],
+        name_allocator: &mut super::naming::NameAllocator,
         local_types: &HashMap<Path, Path>,
         import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
@@ -367,16 +347,11 @@ impl Property {
         }
 
         // Function
-        let function_ident: syn::Ident = {
-            let setter_name = Ident::from_py(&format!("set_{}", self.name.name().as_py()));
-            if scoped_function_idents.contains(&&setter_name)
-                || crate::config::FORBIDDEN_FUNCTION_NAMES.contains(&setter_name.as_py())
-            {
-                return Ok(TraitMethod::empty());
-            } else {
-                setter_name.try_into()?
-            }
-        };
+        let function_ident = name_allocator
+            .allocate_prefixed("set_", self.name.name())
+            .ok_or_else(|| {
+                syn::Error::new(proc_macro2::Span::call_site(), "invalid property name")
+            })?;
         let param_name = self.name.name().as_py();
         // Use the setter's own annotation (the live path derives it from `fset`; the IR
         // path from `setter_type`, falling back to the getter type when absent) so the

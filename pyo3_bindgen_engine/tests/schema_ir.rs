@@ -2,7 +2,7 @@
 
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
-    MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
@@ -35,6 +35,57 @@ fn class(name: &str, base_classes: Vec<String>) -> ClassIr {
 
 fn cstr(value: &str) -> std::ffi::CString {
     std::ffi::CString::new(value).unwrap()
+}
+
+#[test]
+fn module_function_named_obj_is_generated() {
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.obj".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn obj"),
+        "a valid Python module function must not be silently dropped: {tokens}"
+    );
+}
+
+#[test]
+fn live_module_function_named_obj_is_generated() {
+    pyo3::Python::initialize();
+    let tokens = pyo3::Python::attach(|py| {
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr("def obj() -> int:\n    return 1\n").as_c_str(),
+            cstr("reserved_name.py").as_c_str(),
+            cstr("reserved_name").as_c_str(),
+        )
+        .unwrap();
+        Codegen::default()
+            .module(&module)
+            .unwrap()
+            .generate()
+            .unwrap()
+            .to_string()
+    });
+
+    assert!(
+        tokens.contains("fn obj"),
+        "live introspection must not silently drop a valid Python function: {tokens}"
+    );
 }
 
 /// (a) A hand-built `SchemaIr` for a tiny module emits byte-identical tokens to the
@@ -1586,11 +1637,10 @@ fn underscore_param_synthetic_name_avoids_real_param_collision() {
     );
 }
 
-/// A Python static method whose name collides with a generated inherent-API method
-/// (`bind`, `as_any`, `clone_ref`, `into_py_any`, `from_py_any`) would emit a second
-/// `pub fn` in the same inherent `impl` block → E0592. It must be skipped.
+/// A Python static method whose name collides with the generated inherent class API must
+/// remain callable under a deterministic Rust alias instead of disappearing.
 #[test]
-fn static_method_colliding_with_inherent_api_is_skipped() {
+fn static_method_colliding_with_inherent_api_is_renamed() {
     let mut widget = class("pkg.Widget", vec![]);
     widget.methods = vec![FunctionIr {
         name: "pkg.Widget.bind".to_owned(),
@@ -1619,11 +1669,403 @@ fn static_method_colliding_with_inherent_api_is_skipped() {
         .unwrap()
         .to_string();
 
-    // The generated static method would dispatch to Python via `intern!(py, "bind")` in
-    // its body; the inherent accessor never does. A skipped static method emits nothing,
-    // so no such dispatch must appear.
     assert!(
-        !tokens.contains("intern ! (py , \"bind\")"),
-        "a static method named `bind` must be skipped, not emitted as a colliding fn: {tokens}"
+        tokens.contains("pub fn py_bind") && tokens.contains("intern ! (py , \"bind\")"),
+        "a static method named `bind` must be emitted as `py_bind`: {tokens}"
     );
+}
+
+#[test]
+fn static_method_named_repr_is_generated() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.repr".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: "str".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("intern ! (py , \"repr\")"),
+        "a non-colliding Python static method must be emitted: {tokens}"
+    );
+}
+
+#[test]
+fn module_property_named_bind_keeps_its_name() {
+    let mut module = empty_module("pkg", false);
+    module.properties.push(PropertyIr {
+        name: "pkg.bind".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: None,
+        readonly: true,
+        docstring: None,
+        setter_docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn bind"),
+        "module properties do not share the class inherent namespace: {tokens}"
+    );
+    assert!(
+        !tokens.contains("fn get_bind"),
+        "module property was unnecessarily renamed: {tokens}"
+    );
+}
+
+#[test]
+fn generated_all_reexports_use_a_prelude_module() {
+    let mut module = empty_module("pkg", false);
+    module.prelude.push("value".to_owned());
+    module.functions.push(FunctionIr {
+        name: "pkg.value".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub mod prelude"),
+        "Python __all__ re-exports should live in a self-describing module: {tokens}"
+    );
+    assert!(
+        !tokens.contains("pub mod call"),
+        "the prelude module must not use callable-method naming: {tokens}"
+    );
+}
+
+#[test]
+fn class_name_cannot_collide_with_generated_methods_trait() {
+    let mut module = empty_module("pkg", false);
+    module.classes = vec![
+        class("pkg.Widget", vec![]),
+        class("pkg.WidgetMethods", vec![]),
+    ];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("WidgetMethods"),
+        "collision with a generated methods trait must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn live_class_name_cannot_collide_with_generated_methods_trait() {
+    pyo3::Python::initialize();
+    let error = pyo3::Python::attach(|py| {
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr("class Widget:\n    pass\n\nclass WidgetMethods:\n    pass\n").as_c_str(),
+            cstr("live_collision.py").as_c_str(),
+            cstr("live_collision").as_c_str(),
+        )
+        .unwrap();
+        Codegen::default().module(&module).unwrap().generate()
+    })
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("WidgetMethods"),
+        "live naming collisions must be rejected before emitting invalid Rust: {error}"
+    );
+}
+
+#[test]
+fn type_var_cannot_collide_with_class_symbol() {
+    let mut module = empty_module("pkg", false);
+    module.classes.push(class("pkg.Widget", vec![]));
+    module.type_vars.push("pkg.Widget".to_owned());
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("Widget"),
+        "type aliases and classes share Rust's type namespace: {error}"
+    );
+}
+
+#[test]
+fn sanitized_function_names_cannot_collide() {
+    let mut module = empty_module("pkg", false);
+    module.functions = ["pkg.not-valid", "pkg.f_not_valid"]
+        .into_iter()
+        .map(|name| FunctionIr {
+            name: name.to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        })
+        .collect();
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("f_not_valid"),
+        "sanitized Rust value collisions must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn sanitized_live_function_names_cannot_collide() {
+    pyo3::Python::initialize();
+    let error = pyo3::Python::attach(|py| {
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr(
+                "def original() -> int:\n    return 1\n\nglobals()['not-valid'] = original\n\ndef f_not_valid() -> int:\n    return 2\n",
+            )
+            .as_c_str(),
+            cstr("live_value_collision.py").as_c_str(),
+            cstr("live_value_collision").as_c_str(),
+        )
+        .unwrap();
+        Codegen::default().module(&module).unwrap().generate()
+    })
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("f_not_valid"),
+        "live Rust value collisions must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn sanitized_method_names_cannot_collide() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = ["not-valid", "f_not_valid"]
+        .into_iter()
+        .map(|name| FunctionIr {
+            name: name.to_owned(),
+            kind: FunctionKindIr::Method {
+                method_type: MethodKindIr::Static,
+            },
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        })
+        .collect();
+    let mut module = empty_module("pkg", false);
+    module.classes.push(widget);
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("f_not_valid"),
+        "sanitized class-method collisions must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn sanitized_top_level_module_names_cannot_collide() {
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![empty_module("Self", false), empty_module("m_Self", false)],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("m_Self"),
+        "top-level Rust module collisions must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn sanitized_live_top_level_module_names_cannot_collide() {
+    pyo3::Python::initialize();
+    let error = pyo3::Python::attach(|py| {
+        let first = pyo3::types::PyModule::from_code(
+            py,
+            cstr("").as_c_str(),
+            cstr("Self.py").as_c_str(),
+            cstr("Self").as_c_str(),
+        )
+        .unwrap();
+        let second = pyo3::types::PyModule::from_code(
+            py,
+            cstr("").as_c_str(),
+            cstr("m_Self.py").as_c_str(),
+            cstr("m_Self").as_c_str(),
+        )
+        .unwrap();
+        Codegen::default()
+            .module(&first)
+            .unwrap()
+            .module(&second)
+            .unwrap()
+            .generate()
+    })
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("m_Self"),
+        "live root module collisions must be diagnosed: {error}"
+    );
+}
+
+#[test]
+fn top_level_module_cannot_collide_with_generated_root_type() {
+    let reserved = empty_module("PyObjectBase", false);
+    let mut package = empty_module("pkg", false);
+    package.classes.push(class("pkg.Widget", vec![]));
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![reserved, package],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("PyObjectBase"),
+        "generated root symbols must participate in collision validation: {error}"
+    );
+}
+
+#[test]
+fn import_alias_cannot_collide_with_class_symbol() {
+    let mut module = empty_module("pkg", true);
+    module.classes.push(class("pkg.Widget", vec![]));
+    module.submodules.push(empty_module("pkg.bar", false));
+    module.imports.push(ImportIr {
+        origin: "pkg.bar".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("Widget"),
+        "import aliases must participate in Rust type collision validation: {error}"
+    );
+}
+
+#[test]
+fn prelude_uses_the_same_sanitized_name_as_its_class() {
+    let mut module = empty_module("pkg", false);
+    module.classes.push(class("pkg.Self", vec![]));
+    module.prelude.push("Self".to_owned());
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub struct s_Self") && tokens.contains("super :: { s_Self"),
+        "prelude references must share the class definition's canonical name: {tokens}"
+    );
+}
+
+#[test]
+fn module_function_colliding_with_provenance_constant_is_renamed() {
+    let mut module = empty_module("pkg", false);
+    module.prelude.push("PYO3_BINDGEN_MODULE_NAME".to_owned());
+    module.functions.push(FunctionIr {
+        name: "pkg.PYO3_BINDGEN_MODULE_NAME".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "str".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn py_PYO3_BINDGEN_MODULE_NAME")
+            && tokens.contains("\"PYO3_BINDGEN_MODULE_NAME\""),
+        "generated metadata must not erase or collide with Python functions: {tokens}"
+    );
+    assert!(
+        tokens.contains("super :: { py_PYO3_BINDGEN_MODULE_NAME"),
+        "prelude must re-export the resolved function alias, not the metadata constant: {tokens}"
+    );
+}
+
+#[test]
+fn provenance_name_is_available_when_provenance_is_disabled() {
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.PYO3_BINDGEN_MODULE_NAME".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "str".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::new(Config::builder().generate_provenance(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("fn PYO3_BINDGEN_MODULE_NAME"));
+    assert!(!tokens.contains("fn py_PYO3_BINDGEN_MODULE_NAME"));
 }

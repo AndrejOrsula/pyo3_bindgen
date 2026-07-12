@@ -6,20 +6,6 @@ use crate::{
 use pyo3::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
 
-/// Sanitize an enum name into a valid Rust `enum` identifier, mirroring the transform
-/// applied at the definition site in [`PyEnum::generate`]. Returns [`None`] when even the
-/// sanitized (`e_`-prefixed) form is not a valid identifier.
-pub(crate) fn sanitized_enum_ident(name: &Ident) -> Option<syn::Ident> {
-    if let Ok(ident) = name.try_into() {
-        return Some(ident);
-    }
-    let new_name = Ident::from_py(&format!(
-        "e_{}",
-        name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-    ));
-    new_name.try_into().ok()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PyEnum {
     pub name: Path,
@@ -213,7 +199,7 @@ impl PyEnum {
 
         for (py_name, canonical_py_name, value_repr) in items {
             if py_name == canonical_py_name {
-                let rust_ident = sanitize_variant_ident(&py_name).ok_or_else(|| {
+                let rust_ident = super::naming::enum_variant_ident(&py_name).ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
                         "Cannot generate Rust enum variant for Python member '{name}.{py_name}'"
                     ))
@@ -230,13 +216,13 @@ impl PyEnum {
                     value_repr,
                 });
             } else {
-                let rust_ident = sanitize_variant_ident(&py_name).ok_or_else(|| {
+                let rust_ident = super::naming::enum_variant_ident(&py_name).ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
                         "Cannot generate Rust enum alias for Python member '{name}.{py_name}'"
                     ))
                 })?;
                 let target_rust_ident =
-                    sanitize_variant_ident(&canonical_py_name).ok_or_else(|| {
+                    super::naming::enum_variant_ident(&canonical_py_name).ok_or_else(|| {
                         crate::PyBindgenError::CodegenError(format!(
                             "Cannot generate Rust enum alias target for Python member '{name}.{py_name}'"
                         ))
@@ -280,7 +266,10 @@ impl PyEnum {
         diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let name = self.name.name();
-        let enum_ident: syn::Ident = match sanitized_enum_ident(name) {
+        let enum_ident: syn::Ident = match super::naming::rust_ident(
+            name,
+            super::naming::SymbolKind::Enum,
+        ) {
             Some(ident) => {
                 if TryInto::<syn::Ident>::try_into(name).is_err() {
                     crate::report::warn(
@@ -538,48 +527,5 @@ impl PyEnum {
         } else {
             Ok(PyEnumKind::Enum)
         }
-    }
-}
-
-fn sanitize_variant_ident(py_name: &str) -> Option<Ident> {
-    let mut rust_name = String::new();
-    let mut uppercase_next = true;
-    for c in py_name.chars() {
-        if c.is_ascii_alphanumeric() {
-            if rust_name.is_empty() && c.is_ascii_digit() {
-                rust_name.push('V');
-            }
-            if uppercase_next {
-                rust_name.push(c.to_ascii_uppercase());
-                uppercase_next = false;
-            } else {
-                rust_name.push(c.to_ascii_lowercase());
-            }
-        } else {
-            uppercase_next = true;
-        }
-    }
-
-    if rust_name.is_empty() {
-        return None;
-    }
-
-    let ident = Ident::from_py(&rust_name);
-    syn::parse_str::<syn::Ident>(ident.as_rs()).ok()?;
-    Some(ident)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitize_variant_ident_upper_camel_cases_python_names() {
-        assert_eq!(sanitize_variant_ident("RED").unwrap().as_rs(), "Red");
-        assert_eq!(
-            sanitize_variant_ident("rgb_array").unwrap().as_rs(),
-            "RgbArray"
-        );
-        assert_eq!(sanitize_variant_ident("2d").unwrap().as_rs(), "V2d");
     }
 }

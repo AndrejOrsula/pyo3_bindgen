@@ -4,6 +4,7 @@ pub(crate) mod enumeration;
 pub(crate) mod function;
 pub(crate) mod import;
 pub(crate) mod module;
+pub(crate) mod naming;
 pub(crate) mod property;
 pub(crate) mod type_var;
 

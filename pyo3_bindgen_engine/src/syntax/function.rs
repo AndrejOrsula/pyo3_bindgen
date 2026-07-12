@@ -469,7 +469,7 @@ impl Function {
     pub fn generate(
         &self,
         cfg: &Config,
-        scoped_function_idents: &[&Ident],
+        name_allocator: &mut super::naming::NameAllocator,
         local_types: &HashMap<Path, Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
         import_mode: &ImportMode,
@@ -489,42 +489,66 @@ impl Function {
         // Function signature
         let function_ident: syn::Ident = {
             let name = self.name.name();
-            if let Ok(ident) = name.try_into() {
-                if crate::config::FORBIDDEN_FUNCTION_NAMES.contains(&name.as_py()) {
-                    return Ok(FunctionImplementation::empty_function());
-                } else {
-                    ident
-                }
-            } else {
-                // Sanitize the function name
-                let new_name = Ident::from_py(&format!(
-                    "f_{}",
-                    name.as_py().replace(|c: char| !c.is_alphanumeric(), "_")
-                ));
-                if let Ok(sanitized_ident) = new_name.clone().try_into() {
+            if let Some(ident) =
+                super::naming::rust_ident(name, super::naming::SymbolKind::Function)
+            {
+                if matches!(self.typ, FunctionType::Function | FunctionType::Closure)
+                    && name_allocator.is_generated(name)
+                {
+                    let aliased_ident = name_allocator.allocate(&format!("py_{}", name.as_py()));
                     crate::report::warn(
                         diagnostics,
-                        "function_invalid_ident_renamed",
+                        "function_generated_name_renamed",
                         self.name.to_py(),
                         format!(
-                            "Function '{}' is an invalid Rust ident for a function name. Renamed to '{}'.",
-                            self.name,
-                            self.name.parent().unwrap_or_default().join(&new_name.into())
-                        ),
-                    );
-                    sanitized_ident
-                } else {
-                    crate::report::warn(
-                        diagnostics,
-                        "function_invalid_ident_skipped",
-                        self.name.to_py(),
-                        format!(
-                            "Function '{}' is an invalid Rust ident for a function name. Renaming failed. Bindings will not be generated.",
+                            "Function '{}' conflicts with generated module support. Renamed to '{aliased_ident}'.",
                             self.name
                         ),
                     );
-                    return Ok(FunctionImplementation::empty_function());
+                    aliased_ident
+                } else if matches!(self.typ, FunctionType::Method { .. })
+                    && super::naming::conflicts_with_inherent_class_method(name)
+                {
+                    let aliased_ident = name_allocator.allocate(&format!("py_{}", name.as_py()));
+                    crate::report::warn(
+                        diagnostics,
+                        "method_inherent_name_renamed",
+                        self.name.to_py(),
+                        format!(
+                            "Method '{}' conflicts with the generated inherent class API. Renamed to '{aliased_ident}'.",
+                            self.name
+                        ),
+                    );
+                    aliased_ident
+                } else {
+                    if TryInto::<syn::Ident>::try_into(name).is_err() {
+                        crate::report::warn(
+                            diagnostics,
+                            "function_invalid_ident_renamed",
+                            self.name.to_py(),
+                            format!(
+                                "Function '{}' is an invalid Rust ident for a function name. Renamed to '{}'.",
+                                self.name,
+                                self.name
+                                    .parent()
+                                    .unwrap_or_default()
+                                    .join(&Ident::from_rs(&ident.to_string()).into())
+                            ),
+                        );
+                    }
+                    ident
                 }
+            } else {
+                crate::report::warn(
+                    diagnostics,
+                    "function_invalid_ident_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Function '{}' is an invalid Rust ident for a function name. Renaming failed. Bindings will not be generated.",
+                        self.name
+                    ),
+                );
+                return Ok(FunctionImplementation::empty_function());
             }
         };
         let param_idents: Vec<syn::Ident> = self
@@ -556,6 +580,7 @@ impl Function {
                 typ: MethodType::InstanceMethod,
                 ..
             } => {
+                name_allocator.record_resolution(self.name.name(), &function_ident);
                 quote::quote! {
                     fn #function_ident<'py>(
                         &self,
@@ -568,20 +593,8 @@ impl Function {
                 typ: MethodType::Callable,
                 ..
             } => {
-                let call_fn_ident: syn::Ident = {
-                    let mut i = 0;
-                    loop {
-                        let ident = Ident::from_py(&format!(
-                            "call{}",
-                            if i > 0 { i.to_string() } else { String::new() }
-                        ));
-                        if !scoped_function_idents.contains(&&ident) {
-                            break ident;
-                        }
-                        i += 1;
-                    }
-                }
-                .try_into()?;
+                let call_fn_ident = name_allocator.allocate("call");
+                name_allocator.record_resolution(self.name.name(), &call_fn_ident);
                 quote::quote! {
                     fn #call_fn_ident<'py>(
                         &self,
@@ -594,20 +607,8 @@ impl Function {
                 typ: MethodType::Constructor,
                 ..
             } => {
-                let new_fn_ident: syn::Ident = {
-                    let mut i = 0;
-                    loop {
-                        let ident = Ident::from_py(&format!(
-                            "new{}",
-                            if i > 0 { i.to_string() } else { String::new() }
-                        ));
-                        if !scoped_function_idents.contains(&&ident) {
-                            break ident;
-                        }
-                        i += 1;
-                    }
-                }
-                .try_into()?;
+                let new_fn_ident = name_allocator.allocate("new");
+                name_allocator.record_resolution(self.name.name(), &new_fn_ident);
                 quote::quote! {
                     pub fn #new_fn_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -616,6 +617,15 @@ impl Function {
                 }
             }
             _ => {
+                if !matches!(
+                    self.typ,
+                    FunctionType::Method {
+                        typ: MethodType::Unknown,
+                        ..
+                    }
+                ) {
+                    name_allocator.record_resolution(self.name.name(), &function_ident);
+                }
                 quote::quote! {
                     pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
