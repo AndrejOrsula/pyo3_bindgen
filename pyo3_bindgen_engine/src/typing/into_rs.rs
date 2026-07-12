@@ -34,14 +34,7 @@ impl Type {
             Self::PyDict {
                 key_type,
                 value_type,
-            } if !key_type.is_hashable()
-                || value_type
-                    .clone()
-                    .into_rs(local_types)
-                    .owned
-                    .to_string()
-                    .contains("PyAny") =>
-            {
+            } if Self::dict_requires_py_dict(key_type, value_type, local_types) => {
                 quote! {
                     let #ident = ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?;
                 }
@@ -93,14 +86,7 @@ impl Type {
                 Self::PyDict {
                     key_type,
                     value_type,
-                } if !key_type.is_hashable()
-                    || value_type
-                        .clone()
-                        .into_rs(local_types)
-                        .owned
-                        .to_string()
-                        .contains("PyAny") =>
-                {
+                } if Self::dict_requires_py_dict(key_type, value_type, local_types) => {
                     if is_var_keyword {
                         // The synthetic `**kwargs` param is forwarded as `Some(&kwargs)`,
                         // which needs a materialized dict; a missing value becomes an
@@ -131,9 +117,17 @@ impl Type {
         }
     }
 
+    fn dict_requires_py_dict(
+        key_type: &Self,
+        value_type: &Self,
+        local_types: &HashMap<Path, Path>,
+    ) -> bool {
+        !key_type.is_hashable() || value_type.clone().into_rs(local_types).contains_py_any
+    }
+
     fn into_rs(self, local_types: &HashMap<Path, Path>) -> OutputType {
         match self {
-            Self::PyAny | Self::Unknown => OutputType::new(
+            Self::PyAny | Self::Unknown => OutputType::new_dynamic(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                 quote!(impl ::pyo3::IntoPyObject<'py>),
             ),
@@ -148,19 +142,24 @@ impl Type {
 
             // Enums
             Self::Optional(inner_type) => {
-                let inner_type = inner_type.into_rs(local_types).owned;
-                OutputType::new_identical(quote!(::std::option::Option<#inner_type>))
+                let inner_type = inner_type.into_rs(local_types);
+                let contains_py_any = inner_type.contains_py_any;
+                let inner_type = inner_type.owned;
+                OutputType::new_identical_with_dynamic(
+                    quote!(::std::option::Option<#inner_type>),
+                    contains_py_any,
+                )
             }
             Self::Union(_inner_types) => {
                 // TODO: Support Rust enums where possible | alternatively, overload functions for each variant
-                OutputType::new(
+                OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
             Self::PyNone => {
                 // TODO: Determine if PyNone is even possible
-                OutputType::new(
+                OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
@@ -188,13 +187,16 @@ impl Type {
                     .and_then(|relative_path| relative_path.try_into().ok());
                 match wrapper {
                     Some(wrapper) => {
-                        let inner_type = inner_type.into_rs(local_types).owned;
-                        OutputType::new(
+                        let inner_type = inner_type.into_rs(local_types);
+                        let contains_py_any = inner_type.contains_py_any;
+                        let inner_type = inner_type.owned;
+                        OutputType::new_with_dynamic(
                             quote!(#wrapper<#inner_type>),
                             quote!(&#wrapper<#inner_type>),
+                            contains_py_any,
                         )
                     }
-                    None => OutputType::new(
+                    None => OutputType::new_dynamic(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                         quote!(impl ::pyo3::IntoPyObject<'py>),
                     ),
@@ -205,21 +207,24 @@ impl Type {
             // `dims == [M, N]` yields `[[T; N]; M]`. The element type maps exactly
             // like a scalar of the same Python type.
             Self::FixedArray(elem, dims) => {
-                let elem_ty = elem.into_rs(local_types).owned;
+                let elem_ty = elem.into_rs(local_types);
+                let contains_py_any = elem_ty.contains_py_any;
+                let elem_ty = elem_ty.owned;
                 let mut owned = quote!(#elem_ty);
                 for &dim in dims.iter().rev() {
                     let len = proc_macro2::Literal::usize_unsuffixed(dim);
                     owned = quote!([#owned; #len]);
                 }
-                OutputType::new(quote!(#owned), quote!(&#owned))
+                OutputType::new_with_dynamic(quote!(#owned), quote!(&#owned), contains_py_any)
             }
             Self::PyDict {
                 key_type,
                 value_type,
             } => {
-                let value_type = value_type.into_rs(local_types).owned;
-                if key_type.is_hashable() && !value_type.to_string().contains("PyAny") {
+                let value_type = value_type.into_rs(local_types);
+                if key_type.is_hashable() && !value_type.contains_py_any {
                     let key_type = key_type.into_rs(local_types).owned;
+                    let value_type = value_type.owned;
                     OutputType::new(
                         quote!(::std::collections::HashMap<#key_type, #value_type>),
                         quote!(&::std::collections::HashMap<#key_type, #value_type>),
@@ -246,8 +251,14 @@ impl Type {
                 }
             }
             Self::PyList(inner_type) => {
-                let inner_type = inner_type.into_rs(local_types).owned;
-                OutputType::new(quote!(Vec<#inner_type>), quote!(&[#inner_type]))
+                let inner_type = inner_type.into_rs(local_types);
+                let contains_py_any = inner_type.contains_py_any;
+                let inner_type = inner_type.owned;
+                OutputType::new_with_dynamic(
+                    quote!(Vec<#inner_type>),
+                    quote!(&[#inner_type]),
+                    contains_py_any,
+                )
             }
             Self::PySet(inner_type) => {
                 // Only lower to a typed `HashSet<T>` when the element is known to be
@@ -286,9 +297,19 @@ impl Type {
                 } else {
                     let inner_types = inner_types
                         .into_iter()
-                        .map(|inner_type| inner_type.into_rs(local_types).owned)
+                        .map(|inner_type| inner_type.into_rs(local_types))
                         .collect_vec();
-                    OutputType::new_identical(quote!((#(#inner_types),*)))
+                    let contains_py_any = inner_types
+                        .iter()
+                        .any(|inner_type| inner_type.contains_py_any);
+                    let inner_types = inner_types
+                        .into_iter()
+                        .map(|inner_type| inner_type.owned)
+                        .collect_vec();
+                    OutputType::new_identical_with_dynamic(
+                        quote!((#(#inner_types),*)),
+                        contains_py_any,
+                    )
                 }
             }
 
@@ -325,7 +346,7 @@ impl Type {
             Self::PyDelta => {
                 // `Duration` does not round-trip cleanly through PyO3 conversion traits yet.
                 // OutputType::new_identical(quote!(::std::time::Duration))
-                OutputType::new(
+                OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
@@ -357,7 +378,7 @@ impl Type {
             ),
             Self::PyEllipsis => {
                 // TODO: Determine if PyEllipsis is even possible
-                OutputType::new(
+                OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
@@ -373,7 +394,7 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyFunction>),
             ),
             #[cfg(not(all(not(Py_LIMITED_API), not(PyPy))))]
-            Self::PyFunction { .. } => OutputType::new(
+            Self::PyFunction { .. } => OutputType::new_dynamic(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                 quote!(impl ::pyo3::IntoPyObject<'py>),
             ),
@@ -403,11 +424,6 @@ impl Type {
             unreachable!()
         };
 
-        // Try to map the external types
-        if let Some(external_type) = Self::try_map_external_type(&type_name) {
-            return external_type;
-        }
-
         // Try to map the local types
         let type_name_without_delimiters = type_name
             .split_once('[')
@@ -417,8 +433,14 @@ impl Type {
             return OutputType::new(quote!(#relative_path), quote!(&#relative_path));
         }
 
+        // External adapters are fallback mappings. An explicitly generated local type
+        // with the same spelling remains the source of truth.
+        if let Some(external_type) = Self::try_map_external_type(&type_name) {
+            return external_type;
+        }
+
         // Unhandled types
-        OutputType::new(
+        OutputType::new_dynamic(
             quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
             quote!(impl ::pyo3::IntoPyObject<'py>),
         )
@@ -426,23 +448,15 @@ impl Type {
 
     fn try_map_external_type(type_name: &str) -> Option<OutputType> {
         // TODO: Handle types from other packages with Rust bindings here
-        match type_name {
+        let base_type = type_name
+            .split_once('[')
+            .map_or(type_name, |(base_type, _)| base_type);
+        match base_type {
             #[cfg(feature = "numpy")]
-            numpy_ndarray
-                if numpy_ndarray
-                    .split_once('[')
-                    .map_or(numpy_ndarray, |s| s.0)
-                    .split('.')
-                    .next_back()
-                    .unwrap_or(numpy_ndarray)
-                    .to_lowercase()
-                    == "ndarray" =>
-            {
-                Some(OutputType::new(
-                    quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
-                    quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
-                ))
-            }
+            "numpy.ndarray" => Some(OutputType::new(
+                quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+            )),
             _ => None,
         }
     }
@@ -452,6 +466,7 @@ impl Type {
 struct OutputType {
     owned: Rc<proc_macro2::TokenStream>,
     borrowed: Rc<proc_macro2::TokenStream>,
+    contains_py_any: bool,
 }
 
 impl OutputType {
@@ -459,6 +474,27 @@ impl OutputType {
         Self {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
+            contains_py_any: false,
+        }
+    }
+
+    fn new_dynamic(owned: proc_macro2::TokenStream, borrowed: proc_macro2::TokenStream) -> Self {
+        Self {
+            owned: Rc::new(owned),
+            borrowed: Rc::new(borrowed),
+            contains_py_any: true,
+        }
+    }
+
+    fn new_with_dynamic(
+        owned: proc_macro2::TokenStream,
+        borrowed: proc_macro2::TokenStream,
+        contains_py_any: bool,
+    ) -> Self {
+        Self {
+            owned: Rc::new(owned),
+            borrowed: Rc::new(borrowed),
+            contains_py_any,
         }
     }
 
@@ -467,6 +503,19 @@ impl OutputType {
         Self {
             owned: output_type.clone(),
             borrowed: output_type,
+            contains_py_any: false,
+        }
+    }
+
+    fn new_identical_with_dynamic(
+        output_type: proc_macro2::TokenStream,
+        contains_py_any: bool,
+    ) -> Self {
+        let output_type = Rc::new(output_type);
+        Self {
+            owned: output_type.clone(),
+            borrowed: output_type,
+            contains_py_any,
         }
     }
 }

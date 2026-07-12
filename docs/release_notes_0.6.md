@@ -28,6 +28,12 @@ generated helpers, imports, and validation. Python functions or methods that col
 with generated support receive deterministic `py_...` aliases instead of disappearing;
 irreconcilable type/value namespace collisions fail generation with a diagnostic.
 
+## Type lowering
+
+Dictionary lowering now tracks dynamic `PyAny` content semantically, so local types whose
+names merely contain `PyAny` remain typed. Local generated types take precedence over
+optional external adapters; the NumPy adapter matches `numpy.ndarray` explicitly.
+
 ## Report format
 
 CLI reports are part of the public release surface. The report format

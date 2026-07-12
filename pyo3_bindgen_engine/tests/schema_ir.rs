@@ -1877,6 +1877,54 @@ fn sanitized_live_function_names_cannot_collide() {
 }
 
 #[test]
+fn dict_value_named_pyanything_remains_typed() {
+    let mut module = empty_module("pkg", false);
+    module.classes.push(class("pkg.PyAnything", vec![]));
+    module.functions.push(FunctionIr {
+        name: "pkg.consume".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "values".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "dict[str, pkg.PyAnything]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("HashMap < :: std :: string :: String , PyAnything >"),
+        "a concrete local type must not be mistaken for PyAny: {tokens}"
+    );
+    assert!(
+        !tokens.contains("IntoPyDict :: into_py_dict (p_values"),
+        "typed HashMap input should not be preconverted to PyDict: {tokens}"
+    );
+}
+
+#[test]
+fn dict_with_nested_any_value_uses_py_dict() {
+    let tokens = tokens_for_param_annotation("dict[str, list[Any]]");
+
+    assert!(tokens.contains("IntoPyDict < 'py >"), "{tokens}");
+    assert!(
+        tokens.contains("IntoPyDict :: into_py_dict (p_x"),
+        "nested PyAny must retain PyDict preprocessing: {tokens}"
+    );
+    assert!(!tokens.contains("HashMap"), "{tokens}");
+}
+
+#[test]
 fn sanitized_method_names_cannot_collide() {
     let mut widget = class("pkg.Widget", vec![]);
     widget.methods = ["not-valid", "f_not_valid"]

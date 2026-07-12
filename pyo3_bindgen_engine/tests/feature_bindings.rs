@@ -1,7 +1,7 @@
 #![cfg(any(feature = "num-complex", feature = "numpy"))]
 
 use pyo3_bindgen_engine::{
-    Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
+    ClassIr, Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
 };
 
 fn generated_function(annotation: &str) -> String {
@@ -117,4 +117,51 @@ fn generated_numpy_binding_compiles_for_consumers() {
         "numpy = \"=0.29.0\"",
         &generated,
     );
+}
+
+#[cfg(feature = "numpy")]
+#[test]
+fn local_ndarray_class_wins_over_numpy_adapter() {
+    let module = ModuleIr {
+        name: "pkg".to_owned(),
+        docstring: None,
+        is_package: false,
+        classes: vec![ClassIr {
+            name: "pkg.ndarray".to_owned(),
+            base_classes: vec![],
+            docstring: None,
+            methods: vec![],
+            properties: vec![],
+        }],
+        enums: vec![],
+        functions: vec![FunctionIr {
+            name: "pkg.echo".to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![ParameterIr {
+                name: "value".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "pkg.ndarray".to_owned(),
+                has_default: false,
+            }],
+            return_type: "pkg.ndarray".to_owned(),
+            docstring: None,
+        }],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("p_value : & ndarray"), "{tokens}");
+    assert!(!tokens.contains("numpy :: PyUntypedArray"), "{tokens}");
 }
