@@ -90,8 +90,20 @@ jobs:
       - name: stable | cargo clippy
         if: ${{ matrix.toolchain == 'stable' }}
         run: cargo clippy --workspace --all-targets --all-features --locked --no-deps --verbose -- --deny warnings
+      - name: stable | Install cargo-hack
+        if: ${{ matrix.toolchain == 'stable' }}
+        uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-hack
+        with:
+          tool: cargo-hack@0.6.45
+      - name: stable | feature powerset
+        if: ${{ matrix.toolchain == 'stable' }}
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo hack --workspace --exclude examples --feature-powerset --locked check --all-targets
       - name: stable | individual feature consumers
         if: ${{ matrix.toolchain == 'stable' }}
+        env:
+          RUSTFLAGS: "-D warnings"
         run: |
           cargo test -p pyo3_bindgen_engine --test feature_bindings --features num-complex --locked --verbose
           cargo test -p pyo3_bindgen_engine --test feature_bindings --features numpy --locked --verbose
@@ -235,12 +247,22 @@ jobs:
             --output pypy-bindings.rs
 
   deny:
+    name: dependencies | ${{ matrix.manifest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - Cargo.toml
+          - pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
+          - pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2.0.20
+      - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2.0.20; cargo-deny 0.19.8
         with:
-          command: check advisories bans licenses sources
+          manifest-path: ${{ matrix.manifest }}
+          command: check
+          command-arguments: --config deny.toml --allow license-exception-not-encountered advisories bans licenses sources

@@ -184,6 +184,33 @@ fn release_version_examples_track_workspace_package_version() {
 }
 
 #[test]
+fn feature_consumer_fixtures_track_workspace_pyo3() {
+    let root = workspace_root();
+    let pyo3_version = workspace_pyo3_version(&root);
+    let manifest_pin = format!(r#"pyo3 = {{ version = "={pyo3_version}""#);
+    let lock_pin = format!("name = \"pyo3\"\nversion = \"{pyo3_version}\"");
+
+    for fixture in ["num_complex_consumer", "numpy_consumer"] {
+        let fixture = root
+            .join("pyo3_bindgen_engine/tests/fixtures")
+            .join(fixture);
+        let manifest = std::fs::read_to_string(fixture.join("Cargo.toml"))
+            .expect("feature consumer manifest should exist");
+        let lock = std::fs::read_to_string(fixture.join("Cargo.lock"))
+            .expect("feature consumer lockfile should exist");
+
+        assert!(
+            manifest.contains(&manifest_pin),
+            "feature consumer should pin the workspace PyO3 version"
+        );
+        assert!(
+            lock.contains(&lock_pin),
+            "feature consumer lockfile should resolve the workspace PyO3 version"
+        );
+    }
+}
+
+#[test]
 fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let root = workspace_root();
     let rust_workflow = std::fs::read_to_string(root.join(".github/workflows/rust.yml"))
@@ -197,6 +224,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("manual publish workflow should exist");
     let security_policy = std::fs::read_to_string(root.join("SECURITY.md"))
         .expect("repository security policy should exist");
+    let deny_config =
+        std::fs::read_to_string(root.join("deny.toml")).expect("cargo-deny config should exist");
     let pre_commit_config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
     let release_preflight = std::fs::read_to_string(root.join("scripts/release-preflight.sh"))
@@ -238,6 +267,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "\"3.14t\"",
         "pypy3.11",
         "pyo3/abi3-py310",
+        "cargo-hack@0.6.45",
+        "feature-powerset",
         "--locked",
     ] {
         assert!(
@@ -283,6 +314,21 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         security_workflow.contains("schedule:") && security_workflow.contains("cargo-deny-action@"),
         "security workflow should refresh advisory evidence on a schedule"
+    );
+    for required in [
+        "pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
+        "pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
+        "command-arguments: --config deny.toml --allow license-exception-not-encountered advisories bans licenses sources",
+        "cargo-deny 0.19.8",
+    ] {
+        assert!(
+            rust_workflow.contains(required) && security_workflow.contains(required),
+            "pull-request and scheduled dependency checks should cover {required}"
+        );
+    }
+    assert!(
+        deny_config.contains("BSD-2-Clause"),
+        "the license policy should permit the locked NumPy consumer dependency"
     );
     assert!(
         security_policy.contains("security/advisories/new")

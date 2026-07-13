@@ -557,11 +557,6 @@ impl Module {
                         if let Ok(submodule) = py
                             .import(full_submodule_name.to_py().as_str())
                             .map_err(crate::PyBindgenError::from)
-                            .map(|attr| {
-                                <pyo3::Bound<'_, PyAny> as Clone>::clone(&attr)
-                                    .cast_into::<pyo3::types::PyModule>()
-                                    .unwrap()
-                            })
                             .and_then(|module| Self::parse(cfg, &module))
                         {
                             // It could be any attribute, so all of them need to be checked

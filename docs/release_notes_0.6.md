@@ -15,6 +15,9 @@ code checked in from an older release must be regenerated.
   Windows, and macOS jobs.
 - The `abi3-py310` configuration has its own test and warning-denying Clippy
   gate.
+- CI denies warnings across the complete workspace feature powerset. Optional
+  NumPy and complex mappings also compile in locked standalone consumer fixtures
+  on both the MSRV and stable toolchains.
 - PyPy cannot embed an interpreter, so live module introspection and
   `import_python!` are not supported there. CI compiles the supported library
   surface and executes the Python-free `--ir` CLI path with PyPy 3.11.

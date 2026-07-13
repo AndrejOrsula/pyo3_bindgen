@@ -1,8 +1,19 @@
 #![cfg(any(feature = "num-complex", feature = "numpy"))]
 
+#[cfg(feature = "numpy")]
+use pyo3_bindgen_engine::ClassIr;
 use pyo3_bindgen_engine::{
-    ClassIr, Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
+    Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
 };
+use std::path::PathBuf;
+
+struct TempCrateDir(PathBuf);
+
+impl Drop for TempCrateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn generated_function(annotation: &str) -> String {
     let module = ModuleIr {
@@ -39,12 +50,7 @@ fn generated_function(annotation: &str) -> String {
     prettyplease::unparse(&syn::parse2(tokens).unwrap())
 }
 
-fn assert_generated_crate_checks(
-    name: &str,
-    pyo3_features: &str,
-    dependencies: &str,
-    generated: &str,
-) {
+fn assert_generated_crate_checks(name: &str, fixture: &str, generated: &str) {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -55,30 +61,21 @@ fn assert_generated_crate_checks(
         unique,
     ));
     let _ = std::fs::remove_dir_all(&crate_dir);
+    let _crate_dir = TempCrateDir(crate_dir.clone());
     std::fs::create_dir_all(crate_dir.join("src")).unwrap();
-    std::fs::write(
-        crate_dir.join("Cargo.toml"),
-        format!(
-            r#"[package]
-name = "{name}"
-version = "0.0.0"
-edition = "2021"
-publish = false
-
-[dependencies]
-pyo3 = {{ version = "=0.29.0", features = [{pyo3_features}] }}
-{dependencies}
-"#,
-        ),
-    )
-    .unwrap();
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
+    for file in ["Cargo.toml", "Cargo.lock"] {
+        std::fs::copy(fixture_dir.join(file), crate_dir.join(file)).unwrap();
+    }
     std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
 
     let output =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
             .arg("check")
             .arg("--quiet")
-            .arg("--offline")
+            .arg("--locked")
             .current_dir(&crate_dir)
             .env("CARGO_TARGET_DIR", crate_dir.join("target"))
             .output()
@@ -90,7 +87,6 @@ pyo3 = {{ version = "=0.29.0", features = [{pyo3_features}] }}
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    let _ = std::fs::remove_dir_all(crate_dir);
 }
 
 #[cfg(feature = "num-complex")]
@@ -100,8 +96,7 @@ fn generated_num_complex_binding_compiles_for_consumers() {
     assert!(generated.contains("::num_complex::Complex64"));
     assert_generated_crate_checks(
         "pyo3_bindgen_num_complex_fixture",
-        "\"auto-initialize\", \"num-complex\"",
-        "num-complex = \"0.4\"",
+        "num_complex_consumer",
         &generated,
     );
 }
@@ -111,12 +106,7 @@ fn generated_num_complex_binding_compiles_for_consumers() {
 fn generated_numpy_binding_compiles_for_consumers() {
     let generated = generated_function("numpy.ndarray");
     assert!(generated.contains("::numpy::PyUntypedArray"));
-    assert_generated_crate_checks(
-        "pyo3_bindgen_numpy_fixture",
-        "\"auto-initialize\"",
-        "numpy = \"=0.29.0\"",
-        &generated,
-    );
+    assert_generated_crate_checks("pyo3_bindgen_numpy_fixture", "numpy_consumer", &generated);
 }
 
 #[cfg(feature = "numpy")]
