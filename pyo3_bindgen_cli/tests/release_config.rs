@@ -11,6 +11,14 @@ fn normalize_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn bounded_section<'a>(document: &'a str, start: &str, end: &str, name: &str) -> &'a str {
+    document
+        .split_once(start)
+        .and_then(|(_, remainder)| remainder.split_once(end))
+        .map(|(section, _)| section)
+        .unwrap_or_else(|| panic!("{name} should contain a bounded {start} section"))
+}
+
 fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
     assert!(
         workflow.contains("push:") && workflow.contains("branches:"),
@@ -38,6 +46,59 @@ fn assert_actions_are_sha_pinned(name: &str, workflow: &str) {
         assert!(
             revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "{name} action must be pinned to a full commit SHA: {line}"
+        );
+    }
+}
+
+fn assert_checkouts_do_not_persist_credentials(name: &str, workflow: &str) {
+    let lines = workflow.lines().collect::<Vec<_>>();
+    let mut checkout_count = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with("- uses: actions/checkout@") {
+            continue;
+        }
+        checkout_count += 1;
+        let step_indent = line.len() - line.trim_start().len();
+        let checkout_step = lines[index + 1..]
+            .iter()
+            .take_while(|line| {
+                line.trim().is_empty() || line.len() - line.trim_start().len() > step_indent
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        let with_index = checkout_step
+            .iter()
+            .position(|line| {
+                line.len() - line.trim_start().len() == step_indent + 2 && line.trim() == "with:"
+            })
+            .unwrap_or_else(|| panic!("{name} checkout step should contain a `with` block"));
+        let with_indent = step_indent + 2;
+        let persists_credentials = checkout_step[with_index + 1..]
+            .iter()
+            .take_while(|line| {
+                line.trim().is_empty() || line.len() - line.trim_start().len() > with_indent
+            })
+            .any(|line| {
+                line.len() - line.trim_start().len() == with_indent + 2
+                    && line.trim() == "persist-credentials: false"
+            });
+        assert!(
+            persists_credentials,
+            "{name} checkout `with` block must disable persisted credentials"
+        );
+    }
+    assert!(
+        checkout_count > 0,
+        "{name} workflow should check out source"
+    );
+}
+
+fn assert_repository_permissions_are_read_only(name: &str, workflow: &str) {
+    for raw_line in workflow.lines() {
+        let line = raw_line.split('#').next().unwrap_or(raw_line).trim();
+        assert!(
+            !line.contains("write-all") && (!line.contains(": write") || line == "id-token: write"),
+            "{name} workflow must not grant repository write permission: {line}"
         );
     }
 }
@@ -246,6 +307,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         ("publish", publish_workflow.as_str()),
     ] {
         assert_actions_are_sha_pinned(name, workflow);
+        assert_checkouts_do_not_persist_credentials(name, workflow);
+        assert_repository_permissions_are_read_only(name, workflow);
         assert!(
             workflow.contains("permissions:") && workflow.contains("contents: read"),
             "{name} workflow should default to read-only repository access"
@@ -331,12 +394,31 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .and_then(|(_, jobs)| jobs.split_once("\n  deny:"))
         .map(|(job, _)| job)
         .expect("Rust workflow should contain a bounded GraalPy job");
+    let normalized_graalpy_job = normalize_whitespace(graalpy_job);
     for required in [
+        "PYO3_CROSS: \"1\"",
+        "PYO3_CROSS_PYTHON_VERSION: \"3.11\"",
+        "PYO3_CROSS_PYTHON_IMPLEMENTATION: \"GraalVM\"",
         "RUSTFLAGS: \"-D warnings\"",
-        "cargo check --locked -p pyo3_bindgen_macros",
     ] {
         assert!(
             graalpy_job.contains(required),
+            "GraalPy job should contain {required}"
+        );
+    }
+    assert_eq!(
+        graalpy_job.matches("cargo check ").count(),
+        4,
+        "GraalPy cross-check should run exactly four scoped cargo checks"
+    );
+    for required in [
+        "cargo check --locked --all-features --lib -p pyo3_bindgen_engine",
+        "cargo check --locked --features numpy,num-complex --lib -p pyo3_bindgen",
+        "cargo check --locked --all-features --bin pyo3_bindgen -p pyo3_bindgen_cli",
+        "cargo check --locked -p pyo3_bindgen_macros",
+    ] {
+        assert!(
+            normalized_graalpy_job.contains(required),
             "GraalPy job should contain {required}"
         );
     }
@@ -362,6 +444,107 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && !workspace_publisher.contains("--no-verify"),
         "release scripts must preserve lockfile and package verification gates"
     );
+    assert!(
+        release_preflight
+            .matches("git status --porcelain=v1 --untracked-files=all")
+            .count()
+            == 2
+            && release_preflight.contains("tree_status=\"$(git status")
+            && release_preflight.contains("final_tree_status=\"$(git status")
+            && release_preflight.contains("die \"could not inspect working tree\"")
+            && release_preflight.contains("die \"could not re-inspect working tree\"")
+            && !release_preflight.contains("[[ -z \"$(git status"),
+        "release preflight must fail when either working-tree inspection fails"
+    );
+    let token_check_position = release_preflight
+        .find("if [[ -z \"${CARGO_REGISTRY_TOKEN:-}\" ]]")
+        .expect("release preflight should require the crates.io token");
+    let token_unset_position = release_preflight
+        .find("unset CARGO_REGISTRY_TOKEN")
+        .expect("release preflight should discard the crates.io token before packaging");
+    let package_position = release_preflight
+        .find("package --workspace --exclude examples --locked")
+        .expect("release preflight should package the workspace");
+    assert!(
+        token_check_position < token_unset_position && token_unset_position < package_position,
+        "release preflight must discard the token after checking it and before package builds"
+    );
+    assert!(
+        release_preflight.contains(
+            "final_tag_commit=\"$(git rev-parse --verify \"refs/tags/${expected_tag}^{commit}\")\""
+        ) && release_preflight.contains("[[ \"$final_tag_commit\" == \"$head_commit\" ]]")
+            && release_preflight
+                .contains("local tag ${expected_tag} changed during package verification"),
+        "release preflight must recheck local tag identity after packaging"
+    );
+    let publisher_identity = bounded_section(
+        &workspace_publisher,
+        "verify_release_identity() {",
+        "fetch_remote_checksum() {",
+        "workspace publisher",
+    );
+    for required in [
+        "current_head=\"$(git rev-parse --verify \"HEAD^{commit}\")\" ||",
+        "[[ \"$current_head\" == \"$release_head\" ]]",
+        "tree_status=\"$(git status --porcelain=v1 --untracked-files=all)\" ||",
+        "[[ -z \"$tree_status\" ]]",
+        "current_tag=\"$(git rev-parse --verify \"refs/tags/${expected_tag}^{commit}\")\" ||",
+        "[[ \"$current_tag\" == \"$release_head\" ]]",
+        "unset CARGO_REGISTRY_TOKEN",
+        "git ls-remote --exit-code \"$public_remote\"",
+        "[[ \"$public_tag_commit\" == \"$release_head\" ]]",
+    ] {
+        assert!(
+            publisher_identity.contains(required),
+            "publisher identity check should contain {required}"
+        );
+    }
+    assert!(
+        workspace_publisher.contains(
+            "release_head=\"$(git -C \"$REPOSITORY_ROOT\" rev-parse --verify 'HEAD^{commit}')\" ||"
+        ) && workspace_publisher
+            .contains("post_preflight_head=\"$(git rev-parse --verify 'HEAD^{commit}')\" ||")
+            && workspace_publisher.contains("[[ \"$post_preflight_head\" == \"$release_head\" ]]")
+            && workspace_publisher.contains("repository_url")
+            && workspace_publisher.contains("public_remote"),
+        "publisher must pin repository identity across preflight"
+    );
+    let publisher_loop = bounded_section(
+        &workspace_publisher,
+        "for index in \"${!PACKAGES[@]}\"; do",
+        "note \"all release crates are present",
+        "workspace publisher",
+    );
+    let publish_command = "\"$CARGO_BIN\" \"+${RUST_TOOLCHAIN}\" publish";
+    let before_publish = publisher_loop
+        .split_once(publish_command)
+        .map(|(before, _)| before)
+        .expect("publisher loop should contain cargo publish");
+    assert!(
+        before_publish.contains(
+            "crate_file=\"${target_directory}/package/${package}-${workspace_version}.crate\""
+        ),
+        "publisher should reconstruct the package archive path inside the publish loop"
+    );
+    let registry_position = before_publish
+        .rfind("fetch_remote_checksum")
+        .expect("publisher should recheck crates.io before publishing");
+    let archive_position = before_publish
+        .rfind("current_checksum=\"$(sha256_file \"$crate_file\")\"")
+        .expect("publisher should rehash archive before publishing");
+    let identity_position = before_publish
+        .rfind("verify_release_identity")
+        .expect("publisher should verify identity before publishing");
+    assert!(
+        registry_position < archive_position && archive_position < identity_position,
+        "publisher must verify registry, archive, then repository immediately before mutation"
+    );
+    assert!(
+        publisher_loop.contains(
+            "done\n\nverify_release_identity \"after confirming workspace ${workspace_version}\""
+        ),
+        "publisher must verify release identity once more after all registry confirmations"
+    );
     for required in [
         "workflow_dispatch:",
         "environment: crates-io",
@@ -376,6 +559,12 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         );
     }
     assert!(
+        publish_workflow
+            .contains("description: Exact release tag present in the public repository (vX.Y.Z)")
+            && publish_workflow.contains("ref: refs/tags/${{ inputs.tag }}"),
+        "publish handoff should require one candidate tag in every repository checkout boundary"
+    );
+    assert!(
         security_workflow.contains("schedule:") && security_workflow.contains("cargo-deny-action@"),
         "security workflow should refresh advisory evidence on a schedule"
     );
@@ -384,8 +573,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
         "Cargo.toml.fixture",
         "Cargo.lock.fixture",
-        "command-arguments: --config deny.toml --allow license-exception-not-encountered advisories bans licenses sources",
-        "cargo-deny 0.19.8",
+        "EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1; cargo-deny 0.20.2",
+        "arguments: --all-features --config deny.toml",
+        "command-arguments: --allow license-exception-not-encountered advisories bans licenses sources",
     ] {
         assert!(
             rust_workflow.contains(required) && security_workflow.contains(required),
@@ -406,13 +596,18 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && !publish_workflow.contains("CARGO_REGISTRY_TOKEN: ${{ secrets."),
         "publishing should verify packages and use short-lived trusted credentials"
     );
-    assert!(
-        !publish_workflow
-            .lines()
-            .filter(|line| line.trim_start().starts_with("run:"))
-            .any(|line| line.contains("${{ inputs.")),
-        "untrusted workflow inputs must reach shell commands through environment variables"
-    );
+    for line in publish_workflow
+        .lines()
+        .filter(|line| line.contains("${{ inputs."))
+    {
+        assert!(
+            matches!(
+                line.trim(),
+                "ref: refs/tags/${{ inputs.tag }}" | "RELEASE_TAG: ${{ inputs.tag }}"
+            ),
+            "untrusted workflow inputs may only select checkout ref or enter shell through an environment variable: {line}"
+        );
+    }
     assert_workflow_runs_on_default_branch("Rust", &rust_workflow);
     assert_workflow_runs_on_default_branch("pre-commit", &pre_commit_workflow);
 }
@@ -464,6 +659,53 @@ fn pyo3_version_examples_track_workspace_pin() {
         bindgen.matches(&fixture_snippet).count() >= 2,
         "generated runtime fixtures should compile against the workspace pyo3 version"
     );
+}
+
+#[test]
+fn public_dependency_guidance_matches_generated_code_requirements() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let pyo3_minor_version = minor_version(&workspace_pyo3_version(&root));
+    let release_minor_version = release_minor_version(&root);
+    let pyo3_dependency = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
+    let facade_dependency = format!(
+        "pyo3_bindgen = {{ version = \"{release_minor_version}\", features = [\"macros\"] }}"
+    );
+
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let public_docs = std::fs::read_to_string(root.join("pyo3_bindgen/src/lib.rs"))
+        .expect("pyo3_bindgen public docs should exist");
+
+    for (name, document) in [
+        ("README", readme.as_str()),
+        ("public docs", public_docs.as_str()),
+    ] {
+        let build_script = bounded_section(document, "Option 1: Build script", "Option 2:", name);
+        let macros = bounded_section(document, "Option 2: Procedural macros", "Option 3:", name);
+
+        assert!(
+            build_script.contains(&pyo3_dependency),
+            "{name} build-script instructions should require direct PyO3 dependency"
+        );
+        assert!(
+            !build_script.contains("pyo3_bindgen::pyo3"),
+            "{name} must not claim facade re-export can satisfy generated `::pyo3` paths"
+        );
+        assert!(
+            macros.contains(&pyo3_dependency),
+            "{name} macro instructions should require direct PyO3 dependency"
+        );
+        assert!(
+            macros.contains(&facade_dependency),
+            "{name} macro instructions should enable macros on the facade crate"
+        );
+        assert!(
+            !macros.contains("pyo3_bindgen_macros =")
+                && !macros.contains("add `pyo3_bindgen_macros`"),
+            "{name} must not instruct consumers to depend on the internal macro crate"
+        );
+    }
 }
 
 #[test]

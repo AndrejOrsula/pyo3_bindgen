@@ -31,6 +31,7 @@ readonly -a PACKAGES=(
 
 CHECK_ONLY=false
 REQUESTED_TAG=""
+release_head=""
 REMOTE_STATE=""
 REMOTE_CHECKSUM=""
 TEMP_FILES=()
@@ -109,6 +110,7 @@ is_positive_integer "$CURL_TIMEOUT_SECONDS" || die "PUBLISH_CURL_TIMEOUT_SECONDS
 require_command "$CARGO_BIN"
 require_command "$PYTHON_BIN"
 require_command curl
+require_command git
 [[ "$RUST_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_RUST_TOOLCHAIN must be an exact X.Y.Z version"
 [[ "$PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_PYTHON_VERSION must be an exact X.Y.Z version"
 actual_python_version="$("$PYTHON_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" || die "could not query ${PYTHON_BIN} version"
@@ -123,9 +125,16 @@ fi
 if [[ -n "$REQUESTED_TAG" ]]; then
     preflight_args+=(--tag "$REQUESTED_TAG")
 fi
+if [[ "$CHECK_ONLY" == false ]]; then
+    release_head="$(git -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD before preflight"
+fi
 "$PREFLIGHT" "${preflight_args[@]}"
 
 cd -- "$REPOSITORY_ROOT"
+if [[ "$CHECK_ONLY" == false ]]; then
+    post_preflight_head="$(git rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD after preflight"
+    [[ "$post_preflight_head" == "$release_head" ]] || die "HEAD changed across preflight: started at ${release_head}, ended at ${post_preflight_head}"
+fi
 
 metadata_line="$({
     "$CARGO_BIN" "+${RUST_TOOLCHAIN}" metadata --format-version 1 --no-deps --locked
@@ -147,11 +156,32 @@ if missing:
 versions = {packages[name]["version"] for name in ordered}
 if len(versions) != 1:
     raise SystemExit("release packages do not share one version")
-print(next(iter(versions)) + "\t" + metadata["target_directory"])
+repositories = {packages[name].get("repository") for name in ordered}
+if len(repositories) != 1 or None in repositories:
+    raise SystemExit("release packages do not share one repository URL")
+print(
+    next(iter(versions))
+    + "\t"
+    + metadata["target_directory"]
+    + "\t"
+    + next(iter(repositories))
+)
 ')" || die "could not read release package metadata"
 
-IFS=$'\t' read -r workspace_version target_directory <<<"$metadata_line"
-[[ -n "$workspace_version" && -n "$target_directory" ]] || die "incomplete package metadata"
+IFS=$'\t' read -r workspace_version target_directory repository_url <<<"$metadata_line"
+[[ -n "$workspace_version" && -n "$target_directory" && -n "$repository_url" ]] || die "incomplete package metadata"
+
+expected_tag="v${workspace_version}"
+if [[ -n "$REQUESTED_TAG" && "$REQUESTED_TAG" != "$expected_tag" ]]; then
+    die "requested tag ${REQUESTED_TAG} does not equal workspace tag ${expected_tag}"
+fi
+
+repository_url="${repository_url%/}"
+repository_url="${repository_url%.git}"
+if [[ ! "$repository_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    die "workspace repository must be a public HTTPS GitHub URL, got: ${repository_url}"
+fi
+readonly public_remote="${repository_url}.git"
 
 if command -v sha256sum >/dev/null 2>&1; then
     readonly SHA256_TOOL=sha256sum
@@ -192,6 +222,29 @@ sha256_file() {
     esac
     [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid local SHA-256 for ${file}"
     printf '%s\n' "$checksum" | tr '[:upper:]' '[:lower:]'
+}
+
+verify_release_identity() {
+    local context="$1"
+    local public_refs public_tag_commit current_head tree_status current_tag
+
+    public_refs="$(
+        unset CARGO_REGISTRY_TOKEN
+        git ls-remote --exit-code "$public_remote" "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}"
+    )" || die "${context}: advertised-public tag ${expected_tag} is missing or unreadable"
+    public_tag_commit="$(awk '$2 ~ /\^\{\}$/ { print $1; exit }' <<<"$public_refs")"
+    if [[ -z "$public_tag_commit" ]]; then
+        public_tag_commit="$(awk 'NR == 1 { print $1 }' <<<"$public_refs")"
+    fi
+    [[ -n "$public_tag_commit" ]] || die "${context}: advertised-public tag ${expected_tag} did not resolve to a commit"
+    [[ "$public_tag_commit" == "$release_head" ]] || die "${context}: advertised-public tag ${expected_tag} changed to ${public_tag_commit}; expected ${release_head}"
+
+    current_head="$(git rev-parse --verify "HEAD^{commit}")" || die "${context}: could not resolve HEAD"
+    tree_status="$(git status --porcelain=v1 --untracked-files=all)" || die "${context}: could not inspect working tree"
+    current_tag="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "${context}: local tag ${expected_tag} is missing"
+    [[ "$current_head" == "$release_head" ]] || die "${context}: HEAD changed to ${current_head}; expected ${release_head}"
+    [[ -z "$tree_status" ]] || die "${context}: working tree is not clean"
+    [[ "$current_tag" == "$release_head" ]] || die "${context}: local tag ${expected_tag} changed to ${current_tag}; expected ${release_head}"
 }
 
 fetch_remote_checksum() {
@@ -297,6 +350,7 @@ done
 for index in "${!PACKAGES[@]}"; do
     package="${PACKAGES[$index]}"
     local_checksum="${LOCAL_CHECKSUMS[$index]}"
+    crate_file="${target_directory}/package/${package}-${workspace_version}.crate"
 
     if [[ "${PUBLISH_NEEDED[$index]}" == false ]]; then
         wait_for_exact_checksum "$package" "$workspace_version" "$local_checksum" || die "existing ${package} ${workspace_version} did not reach the Cargo registry index within ${POLL_TIMEOUT_SECONDS}s"
@@ -318,6 +372,10 @@ for index in "${!PACKAGES[@]}"; do
         die "refusing concurrent version conflict for ${package} ${workspace_version}: crates.io=${REMOTE_CHECKSUM} local=${local_checksum}"
     fi
 
+    current_checksum="$(sha256_file "$crate_file")" || die "could not rehash package archive: ${crate_file}"
+    [[ "$current_checksum" == "$local_checksum" ]] || die "package archive changed before publishing ${package}: now=${current_checksum} expected=${local_checksum}"
+    verify_release_identity "before publishing ${package} ${workspace_version}"
+
     note "publishing ${package} ${workspace_version}"
     if ! "$CARGO_BIN" "+${RUST_TOOLCHAIN}" publish --package "$package" --registry crates-io --locked; then
         note "cargo publish failed; checking whether an identical upload became visible"
@@ -330,4 +388,5 @@ for index in "${!PACKAGES[@]}"; do
     wait_for_exact_checksum "$package" "$workspace_version" "$local_checksum" || die "timed out after ${POLL_TIMEOUT_SECONDS}s waiting for ${package} ${workspace_version} on crates.io"
 done
 
+verify_release_identity "after confirming workspace ${workspace_version}"
 note "all release crates are present on crates.io with matching checksums"

@@ -140,7 +140,8 @@ if [[ "$CHECK_ONLY" == true ]]; then
     exit 0
 fi
 
-[[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]] || die "working tree is not clean; commit or remove every tracked and untracked change"
+tree_status="$(git status --porcelain=v1 --untracked-files=all)" || die "could not inspect working tree"
+[[ -z "$tree_status" ]] || die "working tree is not clean; commit or remove every tracked and untracked change"
 
 head_commit="$(git rev-parse --verify "HEAD^{commit}")" || die "could not resolve HEAD"
 tag_commit="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "required local tag does not exist: ${expected_tag}"
@@ -149,6 +150,7 @@ tag_commit="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || d
 if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
     die "CARGO_REGISTRY_TOKEN is required"
 fi
+unset CARGO_REGISTRY_TOKEN
 
 remote_refs="$(git ls-remote --exit-code "$public_remote" \
     "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}")" \
@@ -168,7 +170,10 @@ note "running locked Rust ${RUST_TOOLCHAIN} package gate (all features)"
 "$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude examples --all-features --locked
 final_head_commit="$(git rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
 [[ "$final_head_commit" == "$head_commit" ]] || die "HEAD changed during preflight: started at ${head_commit}, ended at ${final_head_commit}"
-[[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]] || die "working tree changed during package verification"
+final_tree_status="$(git status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"
+[[ -z "$final_tree_status" ]] || die "working tree changed during package verification"
+final_tag_commit="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "local tag ${expected_tag} disappeared during package verification"
+[[ "$final_tag_commit" == "$head_commit" ]] || die "local tag ${expected_tag} changed during package verification: now ${final_tag_commit}, expected ${head_commit}"
 final_remote_refs="$(git ls-remote --exit-code "$public_remote" \
     "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}")" \
     || die "public tag ${expected_tag} disappeared during package verification"
