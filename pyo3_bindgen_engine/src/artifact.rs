@@ -9,9 +9,88 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// Win32 `ReplaceFileW` partial-transition errors. Keep the documented numeric
+// values available to host tests even when `windows-sys` is not a host dependency.
+#[cfg(any(test, windows))]
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
+#[cfg(any(test, windows))]
+const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedFileState {
+    Unchanged,
+    #[cfg(any(test, windows))]
+    ReplacementPreserved(PartialReplaceState),
+}
+
+#[cfg(any(test, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialReplaceState {
+    DestinationMayBeAbsent,
+    DestinationMovedAndMetadataInherited,
+}
+
+#[derive(Debug)]
+struct ReplaceFailure {
+    error: io::Error,
+    staged_file: StagedFileState,
+}
+
+impl ReplaceFailure {
+    fn unchanged(error: io::Error) -> Self {
+        Self {
+            error,
+            staged_file: StagedFileState::Unchanged,
+        }
+    }
+
+    #[cfg(any(test, windows))]
+    fn from_windows_error(error: io::Error) -> Self {
+        let staged_file = match error.raw_os_error() {
+            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT) => {
+                StagedFileState::ReplacementPreserved(PartialReplaceState::DestinationMayBeAbsent)
+            }
+            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => StagedFileState::ReplacementPreserved(
+                PartialReplaceState::DestinationMovedAndMetadataInherited,
+            ),
+            _ => StagedFileState::Unchanged,
+        };
+        Self { error, staged_file }
+    }
+
+    fn finish(self, staged: &Path) -> io::Error {
+        match self.staged_file {
+            StagedFileState::Unchanged => {
+                let _ = std::fs::remove_file(staged);
+                self.error
+            }
+            #[cfg(any(test, windows))]
+            StagedFileState::ReplacementPreserved(partial_state) => {
+                let documented_state = match partial_state {
+                    PartialReplaceState::DestinationMayBeAbsent => {
+                        "destination may be absent"
+                    }
+                    PartialReplaceState::DestinationMovedAndMetadataInherited => {
+                        "original destination may have moved to another name; staged replacement may have inherited metadata"
+                    }
+                };
+                io::Error::new(
+                    self.error.kind(),
+                    format!(
+                        "{}; replacement may be partial; staged replacement preserved at {}; {documented_state}",
+                        self.error,
+                        staged.display()
+                    ),
+                )
+            }
+        }
+    }
+}
 
 /// Comparison result for an artifact and an existing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +150,7 @@ impl TextArtifact {
         })
     }
 
-    /// Atomically replace a file with this artifact.
+    /// Atomically replace a file with this artifact on success.
     ///
     /// The file is staged and synchronized in the destination directory before
     /// replacement. Existing destination permissions are preserved, and a final
@@ -79,7 +158,9 @@ impl TextArtifact {
     /// private mode on Unix; callers can pre-create a file when another final
     /// mode is required. Windows preserves an existing file's ACL and attributes;
     /// its ACL-preserving replacement API has no supported write-through mode,
-    /// so only the staged file can be explicitly synchronized there.
+    /// so only the staged file can be explicitly synchronized there. If that API
+    /// reports a documented partial move, the staged replacement is preserved and
+    /// its recovery path is included in the returned error.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         write_atomically(path.as_ref(), self.bytes())
     }
@@ -170,7 +251,7 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
-    let file_name = path.file_name().ok_or_else(|| {
+    path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("artifact path {} has no file name", path.display()),
@@ -179,11 +260,16 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     let destination_exists = destination_permissions.is_some();
     let (temp_path, mut temp_file) = loop {
         let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let created_unix_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Keep the staging component independent of the destination component's
+        // length. PID, timestamp, and monotonic nonce make concurrent/process-reuse
+        // collisions improbable; `create_new` remains the authoritative guard.
         let temp_path = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
+            ".pyo3-bindgen.{:08x}.{created_unix_nanos:032x}.{nonce:016x}.tmp",
             std::process::id(),
-            nonce
         ));
         match create_staging_file(&temp_path, destination_exists.then_some(path)) {
             Ok(temp_file) => break (temp_path, temp_file),
@@ -211,9 +297,8 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     }
     drop(temp_file);
 
-    if let Err(err) = replace_file(&temp_path, path, destination_exists) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
+    if let Err(failure) = replace_file(&temp_path, path, destination_exists) {
+        return Err(failure.finish(&temp_path));
     }
     sync_parent_directory(parent)?;
     Ok(())
@@ -325,19 +410,27 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(staged: &Path, destination: &Path, _destination_exists: bool) -> io::Result<()> {
-    std::fs::rename(staged, destination)
+fn replace_file(
+    staged: &Path,
+    destination: &Path,
+    _destination_exists: bool,
+) -> Result<(), ReplaceFailure> {
+    std::fs::rename(staged, destination).map_err(ReplaceFailure::unchanged)
 }
 
 #[cfg(windows)]
-fn replace_file(staged: &Path, destination: &Path, destination_exists: bool) -> io::Result<()> {
+fn replace_file(
+    staged: &Path,
+    destination: &Path,
+    destination_exists: bool,
+) -> Result<(), ReplaceFailure> {
     use std::ptr;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, ReplaceFileW, MOVEFILE_WRITE_THROUGH,
     };
 
-    let staged = windows_path(staged)?;
-    let destination = windows_path(destination)?;
+    let staged = windows_path(staged).map_err(ReplaceFailure::unchanged)?;
+    let destination = windows_path(destination).map_err(ReplaceFailure::unchanged)?;
     let replaced = unsafe {
         if destination_exists {
             // ReplaceFileW preserves ACLs and other destination attributes, but
@@ -360,7 +453,12 @@ fn replace_file(staged: &Path, destination: &Path, destination_exists: bool) -> 
         }
     };
     if replaced == 0 {
-        Err(io::Error::last_os_error())
+        let error = io::Error::last_os_error();
+        Err(if destination_exists {
+            ReplaceFailure::from_windows_error(error)
+        } else {
+            ReplaceFailure::unchanged(error)
+        })
     } else {
         Ok(())
     }
@@ -411,5 +509,69 @@ mod windows_tests {
         let error = windows_path(&path).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod replace_failure_tests {
+    use super::ReplaceFailure;
+    use std::{io, path::PathBuf};
+
+    fn staged_file(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_replace_failure_{name}_{}_{}",
+            std::process::id(),
+            super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let staged = directory.join("replacement.tmp");
+        std::fs::write(&staged, b"replacement bytes").unwrap();
+        staged
+    }
+
+    #[test]
+    fn unable_to_move_replacement_preserves_staging_and_reports_absent_destination() {
+        let staged = staged_file("partial_1176");
+
+        let error =
+            ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1176)).finish(&staged);
+
+        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
+        assert!(error.to_string().contains("staged replacement preserved"));
+        assert!(error.to_string().contains(&staged.display().to_string()));
+        assert!(error.to_string().contains("destination may be absent"));
+        assert!(!error.to_string().contains("inherited metadata"));
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+    }
+
+    #[test]
+    fn unable_to_move_replacement_2_reports_moved_destination_and_inherited_metadata() {
+        let staged = staged_file("partial_1177");
+
+        let error =
+            ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1177)).finish(&staged);
+
+        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
+        assert!(error.to_string().contains("staged replacement preserved"));
+        assert!(error.to_string().contains(&staged.display().to_string()));
+        assert!(error
+            .to_string()
+            .contains("original destination may have moved"));
+        assert!(error.to_string().contains("inherited metadata"));
+        assert!(!error.to_string().contains("destination may be absent"));
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+    }
+
+    #[test]
+    fn clean_windows_replace_failure_removes_staged_replacement() {
+        let staged = staged_file("clean");
+
+        let error =
+            ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1175)).finish(&staged);
+
+        assert!(!staged.exists());
+        assert_eq!(error.raw_os_error(), Some(1175));
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
     }
 }

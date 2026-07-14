@@ -69,6 +69,42 @@ fn rust_artifact_formats_hashes_and_checks_generated_code() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn rust_artifact_writes_near_component_limit_destination_without_staging_leaks() {
+    let directory = temp_dir("artifact_near_component_limit");
+    // Windows canonicalization yields a verbatim path, avoiding the legacy
+    // `MAX_PATH` limit while this test targets the independent component limit.
+    let output = std::fs::canonicalize(&directory)
+        .unwrap()
+        .join(format!("{}.rs", "a".repeat(240)));
+    RustArtifact::from_tokens(quote!(
+        pub fn initial() {}
+    ))
+    .unwrap()
+    .write(&output)
+    .unwrap();
+    let replacement = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+
+    replacement.write(&output).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        replacement.contents()
+    );
+    assert_eq!(
+        std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        [output.file_name().unwrap()]
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 #[test]
 fn text_check_rejects_non_utf8_existing_content() {
     let directory = temp_dir("artifact_non_utf8");
@@ -110,9 +146,9 @@ fn codegen_build_report_describes_the_exact_canonical_file_bytes() {
 
     assert_eq!(
         report.outputs,
-        vec![OutputMetadata::from_bytes(
+        vec![OutputMetadata::from_path_bytes(
             "file",
-            Some(output.to_string_lossy().into_owned()),
+            Some(&output),
             &bytes,
         )]
     );
@@ -123,20 +159,18 @@ fn codegen_build_report_describes_the_exact_canonical_file_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn codegen_build_report_documents_non_utf8_paths_as_display_only() {
+fn output_metadata_documents_non_utf8_paths_as_display_only() {
     use std::os::unix::ffi::OsStringExt;
 
-    let directory = temp_dir("codegen_build_report_non_utf8_path");
-    let output = directory.join(std::ffi::OsString::from_vec(b"bindings-\xff.rs".to_vec()));
+    let path = PathBuf::from(std::ffi::OsString::from_vec(b"bindings-\xff.rs".to_vec()));
+    let bytes = b"generated bindings";
 
-    let report = codegen().build_with_report(&output).unwrap();
+    let output = OutputMetadata::from_path_bytes("file", Some(&path), bytes);
+    let display_path = path.display().to_string();
 
-    assert!(output.exists());
-    assert_eq!(
-        report.outputs[0].path.as_deref(),
-        Some(output.display().to_string().as_str())
-    );
-    let _ = std::fs::remove_dir_all(directory);
+    assert_eq!(output.path.as_deref(), Some(display_path.as_str()));
+    assert_eq!(output.hash, stable_hash(bytes));
+    assert_eq!(output.bytes, bytes.len());
 }
 
 #[test]

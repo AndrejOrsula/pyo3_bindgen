@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("pyo3_bindgen_cli should live under the workspace root")
-        .to_owned()
+fn workspace_root() -> Option<PathBuf> {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = crate_dir.parent()?.to_owned();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    manifest.contains("[workspace]").then_some(root)
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -142,7 +142,9 @@ fn minor_version(version: &str) -> String {
 
 #[test]
 fn release_version_examples_track_workspace_package_version() {
-    let root = workspace_root();
+    let Some(root) = workspace_root() else {
+        return;
+    };
     let workspace_version = workspace_package_version(&root);
     let release_minor_version = minor_version(&workspace_version);
 
@@ -185,7 +187,9 @@ fn release_version_examples_track_workspace_package_version() {
 
 #[test]
 fn feature_consumer_fixtures_track_workspace_pyo3() {
-    let root = workspace_root();
+    let Some(root) = workspace_root() else {
+        return;
+    };
     let pyo3_version = workspace_pyo3_version(&root);
     let manifest_pin = format!(r#"pyo3 = {{ version = "={pyo3_version}""#);
     let lock_pin = format!("name = \"pyo3\"\nversion = \"{pyo3_version}\"");
@@ -194,9 +198,9 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
         let fixture = root
             .join("pyo3_bindgen_engine/tests/fixtures")
             .join(fixture);
-        let manifest = std::fs::read_to_string(fixture.join("Cargo.toml"))
+        let manifest = std::fs::read_to_string(fixture.join("Cargo.toml.fixture"))
             .expect("feature consumer manifest should exist");
-        let lock = std::fs::read_to_string(fixture.join("Cargo.lock"))
+        let lock = std::fs::read_to_string(fixture.join("Cargo.lock.fixture"))
             .expect("feature consumer lockfile should exist");
 
         assert!(
@@ -212,7 +216,9 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
 
 #[test]
 fn release_workflows_are_pinned_read_only_and_fail_closed() {
-    let root = workspace_root();
+    let Some(root) = workspace_root() else {
+        return;
+    };
     let rust_workflow = std::fs::read_to_string(root.join(".github/workflows/rust.yml"))
         .expect("rust workflow should exist");
     let pre_commit_workflow =
@@ -266,6 +272,12 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "\"3.14\"",
         "\"3.14t\"",
         "pypy3.11",
+        "graalpy-cross-check:",
+        "PYO3_CROSS_PYTHON_IMPLEMENTATION: \"GraalVM\"",
+        "PYO3_CROSS_PYTHON_VERSION: \"3.11\"",
+        "cargo check --locked --all-features --lib -p pyo3_bindgen_engine",
+        "cargo check --locked --features numpy,num-complex --lib -p pyo3_bindgen",
+        "cargo check --locked --all-features --bin pyo3_bindgen -p pyo3_bindgen_cli",
         "pyo3/abi3-py310",
         "cargo-hack@0.6.45",
         "feature-powerset",
@@ -274,6 +286,58 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         assert!(
             rust_workflow.contains(required),
             "Rust workflow should cover {required}"
+        );
+    }
+    let windows_msrv_job = rust_workflow
+        .split_once("  windows-msrv-cross-check:")
+        .and_then(|(_, jobs)| jobs.split_once("\n  python-compatibility:"))
+        .map(|(job, _)| job)
+        .expect("Rust workflow should contain a bounded Windows MSRV cross-check job");
+    let normalized_windows_msrv_job = normalize_whitespace(windows_msrv_job);
+    for required in [
+        "PYO3_CROSS: \"1\"",
+        "PYO3_CROSS_PYTHON_VERSION: \"3.10\"",
+        "RUSTFLAGS: \"-D warnings\"",
+        "toolchain: ${{ env.MSRV }}",
+        "targets: x86_64-pc-windows-gnu",
+    ] {
+        assert!(
+            windows_msrv_job.contains(required),
+            "Windows MSRV cross-check should contain {required}"
+        );
+    }
+    assert_eq!(
+        windows_msrv_job.matches("cargo check ").count(),
+        3,
+        "Windows MSRV cross-check should run exactly three scoped cargo checks"
+    );
+    for required in [
+        "cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose --target x86_64-pc-windows-gnu",
+        "cargo check -p pyo3_bindgen --all-targets --features numpy,num-complex --locked --verbose --target x86_64-pc-windows-gnu",
+        "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target x86_64-pc-windows-gnu",
+    ] {
+        assert!(
+            normalized_windows_msrv_job.contains(required),
+            "Windows MSRV cross-check should contain {required}"
+        );
+    }
+    assert!(
+        !windows_msrv_job.contains("--workspace")
+            && !windows_msrv_job.contains("pyo3_bindgen_macros"),
+        "Windows MSRV cross-check must exclude host-built proc macros"
+    );
+    let graalpy_job = rust_workflow
+        .split_once("  graalpy-cross-check:")
+        .and_then(|(_, jobs)| jobs.split_once("\n  deny:"))
+        .map(|(job, _)| job)
+        .expect("Rust workflow should contain a bounded GraalPy job");
+    for required in [
+        "RUSTFLAGS: \"-D warnings\"",
+        "cargo check --locked -p pyo3_bindgen_macros",
+    ] {
+        assert!(
+            graalpy_job.contains(required),
+            "GraalPy job should contain {required}"
         );
     }
     assert!(
@@ -318,6 +382,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     for required in [
         "pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
         "pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
+        "Cargo.toml.fixture",
+        "Cargo.lock.fixture",
         "command-arguments: --config deny.toml --allow license-exception-not-encountered advisories bans licenses sources",
         "cargo-deny 0.19.8",
     ] {
@@ -353,7 +419,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
 
 #[test]
 fn pyo3_version_examples_track_workspace_pin() {
-    let root = workspace_root();
+    let Some(root) = workspace_root() else {
+        return;
+    };
     let pyo3_version = workspace_pyo3_version(&root);
     let pyo3_minor_version = minor_version(&pyo3_version);
 
@@ -400,7 +468,9 @@ fn pyo3_version_examples_track_workspace_pin() {
 
 #[test]
 fn release_notes_cover_api_breakage_and_fallbacks() {
-    let root = workspace_root();
+    let Some(root) = workspace_root() else {
+        return;
+    };
     let release_minor_version = release_minor_version(&root);
     let notes = release_notes(&root, &release_minor_version);
     let notes = normalize_whitespace(&notes).to_lowercase();

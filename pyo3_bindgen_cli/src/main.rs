@@ -125,11 +125,9 @@ fn run(args: Args) -> Result<(), String> {
         }
     };
     let delivered_output = || {
-        OutputMetadata::from_bytes(
+        OutputMetadata::from_path_bytes(
             output_target.as_ref().map(|_| "file").unwrap_or("stdout"),
-            output_target
-                .as_ref()
-                .map(|path| path.display().to_string()),
+            output_target.as_deref(),
             artifact.bytes(),
         )
     };

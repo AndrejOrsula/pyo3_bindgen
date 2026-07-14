@@ -9,6 +9,22 @@ use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+const MERGED_EXTERNAL_IR_FINGERPRINT_KIND: &str = "pyo3_bindgen.merged_external_ir";
+
+#[derive(serde::Serialize)]
+struct MergedExternalIrFingerprint<'a> {
+    kind: &'static str,
+    module: &'a Path,
+    node_input_hash: &'a str,
+    submodules: Vec<MergedExternalIrSubmodule<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct MergedExternalIrSubmodule<'a> {
+    module: &'a Path,
+    input_hash: &'a str,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum SourceMode {
     #[default]
@@ -285,7 +301,7 @@ impl Codegen {
             modules: Vec::new(),
         });
         combined.modules.extend(schema.modules.iter().cloned());
-        let combined = validate_schema(combined)?.into_schema();
+        let combined = validate_schema(combined, &self.cfg)?.into_schema();
         self.modules.reserve(schema.modules.len());
         for module_ir in &schema.modules {
             self.modules.push(Module::from_ir(&self.cfg, module_ir)?);
@@ -415,19 +431,22 @@ impl Codegen {
     /// Whether any module (recursively) defines at least one class. Gates emission of
     /// the synthetic universal base trait on the external-IR path.
     fn has_any_class(&self) -> bool {
-        fn any_class(modules: &[Module]) -> bool {
-            modules
-                .iter()
-                .any(|module| !module.classes.is_empty() || any_class(&module.submodules))
+        fn any_class(modules: &[Module], traverse_submodules: bool) -> bool {
+            modules.iter().any(|module| {
+                !module.classes.is_empty()
+                    || (traverse_submodules && any_class(&module.submodules, traverse_submodules))
+            })
         }
-        any_class(&self.modules)
+        self.cfg.generate_classes && any_class(&self.modules, self.cfg.traverse_submodules)
     }
 
     /// Whether any module (recursively) uses a collection-protocol type that lowers to
     /// the generic `PyCollection<T>` wrapper. Gates emission of that wrapper on the
     /// external-IR path even when no class exists.
     fn has_any_collection(&self) -> bool {
-        self.modules.iter().any(Module::mentions_collection)
+        self.modules
+            .iter()
+            .any(|module| module.mentions_enabled_collection(&self.cfg))
     }
 
     fn validate_root_type_namespace(&self) -> Result<()> {
@@ -482,9 +501,9 @@ impl Codegen {
         let GeneratedBindings { tokens, mut report } = self.generate_with_report()?;
         let artifact = crate::RustArtifact::from_tokens(tokens)?;
         artifact.write(output_path)?;
-        report.outputs = vec![OutputMetadata::from_bytes(
+        report.outputs = vec![OutputMetadata::from_path_bytes(
             "file",
-            Some(output_path.display().to_string()),
+            Some(output_path),
             artifact.bytes(),
         )];
         Ok(report)
@@ -607,7 +626,7 @@ impl Codegen {
             // top-level `pkg.a` and `pkg.b` both yield a `pkg` root) so the tree does
             // not emit duplicate `pub mod`s. Uses an order-preserving merge rather than
             // `merge_duplicate_modules` (which sorts) so caller order is honored.
-            self.modules = Self::merge_modules_ordered(std::mem::take(&mut self.modules));
+            self.modules = Self::merge_modules_ordered(std::mem::take(&mut self.modules))?;
             return Ok(());
         }
 
@@ -741,7 +760,7 @@ impl Codegen {
     /// layout is honored. It collapses only genuinely duplicate names (the synthetic
     /// parent packages produced by wrapping dotted top-level names), concatenating
     /// their members in order and recursing into the combined submodule list.
-    fn merge_modules_ordered(modules: Vec<Module>) -> Vec<Module> {
+    fn merge_modules_ordered(modules: Vec<Module>) -> Result<Vec<Module>> {
         let mut order: Vec<Path> = Vec::new();
         let mut groups: HashMap<Path, Vec<Module>> = HashMap::default();
         for module in modules {
@@ -757,10 +776,36 @@ impl Codegen {
                 let mut group = groups.remove(&name).unwrap_or_else(|| unreachable!());
                 if group.len() == 1 {
                     let mut only = group.pop().unwrap_or_else(|| unreachable!());
-                    only.submodules = Self::merge_modules_ordered(only.submodules);
-                    only
+                    only.submodules = Self::merge_modules_ordered(only.submodules)?;
+                    if only.is_synthetic_external_ir_parent {
+                        let synthetic_input_hash = only.ir_input_hash.clone().ok_or_else(|| {
+                            PyBindgenError::CodegenError(format!(
+                                "synthetic external-IR parent '{}' has no input hash",
+                                only.name
+                            ))
+                        })?;
+                        only.ir_input_hash = Some(Self::merged_external_ir_input_hash(
+                            &only,
+                            &synthetic_input_hash,
+                        )?);
+                    }
+                    Ok(only)
                 } else {
-                    let mut merged = group[0].clone();
+                    // Synthetic wrappers carry no authored scalar metadata. When an
+                    // explicit parent also exists, it must own docstring, package state,
+                    // source metadata, and external-IR provenance regardless of whether
+                    // the dotted child appeared before or after it in caller order.
+                    let authored = group
+                        .iter()
+                        .find(|module| !module.is_synthetic_external_ir_parent)
+                        .unwrap_or(&group[0]);
+                    let mut merged = authored.clone();
+                    let node_input_hash = merged.ir_input_hash.clone().ok_or_else(|| {
+                        PyBindgenError::CodegenError(format!(
+                            "external-IR module '{}' has no input hash",
+                            merged.name
+                        ))
+                    })?;
                     merged.submodules = Vec::new();
                     merged.classes = Vec::new();
                     merged.enums = Vec::new();
@@ -770,7 +815,6 @@ impl Codegen {
                     merged.prelude = Vec::new();
                     merged.imports = Vec::new();
                     merged.diagnostics = Vec::new();
-                    merged.is_package = false;
                     for module in &group {
                         merged.submodules.extend(module.submodules.iter().cloned());
                         merged.classes.extend(module.classes.iter().cloned());
@@ -783,15 +827,50 @@ impl Codegen {
                         merged
                             .diagnostics
                             .extend(module.diagnostics.iter().cloned());
-                        merged.is_package = merged.is_package || module.is_package;
                     }
                     // Recurse so duplicate submodule names nested under the merged
                     // package are collapsed too.
-                    merged.submodules = Self::merge_modules_ordered(merged.submodules);
-                    merged
+                    merged.submodules = Self::merge_modules_ordered(merged.submodules)?;
+                    merged.ir_input_hash = Some(Self::merged_external_ir_input_hash(
+                        &merged,
+                        &node_input_hash,
+                    )?);
+                    Ok(merged)
                 }
             })
             .collect()
+    }
+
+    fn merged_external_ir_input_hash(module: &Module, node_input_hash: &str) -> Result<String> {
+        let submodules = module
+            .submodules
+            .iter()
+            .map(|submodule| {
+                let input_hash = submodule.ir_input_hash.as_deref().ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "external-IR submodule '{}' has no input hash",
+                        submodule.name
+                    ))
+                })?;
+                Ok(MergedExternalIrSubmodule {
+                    module: &submodule.name,
+                    input_hash,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fingerprint = MergedExternalIrFingerprint {
+            kind: MERGED_EXTERNAL_IR_FINGERPRINT_KIND,
+            module: &module.name,
+            node_input_hash,
+            submodules,
+        };
+        let bytes = serde_json::to_vec(&fingerprint).map_err(|error| {
+            PyBindgenError::CodegenError(format!(
+                "failed to serialize merged external-IR fingerprint for '{}': {error}",
+                module.name
+            ))
+        })?;
+        Ok(crate::report::stable_hash(bytes))
     }
 
     /// Expand every IR class's `base_classes` to its full nearest-first transitive
@@ -849,26 +928,43 @@ impl Codegen {
         apply(&mut self.modules, &direct);
     }
 
-    fn get_all_types(&self) -> Vec<Path> {
-        fn get_types_recursive(input: &[Module]) -> Vec<Path> {
+    fn get_all_types(&self) -> Vec<(Path, Path)> {
+        fn get_types_recursive(input: &[Module], cfg: &Config) -> Vec<(Path, Path)> {
             let mut types = Vec::new();
             for module in input {
-                types.extend(module.classes.iter().map(|class| class.name.clone()));
-                types.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
-                types.extend(
-                    module
-                        .type_vars
-                        .iter()
-                        .map(|type_var| type_var.name.clone()),
-                );
-                types.extend(get_types_recursive(&module.submodules));
+                if cfg.generate_classes {
+                    types.extend(module.classes.iter().filter_map(|class| {
+                        crate::syntax::naming::rust_path(
+                            &class.name,
+                            crate::syntax::naming::SymbolKind::Class,
+                        )
+                        .map(|rust_path| (class.name.clone(), rust_path))
+                    }));
+                }
+                if cfg.generate_enums {
+                    types.extend(module.enums.iter().filter_map(|py_enum| {
+                        crate::syntax::naming::rust_path(
+                            &py_enum.name,
+                            crate::syntax::naming::SymbolKind::Enum,
+                        )
+                        .map(|rust_path| (py_enum.name.clone(), rust_path))
+                    }));
+                }
+                // Type variables are declaration markers, not concrete conversion
+                // targets: their generated aliases name `PyAny`, which cannot be used
+                // directly as an owned return value or as `&PyAny` input. Keep their
+                // annotations on the dynamic fallback instead of registering a local
+                // type path that would produce uncompilable consumer code.
+                if cfg.traverse_submodules {
+                    types.extend(get_types_recursive(&module.submodules, cfg));
+                }
             }
             types
         }
 
-        get_types_recursive(&self.modules)
+        get_types_recursive(&self.modules, &self.cfg)
             .into_iter()
-            .unique()
+            .unique_by(|(python_path, _)| python_path.clone())
             .collect()
     }
 
@@ -878,20 +974,26 @@ impl Codegen {
     /// `#[repr(transparent)]` newtype, so it must not become a supertrait/ancestor
     /// of another class.
     fn get_non_newtype_base_types(&self) -> HashSet<Path> {
-        fn collect(modules: &[Module], acc: &mut HashSet<Path>) {
+        fn collect(modules: &[Module], cfg: &Config, acc: &mut HashSet<Path>) {
             for module in modules {
-                acc.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
-                acc.extend(
-                    module
-                        .type_vars
-                        .iter()
-                        .map(|type_var| type_var.name.clone()),
-                );
-                collect(&module.submodules, acc);
+                if cfg.generate_enums {
+                    acc.extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
+                }
+                if cfg.generate_type_vars {
+                    acc.extend(
+                        module
+                            .type_vars
+                            .iter()
+                            .map(|type_var| type_var.name.clone()),
+                    );
+                }
+                if cfg.traverse_submodules {
+                    collect(&module.submodules, cfg, acc);
+                }
             }
         }
         let mut acc = HashSet::default();
-        collect(&self.modules, &mut acc);
+        collect(&self.modules, &self.cfg, &mut acc);
         acc
     }
 

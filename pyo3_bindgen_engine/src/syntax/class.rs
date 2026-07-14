@@ -5,7 +5,6 @@ use super::{
 use crate::{report::GenerationDiagnostic, Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
-use rustc_hash::FxHashMap as HashMap;
 
 /// Name of the synthetic, language-neutral universal base trait emitted once per
 /// generation on the external-IR path (see [`generate_root_trait`]).
@@ -303,7 +302,7 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
 /// from the supertrait list / ancestor impls with a diagnostic).
 fn methods_trait_path(
     base: &Path,
-    local_types: &HashMap<Path, Path>,
+    local_types: &super::LocalTypes,
     enum_types: &rustc_hash::FxHashSet<Path>,
 ) -> Option<syn::Path> {
     // A base that resolves to an enum (or anything that is not a generated class) has
@@ -312,7 +311,7 @@ fn methods_trait_path(
     if enum_types.contains(base) {
         return None;
     }
-    let mut segments = local_types.get(base)?.clone();
+    let mut segments = local_types.get(base)?.path.clone();
     let n = segments.len();
     if n == 0 {
         return None;
@@ -334,7 +333,7 @@ fn methods_trait_path(
 /// Returns [`None`] when the base is not in scope.
 fn newtype_path(
     base: &Path,
-    local_types: &HashMap<Path, Path>,
+    local_types: &super::LocalTypes,
     enum_types: &rustc_hash::FxHashSet<Path>,
 ) -> Option<syn::Path> {
     // Only a generated class newtype is `#[repr(transparent)]` over `Py<PyAny>`, which
@@ -345,7 +344,7 @@ fn newtype_path(
     }
     // Resolve to the SANITIZED newtype identifier so the reference matches the
     // definition site for a class whose name required sanitization (`Self` -> `s_Self`).
-    let mut segments = local_types.get(base)?.clone();
+    let mut segments = local_types.get(base)?.path.clone();
     let n = segments.len();
     if n == 0 {
         return None;
@@ -535,7 +534,11 @@ impl Class {
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no `dir()`,
     /// `getattr()`, or `AttributeVariant::determine()`.
-    pub fn from_ir(cfg: &Config, ir: &crate::schema::ClassIr) -> Result<Self> {
+    pub fn from_ir(
+        cfg: &Config,
+        ir: &crate::schema::ClassIr,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+    ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let base_classes: Vec<Path> = ir
             .base_classes
@@ -547,7 +550,7 @@ impl Class {
             .iter()
             .map(|method| {
                 let typ = FunctionType::from_ir_kind(&method.kind, Some(&name));
-                Function::from_ir(cfg, method, typ)
+                Function::from_ir(cfg, method, typ, diagnostics)
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
@@ -569,20 +572,23 @@ impl Class {
 
     /// Whether any method or property of this class references a collection-protocol
     /// type that lowers to the generic `PyCollection<T>` wrapper.
-    pub(crate) fn mentions_collection(&self) -> bool {
-        self.methods
-            .iter()
-            .any(super::Function::mentions_collection)
-            || self
-                .properties
+    pub(crate) fn mentions_enabled_collection(&self, cfg: &Config) -> bool {
+        (cfg.generate_functions
+            && self
+                .methods
                 .iter()
-                .any(super::Property::mentions_collection)
+                .any(super::Function::mentions_collection))
+            || (cfg.generate_properties
+                && self
+                    .properties
+                    .iter()
+                    .any(super::Property::mentions_collection))
     }
 
     pub fn generate(
         &self,
         cfg: &Config,
-        local_types: &HashMap<Path, Path>,
+        local_types: &super::LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
         import_mode: &ImportMode,
@@ -742,10 +748,14 @@ impl Class {
         });
 
         // Get the names of all methods to avoid name clashes
-        let mut scoped_function_names = super::naming::NameAllocator::from_python_names(
-            self.methods.iter().map(|method| method.name.name()),
-            super::naming::SymbolKind::Function,
-        );
+        let mut scoped_function_names = if cfg.generate_functions {
+            super::naming::NameAllocator::from_python_names(
+                self.methods.iter().map(|method| method.name.name()),
+                super::naming::SymbolKind::Function,
+            )
+        } else {
+            super::naming::NameAllocator::default()
+        };
         scoped_function_names.reserve_inherent_class_methods();
 
         // Generate the struct implementation blocks
@@ -753,31 +763,33 @@ impl Class {
         let mut method_defs = proc_macro2::TokenStream::new();
         let mut method_impls = proc_macro2::TokenStream::new();
         // Methods
-        self.methods
-            .iter()
-            .map(|method| {
-                method.generate(
-                    cfg,
-                    &mut scoped_function_names,
-                    local_types,
-                    diagnostics,
-                    import_mode,
-                )
-            })
-            .try_for_each(|def| {
-                match def? {
-                    FunctionImplementation::Function(impl_fn) => {
-                        struct_impl.extend(impl_fn);
+        if cfg.generate_functions {
+            self.methods
+                .iter()
+                .map(|method| {
+                    method.generate(
+                        cfg,
+                        &mut scoped_function_names,
+                        local_types,
+                        diagnostics,
+                        import_mode,
+                    )
+                })
+                .try_for_each(|def| {
+                    match def? {
+                        FunctionImplementation::Function(impl_fn) => {
+                            struct_impl.extend(impl_fn);
+                        }
+                        FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
+                            method_defs.extend(trait_fn);
+                            method_impls.extend(impl_fn);
+                        }
                     }
-                    FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
-                        method_defs.extend(trait_fn);
-                        method_impls.extend(impl_fn);
-                    }
-                }
-                Result::Ok(())
-            })?;
+                    Result::Ok(())
+                })?;
+        }
         // Properties
-        {
+        if cfg.generate_properties {
             self.properties
                 .iter()
                 .map(|property| {

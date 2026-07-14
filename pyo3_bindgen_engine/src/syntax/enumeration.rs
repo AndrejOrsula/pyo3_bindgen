@@ -198,9 +198,14 @@ impl PyEnum {
         name: &Path,
         items: impl IntoIterator<Item = (String, String, String)>,
     ) -> Result<(Vec<PyEnumVariant>, Vec<PyEnumAlias>)> {
+        let items = items.into_iter().collect::<Vec<_>>();
+        let canonical_python_names = items
+            .iter()
+            .filter(|(py_name, canonical_py_name, _)| py_name == canonical_py_name)
+            .map(|(py_name, _, _)| py_name.clone())
+            .collect::<HashSet<_>>();
         let mut variants = Vec::new();
         let mut aliases = Vec::new();
-        let mut canonical_variant_idents = HashSet::default();
         let mut used_rust_idents = HashSet::default();
 
         for (py_name, canonical_py_name, value_repr) in items {
@@ -215,13 +220,17 @@ impl PyEnum {
                         "Rust enum variant name collision while generating '{name}.{py_name}'"
                     )));
                 }
-                canonical_variant_idents.insert(rust_ident.clone());
                 variants.push(PyEnumVariant {
                     py_name,
                     rust_ident,
                     value_repr,
                 });
             } else {
+                if !canonical_python_names.contains(&canonical_py_name) {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Cannot generate Rust enum for '{name}' because alias '{py_name}' targets missing canonical member '{canonical_py_name}'"
+                    )));
+                }
                 let rust_ident = super::naming::enum_variant_ident(&py_name).ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
                         "Cannot generate Rust enum alias for Python member '{name}.{py_name}'"
@@ -253,15 +262,6 @@ impl PyEnum {
                 "Cannot generate Rust enum for '{name}' because it has no members"
             )));
         }
-        if aliases
-            .iter()
-            .any(|alias| !canonical_variant_idents.contains(&alias.target_rust_ident))
-        {
-            return Err(crate::PyBindgenError::CodegenError(format!(
-                "Cannot generate Rust enum for '{name}' because one or more aliases target unsupported members"
-            )));
-        }
-
         Ok((variants, aliases))
     }
 

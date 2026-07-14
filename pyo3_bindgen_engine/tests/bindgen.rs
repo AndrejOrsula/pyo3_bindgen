@@ -27,6 +27,74 @@ fn assert_bindgen_eq(code_py: &str, module_name: &str, code_rs: &str) {
 }
 
 #[test]
+fn live_static_method_keeps_parameter_named_self() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            class Widget:
+                @staticmethod
+                def keep(self: int) -> int:
+                    return self
+        "# },
+        "mod_static_self",
+    );
+
+    assert!(
+        generated.contains("pub fn keep<'py>(\n            py:"),
+        "descriptor-proven static method must remain associated: {generated}"
+    );
+    assert!(
+        generated.contains("p_self: i64"),
+        "static method must keep its legal 'self' argument: {generated}"
+    );
+    assert!(
+        !generated.contains("fn keep<'py>(\n            &self,"),
+        "static method must not become an instance method: {generated}"
+    );
+}
+
+#[test]
+fn builtin_classmethod_descriptor_keeps_bound_signature() {
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(
+            "class DictSubclass(dict):\n    pass\n",
+            "mod_builtin_classmethod_descriptor",
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let diagnostics = generated.report.diagnostics;
+    let generated = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+    assert!(
+        generated.contains("fromkeys"),
+        "generated subclass bindings omitted inherited `dict.fromkeys`: {generated}"
+    );
+    let fromkeys = generated
+        .split("pub fn fromkeys")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn ").next())
+        .unwrap_or_else(|| {
+            panic!("generated `dict.fromkeys` binding should exist; diagnostics: {diagnostics:?}")
+        });
+    let signature = fromkeys
+        .split(") ->")
+        .next()
+        .expect("generated `dict.fromkeys` signature should terminate");
+
+    assert!(
+        signature.contains("py: ::pyo3::marker::Python<'py>"),
+        "built-in classmethod must be an associated function: {signature}"
+    );
+    assert!(
+        signature.contains("p_iterable:") && signature.contains("p_value:"),
+        "bound classmethod signature must retain every explicit parameter: {signature}"
+    );
+    assert!(
+        !signature.contains("&self"),
+        "built-in classmethod must not become an instance method: {signature}"
+    );
+}
+
+#[test]
 fn bindgen_report_tracks_modules_outputs_and_warnings() {
     let cfg = pyo3_bindgen_engine::Config {
         generate_provenance: false,
@@ -53,7 +121,11 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
 
     let report = generated.report;
     assert_eq!(report.generator.name, "pyo3_bindgen");
-    assert!(report.generator.pyo3_version.is_some());
+    assert_eq!(
+        report.generator.pyo3_version.as_deref(),
+        Some(env!("PYO3_BINDGEN_PYO3_VERSION")),
+        "report must retain the exact PyO3 version selected by build metadata"
+    );
     assert!(report.python.is_some());
     assert_eq!(report.modules.len(), 1);
     assert_eq!(report.modules[0].name, "mod_bindgen_report");
@@ -738,6 +810,9 @@ fn generated_fixture_compiles_and_runs() {
             def fail_method(self):
                 raise ValueError("bad method")
 
+        class DictSubclass(dict):
+            pass
+
         def make_widget(value: int) -> Widget:
             return Widget(value)
 
@@ -780,7 +855,7 @@ fn generated_fixture_compiles_and_runs() {
 
 #[cfg(test)]
 mod tests {{
-    use super::mod_bindgen_runtime::{{self, Widget, WidgetMethods}};
+    use super::mod_bindgen_runtime::{{self, DictSubclass, Widget, WidgetMethods}};
     use pyo3::types::PyAnyMethods;
 
     #[test]
@@ -814,6 +889,15 @@ mod tests {{
 
             let raw = mod_bindgen_runtime::raw_value(py)?;
             assert_eq!(raw.extract::<i64>()?, 7);
+
+            let fromkeys = DictSubclass::fromkeys(py, ["a", "b"], 7_i64)?;
+            assert_eq!(
+                fromkeys.extract::<std::collections::HashMap<String, i64>>()?,
+                std::collections::HashMap::from([
+                    ("a".to_owned(), 7_i64),
+                    ("b".to_owned(), 7_i64),
+                ]),
+            );
 
             let err = Widget::new(py, -1).unwrap_err();
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));

@@ -159,6 +159,7 @@ jobs:
     env:
       PYO3_CROSS: "1"
       PYO3_CROSS_PYTHON_VERSION: "3.10"
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -168,9 +169,17 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
           targets: x86_64-pc-windows-gnu
-      - name: Cross-check Windows on MSRV
+      - name: Cross-check engine for Windows on MSRV
         run: >-
-          cargo check --workspace --all-targets --all-features --locked --verbose
+          cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose
+          --target x86_64-pc-windows-gnu
+      - name: Cross-check facade for Windows on MSRV
+        run: >-
+          cargo check -p pyo3_bindgen --all-targets --features numpy,num-complex --locked --verbose
+          --target x86_64-pc-windows-gnu
+      - name: Cross-check CLI for Windows on MSRV
+        run: >-
+          cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose
           --target x86_64-pc-windows-gnu
 
   python-compatibility:
@@ -246,6 +255,30 @@ jobs:
           cargo run --locked -p pyo3_bindgen_cli -- --ir pyo3_bindgen_cli/tests/fixtures/minimal_ir.json \
             --output pypy-bindings.rs
 
+  graalpy-cross-check:
+    needs: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYO3_CROSS: "1"
+      PYO3_CROSS_PYTHON_VERSION: "3.11"
+      PYO3_CROSS_PYTHON_IMPLEMENTATION: "GraalVM"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: stable
+      - name: Cross-check Python-free GraalPy surface
+        run: |
+          cargo check --locked --all-features --lib -p pyo3_bindgen_engine
+          cargo check --locked --features numpy,num-complex --lib -p pyo3_bindgen
+          cargo check --locked --all-features --bin pyo3_bindgen -p pyo3_bindgen_cli
+          cargo check --locked -p pyo3_bindgen_macros
+
   deny:
     name: dependencies | ${{ matrix.manifest }}
     runs-on: ubuntu-24.04
@@ -253,14 +286,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        manifest:
-          - Cargo.toml
-          - pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
-          - pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
+        include:
+          - manifest: Cargo.toml
+            fixture_dir: ""
+          - manifest: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
+            fixture_dir: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
+          - manifest: pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
+            fixture_dir: pyo3_bindgen_engine/tests/fixtures/numpy_consumer
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - name: Materialize locked consumer fixture
+        if: ${{ matrix.fixture_dir != '' }}
+        env:
+          FIXTURE_DIR: ${{ matrix.fixture_dir }}
+        run: |
+          cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
+          cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
       - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2.0.20; cargo-deny 0.19.8
         with:
           manifest-path: ${{ matrix.manifest }}

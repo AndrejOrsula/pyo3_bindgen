@@ -32,6 +32,26 @@ pub(crate) struct GenerationState<'a> {
     stats: &'a mut GenerationStats,
 }
 
+/// One local Python type resolved to both its internal path representation and a
+/// validated Rust syntax path.
+///
+/// Building this value is fallible and contextual; downstream type lowering never
+/// needs to parse an already-resolved path or panic on an invalid raw identifier.
+#[derive(Clone)]
+pub(crate) struct LocalType {
+    pub(crate) path: Path,
+    pub(crate) rust_path: syn::Path,
+}
+
+pub(crate) type LocalTypes = HashMap<Path, LocalType>;
+
+struct EmittedImport<'a> {
+    import: &'a Import,
+    emitted_origin: Path,
+    alias: syn::Ident,
+    kind: SymbolKind,
+}
+
 impl<'a> GenerationState<'a> {
     pub(crate) fn new(
         diagnostics: &'a mut Vec<GenerationDiagnostic>,
@@ -76,6 +96,10 @@ pub struct Module {
     /// modules instead derive their drift hash from the complete inspected structure.
     #[serde(skip)]
     pub ir_input_hash: Option<String>,
+    /// Whether canonicalization synthesized this node solely to own dotted IR modules.
+    /// Authored nodes take precedence when same-named siblings are merged.
+    #[serde(skip)]
+    pub(crate) is_synthetic_external_ir_parent: bool,
 }
 
 impl Module {
@@ -107,14 +131,20 @@ impl Module {
             source_code: None,
             diagnostics: Vec::default(),
             ir_input_hash: None,
+            is_synthetic_external_ir_parent: false,
         })
     }
 
     /// `pyo3`-free empty-parent constructor used while canonicalizing the IR tree.
     ///
     /// Unlike [`Self::empty`], this never imports anything: it produces a bare
-    /// package node with no docstring.
+    /// package node with no docstring. Its deterministic synthetic hash marks the
+    /// node as external-IR-derived in reports and generated provenance metadata.
     pub fn empty_local(name: Path) -> Self {
+        let synthetic_identity = format!(
+            "pyo3_bindgen.synthetic_external_ir_parent\0{}",
+            name.to_py()
+        );
         Self {
             name,
             prelude: Vec::default(),
@@ -129,7 +159,8 @@ impl Module {
             is_package: true,
             source_code: None,
             diagnostics: Vec::default(),
-            ir_input_hash: None,
+            ir_input_hash: Some(crate::report::stable_hash(synthetic_identity.as_bytes())),
+            is_synthetic_external_ir_parent: true,
         }
     }
 
@@ -205,6 +236,7 @@ impl Module {
             }
         }
 
+        let mut diagnostics = Vec::new();
         let prelude = ir.prelude.iter().map(|item| Ident::from_py(item)).collect();
         let imports = ir
             .imports
@@ -224,14 +256,13 @@ impl Module {
         let classes = ir
             .classes
             .iter()
-            .map(|class| Class::from_ir(cfg, class))
+            .map(|class| Class::from_ir(cfg, class, &mut diagnostics))
             .collect::<Result<Vec<_>>>()?;
         let type_vars = ir
             .type_vars
             .iter()
             .map(|type_var| TypeVar::from_ir(type_var))
             .collect();
-        let mut diagnostics = Vec::new();
         let functions = ir
             .functions
             .iter()
@@ -255,6 +286,7 @@ impl Module {
                     cfg,
                     function,
                     FunctionType::from_ir_kind(kind, None),
+                    &mut diagnostics,
                 )),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -288,16 +320,26 @@ impl Module {
             source_code: None,
             diagnostics,
             ir_input_hash,
+            is_synthetic_external_ir_parent: false,
         })
     }
 
     /// Whether this module (recursively, including submodules) references a
     /// collection-protocol type that lowers to the generic `PyCollection<T>` wrapper.
-    pub(crate) fn mentions_collection(&self) -> bool {
-        self.functions.iter().any(Function::mentions_collection)
-            || self.properties.iter().any(Property::mentions_collection)
-            || self.classes.iter().any(Class::mentions_collection)
-            || self.submodules.iter().any(Self::mentions_collection)
+    pub(crate) fn mentions_enabled_collection(&self, cfg: &Config) -> bool {
+        (cfg.generate_functions && self.functions.iter().any(Function::mentions_collection))
+            || (cfg.generate_properties
+                && self.properties.iter().any(Property::mentions_collection))
+            || (cfg.generate_classes
+                && self
+                    .classes
+                    .iter()
+                    .any(|class| class.mentions_enabled_collection(cfg)))
+            || (cfg.traverse_submodules
+                && self
+                    .submodules
+                    .iter()
+                    .any(|module| module.mentions_enabled_collection(cfg)))
     }
 
     pub fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
@@ -652,6 +694,7 @@ impl Module {
             source_code: None,
             diagnostics: diagnostics.into_inner(),
             ir_input_hash: None,
+            is_synthetic_external_ir_parent: false,
         })
     }
 
@@ -659,12 +702,24 @@ impl Module {
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
-        all_types: &[Path],
+        all_types: &[(Path, Path)],
         enum_types: &HashSet<Path>,
         import_mode: &ImportMode,
         state: &mut GenerationState<'_>,
     ) -> Result<proc_macro2::TokenStream> {
-        self.validate_type_namespace(cfg, top_level_modules)?;
+        let rust_module_path = super::naming::rust_path(&self.name, SymbolKind::Module)
+            .ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "module '{}' cannot be represented as a Rust path",
+                    self.name
+                ))
+            })?;
+        let emitted_imports = if cfg.generate_imports {
+            self.emitted_imports(cfg, top_level_modules)?
+        } else {
+            Vec::new()
+        };
+        self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
 
@@ -695,43 +750,83 @@ impl Module {
         }
 
         // Get the names of all functions to avoid name clashes
-        let mut scoped_function_names = NameAllocator::from_python_names(
-            self.functions.iter().map(|function| function.name.name()),
-            SymbolKind::Function,
-        );
+        let mut scoped_function_names = if cfg.generate_functions {
+            NameAllocator::from_python_names(
+                self.functions.iter().map(|function| function.name.name()),
+                SymbolKind::Function,
+            )
+        } else {
+            NameAllocator::default()
+        };
         scoped_function_names
             .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
 
-        // Get all local types mapped to the full path
+        // Get all local types mapped to their emitted Rust paths. Resolve and parse
+        // once, with Python-type context, so type lowering cannot panic on a raw name
+        // whose definition was sanitized (for example, `Self` -> `s_Self`).
+        let resolve_local_type = |python_path: Path, relative_path: Path| {
+            let rust_path: syn::Path = (&relative_path).try_into().map_err(|error| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
+                    relative_path.to_rs()
+                ))
+            })?;
+            Result::Ok((
+                python_path,
+                LocalType {
+                    path: relative_path,
+                    rust_path,
+                },
+            ))
+        };
+        let mut imported_local_types = Vec::new();
+        for emitted_import in &emitted_imports {
+            let import = emitted_import.import;
+            for (python_path, emitted_rust_path) in all_types
+                .iter()
+                .filter(|(python_path, _)| python_path.starts_with(&import.origin))
+            {
+                let suffix_len = python_path.len() - import.origin.len();
+                let python_suffix = Path::from(&python_path[import.origin.len()..]);
+                let short_python_path =
+                    Path::from(import.target.name().to_owned()).concat(&python_suffix);
+                let qualified_python_path = import.target.concat(&python_suffix);
+
+                let imported_rust_root = super::naming::rust_path(
+                    &import.target.parent().unwrap_or_default(),
+                    SymbolKind::Module,
+                )
+                .map(|path| {
+                    path.join(&Path::from(Ident::from_rs(
+                        &emitted_import.alias.to_string(),
+                    )))
+                })
+                .ok_or_else(|| {
+                    crate::PyBindgenError::CodegenError(format!(
+                        "import target '{}' cannot be represented as an emitted Rust path",
+                        import.target
+                    ))
+                })?;
+                let emitted_suffix =
+                    Path::from(&emitted_rust_path[emitted_rust_path.len() - suffix_len..]);
+                let imported_rust_path = imported_rust_root.concat(&emitted_suffix);
+                let relative_path = rust_module_path.relative_to(&imported_rust_path, false);
+                imported_local_types.push(resolve_local_type(
+                    short_python_path,
+                    relative_path.clone(),
+                )?);
+                imported_local_types
+                    .push(resolve_local_type(qualified_python_path, relative_path)?);
+            }
+        }
         let local_types = all_types
             .iter()
             .cloned()
-            .map(|path| {
-                let relative_path = self.name.relative_to(&path, false);
-                (path, relative_path)
+            .map(|(python_path, rust_path)| {
+                let relative_path = rust_module_path.relative_to(&rust_path, false);
+                resolve_local_type(python_path, relative_path)
             })
-            .chain(self.imports.iter().flat_map(|import| {
-                all_types
-                    .iter()
-                    .filter(|&path| path.starts_with(&import.origin))
-                    .map(|path| {
-                        let imported_path = {
-                            if let Some(stripped_path) = path
-                                .to_py()
-                                .strip_prefix(&format!("{}.", import.origin.to_py()))
-                            {
-                                let mut path = Path::from_py(stripped_path);
-                                // Overwrite the first segment with the target name to support aliasing
-                                import.target.name().clone_into(&mut path[0]);
-                                path
-                            } else {
-                                import.target.name().to_owned().into()
-                            }
-                        };
-                        let relative_path = self.name.relative_to(path, false);
-                        (imported_path, relative_path)
-                    })
-            }))
+            .chain(imported_local_types.into_iter().map(Result::Ok))
             // On the external-IR path, expose the generic `PyCollection<T>`
             // wrapper (emitted once at the generated root) under a reserved key so
             // `typing::into_rs` can lower `Type::Collection` to a module-relative
@@ -740,25 +835,23 @@ impl Module {
             // never produces `Type::Collection`, but the entry is omitted regardless).
             .chain(import_mode.is_static().then(|| {
                 let key = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
-                let relative_path = self.name.relative_to(&key, false);
-                (key, relative_path)
+                let relative_path = rust_module_path.relative_to(&key, false);
+                resolve_local_type(key, relative_path)
             }))
-            .collect();
+            .collect::<Result<LocalTypes>>()?;
 
         // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
         // Imports
-        if cfg.generate_imports {
-            for import in self.imports.iter().filter(|import| {
-                top_level_modules
-                    .iter()
-                    .any(|module| module.check_path_exists_recursive(&import.origin, false))
-            }) {
-                let generated = import.generate(cfg)?;
-                if !generated.is_empty() {
-                    counts.imports += 1;
-                    module_content.extend(generated);
-                }
+        for emitted_import in &emitted_imports {
+            let generated = emitted_import.import.generate(
+                &rust_module_path,
+                &emitted_import.emitted_origin,
+                &emitted_import.alias,
+            )?;
+            if !generated.is_empty() {
+                counts.imports += 1;
+                module_content.extend(generated);
             }
         }
         // Type variables
@@ -839,7 +932,11 @@ impl Module {
         // Prelude. Generated after functions/properties so aliases allocated by the
         // naming plan are re-exported instead of their original colliding names.
         if cfg.generate_preludes {
-            module_content.extend(self.generate_prelude(cfg, &scoped_function_names)?);
+            module_content.extend(self.generate_prelude(
+                cfg,
+                &scoped_function_names,
+                &emitted_imports,
+            )?);
         }
         // Submodules
         if cfg.traverse_submodules {
@@ -945,7 +1042,142 @@ impl Module {
         Ok(output)
     }
 
-    fn validate_type_namespace(&self, cfg: &Config, top_level_modules: &[Self]) -> Result<()> {
+    fn emitted_imports<'a>(
+        &'a self,
+        cfg: &Config,
+        top_level_modules: &[Self],
+    ) -> Result<Vec<EmittedImport<'a>>> {
+        let mut value_names = self.module_value_name_plan(cfg);
+        let mut emitted = Vec::new();
+        for import in self
+            .imports
+            .iter()
+            .filter(|import| import.is_generated_reexport())
+        {
+            let Some((emitted_origin, kind)) = top_level_modules
+                .iter()
+                .find_map(|module| module.emitted_rust_path(&import.origin, cfg))
+            else {
+                continue;
+            };
+            let mut alias = rust_ident(import.target.name(), kind).ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "import target '{}' cannot be represented as an emitted Rust symbol",
+                    import.target
+                ))
+            })?;
+            if kind.is_value() && value_names.is_generated(import.target.name()) {
+                let preferred = alias.to_string();
+                let preferred = preferred.strip_prefix("r#").unwrap_or(&preferred);
+                alias = value_names.allocate(&format!("py_{preferred}"));
+            }
+            emitted.push(EmittedImport {
+                import,
+                emitted_origin,
+                alias,
+                kind,
+            });
+        }
+        Ok(emitted)
+    }
+
+    fn emitted_rust_path(&self, path: &Path, cfg: &Config) -> Option<(Path, SymbolKind)> {
+        if self.name == *path {
+            return super::naming::rust_path(&self.name, SymbolKind::Module)
+                .map(|path| (path, SymbolKind::Module));
+        }
+        if cfg.generate_classes {
+            if let Some(class) = self.classes.iter().find(|class| class.name == *path) {
+                return super::naming::rust_path(&class.name, SymbolKind::Class)
+                    .map(|path| (path, SymbolKind::Class));
+            }
+        }
+        if cfg.generate_enums {
+            if let Some(py_enum) = self.enums.iter().find(|py_enum| py_enum.name == *path) {
+                return super::naming::rust_path(&py_enum.name, SymbolKind::Enum)
+                    .map(|path| (path, SymbolKind::Enum));
+            }
+        }
+        if cfg.generate_functions && self.functions.iter().any(|function| function.name == *path) {
+            if let Some(ident) = self.module_value_name_plan(cfg).resolved(path.name()) {
+                return self
+                    .emitted_value_path(&ident)
+                    .map(|path| (path, SymbolKind::Function));
+            }
+        }
+        if cfg.generate_properties
+            && self
+                .properties
+                .iter()
+                .any(|property| property.name == *path)
+        {
+            if let Some(ident) = self.module_value_name_plan(cfg).resolved(path.name()) {
+                return self
+                    .emitted_value_path(&ident)
+                    .map(|path| (path, SymbolKind::Function));
+            }
+        }
+        if cfg.generate_type_vars {
+            if let Some(type_var) = self
+                .type_vars
+                .iter()
+                .find(|type_var| type_var.name == *path)
+            {
+                return super::naming::rust_path(&type_var.name, SymbolKind::TypeVar)
+                    .map(|path| (path, SymbolKind::TypeVar));
+            }
+        }
+        if cfg.traverse_submodules {
+            return self
+                .submodules
+                .iter()
+                .find_map(|module| module.emitted_rust_path(path, cfg));
+        }
+        None
+    }
+
+    fn emitted_value_path(&self, ident: &syn::Ident) -> Option<Path> {
+        super::naming::rust_path(&self.name, SymbolKind::Module)
+            .map(|module_path| module_path.join(&Path::from(Ident::from_rs(&ident.to_string()))))
+    }
+
+    fn module_value_name_plan(&self, cfg: &Config) -> NameAllocator {
+        let mut names = if cfg.generate_functions {
+            NameAllocator::from_python_names(
+                self.functions.iter().map(|function| function.name.name()),
+                SymbolKind::Function,
+            )
+        } else {
+            NameAllocator::default()
+        };
+        names.reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
+        if cfg.generate_functions {
+            for function in &self.functions {
+                let name = function.name.name();
+                if let Some(ident) = rust_ident(name, SymbolKind::Function) {
+                    let ident = if names.is_generated(name) {
+                        names.allocate(&format!("py_{}", name.as_py()))
+                    } else {
+                        ident
+                    };
+                    names.record_resolution(name, &ident);
+                }
+            }
+        }
+        if cfg.generate_properties {
+            for property in &self.properties {
+                property.plan_module_names(&mut names);
+            }
+        }
+        names
+    }
+
+    fn validate_type_namespace(
+        &self,
+        cfg: &Config,
+        rust_module_path: &Path,
+        emitted_imports: &[EmittedImport<'_>],
+    ) -> Result<()> {
         let mut symbols = SymbolTable::new("type");
 
         if cfg.generate_classes {
@@ -973,21 +1205,27 @@ impl Module {
                 }
             }
         }
-        if cfg.generate_imports {
-            for import in self.imports.iter().filter(|import| {
-                top_level_modules
-                    .iter()
-                    .any(|module| module.check_path_exists_recursive(&import.origin, false))
-            }) {
-                if !import.generate(cfg)?.is_empty() {
-                    let alias: syn::Ident = import.target.name().try_into()?;
-                    symbols.register(
-                        &alias.to_string(),
-                        format!("import {} as {}", import.origin, import.target),
-                    )?;
+        let mut value_imports = Vec::new();
+        for emitted_import in emitted_imports {
+            let import = emitted_import.import;
+            if !import
+                .generate(
+                    rust_module_path,
+                    &emitted_import.emitted_origin,
+                    &emitted_import.alias,
+                )?
+                .is_empty()
+            {
+                let origin = format!("import {} as {}", import.origin, import.target);
+                if emitted_import.kind.is_value() {
+                    value_imports.push((emitted_import.alias.clone(), origin));
+                } else {
+                    symbols.register(&emitted_import.alias.to_string(), origin)?;
                 }
             }
         }
+        self.module_value_name_plan(cfg)
+            .validate_resolutions_with(&value_imports)?;
         if cfg.traverse_submodules {
             for submodule in &self.submodules {
                 if let Some(ident) = rust_ident(submodule.name.name(), SymbolKind::Module) {
@@ -1188,6 +1426,7 @@ impl Module {
         &self,
         cfg: &Config,
         name_plan: &NameAllocator,
+        emitted_imports: &[EmittedImport<'_>],
     ) -> Result<proc_macro2::TokenStream> {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
@@ -1213,44 +1452,61 @@ impl Module {
 
         // Finalize the prelude with its content
         let mut names = super::naming::NameAllocator::default();
-        for (name, kind) in self
-            .submodules
-            .iter()
-            .map(|item| (item.name.name(), SymbolKind::Module))
-            .chain(
-                self.classes
-                    .iter()
-                    .map(|item| (item.name.name(), SymbolKind::Class)),
-            )
-            .chain(
-                self.enums
-                    .iter()
-                    .map(|item| (item.name.name(), SymbolKind::Enum)),
-            )
-            .chain(
-                self.functions
-                    .iter()
-                    .map(|item| (item.name.name(), SymbolKind::Function)),
-            )
-            .chain(
-                self.properties
-                    .iter()
-                    .map(|item| (item.name.name(), SymbolKind::Function)),
-            )
-            .chain(
-                self.type_vars
-                    .iter()
-                    .map(|item| (item.name.name(), SymbolKind::TypeVar)),
-            )
-            .chain(
-                self.imports
-                    .iter()
-                    .map(|item| (item.target.name(), SymbolKind::Function)),
-            )
-        {
-            if let Some(ident) = rust_ident(name, kind) {
-                names.reserve_ident(&ident);
+        let mut reserve_items = |items: &[(&Ident, SymbolKind)]| {
+            for (name, kind) in items {
+                if let Some(ident) = rust_ident(name, *kind) {
+                    names.reserve_ident(&ident);
+                }
             }
+        };
+        if cfg.traverse_submodules {
+            let items = self
+                .submodules
+                .iter()
+                .map(|item| (item.name.name(), SymbolKind::Module))
+                .collect::<Vec<_>>();
+            reserve_items(&items);
+        }
+        if cfg.generate_classes {
+            let items = self
+                .classes
+                .iter()
+                .map(|item| (item.name.name(), SymbolKind::Class))
+                .collect::<Vec<_>>();
+            reserve_items(&items);
+        }
+        if cfg.generate_enums {
+            let items = self
+                .enums
+                .iter()
+                .map(|item| (item.name.name(), SymbolKind::Enum))
+                .collect::<Vec<_>>();
+            reserve_items(&items);
+        }
+        if cfg.generate_type_vars {
+            let items = self
+                .type_vars
+                .iter()
+                .map(|item| (item.name.name(), SymbolKind::TypeVar))
+                .collect::<Vec<_>>();
+            reserve_items(&items);
+        }
+        if cfg.generate_functions {
+            for function in &self.functions {
+                if let Some(ident) = name_plan.resolved(function.name.name()) {
+                    names.reserve_ident(&ident);
+                }
+            }
+        }
+        if cfg.generate_properties {
+            for property in &self.properties {
+                if let Some(ident) = name_plan.resolved(property.name.name()) {
+                    names.reserve_ident(&ident);
+                }
+            }
+        }
+        for emitted_import in emitted_imports {
+            names.reserve_ident(&emitted_import.alias);
         }
         let prelude_ident = names.allocate("prelude");
         Ok(quote::quote! {
@@ -1309,23 +1565,6 @@ impl Module {
                 .or_else(|| rust_ident(name, SymbolKind::Function));
         }
         None
-    }
-
-    fn check_path_exists_recursive(&self, path: &Path, consider_imports: bool) -> bool {
-        (consider_imports && self.imports.iter().any(|import| import.target == *path))
-            || self.submodules.iter().any(|module| module.name == *path)
-            || self.enums.iter().any(|py_enum| py_enum.name == *path)
-            || self.classes.iter().any(|class| class.name == *path)
-            || self.functions.iter().any(|function| function.name == *path)
-            || self.type_vars.iter().any(|type_var| type_var.name == *path)
-            || self
-                .properties
-                .iter()
-                .any(|property| property.name == *path)
-            || self
-                .submodules
-                .iter()
-                .any(|module| module.check_path_exists_recursive(path, consider_imports))
     }
 }
 

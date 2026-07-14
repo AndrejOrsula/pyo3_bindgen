@@ -90,7 +90,7 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
             t if t.is_subclass_of::<pyo3::types::PyCFunction>()? => Self::PyCFunction,
             #[cfg(not(Py_LIMITED_API))]
             t if t.is_subclass_of::<pyo3::types::PyCode>()? => Self::PyCode,
-            #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+            #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
             t if t.is_subclass_of::<pyo3::types::PyFrame>()? => Self::PyFrame,
             #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
             t if t.is_subclass_of::<pyo3::types::PyFunction>()? => Self::PyFunction {
@@ -144,24 +144,11 @@ fn stable_python_type_name(value: &pyo3::Bound<'_, pyo3::types::PyType>) -> Opti
 fn has_runtime_type(value: &pyo3::Bound<'_, pyo3::types::PyAny>, module: &str, name: &str) -> bool {
     let py = value.py();
     let runtime_type = value.get_type();
-    let Ok(runtime_module) = runtime_type
-        .getattr(pyo3::intern!(py, "__module__"))
-        .and_then(|module| module.extract::<String>())
-    else {
-        return false;
-    };
-    let Ok(runtime_name) = runtime_type
-        .getattr(pyo3::intern!(py, "__name__"))
-        .and_then(|name| name.extract::<String>())
-    else {
-        return false;
-    };
-    runtime_module == module
-        && runtime_name == name
-        && py
-            .import(module)
-            .and_then(|runtime_module| runtime_module.getattr(name))
-            .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
+    // Canonical identity remains reliable when aliases expose different metadata. Python 3.14,
+    // for example, aliases `types.UnionType` to `typing.Union`.
+    py.import(module)
+        .and_then(|runtime_module| runtime_module.getattr(name))
+        .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
 }
 
 fn is_genuine_typing_runtime(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> bool {
@@ -513,7 +500,7 @@ impl std::str::FromStr for Type {
             #[cfg(not(Py_LIMITED_API))]
             "code" => Self::PyCode,
             "Ellipsis" | "..." => Self::PyEllipsis,
-            #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+            #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
             "frame" => Self::PyFrame,
             "function" => Self::PyFunction {
                 param_types: vec![Self::PyEllipsis],
@@ -749,6 +736,16 @@ mod tests {
             parsed_python_annotation(pyo3::ffi::c_str!("type[int]")),
             Type::PyType
         );
+    }
+
+    #[cfg(Py_3_10)]
+    #[test]
+    fn pep_604_union_has_canonical_union_type() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let union = py.eval(pyo3::ffi::c_str!("int | str"), None, None).unwrap();
+            assert!(has_runtime_type(&union, "types", "UnionType"));
+        });
     }
 
     #[cfg(Py_3_10)]

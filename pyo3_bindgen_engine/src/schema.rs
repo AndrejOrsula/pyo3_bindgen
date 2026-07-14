@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 /// Root wrapper for an externally supplied schema.
 ///
-/// The order of [`Self::modules`] is preserved verbatim end-to-end (no reordering,
-/// no merging), so the caller controls the emitted module layout exactly.
+/// First-seen module and member order is preserved. Dotted top-level names synthesize
+/// missing parent packages, and siblings sharing a dotted root merge into one emitted
+/// parent while retaining caller order within that merged tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SchemaIr {
     /// Top-level modules, in caller-supplied order.
@@ -48,7 +49,10 @@ pub struct ModuleIr {
     /// Nested submodules.
     #[serde(default)]
     pub submodules: Vec<ModuleIr>,
-    /// Optional prelude re-export identifiers.
+    /// Optional prelude re-export identifiers. Entries must be non-empty,
+    /// non-dotted, and unique. When prelude generation is enabled, each entry must
+    /// resolve to an enabled direct member of this module; explicit [`ImportIr`]
+    /// targets are not currently supported.
     #[serde(default)]
     pub prelude: Vec<String>,
     /// Optional explicit imports (cross-module re-exports).
@@ -64,13 +68,12 @@ pub struct ModuleIr {
 pub struct ClassIr {
     /// Fully-qualified dotted class name (e.g. `"pkg.sub.MyClass"`).
     pub name: String,
-    /// Base-class dotted names, ordered nearest-first (empty for a root).
+    /// Direct base-class dotted names, in Python declaration order (empty for a root).
     ///
-    /// Consumed to emit the supertrait bound, the empty ancestor impls, and the
-    /// zero-cost upcast impls. This must list the **full transitive ancestor
-    /// closure** (not only the direct base), and every entry must resolve to
-    /// another `ClassIr` in scope — a base that resolves to a non-class (e.g. an
-    /// enum) produces references to a nonexistent `<Base>Methods` trait.
+    /// Every entry must resolve to another `ClassIr` in scope. The engine rejects
+    /// cycles and non-class targets, then expands these direct edges into the full
+    /// nearest-first transitive closure used by supertraits, ancestor impls, and
+    /// zero-cost upcasts.
     #[serde(default)]
     pub base_classes: Vec<String>,
     /// Optional class docstring.
@@ -92,9 +95,18 @@ pub struct FunctionIr {
     pub name: String,
     /// What kind of callable this is.
     pub kind: FunctionKindIr,
-    /// Parameters, in declaration order. For instance methods, the leading
-    /// `self`/`cls` parameter is expected to be present and is stripped by the
-    /// same post-extraction logic the live path uses.
+    /// Parameters, in Python declaration order. Names must be non-empty, unique,
+    /// and representable as generated Rust parameters. Kinds must follow
+    /// `inspect.Parameter` ordering with at most one `*args` and one `**kwargs`;
+    /// variadics cannot have defaults. Instance methods, constructors, and callable
+    /// methods must include a leading positional `self` or `cls`; that receiver is
+    /// validated and stripped. Class methods use the signature exposed by Python's
+    /// already-bound descriptor: their implicit class receiver must be omitted, and
+    /// every declared parameter remains part of the generated Rust ABI. This includes
+    /// a first declared parameter literally named `self` or `cls`, which may be an
+    /// ordinary argument in a valid bound signature. Static methods likewise have no
+    /// implicit receiver, so `self`/`cls` are permitted as ordinary parameter names
+    /// and are never stripped.
     #[serde(default)]
     pub params: Vec<ParameterIr>,
     /// Python-style return annotation string (fed to `Type::from_str`).
@@ -122,15 +134,16 @@ pub enum FunctionKindIr {
 /// Mirrors the engine's internal method-binding kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MethodKindIr {
-    /// `self`-receiving instance method.
+    /// Instance method. IR parameters begin with positional `self` or `cls`.
     Instance,
-    /// `cls`-receiving class method.
+    /// Bound class method. The implicit class receiver is omitted; all IR parameters
+    /// are explicit and preserved regardless of name.
     Class,
-    /// Static method.
+    /// Static method. Every IR parameter is explicit, regardless of its name.
     Static,
-    /// Constructor (`__init__`).
+    /// Constructor (`__init__`). IR parameters begin with positional `self` or `cls`.
     Constructor,
-    /// Callable (`__call__`).
+    /// Callable (`__call__`). IR parameters begin with positional `self` or `cls`.
     Callable,
     /// Unknown (let the engine apply its fallback heuristics).
     Unknown,

@@ -23,6 +23,7 @@ serde_json = { workspace = true }
 syn = { workspace = true }
 thiserror = { workspace = true }
 typed-builder = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

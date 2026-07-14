@@ -20,14 +20,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        manifest:
-          - Cargo.toml
-          - pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
-          - pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
+        include:
+          - manifest: Cargo.toml
+            fixture_dir: ""
+          - manifest: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
+            fixture_dir: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
+          - manifest: pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
+            fixture_dir: pyo3_bindgen_engine/tests/fixtures/numpy_consumer
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - name: Materialize locked consumer fixture
+        if: ${{ matrix.fixture_dir != '' }}
+        env:
+          FIXTURE_DIR: ${{ matrix.fixture_dir }}
+        run: |
+          cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
+          cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
       - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2.0.20; cargo-deny 0.19.8
         with:
           manifest-path: ${{ matrix.manifest }}

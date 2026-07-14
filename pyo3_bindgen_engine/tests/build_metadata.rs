@@ -13,3 +13,23 @@ fn pyo3_version_parser_supports_workspace_and_packaged_manifests() {
     assert_eq!(build_support::parse_pyo3_version(workspace), Some("0.29.0"));
     assert_eq!(build_support::parse_pyo3_version(packaged), Some("0.29.0"));
 }
+
+#[test]
+fn compiled_pyo3_version_matches_resolved_manifest() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let expected = [
+        manifest_dir.join("Cargo.toml"),
+        manifest_dir.join("../Cargo.toml"),
+    ]
+    .into_iter()
+    .find_map(|path| {
+        let manifest = std::fs::read_to_string(path).ok()?;
+        build_support::parse_pyo3_version(&manifest).map(str::to_owned)
+    });
+
+    assert_eq!(
+        Some(env!("PYO3_BINDGEN_PYO3_VERSION")),
+        expected.as_deref(),
+        "compiled report provenance must match the package or workspace manifest"
+    );
+}

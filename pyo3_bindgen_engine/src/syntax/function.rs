@@ -3,7 +3,6 @@ use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{prelude::*, types::IntoPyDict};
-use rustc_hash::FxHashMap as HashMap;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -117,52 +116,57 @@ impl Function {
                     class_path,
                     typ: method_typ,
                 } if *method_typ == MethodType::Unknown => {
-                    // Get the class object from its class path
-                    let class = py.import(
-                        class_path
-                            .root()
-                            .unwrap_or_else(|| unreachable!())
-                            .to_py()
-                            .as_str(),
-                    );
+                    // Resolve the owning class, then inspect its raw descriptor without
+                    // invoking `__get__`. Importing only the path root gives the module,
+                    // not the class, and loses static/class method evidence.
+                    let static_fn_obj = class_path
+                        .parent()
+                        .and_then(|module_path| py.import(module_path.to_py().as_str()).ok())
+                        .and_then(|module| module.getattr(class_path.name().as_py()).ok())
+                        .and_then(|class| {
+                            py.import(pyo3::intern!(py, "inspect"))
+                                .ok()?
+                                .call_method1(
+                                    pyo3::intern!(py, "getattr_static"),
+                                    (class, name.name().as_py()),
+                                )
+                                .ok()
+                        });
 
-                    // Try to get the static object of the method (from __dict__), which still contains information about what kind of method it is
-                    if let Ok(static_fn_obj) = class.and_then(|class| {
-                        class
-                            .getattr(pyo3::intern!(py, "__dict__"))?
-                            .get_item(name.name().as_py())
-                    }) {
+                    if let Some(static_fn_obj) = static_fn_obj {
+                        let is_builtin_classmethod_descriptor = py
+                            .import(pyo3::intern!(py, "types"))
+                            .and_then(|types| {
+                                types.getattr(pyo3::intern!(py, "ClassMethodDescriptorType"))
+                            })
+                            .and_then(|descriptor_type| static_fn_obj.is_instance(&descriptor_type))
+                            .unwrap_or(false);
                         let locals = [("obj", static_fn_obj)].into_py_dict(py)?;
-                        let method_type = if py
+                        let is_python_classmethod = py
                             .eval(
                                 pyo3::ffi::c_str!("isinstance(obj, classmethod)"),
                                 None,
                                 Some(&locals),
                             )?
-                            .is_truthy()?
-                        {
-                            MethodType::ClassMethod
-                        } else if py
-                            .eval(
-                                pyo3::ffi::c_str!("isinstance(obj, staticmethod)"),
-                                None,
-                                Some(&locals),
-                            )?
-                            .is_truthy()?
-                        {
-                            MethodType::StaticMethod
-                        } else {
-                            MethodType::InstanceMethod
-                        };
+                            .is_truthy()?;
+                        let method_type =
+                            if is_python_classmethod || is_builtin_classmethod_descriptor {
+                                MethodType::ClassMethod
+                            } else if py
+                                .eval(
+                                    pyo3::ffi::c_str!("isinstance(obj, staticmethod)"),
+                                    None,
+                                    Some(&locals),
+                                )?
+                                .is_truthy()?
+                            {
+                                MethodType::StaticMethod
+                            } else {
+                                MethodType::InstanceMethod
+                            };
                         typ = FunctionType::Method {
                             class_path: class_path.clone(),
                             typ: method_type,
-                        };
-                    } else {
-                        // Cannot determine the method type, default to static method (will be changed to instance method if the first parameter is named 'self')
-                        typ = FunctionType::Method {
-                            class_path: class_path.clone(),
-                            typ: MethodType::StaticMethod,
                         };
                     }
                 }
@@ -218,32 +222,51 @@ impl Function {
         _cfg: &Config,
         ir: &crate::schema::FunctionIr,
         mut typ: FunctionType,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let docstring = ir.docstring.clone();
 
-        // Reject malformed method IR at the ingestion boundary. A method that binds a
-        // receiver (instance method, constructor, or callable) must declare its leading
-        // `self`/`cls` parameter: the live introspection path always includes it, and the
-        // downstream generator strips exactly one parameter as the receiver. An empty
-        // parameter list here means the IR is inconsistent with the declared kind. Left
-        // unchecked, the constructor/callable case silently no-ops the receiver strip and
-        // the instance-method case is quietly rewritten to a static method, both of which
-        // hide the authoring error and emit a subtly wrong binding. Surface it instead.
+        // Reject malformed method IR before shared finalization can strip an ordinary
+        // argument. Instance methods, constructors, and callables carry one explicit
+        // positional `self`/`cls` receiver in IR. Class methods instead mirror Python's
+        // bound signature, where the implicit class receiver is already absent.
         if let FunctionType::Method {
             typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
             ..
         } = &typ
         {
-            if ir.params.is_empty() {
-                return Err(crate::PyBindgenError::CodegenError(format!(
-                    "Method '{}' binds a receiver but declares no parameters; its leading \
-                     'self'/'cls' parameter is missing from the IR",
-                    ir.name
-                )));
+            match ir.params.first() {
+                None => {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Method '{}' binds a receiver but declares no parameters; its leading \
+                         'self'/'cls' parameter is missing from the IR",
+                        ir.name
+                    )));
+                }
+                Some(receiver) if !matches!(receiver.name.as_str(), "self" | "cls") => {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Method '{}' binds a receiver and requires a leading receiver named \
+                         'self' or 'cls', found '{}'",
+                        ir.name, receiver.name
+                    )));
+                }
+                Some(receiver)
+                    if !matches!(
+                        receiver.kind,
+                        crate::schema::ParameterKindIr::PositionalOnly
+                            | crate::schema::ParameterKindIr::PositionalOrKeyword
+                    ) =>
+                {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Method '{}' binds a receiver; receiver must be positional-only or \
+                         positional-or-keyword, found {:?}",
+                        ir.name, receiver.kind
+                    )));
+                }
+                Some(_) => {}
             }
         }
-
         let mut parameters = ir
             .params
             .iter()
@@ -272,10 +295,9 @@ impl Function {
 
         let return_annotation = Type::from_str(&ir.return_type)?;
 
-        // Run the SAME post-extraction parameter finalize/validate logic as `parse`.
-        // For well-formed IR these heuristics do not fire, so the throwaway sink stays empty.
-        let mut diagnostics = Vec::new();
-        Self::finalize_parameters(&mut parameters, &mut typ, &name, &mut diagnostics);
+        // Run the SAME post-extraction parameter finalize/validate logic as `parse` and
+        // retain its diagnostics in the owning module's generation report.
+        Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
 
         Ok(Self {
             name,
@@ -322,21 +344,29 @@ impl Function {
             }
         }
 
-        // Check parameters for all non-instance/callable methods
-        // Note: This is not 100% reliable, because Python does not enforce the first parameter to be named "self"
+        // Infer only genuinely unresolved methods. Explicit static/class methods may
+        // legally name their first ordinary parameter `self`; descriptor inspection or
+        // external IR already proved their method kind, so the spelling must not
+        // override that stronger evidence.
         match &*typ {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
                 ..
             } => {}
-            FunctionType::Method { class_path, typ: _ } => {
-                if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
-                    *typ = FunctionType::Method {
-                        class_path: class_path.clone(),
-                        typ: MethodType::InstanceMethod,
-                    };
-                }
+            FunctionType::Method {
+                class_path,
+                typ: MethodType::Unknown,
+            } => {
+                *typ = FunctionType::Method {
+                    class_path: class_path.clone(),
+                    typ: if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
+                        MethodType::InstanceMethod
+                    } else {
+                        MethodType::StaticMethod
+                    },
+                };
             }
+            FunctionType::Method { .. } => {}
             FunctionType::Function | FunctionType::Closure => {
                 if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
                     if [
@@ -423,8 +453,16 @@ impl Function {
             }
         };
 
-        // If any of the parameters is still called 'self', do not handle the parameters
-        if parameters
+        // A remaining `self` is ambiguous only after stripping a receiver. Static and
+        // class methods may legally use that spelling for an ordinary argument; their
+        // generated Rust argument is prefixed with `p_` and remains valid.
+        if matches!(
+            &*typ,
+            FunctionType::Method {
+                typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
+                ..
+            }
+        ) && parameters
             .iter()
             .any(|param| param.name.as_rs() == "r#self")
         {
@@ -470,7 +508,7 @@ impl Function {
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
-        local_types: &HashMap<Path, Path>,
+        local_types: &super::LocalTypes,
         diagnostics: &mut Vec<GenerationDiagnostic>,
         import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {

@@ -1,5 +1,5 @@
 use super::Path;
-use crate::{Config, Result};
+use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Import {
@@ -22,7 +22,16 @@ impl Import {
         self.import_type == ImportType::ExternalImport
     }
 
-    pub fn generate(&self, _cfg: &Config) -> Result<proc_macro2::TokenStream> {
+    pub(crate) fn is_generated_reexport(&self) -> bool {
+        self.import_type == ImportType::SubmoduleReexport && self.origin != self.target
+    }
+
+    pub fn generate(
+        &self,
+        owner_rust_path: &Path,
+        emitted_origin: &Path,
+        alias: &syn::Ident,
+    ) -> Result<proc_macro2::TokenStream> {
         // For now, we only generate imports for submodule reexports
         if self.import_type != ImportType::SubmoduleReexport {
             return Ok(proc_macro2::TokenStream::new());
@@ -42,18 +51,14 @@ impl Import {
         };
 
         // Generate the path to the target module
-        let relative_path: std::result::Result<syn::Path, _> = self
-            .target
-            .parent()
-            .unwrap_or_default()
-            .relative_to(&self.origin, true)
-            .try_into();
+        let relative_path: std::result::Result<syn::Path, _> =
+            owner_rust_path.relative_to(emitted_origin, true).try_into();
         if let Ok(relative_path) = relative_path {
             // Use alias for the target module if it has a different name than the last segment of its path
-            let maybe_alias = if self.origin.name() == self.target.name() {
+            let emitted_name: syn::Ident = emitted_origin.name().try_into()?;
+            let maybe_alias = if emitted_name == *alias {
                 proc_macro2::TokenStream::new()
             } else {
-                let alias: syn::Ident = self.target.name().try_into()?;
                 quote::quote! { as #alias }
             };
 

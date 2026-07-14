@@ -39,10 +39,10 @@ pub struct Config {
     /// Flag that determines whether to generate code for type variables.
     #[builder(default = true)]
     pub generate_type_vars: bool,
-    /// Flag that determines whether to generate code for functions.
+    /// Flag that determines whether to generate code for module functions and class methods.
     #[builder(default = true)]
     pub generate_functions: bool,
-    /// Flag that determines whether to generate code for properties.
+    /// Flag that determines whether to generate code for module and class properties.
     #[builder(default = true)]
     pub generate_properties: bool,
     /// Flag that determines whether to documentation for the generate code.

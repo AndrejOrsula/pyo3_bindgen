@@ -75,7 +75,7 @@ pub enum Type {
     #[cfg(not(Py_LIMITED_API))]
     PyCode,
     PyEllipsis,
-    #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
     PyFrame,
     PyFunction {
         param_types: Vec<Type>,

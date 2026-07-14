@@ -34,6 +34,47 @@ fn class(name: &str, base_classes: Vec<String>) -> ClassIr {
     }
 }
 
+fn generate_authored_parent_with_dotted_child(
+    child_first: bool,
+    parent_docstring: &str,
+    child_return_type: &str,
+) -> pyo3_bindgen_engine::GeneratedBindings {
+    let mut parent = empty_module("pkg", false);
+    parent.docstring = Some(parent_docstring.to_owned());
+    parent.functions.push(FunctionIr {
+        name: "pkg.root_value".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+
+    let mut child = empty_module("pkg.child", false);
+    child.functions.push(FunctionIr {
+        name: "pkg.child.child_value".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: child_return_type.to_owned(),
+        docstring: None,
+    });
+
+    let modules = if child_first {
+        vec![child, parent]
+    } else {
+        vec![parent, child]
+    };
+    Codegen::default()
+        .modules_from_ir(SchemaIr { modules })
+        .unwrap()
+        .generate_with_report()
+        .unwrap()
+}
+
 fn cstr(value: &str) -> std::ffi::CString {
     std::ffi::CString::new(value).unwrap()
 }
@@ -309,6 +350,40 @@ fn external_ir_enum_value_repr_remains_caller_controlled() {
     assert_eq!(
         enumeration.aliases[0].value_repr,
         "caller-supplied alias repr"
+    );
+}
+
+#[test]
+fn external_ir_enum_alias_requires_exact_python_target() {
+    let mut module = empty_module("pkg", false);
+    module.enums = vec![EnumIr {
+        name: "pkg.Mode".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "foo-bar".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![EnumAliasIr {
+            py_name: "ALIAS".to_owned(),
+            target_py_name: "foo_bar".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("an alias target must match a canonical Python member exactly");
+
+    assert!(
+        error
+            .to_string()
+            .contains("alias 'ALIAS' targets missing canonical member 'foo_bar'"),
+        "unexpected error: {error}"
     );
 }
 
@@ -721,12 +796,12 @@ fn dotted_sibling_modules_merge_into_one_root() {
         modules: vec![a, b],
     };
 
-    let tokens = Codegen::new(Config::default())
+    let generated = Codegen::new(Config::default())
         .modules_from_ir(ir)
         .unwrap()
-        .generate()
-        .unwrap()
-        .to_string();
+        .generate_with_report()
+        .unwrap();
+    let tokens = generated.tokens.to_string();
 
     assert_eq!(
         tokens.matches("mod pkg ").count(),
@@ -736,6 +811,104 @@ fn dotted_sibling_modules_merge_into_one_root() {
     // Both siblings survived the merge.
     assert!(tokens.contains("mod a "), "missing merged submodule `a`");
     assert!(tokens.contains("mod b "), "missing merged submodule `b`");
+    assert!(
+        generated
+            .report
+            .modules
+            .iter()
+            .filter(|module| ["pkg", "pkg.a", "pkg.b"].contains(&module.name.as_str()))
+            .all(|module| module.input_kind == "external_ir"),
+        "synthetic and authored modules must retain external-IR provenance: {:?}",
+        generated.report.modules
+    );
+}
+
+#[test]
+fn authored_parent_metadata_survives_dotted_child_in_either_order() {
+    let child_first =
+        generate_authored_parent_with_dotted_child(true, "Authored package documentation.", "int");
+    let parent_first =
+        generate_authored_parent_with_dotted_child(false, "Authored package documentation.", "int");
+    let root_hash = |generated: &pyo3_bindgen_engine::GeneratedBindings| {
+        let root = generated
+            .report
+            .modules
+            .iter()
+            .find(|module| module.name == "pkg")
+            .unwrap();
+        assert_eq!(root.input_kind, "external_ir");
+        assert!(generated
+            .tokens
+            .to_string()
+            .contains("Authored package documentation."));
+        assert!(generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "function_self_parameter_renamed"
+                && diagnostic.path.as_deref() == Some("pkg.root_value")
+        }));
+        root.input_hash.clone()
+    };
+
+    assert_eq!(root_hash(&child_first), root_hash(&parent_first));
+}
+
+#[test]
+fn merged_parent_hash_tracks_authored_and_dotted_child_input() {
+    let root_hash = |child_first, parent_docstring, child_return_type| {
+        generate_authored_parent_with_dotted_child(child_first, parent_docstring, child_return_type)
+            .report
+            .modules
+            .into_iter()
+            .find(|module| module.name == "pkg")
+            .unwrap()
+            .input_hash
+    };
+
+    for child_first in [false, true] {
+        let baseline = root_hash(child_first, "Authored package documentation.", "int");
+        assert_ne!(
+            baseline,
+            root_hash(child_first, "Changed authored documentation.", "int"),
+            "merged root hash must track authored-parent input"
+        );
+        assert_ne!(
+            baseline,
+            root_hash(child_first, "Authored package documentation.", "str"),
+            "merged root hash must track separately supplied child input"
+        );
+    }
+
+    assert_eq!(
+        root_hash(false, "Authored package documentation.", "int"),
+        root_hash(true, "Authored package documentation.", "int"),
+        "semantically identical merged trees must hash identically in either registration order"
+    );
+}
+
+#[test]
+fn merged_parent_hash_tracks_dotted_child_order() {
+    let root_hash = |child_names: [&str; 2]| {
+        let modules = child_names
+            .into_iter()
+            .map(|name| empty_module(&format!("pkg.{name}"), false))
+            .collect();
+        Codegen::default()
+            .modules_from_ir(SchemaIr { modules })
+            .unwrap()
+            .generate_with_report()
+            .unwrap()
+            .report
+            .modules
+            .into_iter()
+            .find(|module| module.name == "pkg")
+            .unwrap()
+            .input_hash
+    };
+
+    assert_ne!(
+        root_hash(["alpha", "beta"]),
+        root_hash(["beta", "alpha"]),
+        "merged root hash must preserve caller-supplied sibling order"
+    );
 }
 
 /// A class supplying only its direct base must still receive an empty impl for every
@@ -950,6 +1123,94 @@ fn empty_instance_method_is_rejected() {
     );
 }
 
+#[test]
+fn receiver_binding_methods_reject_a_non_receiver_leading_name() {
+    for (method_type, method_name) in [
+        (MethodKindIr::Instance, "run"),
+        (MethodKindIr::Constructor, "__init__"),
+        (MethodKindIr::Callable, "__call__"),
+    ] {
+        let mut widget = class("pkg.Widget", vec![]);
+        widget.methods = vec![FunctionIr {
+            name: format!("pkg.Widget.{method_name}"),
+            kind: FunctionKindIr::Method { method_type },
+            params: vec![ParameterIr {
+                name: "value".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            }],
+            return_type: "int".to_owned(),
+            docstring: None,
+        }];
+        let mut module = empty_module("pkg", true);
+        module.classes = vec![widget];
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("receiver-binding methods must not strip an ordinary argument");
+
+        assert!(
+            error
+                .to_string()
+                .contains("leading receiver named 'self' or 'cls'"),
+            "unexpected error for {method_type:?}: {error}",
+        );
+    }
+}
+
+#[test]
+fn receiver_binding_methods_reject_a_non_positional_receiver() {
+    for (method_type, method_name, parameter_kind) in [
+        (
+            MethodKindIr::Instance,
+            "run",
+            ParameterKindIr::VarPositional,
+        ),
+        (
+            MethodKindIr::Constructor,
+            "__init__",
+            ParameterKindIr::KeywordOnly,
+        ),
+        (
+            MethodKindIr::Callable,
+            "__call__",
+            ParameterKindIr::VarKeyword,
+        ),
+    ] {
+        let mut widget = class("pkg.Widget", vec![]);
+        widget.methods = vec![FunctionIr {
+            name: format!("pkg.Widget.{method_name}"),
+            kind: FunctionKindIr::Method { method_type },
+            params: vec![ParameterIr {
+                name: "self".to_owned(),
+                kind: parameter_kind,
+                annotation: String::new(),
+                has_default: false,
+            }],
+            return_type: "int".to_owned(),
+            docstring: None,
+        }];
+        let mut module = empty_module("pkg", true);
+        module.classes = vec![widget];
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("receiver-binding methods require a positional receiver");
+
+        assert!(
+            error
+                .to_string()
+                .contains("receiver must be positional-only or positional-or-keyword"),
+            "unexpected error for {method_type:?}/{parameter_kind:?}: {error}",
+        );
+    }
+}
+
 /// A static method legitimately has no receiver, so an empty parameter list is valid and
 /// must still generate. This pins the boundary of the empty-receiver rejection so it does
 /// not over-reach into non-receiver-binding kinds.
@@ -979,6 +1240,442 @@ fn empty_static_method_is_accepted() {
         generated.is_ok(),
         "a parameterless static method is valid and must still generate"
     );
+}
+
+#[test]
+fn explicit_static_method_keeps_parameter_named_self() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.make".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub fn make < 'py > (py : :: pyo3 :: marker :: Python < 'py > , p_self"),
+        "an explicit static method must keep its legal 'self' parameter: {tokens}"
+    );
+    assert!(
+        !tokens.contains("fn make < 'py > (& self"),
+        "an explicit static method must not become an instance method: {tokens}"
+    );
+}
+
+#[test]
+fn class_method_ir_uses_the_bound_signature_without_a_receiver() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.build".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Class,
+        },
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub fn build < 'py > (py : :: pyo3 :: marker :: Python < 'py > , p_value"),
+        "the first declared class-method argument must remain explicit: {tokens}",
+    );
+    assert!(
+        !tokens.contains("fn build < 'py > (& self"),
+        "class methods are associated functions over an already-bound Python class: {tokens}",
+    );
+}
+
+#[test]
+fn class_method_ir_preserves_receiver_shaped_bound_parameters() {
+    for parameter_name in ["cls", "self"] {
+        let mut widget = class("pkg.Widget", vec![]);
+        widget.methods = vec![FunctionIr {
+            name: "pkg.Widget.build".to_owned(),
+            kind: FunctionKindIr::Method {
+                method_type: MethodKindIr::Class,
+            },
+            params: vec![ParameterIr {
+                name: parameter_name.to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: String::new(),
+                has_default: false,
+            }],
+            return_type: "int".to_owned(),
+            docstring: None,
+        }];
+        let mut module = empty_module("pkg", true);
+        module.classes = vec![widget];
+
+        let tokens = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .unwrap()
+            .generate()
+            .unwrap()
+            .to_string();
+
+        assert!(
+            tokens.contains(&format!("p_{parameter_name}")),
+            "bound class-method parameter '{parameter_name}' must remain explicit: {tokens}",
+        );
+        assert!(
+            !tokens.contains("fn build < 'py > (& self"),
+            "a receiver-shaped bound argument must not turn the class method into an instance method: {tokens}",
+        );
+    }
+}
+
+#[test]
+fn empty_external_ir_parameter_name_is_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: String::new(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "int".to_owned(),
+            has_default: false,
+        }],
+        return_type: String::new(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("empty parameter names must fail before identifier lowering");
+
+    assert!(error
+        .to_string()
+        .contains("parameter name must be non-empty"));
+}
+
+#[test]
+fn duplicate_external_ir_parameters_are_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: [
+            ParameterKindIr::PositionalOnly,
+            ParameterKindIr::PositionalOrKeyword,
+        ]
+        .into_iter()
+        .map(|kind| ParameterIr {
+            name: "value".to_owned(),
+            kind,
+            annotation: "int".to_owned(),
+            has_default: false,
+        })
+        .collect(),
+        return_type: String::new(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("duplicate parameter names must not reach Rust generation");
+
+    assert!(error.to_string().contains("duplicate parameter 'value'"));
+}
+
+#[test]
+fn canonically_equivalent_parameter_names_are_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: ["é", "e\u{301}"]
+            .into_iter()
+            .map(|name| ParameterIr {
+                name: name.to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            })
+            .collect(),
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("Rust normalizes identifiers to NFC before binding parameters");
+
+    assert!(
+        error.to_string().contains("colliding Rust parameter name"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn invalid_external_ir_parameter_kind_order_is_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: [
+            ("kwargs", ParameterKindIr::VarKeyword),
+            ("value", ParameterKindIr::PositionalOrKeyword),
+        ]
+        .into_iter()
+        .map(|(name, kind)| ParameterIr {
+            name: name.to_owned(),
+            kind,
+            annotation: String::new(),
+            has_default: false,
+        })
+        .collect(),
+        return_type: String::new(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("parameter kinds must follow Python signature ordering");
+
+    assert!(error.to_string().contains("invalid parameter kind order"));
+}
+
+#[test]
+fn duplicate_external_ir_variadic_kinds_are_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: ["args", "more"]
+            .into_iter()
+            .map(|name| ParameterIr {
+                name: name.to_owned(),
+                kind: ParameterKindIr::VarPositional,
+                annotation: String::new(),
+                has_default: false,
+            })
+            .collect(),
+        return_type: String::new(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("multiple variadic positional parameters must be rejected");
+
+    assert!(error
+        .to_string()
+        .contains("multiple variadic positional parameters"));
+}
+
+#[test]
+fn remaining_external_ir_parameter_grammar_errors_are_rejected() {
+    let parameter = |name: &str, kind, has_default| ParameterIr {
+        name: name.to_owned(),
+        kind,
+        annotation: String::new(),
+        has_default,
+    };
+    let cases = [
+        (
+            vec![
+                parameter("kwargs", ParameterKindIr::VarKeyword, false),
+                parameter("more", ParameterKindIr::VarKeyword, false),
+            ],
+            "multiple variadic keyword parameters",
+        ),
+        (
+            vec![parameter("args", ParameterKindIr::VarPositional, true)],
+            "variadic parameter 'args' cannot have a default",
+        ),
+        (
+            vec![parameter("kwargs", ParameterKindIr::VarKeyword, true)],
+            "variadic parameter 'kwargs' cannot have a default",
+        ),
+        (
+            vec![
+                parameter("first", ParameterKindIr::PositionalOrKeyword, true),
+                parameter("second", ParameterKindIr::PositionalOrKeyword, false),
+            ],
+            "required positional parameter 'second' follows a defaulted parameter",
+        ),
+        (
+            vec![parameter(
+                "not-valid",
+                ParameterKindIr::PositionalOrKeyword,
+                false,
+            )],
+            "parameter 'not-valid' cannot be represented as a Rust identifier",
+        ),
+    ];
+
+    for (params, expected) in cases {
+        let mut module = empty_module("pkg", false);
+        module.functions = vec![FunctionIr {
+            name: "pkg.run".to_owned(),
+            kind: FunctionKindIr::Function,
+            params,
+            return_type: String::new(),
+            docstring: None,
+        }];
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("malformed parameter grammar must be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "expected '{expected}', got: {error}"
+        );
+    }
+}
+
+#[test]
+fn empty_and_duplicate_external_ir_prelude_names_are_rejected() {
+    for prelude in [vec![String::new()], vec!["Widget".to_owned(); 2]] {
+        let mut module = empty_module("pkg", false);
+        module.prelude = prelude;
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("malformed prelude names must fail before identifier lowering");
+        assert!(error.to_string().contains("prelude"), "{error}");
+    }
+}
+
+#[test]
+fn unresolved_external_ir_prelude_target_is_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.prelude = vec!["Missing".to_owned()];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("unknown prelude targets must not be silently omitted");
+
+    assert!(
+        error
+            .to_string()
+            .contains("prelude target 'pkg.Missing' does not resolve"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn disabled_external_ir_prelude_target_is_rejected() {
+    let mut module = empty_module("pkg", false);
+    module.classes = vec![class("pkg.Widget", vec![])];
+    module.prelude = vec!["Widget".to_owned()];
+
+    let error = Codegen::new(Config::builder().generate_classes(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("disabled prelude targets must not be silently omitted");
+
+    assert!(
+        error
+            .to_string()
+            .contains("prelude target 'pkg.Widget' is a class disabled"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn non_traversed_submodule_preludes_do_not_reject_ignored_descendants() {
+    let grandchild = empty_module("pkg.child.grand", false);
+    let mut child = empty_module("pkg.child", true);
+    child.prelude = vec!["grand".to_owned()];
+    child.submodules = vec![grandchild];
+    let mut root = empty_module("pkg", true);
+    root.submodules = vec![child];
+
+    let generated = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![root],
+        })
+        .expect("ignored submodule preludes must not reject an otherwise valid schema")
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(!generated.contains("mod child"), "{generated}");
+}
+
+#[test]
+fn external_ir_finalize_diagnostics_reach_generation_report() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: String::new(),
+            has_default: false,
+        }],
+        return_type: String::new(),
+        docstring: None,
+    }];
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    assert!(generated.report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "function_self_parameter_renamed"
+            && diagnostic.path.as_deref() == Some("pkg.run")
+    }));
 }
 
 /// An empty item name (here an empty class name) would panic inside `Path::name()`
@@ -1893,6 +2590,34 @@ fn sanitized_function_names_cannot_collide() {
 }
 
 #[test]
+fn canonically_equivalent_function_names_cannot_collide() {
+    let mut module = empty_module("pkg", false);
+    module.functions = ["pkg.é", "pkg.e\u{301}"]
+        .into_iter()
+        .map(|name| FunctionIr {
+            name: name.to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        })
+        .collect();
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("rustc normalizes emitted function identifiers to NFC");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust value symbol collision 'é'"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn sanitized_live_function_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
@@ -2078,6 +2803,259 @@ fn import_alias_cannot_collide_with_class_symbol() {
     assert!(
         error.to_string().contains("Widget"),
         "import aliases must participate in Rust type collision validation: {error}"
+    );
+}
+
+#[test]
+fn disabled_type_import_alias_does_not_collide_with_emitted_class() {
+    let mut module = empty_module("pkg", true);
+    module.classes.push(class("pkg.Alias", vec![]));
+    let mut child = empty_module("pkg.child", false);
+    child.classes.push(class("pkg.child.C", vec![]));
+    module.submodules.push(child);
+    module.imports.push(ImportIr {
+        origin: "pkg.child.C".to_owned(),
+        target: "pkg.Alias".to_owned(),
+    });
+
+    let tokens = Codegen::new(Config::builder().generate_imports(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub struct Alias"), "{tokens}");
+    assert!(tokens.contains("pub struct C"), "{tokens}");
+    assert!(!tokens.contains("pub use"), "{tokens}");
+}
+
+#[test]
+fn disabled_value_import_alias_does_not_collide_with_emitted_function() {
+    let mut module = empty_module("pkg", true);
+    module.functions.push(FunctionIr {
+        name: "pkg.Alias".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    let mut child = empty_module("pkg.child", false);
+    child.functions.push(FunctionIr {
+        name: "pkg.child.C".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    module.submodules.push(child);
+    module.imports.push(ImportIr {
+        origin: "pkg.child.C".to_owned(),
+        target: "pkg.Alias".to_owned(),
+    });
+
+    let tokens = Codegen::new(Config::builder().generate_imports(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub fn Alias"), "{tokens}");
+    assert!(tokens.contains("pub fn C"), "{tokens}");
+    assert!(!tokens.contains("pub use"), "{tokens}");
+}
+
+#[test]
+fn ignored_submodule_type_symbols_do_not_collide() {
+    let mut module = empty_module("pkg", true);
+    let mut child = empty_module("pkg.child", false);
+    child.classes.push(class("pkg.child.Self", vec![]));
+    child.classes.push(class("pkg.child.s_Self", vec![]));
+    module.submodules.push(child);
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn ignored_submodule_value_symbols_do_not_collide() {
+    let mut module = empty_module("pkg", true);
+    let mut child = empty_module("pkg.child", false);
+    for name in ["not-valid", "f_not_valid"] {
+        child.functions.push(FunctionIr {
+            name: format!("pkg.child.{name}"),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        });
+    }
+    module.submodules.push(child);
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn ignored_flat_dotted_type_symbols_do_not_collide() {
+    let mut child = empty_module("pkg.child", false);
+    child.classes.push(class("pkg.child.Self", vec![]));
+    child.classes.push(class("pkg.child.s_Self", vec![]));
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![child],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod pkg"), "{tokens}");
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn ignored_flat_dotted_value_symbols_do_not_collide() {
+    let mut child = empty_module("pkg.child", false);
+    for name in ["not-valid", "f_not_valid"] {
+        child.functions.push(FunctionIr {
+            name: format!("pkg.child.{name}"),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        });
+    }
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![child],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod pkg"), "{tokens}");
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn ignored_flat_dotted_prelude_target_is_not_validated() {
+    let mut child = empty_module("pkg.child", false);
+    child.prelude.push("Missing".to_owned());
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![child],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod pkg"), "{tokens}");
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn ignored_flat_dotted_class_does_not_require_root_support() {
+    let mut child = empty_module("PyObjectBase.child", false);
+    child
+        .classes
+        .push(class("PyObjectBase.child.Widget", vec![]));
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![child],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod PyObjectBase"), "{tokens}");
+    assert!(!tokens.contains("pub trait PyObjectBase"), "{tokens}");
+    assert!(!tokens.contains("pub mod child"), "{tokens}");
+}
+
+#[test]
+fn prelude_resolves_flat_dotted_direct_child() {
+    let mut parent = empty_module("pkg", true);
+    parent.prelude.push("child".to_owned());
+    let child = empty_module("pkg.child", false);
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![parent, child],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod child"), "{tokens}");
+    assert!(tokens.contains("pub use super :: { child"), "{tokens}");
+}
+
+#[test]
+fn prelude_resolves_deep_flat_dotted_synthetic_child() {
+    let mut parent = empty_module("pkg", true);
+    parent.prelude.push("middle".to_owned());
+    let descendant = empty_module("pkg.middle.child", false);
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![parent, descendant],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(tokens.contains("pub mod middle"), "{tokens}");
+    assert!(tokens.contains("pub use super :: { middle"), "{tokens}");
+}
+
+#[test]
+fn disabled_traversal_reports_flat_prelude_child_as_disabled() {
+    let mut parent = empty_module("pkg", true);
+    parent.prelude.push("child".to_owned());
+    let child = empty_module("pkg.child", false);
+
+    let error = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![parent, child],
+        })
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("module disabled by generation configuration"),
+        "{error}"
     );
 }
 

@@ -1,6 +1,12 @@
-use super::Ident;
+use super::{Ident, Path};
 use crate::{PyBindgenError, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use unicode_normalization::UnicodeNormalization;
+
+/// Canonical spelling rustc uses when comparing Unicode identifiers.
+pub(crate) fn canonical_rust_name(name: &str) -> String {
+    name.nfc().collect()
+}
 
 /// Rust item role used to select the stable fallback prefix for an invalid Python name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +16,12 @@ pub(crate) enum SymbolKind {
     Enum,
     Function,
     TypeVar,
+}
+
+impl SymbolKind {
+    pub(crate) const fn is_value(self) -> bool {
+        matches!(self, Self::Function)
+    }
 }
 
 impl SymbolKind {
@@ -39,6 +51,29 @@ pub(crate) fn rust_ident(name: &Ident, kind: SymbolKind) -> Option<syn::Ident> {
     Ident::from_py(&format!("{}{sanitized}", kind.fallback_prefix()))
         .try_into()
         .ok()
+}
+
+/// Resolve a Python path to the path emitted in Rust.
+///
+/// Every prefix segment names a generated module; only the final segment uses the
+/// caller-provided item kind. Keeping definition and reference lowering behind this
+/// seam prevents a sanitized definition (for example, `pkg.Self` -> `pkg::s_Self`)
+/// from being referenced under its raw, invalid Python spelling.
+pub(crate) fn rust_path(path: &Path, final_kind: SymbolKind) -> Option<Path> {
+    let final_index = path.len().checked_sub(1)?;
+    let segments = path
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let kind = if index == final_index {
+                final_kind
+            } else {
+                SymbolKind::Module
+            };
+            rust_ident(segment, kind).map(|ident| Ident::from_rs(&ident.to_string()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Path::from(segments.as_slice()))
 }
 
 /// Inherent methods emitted on every generated class wrapper.
@@ -103,9 +138,10 @@ impl SymbolTable {
 
     pub(crate) fn register(&mut self, rust_name: &str, origin: impl Into<String>) -> Result<()> {
         let origin = origin.into();
-        if let Some(previous) = self.symbols.insert(rust_name.to_owned(), origin.clone()) {
+        let canonical_name = canonical_rust_name(rust_name);
+        if let Some(previous) = self.symbols.insert(canonical_name.clone(), origin.clone()) {
             return Err(PyBindgenError::CodegenError(format!(
-                "Rust {} symbol collision '{rust_name}' between '{previous}' and '{origin}'",
+                "Rust {} symbol collision '{canonical_name}' between '{previous}' and '{origin}'",
                 self.namespace
             )));
         }
@@ -165,16 +201,16 @@ impl NameAllocator {
     }
 
     fn reserve(&mut self, name: &str) {
-        self.occupied.insert(name.to_owned());
+        self.occupied.insert(canonical_rust_name(name));
     }
 
     fn reserve_generated(&mut self, name: &str) {
         self.reserve(name);
-        self.generated.insert(name.to_owned());
+        self.generated.insert(canonical_rust_name(name));
     }
 
     pub(crate) fn is_generated(&self, name: &Ident) -> bool {
-        self.generated.contains(name.as_rs())
+        self.generated.contains(&canonical_rust_name(name.as_rs()))
     }
 
     pub(crate) fn record_resolution(&mut self, python_name: &Ident, rust_ident: &syn::Ident) {
@@ -187,6 +223,13 @@ impl NameAllocator {
     }
 
     pub(crate) fn validate_resolutions(&self) -> Result<()> {
+        self.validate_resolutions_with(&[])
+    }
+
+    pub(crate) fn validate_resolutions_with(
+        &self,
+        additional: &[(syn::Ident, String)],
+    ) -> Result<()> {
         let mut symbols = SymbolTable::new("value");
         let mut generated = self.generated.iter().collect::<Vec<_>>();
         generated.sort_unstable();
@@ -199,11 +242,15 @@ impl NameAllocator {
         for (python_name, rust_ident) in resolved {
             symbols.register(&rust_ident.to_string(), python_name)?;
         }
+        for (rust_ident, origin) in additional {
+            symbols.register(&rust_ident.to_string(), origin)?;
+        }
         Ok(())
     }
 
     pub(crate) fn claim(&mut self, ident: &syn::Ident) -> bool {
-        self.occupied.insert(ident.to_string())
+        self.occupied
+            .insert(canonical_rust_name(&ident.to_string()))
     }
 
     pub(crate) fn allocate_prefixed(
@@ -228,7 +275,10 @@ impl NameAllocator {
             let ident: syn::Ident = Ident::from_py(&candidate)
                 .try_into()
                 .expect("internally generated Rust identifier must be valid");
-            if self.occupied.insert(ident.to_string()) {
+            if self
+                .occupied
+                .insert(canonical_rust_name(&ident.to_string()))
+            {
                 return ident;
             }
             suffix += 1;
@@ -247,6 +297,20 @@ mod tests {
 
         assert_eq!(names.allocate("new").to_string(), "new2");
         assert_eq!(names.allocate("new").to_string(), "new3");
+    }
+
+    #[test]
+    fn emitted_name_reservations_use_unicode_nfc() {
+        let mut symbols = SymbolTable::new("value");
+        symbols.register("é", "precomposed").unwrap();
+        let error = symbols
+            .register("e\u{301}", "decomposed")
+            .expect_err("rustc treats canonically equivalent identifiers as equal");
+        assert!(error.to_string().contains("symbol collision 'é'"));
+
+        let existing = [Ident::from_py("e\u{301}")];
+        let mut names = NameAllocator::from_python_names(existing.iter(), SymbolKind::Function);
+        assert_eq!(names.allocate("é").to_string(), "é1");
     }
 
     #[test]

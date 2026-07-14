@@ -18,9 +18,12 @@ code checked in from an older release must be regenerated.
 - CI denies warnings across the complete workspace feature powerset. Optional
   NumPy and complex mappings also compile in locked standalone consumer fixtures
   on both the MSRV and stable toolchains.
-- PyPy cannot embed an interpreter, so live module introspection and
-  `import_python!` are not supported there. CI compiles the supported library
-  surface and executes the Python-free `--ir` CLI path with PyPy 3.11.
+- PyO3 cannot initialize an embedded PyPy or GraalPy interpreter, so live module
+  introspection and `import_python!` are not supported there. CI compiles the
+  supported library surface and executes the Python-free `--ir` CLI path with
+  PyPy 3.11. A separate warning-denying cross-check compiles the Python-free
+  engine, non-macro facade, CLI, and macro crate against PyO3's
+  `GraalVM`/Python 3.11 configuration without invoking live introspection.
 - Gymnasium dogfood is compatibility evidence, not product policy. The release gate imports the pinned
   Gymnasium 1.3.0 surface on CPython 3.10; the generator remains generic and
   package-agnostic.
@@ -42,11 +45,16 @@ return `PyTypeError` on mismatch. `bind`/`as_any` borrow the object under a
 clone, and `into_py_any` transfers ownership. Owned and borrowed wrappers
 implement PyO3 0.29 `IntoPyObject`; generated constructors, methods, and property
 accessors preserve Python exceptions as `PyResult` instead of hiding failures.
+Descriptor inspection preserves instance, static, and class-method semantics,
+including built-in class-method descriptors. External IR uses Python's bound
+class-method signature and requires explicit positional receivers only for
+instance methods, constructors, and callable objects.
 
 The external-IR class wrapper is `#[repr(transparent)]`, which supports its
-generated zero-cost ancestor upcasts. External IR must provide the full ordered
-transitive class ancestry and every base must resolve to another generated
-class. Invalid ancestry is rejected before code emission.
+generated zero-cost ancestor upcasts. External IR provides each class's direct
+bases in declaration order; the engine validates them and expands the full
+nearest-first transitive ancestry. Every base must resolve to another generated
+class. Missing, non-class, and cyclic ancestry is rejected before code emission.
 
 ## Enum mirror behavior
 
@@ -75,9 +83,12 @@ canonical value. External-IR `value_repr` remains caller-controlled.
 
 Definitions and references share one collision-aware naming plan. Python
 callables that collide with generated helpers receive deterministic `py_...`
-names; irreconcilable type/value namespace collisions are errors. Dynamic
-dictionary content is tracked semantically, local generated types outrank
-optional adapters, and the NumPy adapter matches `numpy.ndarray` exactly.
+names; irreconcilable type/value namespace collisions are errors, including
+identifiers that Rust normalizes to the same Unicode NFC spelling. Sanitized
+local definitions and import aliases resolve through their actual emitted Rust
+paths, while references to configuration-disabled items fall back to dynamic
+types. Dynamic dictionary content is tracked semantically, local generated types
+outrank optional adapters, and the NumPy adapter matches `numpy.ndarray` exactly.
 Opaque live annotation objects lower to the untyped fallback instead of
 injecting address-bearing `repr` text; real Python types, strings, `typing`, and
 PEP 585/604 annotations keep structural lowering. Bare `typing` collection
@@ -119,7 +130,9 @@ files use `0600`. Final symlink destinations are rejected. Windows artifact
 paths reject Win32 aliases, reserved device names, forbidden/control characters,
 trailing dots/spaces, and UTF-16 NUL before any filesystem call. Output and report
 paths must resolve to distinct artifacts, and per-artifact locks serialize
-concurrent writers.
+concurrent writers. If Windows reports that a partial replacement may have moved
+or removed the destination, the synchronized staged replacement is preserved and
+its recovery path is returned in the error.
 
 ## Warning policy and known fallbacks
 
@@ -134,8 +147,8 @@ Warnings identify deliberate degradation: invalid names that were renamed or
 skipped, dynamic or ambiguous annotations lowered to `PyAny`, incomplete
 signatures, unsupported live enum semantics, and best-effort dependency imports.
 External IR is stricter: malformed ownership, duplicate or colliding symbols,
-unsupported enum semantics, and invalid ancestry are errors rather than inferred
-behavior.
+malformed parameter signatures or preludes, unsupported enum semantics, and
+invalid ancestry are errors rather than inferred behavior.
 
 ## Live-source boundaries
 

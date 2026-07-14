@@ -1,7 +1,6 @@
 use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
 use crate::{typing::Type, Config, Result};
 use pyo3::prelude::*;
-use rustc_hash::FxHashMap as HashMap;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -22,6 +21,25 @@ pub enum PropertyOwner {
 }
 
 impl Property {
+    pub(crate) fn plan_module_names(&self, name_allocator: &mut super::naming::NameAllocator) {
+        let name = self.name.name();
+        let Some(ident) = super::naming::rust_ident(name, super::naming::SymbolKind::Function)
+        else {
+            return;
+        };
+        let getter = if name_allocator.claim(&ident) {
+            ident
+        } else if let Some(ident) = name_allocator.allocate_prefixed("get_", name) {
+            ident
+        } else {
+            return;
+        };
+        name_allocator.record_resolution(name, &getter);
+        if self.is_mutable {
+            let _ = name_allocator.allocate_prefixed("set_", name);
+        }
+    }
+
     pub fn parse(
         _cfg: &Config,
         property: &pyo3::Bound<pyo3::types::PyAny>,
@@ -190,7 +208,7 @@ impl Property {
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
-        local_types: &HashMap<Path, Path>,
+        local_types: &super::LocalTypes,
         import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
         Ok(match self.owner {
@@ -239,7 +257,7 @@ impl Property {
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
-        local_types: &HashMap<Path, Path>,
+        local_types: &super::LocalTypes,
         import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();
@@ -330,7 +348,7 @@ impl Property {
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
-        local_types: &HashMap<Path, Path>,
+        local_types: &super::LocalTypes,
         import_mode: &ImportMode,
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();

@@ -1,6 +1,6 @@
 use pyo3::types::PyAnyMethods;
 use serde::{Deserialize, Serialize};
-use std::hash::Hasher;
+use std::{hash::Hasher, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
@@ -108,6 +108,12 @@ impl OutputMetadata {
             hash: stable_hash(bytes),
             bytes: bytes.len(),
         }
+    }
+
+    /// Describe a path-backed output without using its display form for I/O.
+    #[must_use]
+    pub fn from_path_bytes(kind: impl Into<String>, path: Option<&Path>, bytes: &[u8]) -> Self {
+        Self::from_bytes(kind, path.map(|path| path.display().to_string()), bytes)
     }
 }
 

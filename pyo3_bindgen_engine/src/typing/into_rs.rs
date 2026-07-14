@@ -1,17 +1,16 @@
 use super::Type;
-use crate::syntax::Path;
+use crate::syntax::{LocalTypes, Path};
 use itertools::Itertools;
 use quote::quote;
-use rustc_hash::FxHashMap as HashMap;
 use std::rc::Rc;
 
 impl Type {
-    pub fn into_rs_owned(self, local_types: &HashMap<Path, Path>) -> proc_macro2::TokenStream {
+    pub fn into_rs_owned(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
         let owned = self.into_rs(local_types).owned;
         Rc::into_inner(owned).unwrap_or_else(|| unreachable!())
     }
 
-    pub fn into_rs_borrowed(self, local_types: &HashMap<Path, Path>) -> proc_macro2::TokenStream {
+    pub fn into_rs_borrowed(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
         let borrowed = self.into_rs(local_types).borrowed;
         Rc::into_inner(borrowed).unwrap_or_else(|| unreachable!())
     }
@@ -27,7 +26,7 @@ impl Type {
     pub fn preprocess_borrowed(
         &self,
         ident: &syn::Ident,
-        local_types: &HashMap<Path, Path>,
+        local_types: &LocalTypes,
         is_var_keyword: bool,
     ) -> proc_macro2::TokenStream {
         match self {
@@ -117,15 +116,11 @@ impl Type {
         }
     }
 
-    fn dict_requires_py_dict(
-        key_type: &Self,
-        value_type: &Self,
-        local_types: &HashMap<Path, Path>,
-    ) -> bool {
+    fn dict_requires_py_dict(key_type: &Self, value_type: &Self, local_types: &LocalTypes) -> bool {
         !key_type.is_hashable() || value_type.clone().into_rs(local_types).contains_py_any
     }
 
-    fn into_rs(self, local_types: &HashMap<Path, Path>) -> OutputType {
+    fn into_rs(self, local_types: &LocalTypes) -> OutputType {
         match self {
             Self::PyAny | Self::Unknown => OutputType::new_dynamic(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
@@ -184,7 +179,7 @@ impl Type {
                     .get(&Path::from_rs(
                         crate::syntax::class::COLLECTION_WRAPPER_NAME,
                     ))
-                    .and_then(|relative_path| relative_path.try_into().ok());
+                    .map(|relative_path| relative_path.rust_path.clone());
                 match wrapper {
                     Some(wrapper) => {
                         let inner_type = inner_type.into_rs(local_types);
@@ -383,7 +378,7 @@ impl Type {
                     quote!(impl ::pyo3::IntoPyObject<'py>),
                 )
             }
-            #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+            #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
             Self::PyFrame => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyFrame>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyFrame>),
@@ -418,7 +413,7 @@ impl Type {
         }
     }
 
-    fn map_type(self, local_types: &HashMap<Path, Path>) -> OutputType {
+    fn map_type(self, local_types: &LocalTypes) -> OutputType {
         // Get the inner name of the type
         let Self::Other(type_name) = self else {
             unreachable!()
@@ -429,7 +424,7 @@ impl Type {
             .split_once('[')
             .map_or(type_name.as_ref(), |s| s.0);
         if let Some(relative_path) = local_types.get(&Path::from_py(type_name_without_delimiters)) {
-            let relative_path: syn::Path = relative_path.try_into().unwrap();
+            let relative_path = &relative_path.rust_path;
             return OutputType::new(quote!(#relative_path), quote!(&#relative_path));
         }
 
@@ -527,7 +522,7 @@ mod tests {
     #[cfg(feature = "num-complex")]
     #[test]
     fn num_complex_feature_maps_python_complex_to_complex64() {
-        let output = Type::PyComplex.into_rs(&HashMap::default());
+        let output = Type::PyComplex.into_rs(&LocalTypes::default());
         assert!(
             output
                 .owned
@@ -542,7 +537,7 @@ mod tests {
     #[cfg(feature = "numpy")]
     #[test]
     fn numpy_feature_maps_ndarray_to_untyped_array() {
-        let output = Type::Other("numpy.ndarray".to_owned()).into_rs(&HashMap::default());
+        let output = Type::Other("numpy.ndarray".to_owned()).into_rs(&LocalTypes::default());
         assert!(
             output.owned.to_string().contains("numpy :: PyUntypedArray"),
             "unexpected owned type: {}",
