@@ -734,6 +734,41 @@ fn external_ir_property_setter_method_collision_is_rejected() {
 }
 
 #[test]
+fn external_ir_module_property_setter_function_name_collision_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.functions.push(FunctionIr {
+        name: "pkg.set_value".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    module.properties.push(PropertyIr {
+        name: "pkg.value".to_owned(),
+        py_type: "int".to_owned(),
+        setter_type: None,
+        readonly: false,
+        docstring: None,
+        setter_docstring: None,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err(
+            "a module-level property setter colliding with a module-level function must be rejected",
+        );
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust value symbol collision 'set_value'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
 fn sanitized_external_ir_type_name_collisions_are_rejected() {
     let mut module = empty_module("pkg", true);
     module.classes = vec![class("pkg.Self", vec![]), class("pkg.s_Self", vec![])];
@@ -2019,6 +2054,12 @@ fn external_ir_codegen_contract_is_frozen() {
 /// IP-address annotations lower to Rust std-net types, not to the catch-all PyAny.
 /// Pinned because `ipaddress.IPv4Address` / `ipaddress.IPv6Address` used to fall through
 /// to `Other(...)` → `Bound<PyAny>` before the IpV4Addr / IpV6Addr variants were wired.
+///
+/// Return position (owned/extraction direction) lowers to the shared `::std::net::IpAddr`,
+/// not the family-specific `Ipv4Addr`/`Ipv6Addr` structs: pyo3 0.29 only implements
+/// `FromPyObject` for the combined `IpAddr` enum, so a bare `Ipv4Addr`/`Ipv6Addr` return
+/// type would fail to compile. Parameter position (borrowed/into-python direction) keeps
+/// the precise `Ipv4Addr`/`Ipv6Addr` type, since `IntoPyObject` IS implemented for both.
 #[test]
 fn ip_address_annotations_lower_to_std_net_types() {
     let mut module = empty_module("m", false);
@@ -2036,6 +2077,30 @@ fn ip_address_annotations_lower_to_std_net_types() {
         return_type: "ipaddress.IPv6Address".to_owned(),
         docstring: None,
     });
+    module.functions.push(FunctionIr {
+        name: "m.take_v4".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "addr".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "ipaddress.IPv4Address".to_owned(),
+            has_default: false,
+        }],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
+    module.functions.push(FunctionIr {
+        name: "m.take_v6".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "addr".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "ipaddress.IPv6Address".to_owned(),
+            has_default: false,
+        }],
+        return_type: "None".to_owned(),
+        docstring: None,
+    });
     let ir = SchemaIr {
         modules: vec![module],
     };
@@ -2048,12 +2113,17 @@ fn ip_address_annotations_lower_to_std_net_types() {
         .to_string();
 
     assert!(
+        tokens.contains("IpAddr"),
+        "ipaddress.IPv4Address / IPv6Address return position must lower to \
+         ::std::net::IpAddr (FromPyObject only exists for the combined enum), not PyAny: {tokens}"
+    );
+    assert!(
         tokens.contains("Ipv4Addr"),
-        "ipaddress.IPv4Address must lower to ::std::net::Ipv4Addr, not PyAny: {tokens}"
+        "ipaddress.IPv4Address parameter position must lower to ::std::net::Ipv4Addr: {tokens}"
     );
     assert!(
         tokens.contains("Ipv6Addr"),
-        "ipaddress.IPv6Address must lower to ::std::net::Ipv6Addr, not PyAny: {tokens}"
+        "ipaddress.IPv6Address parameter position must lower to ::std::net::Ipv6Addr: {tokens}"
     );
 }
 
@@ -3134,4 +3204,111 @@ fn provenance_name_is_available_when_provenance_is_disabled() {
 
     assert!(tokens.contains("fn PYO3_BINDGEN_MODULE_NAME"));
     assert!(!tokens.contains("fn py_PYO3_BINDGEN_MODULE_NAME"));
+}
+
+/// `IntEnum` members are declared out of ascending value order (`HIGH` first),
+/// plus a negative value. Every variant must carry its real Python integer
+/// value as an explicit Rust discriminant: otherwise the mirror's derived
+/// `Ord` would silently follow declaration order (`High < Low < Medium`)
+/// instead of Python's `IntEnum` value order (`BelowZero < Low < Medium <
+/// High`).
+#[test]
+fn external_ir_int_enum_gets_value_discriminants_for_correct_ord() {
+    let mut module = empty_module("pkg", false);
+    module.enums.push(EnumIr {
+        name: "pkg.Priority".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "HIGH".to_owned(),
+                value_repr: "3".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "LOW".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "MEDIUM".to_owned(),
+                value_repr: "2".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "BELOW_ZERO".to_owned(),
+                value_repr: "-5".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    for expected in [
+        "High = 3 ,",
+        "Low = 1 ,",
+        "Medium = 2 ,",
+        "BelowZero = - 5 ,",
+    ] {
+        assert!(
+            tokens.contains(expected),
+            "missing expected discriminant `{expected}` in: {tokens}"
+        );
+    }
+    assert!(
+        tokens.contains("PartialOrd , Ord ,"),
+        "IntEnum mirror must derive Ord for the discriminant fix to matter: {tokens}"
+    );
+}
+
+/// A Rust discriminant is an integer and cannot encode a `StrEnum` member's
+/// real string value, so the mirror must not derive `Ord`/`PartialOrd` for
+/// `StrEnum` (it would silently order by declaration position instead of
+/// Python's lexicographic string order, or worse, not compile at all).
+#[test]
+fn external_ir_str_enum_does_not_derive_ord() {
+    let mut module = empty_module("pkg", false);
+    module.enums.push(EnumIr {
+        name: "pkg.Mode".to_owned(),
+        kind: EnumKindIr::StrEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "FAST".to_owned(),
+                value_repr: "'fast'".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "SLOW".to_owned(),
+                value_repr: "'slow'".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub enum Mode"),
+        "missing Mode enum: {tokens}"
+    );
+    assert!(
+        !tokens.contains("PartialOrd"),
+        "StrEnum mirror must not derive PartialOrd/Ord: {tokens}"
+    );
 }

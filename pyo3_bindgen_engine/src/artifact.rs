@@ -160,7 +160,12 @@ impl TextArtifact {
     /// its ACL-preserving replacement API has no supported write-through mode,
     /// so only the staged file can be explicitly synchronized there. If that API
     /// reports a documented partial move, the staged replacement is preserved and
-    /// its recovery path is included in the returned error.
+    /// its recovery path is included in the returned error. On Unix, the parent
+    /// directory is fsynced after a successful replacement on a best-effort
+    /// basis: a failure there (as seen on some overlay/network filesystems)
+    /// only affects the durability of the directory entry's metadata, not the
+    /// file's own contents, so it is logged as a warning rather than returned
+    /// as an error.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         write_atomically(path.as_ref(), self.bytes())
     }
@@ -300,7 +305,21 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Err(failure) = replace_file(&temp_path, path, destination_exists) {
         return Err(failure.finish(&temp_path));
     }
-    sync_parent_directory(parent)?;
+    // The rename above already durably published `contents` at `path`; only the
+    // directory entry's own metadata-sync remains. Some overlay/network
+    // filesystems reject fsync on a directory fd (e.g. `EINVAL`/`EPERM`/
+    // `ENOSYS`) even though the rename itself succeeded. Treat that as
+    // best-effort: propagating it as this function's `Err` would make callers
+    // believe the write never happened, when the destination already holds the
+    // new bytes.
+    if let Err(err) = sync_parent_directory(parent) {
+        eprintln!(
+            "WARN: fsync of parent directory {} failed after {} was already durably replaced \
+             (directory-entry metadata sync only, file contents are unaffected): {err}",
+            parent.display(),
+            path.display()
+        );
+    }
     Ok(())
 }
 

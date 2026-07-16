@@ -301,24 +301,50 @@ impl std::str::FromStr for Type {
             // to `PyAny`) rather than aborting.
             r#union if has_top_level(r#union, '|') => {
                 let parts = split_top_level(r#union, '|');
-                let non_none = parts
+                let inner_types = parts
                     .iter()
-                    .filter(|part| !matches!(part.as_str(), "None" | "NoneType"))
-                    .cloned()
-                    .collect_vec();
-                let has_none = non_none.len() < parts.len();
-                if has_none && non_none.len() == 1 {
-                    let inner_type = Self::from_str(&non_none[0])?;
-                    Self::Optional(Box::new(inner_type))
-                } else {
-                    let inner_types = parts
-                        .iter()
-                        .map(|part| Self::from_str(part))
-                        .collect::<Result<_>>()?;
-                    Self::Union(inner_types)
-                }
+                    .map(|part| Self::from_str(part))
+                    .collect::<Result<Vec<_>>>()?;
+                // Shared with the live-object path (`from_union_args`/`from_parameterized`)
+                // so a string annotation and its equivalent runtime object normalize
+                // (dedup + single-element/`None`-pair collapse) to the identical `Type`.
+                Self::union_from(inner_types)
             }
             "Union" => Self::Union(vec![Self::Unknown]),
+            optional if optional.starts_with("Optional[") && optional.ends_with(']') => {
+                let inner_type = Self::from_str(
+                    optional
+                        .strip_prefix("Optional[")
+                        .unwrap_or_else(|| unreachable!())
+                        .strip_suffix(']')
+                        .unwrap_or_else(|| unreachable!()),
+                )?;
+                Self::Optional(Box::new(inner_type))
+            }
+            // Pre-PEP-604 `typing.Union[X, Y, ...]`. This is the only textual spelling
+            // for a forward-reference string (e.g. under `from __future__ import
+            // annotations`) or an external-IR schema annotation, so it must be handled
+            // here rather than relying on the live-object `__args__` path. Split on
+            // top-level commas (mirrors the `Callable[`/`dict[`/`tuple[` arms below) and
+            // reuse `union_from` so the result matches the live-object path exactly.
+            union_generic
+                if union_generic.starts_with("Union[") && union_generic.ends_with(']') =>
+            {
+                let mut inner_types = union_generic
+                    .strip_prefix("Union[")
+                    .unwrap_or_else(|| unreachable!())
+                    .strip_suffix(']')
+                    .unwrap_or_else(|| unreachable!())
+                    .split(',')
+                    .map(|x| x.trim().to_owned())
+                    .collect_vec();
+                repair_complex_sequence(&mut inner_types, ',')?;
+                let inner_types = inner_types
+                    .iter()
+                    .map(|x| Self::from_str(x))
+                    .collect::<Result<Vec<_>>>()?;
+                Self::union_from(inner_types)
+            }
             "" | "None" | "NoneType" => Self::PyNone,
 
             // Collections
@@ -971,6 +997,67 @@ mod tests {
         assert!(
             matches!(parsed, Type::Union(ref v) if v.len() == 3),
             "a 3-way union must parse as Union(3), got {parsed:?}"
+        );
+    }
+
+    // A top-level PEP 604 union with a duplicate member must dedup down to the bare
+    // type, exactly like the live-object path's `union_from`, instead of a redundant
+    // 2-element `Union`.
+    #[test]
+    fn top_level_union_dedups_duplicate_members() {
+        assert_eq!(Type::from_str("int | int").unwrap(), Type::PyInt);
+    }
+
+    // The pre-PEP-604 `typing.Optional[X]` spelling must parse identically to the
+    // live-object path, since it is the only spelling forward-reference strings and
+    // external-IR annotations ever see.
+    #[test]
+    fn optional_bracket_form_keeps_its_inner_type() {
+        assert_eq!(
+            Type::from_str("Optional[int]").unwrap(),
+            Type::Optional(Box::new(Type::PyInt))
+        );
+    }
+
+    // The pre-PEP-604 `typing.Union[X, Y, ...]` spelling must split on top-level commas
+    // (respecting nested brackets) and normalize via the shared `union_from` dedup logic.
+    #[test]
+    fn union_bracket_form_keeps_its_members() {
+        assert_eq!(
+            Type::from_str("Union[int, str]").unwrap(),
+            Type::Union(vec![Type::PyInt, Type::PyString])
+        );
+    }
+
+    // `Union[X, None]` collapses to `Optional<X>`, matching the live-object path.
+    #[test]
+    fn union_bracket_form_with_none_is_optional() {
+        assert_eq!(
+            Type::from_str("Union[int, None]").unwrap(),
+            Type::Optional(Box::new(Type::PyInt))
+        );
+    }
+
+    // A `Union[...]` with a duplicate member must dedup down to the bare type.
+    #[test]
+    fn union_bracket_form_dedups_duplicate_members() {
+        assert_eq!(Type::from_str("Union[int, int]").unwrap(), Type::PyInt);
+    }
+
+    // Nested brackets inside a `Union[...]` argument must not be mistaken for the
+    // top-level comma split (mirrors `nested_union_inside_container_is_not_top_level_split`
+    // for the `Union[` bracket form).
+    #[test]
+    fn union_bracket_form_respects_nested_brackets() {
+        assert_eq!(
+            Type::from_str("Union[dict[str, int], str]").unwrap(),
+            Type::Union(vec![
+                Type::PyDict {
+                    key_type: Box::new(Type::PyString),
+                    value_type: Box::new(Type::PyInt),
+                },
+                Type::PyString,
+            ])
         );
     }
 

@@ -244,6 +244,47 @@ fn rust_artifact_preserves_special_destination_mode_bits() {
 
 #[cfg(unix)]
 #[test]
+fn rust_artifact_write_survives_a_post_rename_parent_directory_sync_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_dir("artifact_parent_sync_failure");
+    let output = directory.join("bindings.rs");
+    std::fs::write(&output, "old").unwrap();
+
+    let original_mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+    // Keep write+execute (needed to create the staged file and rename it into
+    // place) but drop read, so the post-rename `File::open(parent)` used to
+    // fsync the directory entry fails with `PermissionDenied` even though the
+    // rename itself has already durably completed.
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    // Some environments (e.g. running as root) don't enforce this restriction;
+    // skip rather than produce a false pass in that case.
+    if std::fs::File::open(&directory).is_ok() {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(original_mode))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+        return;
+    }
+
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+
+    let result = artifact.write(&output);
+
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(original_mode)).unwrap();
+    result.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        artifact.contents()
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
 fn rust_artifact_publishes_new_files_with_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
 

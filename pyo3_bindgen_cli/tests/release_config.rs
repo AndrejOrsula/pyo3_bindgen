@@ -32,6 +32,7 @@ fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
 
 fn assert_actions_are_sha_pinned(name: &str, workflow: &str) {
     for line in workflow.lines().map(str::trim) {
+        let line = line.strip_prefix('-').unwrap_or(line).trim_start();
         let Some(reference) = line.strip_prefix("uses:") else {
             continue;
         };
@@ -295,6 +296,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         std::fs::read_to_string(root.join("deny.toml")).expect("cargo-deny config should exist");
     let pre_commit_config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
+    let dependabot_config = std::fs::read_to_string(root.join(".github/dependabot.yml"))
+        .expect("Dependabot configuration should exist");
     let release_preflight = std::fs::read_to_string(root.join("scripts/release-preflight.sh"))
         .expect("release preflight should exist");
     let workspace_publisher = std::fs::read_to_string(root.join("scripts/publish-workspace.sh"))
@@ -317,11 +320,18 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             !workflow.contains("persist-credentials: true"),
             "{name} workflow must not persist checkout credentials"
         );
+        assert!(
+            !workflow.contains("pull_request_target")
+                && !workflow.to_lowercase().contains("auto-merge")
+                && !workflow.contains("dependabot[bot]"),
+            "{name} workflow must not grant Dependabot updates a review-bypassing auto-merge path"
+        );
     }
     assert_pre_commit_revisions_are_sha_pinned(&pre_commit_config);
     assert!(
-        !root.join(".github/workflows/dependabot.yml").exists(),
-        "Dependabot should propose updates without bypassing human review"
+        !dependabot_config.to_lowercase().contains("auto-merge")
+            && !dependabot_config.to_lowercase().contains("automerge"),
+        "Dependabot configuration must not enable auto-merge, bypassing human review"
     );
     assert!(
         !rust_workflow.contains("release:") && !rust_workflow.contains("cargo publish"),

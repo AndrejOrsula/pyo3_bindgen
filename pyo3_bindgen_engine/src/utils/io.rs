@@ -5,7 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PYTHON_OUTPUT_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Upper bound on how long `acquire` waits for a lock held by a *different*
+/// thread before giving up. This is a last-resort safety net against a
+/// genuine deadlock, not a mechanism for detecting reentrant cycles: legitimate
+/// concurrent introspection of independent, realistically large modules on
+/// separate threads (e.g. multiple `import_python!` expansions, or a build
+/// script parallelizing codegen across target modules) must be able to wait
+/// this long without spuriously failing. Same-thread reentrancy never waits
+/// at all (see `acquire`), so it is unaffected by this timeout.
+const PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 static PYTHON_OUTPUT_LOCK: PythonOutputLock = PythonOutputLock {
     state: Mutex::new(PythonOutputLockState {
@@ -32,22 +40,37 @@ impl PythonOutputLock {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let deadline = Instant::now() + PYTHON_OUTPUT_WAIT_TIMEOUT;
-        while state
+        // A free lock or same-thread reentrancy proceeds immediately: there is
+        // nothing to wait for, and a thread re-entering a lock it already
+        // holds could never resolve by waiting anyway. This is the genuine
+        // reentrant-cycle fast path and must stay instantaneous.
+        if state
             .owner
             .as_ref()
             .is_some_and(|current| current != &owner)
         {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(crate::PyBindgenError::CodegenError(
-                    "Python output coordination is already active on another thread".to_owned(),
-                ));
+            // Held by a genuinely different thread: ordinary cross-thread
+            // contention, not a cycle. Wait generously (bounded only by a
+            // last-resort safety-net timeout) rather than failing quickly,
+            // since the other thread may simply be making slow-but-legitimate
+            // progress on an unrelated, realistically large module.
+            let deadline = Instant::now() + PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT;
+            while state
+                .owner
+                .as_ref()
+                .is_some_and(|current| current != &owner)
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(crate::PyBindgenError::CodegenError(
+                        "Python output coordination is already active on another thread".to_owned(),
+                    ));
+                }
+                (state, _) = self
+                    .available
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            (state, _) = self
-                .available
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         state.owner = Some(owner);
         state.depth += 1;
@@ -86,9 +109,11 @@ pub fn with_suppressed_python_output<T>(
 ) -> Result<T> {
     // Every call must participate because an unsuppressed callback would otherwise
     // run while another thread has redirected the process-global streams.
-    // Bound cross-thread waiting because the current owner may be awaiting the
-    // contending thread. Brief independent calls serialize; cycles fail promptly.
-    // Same-thread nesting remains reentrant.
+    // Same-thread nesting is reentrant and returns immediately. Calls from a
+    // different thread wait for the lock to free up -- bounded only by a
+    // generous last-resort timeout, not a short one -- since legitimate
+    // concurrent introspection of independent modules can take a while;
+    // only a thread re-entering its own held lock is a genuine cycle.
     let _output_permit = py.detach(|| PYTHON_OUTPUT_LOCK.acquire())?;
 
     if !suppress_stdout && !suppress_stderr {
@@ -226,7 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_unsuppressed_call_fails_without_running_under_redirected_output() {
+    fn concurrent_call_on_different_thread_waits_instead_of_failing() {
+        // Cross-thread contention on the lock is ordinary concurrent usage
+        // (e.g. two independent modules being introspected in parallel), not
+        // a reentrant cycle, so a contending call from a different thread
+        // must wait for the lock rather than failing quickly.
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -273,18 +302,25 @@ mod tests {
                 .unwrap();
         });
 
-        let prompt_result = result_rx.recv_timeout(Duration::from_secs(2));
+        // While the other thread still holds the lock, the contending call
+        // must still be waiting, not have already failed.
+        assert!(
+            result_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "contending call on a different thread returned before the lock was released; \
+             it should wait, not fail promptly"
+        );
+        assert!(!ran.load(Ordering::SeqCst));
+
+        // Release the lock and let the previously-waiting contender proceed.
         restore_tx.send(()).unwrap();
         suppressing_thread.join().unwrap();
+
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("contending call did not complete after the lock was released");
         contending_thread.join().unwrap();
 
-        let error = prompt_result
-            .expect("contending output call blocked instead of failing promptly")
-            .expect_err("contending output call unexpectedly ran");
-        assert!(!ran.load(Ordering::SeqCst));
-        assert!(
-            error.contains("another thread"),
-            "unexpected error: {error}"
-        );
+        result.expect("contending call should succeed once the lock becomes free");
+        assert!(ran.load(Ordering::SeqCst));
     }
 }

@@ -585,6 +585,16 @@ impl Class {
                     .any(super::Property::mentions_collection))
     }
 
+    /// Generate the bindings for this class.
+    ///
+    /// `sibling_classes` is consulted only on the external-IR path, to detect a
+    /// Python-style method/property override across the ancestor chain (see the
+    /// `ancestor_impls` override handling below): it should list every [`Class`]
+    /// resolvable in the current generation scope (in practice, the owning
+    /// module's own classes). An ancestor absent from `sibling_classes` (e.g. one
+    /// defined in a different module) simply falls back to the previous, empty
+    /// ancestor impl -- a same-named override against such an ancestor is not
+    /// detected.
     pub fn generate(
         &self,
         cfg: &Config,
@@ -592,6 +602,7 @@ impl Class {
         enum_types: &rustc_hash::FxHashSet<Path>,
         diagnostics: &mut Vec<GenerationDiagnostic>,
         import_mode: &ImportMode,
+        sibling_classes: &[Class],
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -762,51 +773,61 @@ impl Class {
         let mut struct_impl = proc_macro2::TokenStream::new();
         let mut method_defs = proc_macro2::TokenStream::new();
         let mut method_impls = proc_macro2::TokenStream::new();
+        // External-IR path only (MRO override, see the `ancestor_impls` override
+        // handling below): each own method/property's already-generated,
+        // default-bodied trait fn tokens, keyed by its Python name. When an ancestor
+        // in `self.base_classes` turns out to OWN-declare a member under a name this
+        // class also declares, its (otherwise-empty) impl block reuses the matching
+        // entry here verbatim instead of silently relying on the ancestor's own
+        // default body -- which would leave two default-bodied methods of the same
+        // name reachable on the struct (E0034 at any call site with both traits in
+        // scope).
+        let mut own_member_trait_fns: rustc_hash::FxHashMap<String, proc_macro2::TokenStream> =
+            rustc_hash::FxHashMap::default();
         // Methods
         if cfg.generate_functions {
-            self.methods
-                .iter()
-                .map(|method| {
-                    method.generate(
-                        cfg,
-                        &mut scoped_function_names,
-                        local_types,
-                        diagnostics,
-                        import_mode,
-                    )
-                })
-                .try_for_each(|def| {
-                    match def? {
-                        FunctionImplementation::Function(impl_fn) => {
-                            struct_impl.extend(impl_fn);
-                        }
-                        FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
-                            method_defs.extend(trait_fn);
-                            method_impls.extend(impl_fn);
-                        }
+            for method in &self.methods {
+                let def = method.generate(
+                    cfg,
+                    &mut scoped_function_names,
+                    local_types,
+                    diagnostics,
+                    import_mode,
+                )?;
+                match def {
+                    FunctionImplementation::Function(impl_fn) => {
+                        struct_impl.extend(impl_fn);
                     }
-                    Result::Ok(())
-                })?;
+                    FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
+                        if is_ir && !trait_fn.is_empty() {
+                            own_member_trait_fns
+                                .insert(method.name.name().as_py().to_owned(), trait_fn.clone());
+                        }
+                        method_defs.extend(trait_fn);
+                        method_impls.extend(impl_fn);
+                    }
+                }
+            }
         }
         // Properties
         if cfg.generate_properties {
-            self.properties
-                .iter()
-                .map(|property| {
-                    property.generate(cfg, &mut scoped_function_names, local_types, import_mode)
-                })
-                .try_for_each(|def| {
-                    match def? {
-                        FunctionImplementation::Function(impl_fn) => {
-                            struct_impl.extend(impl_fn);
-                        }
-                        FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
-                            method_defs.extend(trait_fn);
-                            method_impls.extend(impl_fn);
-                        }
+            for property in &self.properties {
+                let def =
+                    property.generate(cfg, &mut scoped_function_names, local_types, import_mode)?;
+                match def {
+                    FunctionImplementation::Function(impl_fn) => {
+                        struct_impl.extend(impl_fn);
                     }
-                    Result::Ok(())
-                })?;
+                    FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn }) => {
+                        if is_ir && !trait_fn.is_empty() {
+                            own_member_trait_fns
+                                .insert(property.name.name().as_py().to_owned(), trait_fn.clone());
+                        }
+                        method_defs.extend(trait_fn);
+                        method_impls.extend(impl_fn);
+                    }
+                }
+            }
         }
         scoped_function_names.validate_resolutions()?;
 
@@ -830,8 +851,13 @@ impl Class {
             // `Property::generate` in this mode), reaching the Python handle
             // generically via the synthetic root trait's `__pyo3_obj()` accessor.
             // Every ancestor (the full transitive chain) plus the root receive an
-            // empty impl, satisfying all supertrait bounds with zero body
-            // duplication (`method_impls` is empty in this mode).
+            // impl satisfying its supertrait bound (`method_impls` is empty in this
+            // mode). It stays empty (zero body duplication) UNLESS this class
+            // redeclares a member under the same Python name as one the ancestor
+            // itself declares -- a same-named override -- in which case the impl
+            // carries an explicit copy of this class's own body instead (see the
+            // `ancestor_impls` construction below); leaving it empty there would
+            // make the name ambiguous between the two default-bodied traits.
 
             // Module-relative path to the synthetic universal base trait.
             let root_trait_path: syn::Path = {
@@ -874,15 +900,43 @@ impl Class {
                 quote::quote! { #(#direct_supertraits)+* }
             };
 
-            // Empty per-ancestor impls for the full transitive chain.
+            // Per-ancestor impls for the full transitive chain (see the override
+            // note above). When the ancestor's own `Class` is resolvable in
+            // `sibling_classes`, any of its OWN method/property names that this class
+            // also declares get an explicit override reusing this class's own
+            // generated body (`own_member_trait_fns`), so exactly one default-bodied
+            // definition of that name remains reachable through either trait.
             let ancestor_impls: proc_macro2::TokenStream = self
                 .base_classes
                 .iter()
-                .filter_map(|base| methods_trait_path(base, local_types, enum_types))
-                .map(|trait_path| {
+                .filter_map(|base| {
+                    methods_trait_path(base, local_types, enum_types)
+                        .map(|trait_path| (base, trait_path))
+                })
+                .map(|(base, trait_path)| {
+                    let overrides: proc_macro2::TokenStream = sibling_classes
+                        .iter()
+                        .find(|candidate| candidate.name == *base)
+                        .map(|ancestor| {
+                            ancestor
+                                .methods
+                                .iter()
+                                .map(|method| method.name.name().as_py())
+                                .chain(
+                                    ancestor
+                                        .properties
+                                        .iter()
+                                        .map(|property| property.name.name().as_py()),
+                                )
+                                .filter_map(|name| own_member_trait_fns.get(name).cloned())
+                                .collect::<proc_macro2::TokenStream>()
+                        })
+                        .unwrap_or_default();
                     quote::quote! {
                         #[automatically_derived]
-                        impl #trait_path for #struct_ident {}
+                        impl #trait_path for #struct_ident {
+                            #overrides
+                        }
                     }
                 })
                 .collect();

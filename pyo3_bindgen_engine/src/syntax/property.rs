@@ -219,14 +219,14 @@ impl Property {
                 let impl_fn = self
                     .generate_getter(cfg, name_allocator, local_types, import_mode)?
                     .impl_fn;
-                functions.extend(quote::quote! { pub #impl_fn });
+                functions.extend(impl_fn);
 
                 // Setter (if mutable)
                 if self.is_mutable {
                     let impl_fn = self
                         .generate_setter(cfg, name_allocator, local_types, import_mode)?
                         .impl_fn;
-                    functions.extend(quote::quote! { pub #impl_fn });
+                    functions.extend(impl_fn);
                 }
 
                 FunctionImplementation::Function(functions)
@@ -294,7 +294,7 @@ impl Property {
                 let import =
                     import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
                 impl_fn.extend(quote::quote! {
-                    fn #function_ident<'py>(
+                    pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
                         ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
@@ -386,7 +386,7 @@ impl Property {
                 let import =
                     import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
                 impl_fn.extend(quote::quote! {
-                    fn #function_ident<'py>(
+                    pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()> {

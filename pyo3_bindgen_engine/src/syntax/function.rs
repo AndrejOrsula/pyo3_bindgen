@@ -31,6 +31,16 @@ pub enum MethodType {
     Unknown,
 }
 
+/// The safe suffix for a parameter's `p_`-prefixed local Rust binding: the
+/// parameter's Rust-side spelling (`Ident::as_rs`) with any `r#` keyword-escape
+/// prefix stripped. Always derived from `as_rs()`, never `as_py()`, so a
+/// diverging Python-name override (see `Ident::with_rs_override`, used for a
+/// keyword-only parameter literally named `_`) cannot leak into -- or break the
+/// collision-avoidance uniqueness of -- the generated local variable name.
+fn param_binding_suffix(name: &Ident) -> &str {
+    name.as_rs().strip_prefix("r#").unwrap_or(name.as_rs())
+}
+
 impl Function {
     pub fn parse(
         _cfg: &Config,
@@ -64,11 +74,13 @@ impl Function {
                 .map(|param| {
                     let param = param?;
 
-                    let name =
-                        Ident::from_py(&param.getattr(pyo3::intern!(py, "name"))?.to_string());
-                    let kind = ParameterKind::from(
+                    let name = Ident::try_from_py(
+                        &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
+                        || format!("function '{name}' has a parameter with an empty name"),
+                    )?;
+                    let kind = ParameterKind::try_from(
                         param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
-                    );
+                    )?;
                     let annotation = match kind {
                         ParameterKind::VarPositional => Type::PyTuple(vec![Type::Unknown]),
                         ParameterKind::VarKeyword => Type::Optional(Box::new(Type::PyDict {
@@ -340,7 +352,15 @@ impl Function {
                 while !taken.insert(candidate.clone()) {
                     candidate.push('_');
                 }
-                param.name = Ident::from_rs(&candidate);
+                // Keep the real Python name (`_`) reachable via `as_py()` -- it is the
+                // actual keyword Python expects at the call site for a keyword-only
+                // parameter -- while only the Rust-side binding identifier becomes the
+                // synthetic, collision-free name. `Ident::from_rs` would clobber both
+                // spellings with the synthetic name, so a keyword-only `_` parameter
+                // would be sent to Python under the wrong keyword (raising
+                // `TypeError: unexpected keyword argument`).
+                let original_py_name = param.name.as_py().to_owned();
+                param.name = Ident::with_rs_override(&original_py_name, &candidate);
             }
         }
 
@@ -592,7 +612,12 @@ impl Function {
         let param_idents: Vec<syn::Ident> = self
             .parameters
             .iter()
-            .map(|param| Ok(Ident::from_py(&format!("p_{}", param.name)).try_into()?))
+            .map(|param| {
+                Ok(
+                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                        .try_into()?,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         // Pre-process parameters that require it
         let param_preprocessing: proc_macro2::TokenStream = self
@@ -731,13 +756,22 @@ impl Function {
                 ]
                 .contains(&param.kind)
             })
-            .map(|param| Ok(Ident::from_py(&format!("p_{}", param.name)).try_into()?))
+            .map(|param| {
+                Ok(
+                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                        .try_into()?,
+                )
+            })
             .collect::<Result<_>>()?;
         let var_positional_args_ident: Option<syn::Ident> = self
             .parameters
             .iter()
             .find(|param| param.kind == ParameterKind::VarPositional)
-            .and_then(|param| Ident::from_py(&format!("p_{}", param.name)).try_into().ok());
+            .and_then(|param| {
+                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                    .try_into()
+                    .ok()
+            });
         let has_positional_args =
             !positional_args_idents.is_empty() || var_positional_args_ident.is_some();
         let positional_args = if let Some(var_positional_args_ident) = var_positional_args_ident {
@@ -783,13 +817,22 @@ impl Function {
             .collect();
         let keyword_args_idents: Vec<syn::Ident> = keyword_args
             .iter()
-            .map(|param| Ok(Ident::from_py(&format!("p_{}", param.name)).try_into()?))
+            .map(|param| {
+                Ok(
+                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                        .try_into()?,
+                )
+            })
             .collect::<Result<_>>()?;
         let var_keyword_args_ident: Option<syn::Ident> = self
             .parameters
             .iter()
             .find(|param| param.kind == ParameterKind::VarKeyword)
-            .and_then(|param| Ident::from_py(&format!("p_{}", param.name)).try_into().ok());
+            .and_then(|param| {
+                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                    .try_into()
+                    .ok()
+            });
         let has_keyword_args = !keyword_args_idents.is_empty() || var_keyword_args_ident.is_some();
         let keyword_args = if let Some(var_keyword_args_ident) = var_keyword_args_ident {
             if keyword_args_idents.is_empty() {
@@ -956,15 +999,21 @@ enum ParameterKind {
     VarKeyword,
 }
 
-impl From<u8> for ParameterKind {
-    fn from(kind: u8) -> Self {
+impl TryFrom<u8> for ParameterKind {
+    type Error = crate::PyBindgenError;
+
+    fn try_from(kind: u8) -> std::result::Result<Self, Self::Error> {
         match kind {
-            0 => Self::PositionalOnly,
-            1 => Self::PositionalOrKeyword,
-            2 => Self::VarPositional,
-            3 => Self::KeywordOnly,
-            4 => Self::VarKeyword,
-            _ => unreachable!(),
+            0 => Ok(Self::PositionalOnly),
+            1 => Ok(Self::PositionalOrKeyword),
+            2 => Ok(Self::VarPositional),
+            3 => Ok(Self::KeywordOnly),
+            4 => Ok(Self::VarKeyword),
+            other => Err(crate::PyBindgenError::CodegenError(format!(
+                "unsupported Python parameter kind {other} reported by `inspect.Parameter.kind`; \
+                 expected 0-4 (positional-only, positional-or-keyword, var-positional, \
+                 keyword-only, var-keyword). This can happen with a custom `__signature__`."
+            ))),
         }
     }
 }

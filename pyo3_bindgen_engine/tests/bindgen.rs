@@ -626,6 +626,33 @@ fn bindgen_enum_mirror_contract() {
 }
 
 #[test]
+fn bindgen_int_enum_variants_get_explicit_value_discriminants() {
+    // `HIGH` is declared before `LOW`/`MEDIUM`, so the derived `Ord` must not
+    // be allowed to fall back to declaration order: each variant needs its
+    // real Python int value as an explicit Rust discriminant, or `Ord` would
+    // silently disagree with Python (Python: `LOW < MEDIUM < HIGH`).
+    let generated_code = generate_bindings(
+        indoc::indoc! { r#"
+            from enum import IntEnum
+
+            class Priority(IntEnum):
+                HIGH = 3
+                LOW = 1
+                MEDIUM = 2
+        "# },
+        "mod_bindgen_int_enum_discriminant",
+    );
+
+    for expected in ["High = 3,", "Low = 1,", "Medium = 2,"] {
+        assert!(
+            generated_code.contains(expected),
+            "missing expected discriminant:\n{expected}\n\nGenerated:\n{generated_code}"
+        );
+    }
+    assert!(generated_code.contains("PartialOrd, Ord"));
+}
+
+#[test]
 fn bindgen_live_enum_value_repr_preserves_stable_immutable_shapes() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(

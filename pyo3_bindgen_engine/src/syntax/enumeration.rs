@@ -320,8 +320,13 @@ impl PyEnum {
             }
         }
 
-        let derive_ord = matches!(self.kind, PyEnumKind::IntEnum | PyEnumKind::StrEnum)
-            .then(|| quote::quote! { PartialOrd, Ord, });
+        // Only `IntEnum` gets a derived `Ord`: its members carry a genuine
+        // integer value that an explicit Rust discriminant (below) can mirror
+        // exactly. `StrEnum` members order by their string *value*, which a
+        // Rust discriminant cannot represent, so deriving `Ord` there would
+        // silently fall back to declaration order and disagree with Python.
+        let derive_ord =
+            matches!(self.kind, PyEnumKind::IntEnum).then(|| quote::quote! { PartialOrd, Ord, });
         let variant_defs = self.variants.iter().map(|variant| {
             let variant_ident: syn::Ident = (&variant.rust_ident).try_into()?;
             let py_name = &variant.py_name;
@@ -333,10 +338,25 @@ impl PyEnum {
             // rustc rejects `#[doc(alias = X)]` when X equals the item's own name.
             let doc_alias = (py_name != &variant_ident.to_string())
                 .then(|| quote::quote! { #[doc(alias = #py_name)] });
+            // For `IntEnum`, mirror the real Python value as an explicit
+            // discriminant so the derived `Ord` above matches Python's int
+            // ordering instead of silently following declaration order.
+            let discriminant = (self.kind == PyEnumKind::IntEnum)
+                .then(|| {
+                    // `value_repr` for an int is a plain `repr(int)` string
+                    // (e.g. "3" or "-5"); validate it parses as an integer
+                    // before splicing it in as a raw token stream, so a
+                    // malformed/unexpected repr falls back to no
+                    // discriminant instead of emitting bad tokens.
+                    variant.value_repr.parse::<i128>().ok()?;
+                    variant.value_repr.parse::<proc_macro2::TokenStream>().ok()
+                })
+                .flatten()
+                .map(|value| quote::quote! { = #value });
             Result::Ok(quote::quote! {
                 #[doc = #doc]
                 #doc_alias
-                #variant_ident,
+                #variant_ident #discriminant,
             })
         });
         let variant_defs = variant_defs.collect::<Result<proc_macro2::TokenStream>>()?;

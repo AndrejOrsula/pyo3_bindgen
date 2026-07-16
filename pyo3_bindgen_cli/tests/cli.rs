@@ -491,6 +491,40 @@ class Choice(Enum):
     }
 
     #[test]
+    fn test_cli_output_write_failure_is_reported_instead_of_masked() {
+        // Arrange: an existing directory at the output path guarantees the final
+        // artifact write fails, while the report path stays normally writable.
+        let temp_dir = temp_dir("output_write_failure_is_reported_instead_of_masked");
+        let output_directory = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        fs::create_dir(&output_directory).unwrap();
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .args(["-m", "sys", "--output"])
+            .arg(&output_directory)
+            .args(["--report"])
+            .arg(&report)
+            .assert();
+
+        // Assert: the write failure is surfaced on stderr, and the report file
+        // records the failure rather than staying stale or unwritten.
+        assert
+            .failure()
+            .stderr(predicate::str::contains("Failed to write to file"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "output_write_failed"));
+        assert_eq!(report_json["outputs"], serde_json::json!([]));
+        assert!(output_directory.is_dir());
+    }
+
+    #[test]
     fn test_cli_rejects_output_report_alias_before_writing() {
         // Arrange
         let temp_dir = temp_dir("rejects_output_report_alias_before_writing");

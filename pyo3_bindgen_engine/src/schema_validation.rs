@@ -372,6 +372,20 @@ fn validate_modules(
             validate_dotted_path("property", &property.name)?;
             validate_owner("property", &property.name, "module", &module.name)?;
             register_definition(definition_paths, &property.name, "property")?;
+            if namespace_emitted && cfg.generate_properties {
+                let property_name = property
+                    .name
+                    .rsplit_once('.')
+                    .map_or(property.name.as_str(), |(_, name)| name);
+                register_rust_value_symbol(&mut rust_value_symbols, property_name, &property.name)?;
+                if !property.readonly {
+                    register_rust_value_symbol(
+                        &mut rust_value_symbols,
+                        &format!("set_{property_name}"),
+                        &property.name,
+                    )?;
+                }
+            }
         }
         for type_var in &module.type_vars {
             validate_dotted_path("type variable", type_var)?;

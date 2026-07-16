@@ -149,17 +149,31 @@ fn run(args: Args) -> Result<(), String> {
 
     if !args.check && !failed {
         // Write the bindings to a file if the `--output` argument is provided
-        if let Some(output) = &output_target {
+        let write_result: Result<(), String> = if let Some(output) = &output_target {
             artifact
                 .write(output)
-                .map_err(|err| format!("Failed to write to file {}: {err}", output.display()))?;
+                .map_err(|err| format!("Failed to write to file {}: {err}", output.display()))
         } else {
             // Otherwise, print the bindings to STDOUT
             std::io::stdout()
                 .write_all(artifact.bytes())
-                .map_err(|err| format!("Failed to write generated bindings to stdout: {err}"))?;
+                .map_err(|err| format!("Failed to write generated bindings to stdout: {err}"))
+        };
+        match write_result {
+            Ok(()) => report.outputs.push(delivered_output()),
+            Err(message) => {
+                let path = output_target
+                    .as_ref()
+                    .map(|output| output.display().to_string());
+                report.push_error("output_write_failed", path, message.clone());
+                if let Some(report_path) = &args.report {
+                    if let Err(report_error) = write_report(report_path, &report) {
+                        return Err(format!("{message}\nAdditionally, {report_error}"));
+                    }
+                }
+                return Err(message);
+            }
         }
-        report.outputs.push(delivered_output());
     }
 
     let primary_error = failed.then(|| {

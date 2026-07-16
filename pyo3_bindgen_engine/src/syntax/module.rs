@@ -884,6 +884,7 @@ impl Module {
                     enum_types,
                     state.diagnostics,
                     import_mode,
+                    &self.classes,
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
@@ -1437,7 +1438,7 @@ impl Module {
         let exports = self
             .prelude
             .iter()
-            .filter_map(|ident| self.prelude_rust_ident(ident, cfg, name_plan))
+            .filter_map(|ident| self.prelude_rust_ident(ident, cfg, name_plan, emitted_imports))
             .map(|ident| {
                 quote::quote! {
                     #ident,
@@ -1521,6 +1522,7 @@ impl Module {
         name: &Ident,
         cfg: &Config,
         name_plan: &NameAllocator,
+        emitted_imports: &[EmittedImport<'_>],
     ) -> Option<syn::Ident> {
         if cfg.traverse_submodules
             && self
@@ -1563,6 +1565,19 @@ impl Module {
             return name_plan
                 .resolved(name)
                 .or_else(|| rust_ident(name, SymbolKind::Function));
+        }
+        // `__all__` can list a name that this module only re-exports via a plain
+        // Python import (e.g. `from .sub import Foo` in an `__init__.py`), which
+        // `AttributeVariant::determine` classifies as `Import` rather than as a
+        // local class/enum/function/etc. Resolve those against the same emitted
+        // imports that back the module's own `pub use` re-export, so the prelude
+        // stays consistent with what is actually reachable at this module's path
+        // instead of silently dropping the export.
+        if let Some(emitted_import) = emitted_imports
+            .iter()
+            .find(|emitted_import| emitted_import.import.target.name() == name)
+        {
+            return Some(emitted_import.alias.clone());
         }
         None
     }
@@ -1734,6 +1749,72 @@ mod tests {
             reordered.imported_module_fingerprint().unwrap(),
             ordered_hash,
             "fingerprints must preserve generation-relevant vector order",
+        );
+    }
+
+    /// Reproduces the common `from .sub import Foo` + `__all__ = ["Foo"]` idiom: `Foo`
+    /// is only reachable through `self.imports` (classified as an `Import` by
+    /// `AttributeVariant::determine`, not as a class/enum/function/etc. directly owned
+    /// by this module). The prelude must still re-export it instead of silently
+    /// dropping it. (This exercises `Module::generate`/`prelude_rust_ident` directly,
+    /// bypassing `schema_validation`'s separate, intentional hard rejection of this
+    /// same shape on the public external-IR entry point.)
+    #[test]
+    fn prelude_reexports_all_listed_import_of_a_submodule_class() {
+        let ir = serde_json::from_value(serde_json::json!({
+            "name": "prelude_import_fixture",
+            "is_package": true,
+            "prelude": ["Foo"],
+            "imports": [{
+                "origin": "prelude_import_fixture.sub.Foo",
+                "target": "prelude_import_fixture.Foo"
+            }],
+            "submodules": [{
+                "name": "prelude_import_fixture.sub",
+                "is_package": false,
+                "classes": [{"name": "prelude_import_fixture.sub.Foo"}]
+            }]
+        }))
+        .unwrap();
+        let module = Module::from_ir(&Config::default(), &ir).unwrap();
+        let top_level_modules = [module.clone()];
+
+        let mut diagnostics = Vec::new();
+        let mut stats = GenerationStats::default();
+        let mut state = GenerationState::new(&mut diagnostics, &mut stats);
+        let known_modules: HashSet<Path> = HashSet::default();
+        let tokens = module
+            .generate(
+                &Config::default(),
+                &top_level_modules,
+                &[],
+                &HashSet::default(),
+                &ImportMode::Static(&known_modules),
+                &mut state,
+            )
+            .unwrap();
+        let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+        assert!(
+            generated.contains("pub use self::sub::Foo;"),
+            "expected the module-level re-export of the submodule class:\n{generated}"
+        );
+        // Bound the slice to just past the `pub mod prelude { ... }` block itself (it
+        // is only ever a couple of short lines) so a match can't accidentally come
+        // from the unrelated `pub mod sub { ... }` content emitted right after it.
+        // Match on the literal opening brace (`"pub mod prelude {"`, not just
+        // `"pub mod prelude"`) since the fixture's own top-level module name
+        // ("prelude_import_fixture") starts with "prelude" and would otherwise match
+        // its own `pub mod prelude_import_fixture {` declaration first.
+        let prelude_start = generated
+            .find("pub mod prelude {")
+            .unwrap_or_else(|| panic!("expected a generated prelude module:\n{generated}"));
+        let prelude_end = (prelude_start + 200).min(generated.len());
+        let prelude_section = &generated[prelude_start..prelude_end];
+        assert!(
+            prelude_section.contains("Foo"),
+            "prelude must re-export the `__all__`-listed class imported from a submodule, \
+             instead of silently dropping it:\n{generated}"
         );
     }
 }

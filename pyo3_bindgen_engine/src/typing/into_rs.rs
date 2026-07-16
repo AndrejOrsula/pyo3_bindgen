@@ -130,7 +130,17 @@ impl Type {
 
             // Primitives
             Self::PyBool => OutputType::new_identical(quote!(bool)),
-            Self::PyByteArray | Self::PyBytes => OutputType::new(quote!(Vec<u8>), quote!(&[u8])),
+            Self::PyBytes => OutputType::new(quote!(Vec<u8>), quote!(&[u8])),
+            // `&[u8]: IntoPyObject` always builds an immutable `PyBytes`, so lowering
+            // `bytearray` to the same `Vec<u8>`/`&[u8]` shape as `bytes` would silently
+            // forward a Python `bytearray` parameter as `bytes` instead of a mutable
+            // `bytearray`. Fall back to the native `Bound<'py, PyByteArray>` handle
+            // (same pattern as `PySlice` below) so it round-trips as a genuine mutable
+            // bytearray in both directions.
+            Self::PyByteArray => OutputType::new(
+                quote!(::pyo3::Bound<'py, ::pyo3::types::PyByteArray>),
+                quote!(&::pyo3::Bound<'py, ::pyo3::types::PyByteArray>),
+            ),
             Self::PyFloat => OutputType::new_identical(quote!(f64)),
             Self::PyInt => OutputType::new_identical(quote!(i64)),
             Self::PyString => OutputType::new(quote!(::std::string::String), quote!(&str)),
@@ -231,20 +241,17 @@ impl Type {
                     )
                 }
             }
-            Self::PyFrozenSet(inner_type) => {
-                if inner_type.is_hashable() {
-                    let inner_type = inner_type.into_rs(local_types).owned;
-                    OutputType::new(
-                        quote!(::std::collections::HashSet<#inner_type>),
-                        quote!(&::std::collections::HashSet<#inner_type>),
-                    )
-                } else {
-                    OutputType::new(
-                        quote!(::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
-                        quote!(&::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
-                    )
-                }
-            }
+            // `&HashSet<T>: IntoPyObject` always builds a *mutable* `PySet` via
+            // `PySet::new`, so lowering a hashable-element `frozenset[T]` to `HashSet<T>`
+            // would silently forward it as a mutable `set`, breaking hashing/isinstance
+            // on the Python side. Always fall back to the native
+            // `Bound<'py, PyFrozenSet>` handle, regardless of whether the element type
+            // is Rust-hashable, so it round-trips as a genuine frozenset in both
+            // directions.
+            Self::PyFrozenSet(_inner_type) => OutputType::new(
+                quote!(::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
+                quote!(&::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
+            ),
             Self::PyList(inner_type) => {
                 let inner_type = inner_type.into_rs(local_types);
                 let contains_py_any = inner_type.contains_py_any;
@@ -309,8 +316,19 @@ impl Type {
             }
 
             // Additional types - std
-            Self::IpV4Addr => OutputType::new_identical(quote!(::std::net::Ipv4Addr)),
-            Self::IpV6Addr => OutputType::new_identical(quote!(::std::net::Ipv6Addr)),
+            // pyo3 0.29 only implements `FromPyObject` for the combined
+            // `::std::net::IpAddr` enum (see `pyo3::conversions::std::ipaddr`), not for
+            // `Ipv4Addr`/`Ipv6Addr` individually, so an owned/return-position type of a
+            // bare `Ipv4Addr`/`Ipv6Addr` would fail to compile wherever it is extracted
+            // (`PyAnyMethods::extract`). Fall back to the shared `IpAddr` for the owned
+            // side. `IntoPyObject` IS implemented for `Ipv4Addr`/`Ipv6Addr` directly, so
+            // the parameter/into-python (borrowed) side keeps the precise type.
+            Self::IpV4Addr => {
+                OutputType::new(quote!(::std::net::IpAddr), quote!(::std::net::Ipv4Addr))
+            }
+            Self::IpV6Addr => {
+                OutputType::new(quote!(::std::net::IpAddr), quote!(::std::net::Ipv6Addr))
+            }
             Self::Path => OutputType::new(quote!(::std::path::PathBuf), quote!(&::std::path::Path)),
             // TODO: Map `PySlice` to `std::ops::Range` if possible
             Self::PySlice => OutputType::new(

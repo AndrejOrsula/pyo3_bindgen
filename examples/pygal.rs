@@ -22,7 +22,7 @@ fn main() -> pyo3::PyResult<()> {
             Some(pyo3::types::IntoPyDict::into_py_dict(
                 [("style", pygal::style::DarkStyle::new(py, None)?)],
                 py,
-            )),
+            )?),
         )?;
         bar_chart.add(py, "Fibonacci", [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55], None)?;
         bar_chart.add(py, "Padovan", [1, 1, 1, 2, 2, 3, 4, 5, 7, 9, 12], None)?;
