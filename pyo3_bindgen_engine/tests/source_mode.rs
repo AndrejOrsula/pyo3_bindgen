@@ -250,6 +250,47 @@ fn empty_name_from_module_all_is_an_error_instead_of_a_panic() {
     );
 }
 
+/// Prelude re-exports are emitted in a canonical (sorted) order, not in `__all__`'s
+/// declaration order. Upstream modules such as numpy build `__all__` from a `set`, whose
+/// iteration order is randomized per interpreter process (`PYTHONHASHSEED`); echoing it
+/// verbatim produced non-reproducible bindings and an unstable input-hash fingerprint that
+/// defeated `--check`. Here `__all__` is a strict subset of the public functions (so a
+/// prelude is actually emitted) declared in reverse-alphabetical order; the emitted
+/// re-export group must nonetheless be sorted.
+#[test]
+fn prelude_reexport_order_is_canonical_not_all_declaration_order() {
+    let source = "def zeta():\n    pass\n\
+                  def alpha():\n    pass\n\
+                  def mu():\n    pass\n\
+                  def sigma():\n    pass\n\
+                  __all__ = ['zeta', 'mu', 'alpha']\n";
+    let generated = Codegen::default()
+        .module_from_str(source, "prelude_order")
+        .expect("module must parse")
+        .generate()
+        .expect("generation must succeed")
+        .to_string();
+
+    // Isolate the prelude re-export group: `pub use super :: { <names> } ;`.
+    let group = generated
+        .split_once("pub use super")
+        .expect("a prelude must be emitted")
+        .1;
+    let open = group.find('{').expect("prelude group open brace");
+    let close = group.find('}').expect("prelude group close brace");
+    let names: Vec<&str> = group[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    assert_eq!(
+        names,
+        ["alpha", "mu", "zeta"],
+        "prelude re-exports must be emitted in sorted order regardless of __all__ order",
+    );
+}
+
 #[test]
 fn empty_name_from_class_dir_is_an_error_instead_of_a_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {

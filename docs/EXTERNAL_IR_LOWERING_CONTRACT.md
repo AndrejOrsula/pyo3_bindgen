@@ -1,0 +1,128 @@
+# External-IR (`--ir`) lowering contract
+
+**Audience:** tools that emit a `SchemaIr` JSON document for pyo3_bindgen's `--ir` path. This is the lowering guarantee producers can target instead of reverse-engineering the emitter.
+
+**Scope & stability.** The mappings below are the intended, tested contract of the `--ir` path. They are
+guarded by the fixture in `pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs`
+(`external_ir_contract_shapes_lower_as_documented` + the flag-enum and no-forwarders oracles): every row
+that changes must change that fixture too. Treat a mapping change as an **emission-changing** release
+(see "Versioning").
+
+## Type lowering
+
+`T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are
+produced from one Python annotation string.
+
+| IR annotation | `T_owned` | `T_param` |
+|---|---|---|
+| `int` | `i64` | `i64` |
+| `float` | `f64` | `f64` |
+| `str` | `String` | `&str` |
+| `bool` | `bool` | `bool` |
+| `bytes` | `Vec<u8>` | `&[u8]` |
+| `bytearray` | `Bound<'py, PyByteArray>` | `&Bound<'py, PyByteArray>` |
+| `Optional[T]` | `Option<T_owned>` | `Option<T_param>` |
+| `list[T]` | `Vec<T_owned>` | `&[T_param]` |
+| `set[T]` where `T` is a **mirror enum** | `HashSet<T>` | `&HashSet<T>` |
+| `set[T]` where `T` is a class / non-hashable | `Bound<'py, PySet>` | `&Bound<'py, PySet>` |
+| `dict[K, V]`, `K` hashable or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
+| `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `&Bound<'py, PyDict>` |
+| `tuple[...]` (≥2 non-`...`) | `(T0, T1, …)` | ditto |
+| `Collection[T]` (IR-only) | `PyCollection<T>` | `&PyCollection<T>` |
+| `Array[T; d1, d2, …]` (IR-only) | `[T; d1]` / nested `[[T; d2]; d1]` | ditto |
+| a **mirror-enum** reference | the mirror `enum` type | the mirror `enum` type |
+| a **class** reference (in the IR) | that class newtype | that class newtype |
+| a reference to a type **omitted from the IR** | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
+| `Union[...]`, `Any`, unresolved | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
+
+**The omitted-type rule is the one you rely on most:** a property/param/return whose annotation names a
+type your IR does not define lowers to `Bound<'py, PyAny>` (owned) — it is **never** a dangling reference
+to the missing name. So you may prune types from the IR freely; references to pruned types degrade, they
+do not break the build. (Note: the owned type is `Bound<'py, PyAny>`, not `Py<PyAny>`.)
+
+## Structural lowering
+
+| IR shape | Lowering |
+|---|---|
+| read-only property (`readonly: true`) | getter only, **no** `set_*` |
+| mutable property | getter **and** `set_<name>` setter |
+| instance method | `fn <name>(&self, py, …) -> PyResult<Ret>` (dedup: a `*Methods` trait default method) |
+| constructor (`__init__`) | inherent `pub fn new(…)` on the newtype |
+| static / class method | inherent `pub fn` on the newtype |
+| class with in-IR bases | `#[repr(transparent)]` newtype + `<Base>Methods` supertraits + zero-cost upcasts |
+| **base class not in the IR** | **hard error** — the one non-degradable rule (fix your IR: include the base, or drop the `base_classes` entry) |
+
+## Enum semantics
+
+| IR shape | Default (strict) | `--lenient-ir` |
+|---|---|---|
+| ordinary enum | mirror `enum` | mirror `enum` |
+| `IntEnum` with a full, unique integer value set | `#[repr(i128)]` mirror + derived `Ord` | same |
+| `is_flag` or `is_open` enum | **hard error** (honest refusal) | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
+| enum with unrepresentable/colliding member idents, a dangling alias target, or no members | **hard error** (honest refusal) | still a **hard error** — this is `--enum-class-fallback`'s job, not `--lenient-ir`'s (see below) |
+
+A flag enum's mirror represents **individual members**; a bitwise **combination** outside the member set
+is not representable through `HashSet<MirrorEnum>`. If you need the lossy
+combined value, see "Raw-fallback" below.
+
+### Non-representable enum fallback (`--enum-class-fallback`)
+
+Off by default, an enum that cannot be lowered to a Rust mirror `enum` — because a member (or alias) ident
+is unrepresentable or collides (e.g. `red` and `RED` both fold to `Red`), an alias targets a missing
+canonical member, or the enum has no members — aborts the whole generation. With
+`--enum-class-fallback` (`Config::enum_ir_class_fallback`) such an enum instead degrades to an **owning
+Python object wrapper** (the same class newtype it would have been if authored as a `ClassIr`), reported
+under the `enum_ir_mirror_fallback` diagnostic code. Consequences:
+
+- every reference to the enum lowers to the owning newtype (as any class reference does), and
+- `set[E]` degrades from `HashSet<E>` to `Bound<'py, PySet>` — a class newtype derives only `Debug`, so a
+  typed `HashSet<E>` would not compile.
+
+This is a **public-API change** (signatures that named the enum now name an opaque newtype), which is why
+it is opt-in and carries a warning per fallen-back enum. It is deliberately **not** folded into
+`--lenient-ir`. It does not touch the two other IR enum aborts: `is_flag`/`is_open` (that is `--lenient-ir`)
+and an unrepresentable *enum name* (a class symbol fails identically, so a fallback cannot help).
+
+## Parameter grammar
+
+| IR shape | Default (strict) | `--lenient-ir` |
+|---|---|---|
+| required positional after a defaulted one | **hard error** | lowered unchanged (a Python default never reaches the Rust signature, so order is irrelevant) |
+| multiple `*args` / `**kwargs`; a variadic with a default; duplicate/colliding names | **hard error** | **still a hard error** (leniency is surgical — only the order rule relaxes) |
+
+## Determinism
+
+`generate(sameIR)` is **byte-stable across runs** — no `HashMap`/`HashSet` iteration order leaks into the
+output (name sets are sorted before emission). Guarded by
+`external_ir_contract_shapes_lower_as_documented` (regenerate-twice equality) and
+`ir_input_hash_is_stable_across_regenerations`. This is what makes a downstream
+`committed == verbatim generator output` drift check stable.
+
+## Flags (the consumer interface)
+
+| Flag | Config field | Effect | Default |
+|---|---|---|---|
+| `--lenient-ir` | `lenient_external_ir` | accept the RNA-shaped IR in the tables above | off (strict) |
+| `--no-inherent-forwarders` | `generate_inherent_forwarders` (inverted) | drop the inherent per-method forwarders; members reached via `*Methods` traits | forwarders on |
+| `--enum-class-fallback` | `enum_ir_class_fallback` | degrade a non-representable enum to an owning class newtype instead of aborting (see "Non-representable enum fallback") | off (abort) |
+
+Both, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are not
+renamed, removed, or repurposed without a major version bump and a CHANGELOG note.
+
+## Raw-fallback escape hatch (IR path)
+
+`Config::enum_raw_fallback_paths` routes a specific enum to a raw `Py<PyAny>` wrapper — but it is honored
+only on the **live-introspection** path today, **not** on `--ir`. On the `--ir` path you already hold the
+escape hatch, because *you author the IR*: to keep a lossy type as an opaque handle, do **not** emit it as
+an enum — either omit it (a reference to it then degrades to `Bound<'py, PyAny>` per the omitted-type
+rule) or model it as a class. No engine patch is required. (First-class `--ir` support for
+`enum_raw_fallback_paths` is a possible future additive feature; the IR-authoring workaround exists now.)
+
+## Versioning
+
+- **Byte-identical refactor** of `--ir` output → a consumer's drift check alone re-validates (cheap).
+- **Emission-changing** release (any row above changes, or output bytes move) → a consumer must re-run
+  its behavioral suite, since method/enum *bodies* — not just types — may have changed.
+
+Each release states which it is. The flags and the `SchemaIr` schema follow semver: a breaking change to
+either is a major bump.

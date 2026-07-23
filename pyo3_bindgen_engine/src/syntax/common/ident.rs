@@ -76,12 +76,137 @@ impl Ident {
     }
 
     fn py_to_rs(value: &str) -> String {
+        // Fast path: a plain ASCII identifier that is neither a Rust keyword nor the
+        // reserved wildcard `_` is accepted verbatim by `syn`, so decide it directly and
+        // skip the comparatively costly `syn::parse_str` token parse. This runs on a very
+        // hot path -- once per attribute name and once per dotted-path segment, i.e. tens
+        // of thousands of times for a large module. Every other shape (non-ASCII/unicode
+        // identifiers, raw `r#...` names, empty or otherwise odd input) defers to `syn` so
+        // the emitted spelling stays byte-for-byte identical to the parser's own verdict.
+        // The `ident_fast_path_matches_syn_parse` test locks this equivalence.
+        if is_plain_ascii_ident(value) {
+            return if value == "_" || is_rust_keyword(value) {
+                format!("r#{value}")
+            } else {
+                value.to_owned()
+            };
+        }
         if syn::parse_str::<syn::Ident>(value).is_ok() {
             value.to_owned()
         } else {
             format!("r#{value}")
         }
     }
+
+    /// Whether this identifier's Rust spelling (`as_rs()`) is one that
+    /// `syn::parse_str::<syn::Path>` is *guaranteed* to accept as a single path
+    /// segment, decided cheaply without invoking the tokenizer.
+    ///
+    /// Deliberately CONSERVATIVE: a `false` verdict only means "cannot cheaply
+    /// prove acceptance", never "syn would reject it" -- the caller must fall back
+    /// to the real parser on `false`. Over-accepting, by contrast, is unsound (it
+    /// would let an unparseable path skip the eager check and later panic in
+    /// [`super::super::module::LocalType::rust_path`]), so the rules below are a
+    /// verified strict subset of syn's behavior (`syn` 2.0, cross-checked by
+    /// `is_syn_parseable_is_a_subset_of_syn_parse` in `path.rs`):
+    ///
+    /// * A raw ident `r#rest` parses iff `rest` is a plain ASCII identifier and is
+    ///   not one of the four spellings Rust forbids after `r#` (`_`, `crate`,
+    ///   `self`, `Self`, `super`).
+    /// * A bare segment parses iff it is a plain ASCII identifier other than the
+    ///   reserved wildcard `_` and is *not* a keyword -- EXCEPT the four path
+    ///   keywords `super`/`self`/`Self`/`crate`, which `syn` does accept as path
+    ///   segments (unlike strict keywords such as `fn`/`type`, which it rejects
+    ///   bare and which therefore fall through to the eager parser). Weak keywords
+    ///   (`union`/`macro_rules`) are not in [`is_rust_keyword`] and are accepted
+    ///   here, matching `syn`.
+    pub(crate) fn is_syn_parseable_segment(&self) -> bool {
+        match self.rs.strip_prefix("r#") {
+            Some(rest) => {
+                is_plain_ascii_ident(rest)
+                    && !matches!(rest, "_" | "crate" | "self" | "Self" | "super")
+            }
+            None => {
+                self.rs != "_"
+                    && is_plain_ascii_ident(&self.rs)
+                    && (!is_rust_keyword(&self.rs)
+                        || matches!(self.rs.as_str(), "super" | "self" | "Self" | "crate"))
+            }
+        }
+    }
+}
+
+/// Whether `value` is a plain ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`). Such a string
+/// is a valid Rust identifier exactly when it is not a keyword and not the lone wildcard
+/// `_`, so `py_to_rs` can resolve it without invoking `syn`. Any non-ASCII identifier (a
+/// unicode `XID_Start`/`XID_Continue` name) returns `false` and is left to `syn`.
+fn is_plain_ascii_ident(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first == '_' || first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Whether `value` is a Rust keyword that `syn` refuses to parse as a bare identifier
+/// (and which must therefore be `r#`-escaped). Covers the strict and reserved keyword sets
+/// (including the 2018 additions `async`/`await`/`dyn`/`try`); weak keywords such as
+/// `union` and `macro_rules` are *not* included because `syn` accepts them as identifiers.
+fn is_rust_keyword(value: &str) -> bool {
+    matches!(
+        value,
+        "as" | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "async"
+            | "await"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "try"
+    )
 }
 
 impl TryFrom<Ident> for syn::Ident {
@@ -204,5 +329,42 @@ mod tests {
         assert_eq!(ident.as_rs(), "_arg0");
         assert_eq!(ident.as_py(), "_");
         assert_eq!(ident.to_string(), "_");
+    }
+
+    /// The `is_plain_ascii_ident`/`is_rust_keyword` fast path in `py_to_rs` must produce
+    /// exactly what the previous unconditional `syn::parse_str` implementation did, for
+    /// every input shape -- otherwise the emitted Rust spelling would drift. Cross-check
+    /// the two against `syn` directly over a corpus covering every keyword (strict,
+    /// reserved, 2018), weak keywords `syn` *accepts*, the wildcard `_`, plain/uppercase/
+    /// digit-bearing identifiers, unicode identifiers, and malformed input.
+    #[test]
+    fn ident_fast_path_matches_syn_parse() {
+        fn reference(value: &str) -> String {
+            if syn::parse_str::<syn::Ident>(value).is_ok() {
+                value.to_owned()
+            } else {
+                format!("r#{value}")
+            }
+        }
+
+        // Every strict + reserved keyword (incl. the 2018 additions) that `syn` rejects.
+        let keywords = "as break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await abstract become box do final macro override priv typeof unsized virtual yield try";
+        // Weak keywords `syn` accepts, plus ordinary identifiers (casing/digits/underscores),
+        // near-keywords, and unicode identifiers -- all whitespace-free.
+        let identifiers = "union macro_rules raw dyn2 unions _ __ _x _0 x_ value Value VALUE v1 camelCase snake_case T a z9 asx fnn retur selfish Selff boxed café naïve Ελληνικά переменная 変数 αβγ 1abc 3 r#foo";
+        // Malformed / non-identifier inputs that cannot be whitespace-separated.
+        let non_identifiers = ["foo-bar", "foo.bar", "foo bar", "a+b"];
+
+        for value in keywords
+            .split_whitespace()
+            .chain(identifiers.split_whitespace())
+            .chain(non_identifiers)
+        {
+            assert_eq!(
+                Ident::from_py(value).as_rs(),
+                reference(value),
+                "py_to_rs fast path diverged from syn for {value:?}",
+            );
+        }
     }
 }

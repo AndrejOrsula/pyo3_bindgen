@@ -57,29 +57,25 @@ impl Type {
                     let #ident = ::pyo3::types::PyTuple::new(py, #ident)?;
                 }
             }
+            // Pass-through types already reach the call sink as a raw `impl IntoPyObject`,
+            // which converts them exactly once. A preparatory `into_bound_py_any` here would
+            // only turn `Bound<PyAny>` into itself -- a no-op at runtime but dead `let`
+            // bindings and error branches the downstream compiler must still parse. Emit
+            // nothing and let the single conversion happen at the sink.
             Self::PyAny
             | Self::Unknown
             | Self::Union(..)
             | Self::PyNone
             | Self::PyDelta
-            | Self::PyEllipsis => {
-                quote! {
-                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
-                }
-            }
+            | Self::PyEllipsis => proc_macro2::TokenStream::new(),
             #[cfg(not(all(not(Py_LIMITED_API), not(PyPy))))]
-            Self::PyFunction { .. } => {
-                quote! {
-                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
-                }
-            }
+            Self::PyFunction { .. } => proc_macro2::TokenStream::new(),
             Self::Other(type_name)
                 if Self::try_map_external_type(type_name).is_none()
-                    && !local_types.contains_key(&Path::from_py(type_name)) =>
+                    && !Self::local_type_path(type_name)
+                        .is_some_and(|path| local_types.contains_key(&path)) =>
             {
-                quote! {
-                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?;
-                }
+                proc_macro2::TokenStream::new()
             }
             Self::Optional(inner_type) => match inner_type.as_ref() {
                 Self::PyDict {
@@ -117,7 +113,8 @@ impl Type {
     }
 
     fn dict_requires_py_dict(key_type: &Self, value_type: &Self, local_types: &LocalTypes) -> bool {
-        !key_type.is_hashable() || value_type.clone().into_rs(local_types).contains_py_any
+        !key_type.is_hashable_key(local_types)
+            || value_type.clone().into_rs(local_types).contains_py_any
     }
 
     fn into_rs(self, local_types: &LocalTypes) -> OutputType {
@@ -189,7 +186,7 @@ impl Type {
                     .get(&Path::from_rs(
                         crate::syntax::class::COLLECTION_WRAPPER_NAME,
                     ))
-                    .map(|relative_path| relative_path.rust_path.clone());
+                    .map(|local_type| local_type.rust_path().clone());
                 match wrapper {
                     Some(wrapper) => {
                         let inner_type = inner_type.into_rs(local_types);
@@ -227,7 +224,7 @@ impl Type {
                 value_type,
             } => {
                 let value_type = value_type.into_rs(local_types);
-                if key_type.is_hashable() && !value_type.contains_py_any {
+                if key_type.is_hashable_key(local_types) && !value_type.contains_py_any {
                     let key_type = key_type.into_rs(local_types).owned;
                     let value_type = value_type.owned;
                     OutputType::new(
@@ -264,16 +261,14 @@ impl Type {
             }
             Self::PySet(inner_type) => {
                 // Only lower to a typed `HashSet<T>` when the element is known to be
-                // Rust-hashable. A generated *class* newtype is not (it derives only
-                // `Debug`), so a `set[SomeClass]` must fall back to the untyped
-                // `Bound<PySet>` rather than an `HashSet<SomeClass>` that fails to
-                // compile (`SomeClass: Eq + Hash` unsatisfied). Lowering a
-                // `set[SomeEnum]` to `HashSet<Enum>` would be sound (enums do derive
-                // `Eq`/`Hash`) but requires kind-aware resolution — `local_types` is
-                // kind-blind, so we cannot tell an enum element from a class element
-                // here; that ergonomic sugar is deferred until the resolver carries
-                // type kinds.
-                if inner_type.is_hashable() {
+                // Rust-hashable: a primitive, or a generated mirror `enum` (which derives
+                // `Eq`/`Hash`). A generated *class* newtype is not hashable (it derives
+                // only `Debug`), so a `set[SomeClass]` must fall back to the untyped
+                // `Bound<PySet>` rather than a `HashSet<SomeClass>` that fails to compile
+                // (`SomeClass: Eq + Hash` unsatisfied). The enum case is resolved via
+                // `LocalType::is_enum` (the resolver now carries type kinds), so
+                // `set[SomeEnum]` lowers to `HashSet<Enum>`.
+                if inner_type.is_hashable_key(local_types) {
                     let inner_type = inner_type.into_rs(local_types).owned;
                     OutputType::new(
                         quote!(::std::collections::HashSet<#inner_type>),
@@ -431,6 +426,52 @@ impl Type {
         }
     }
 
+    /// Resolve a Python type name to its lookup [`Path`], unless it cannot name a
+    /// local type at all.
+    ///
+    /// A Python type name never legitimately contains `::`, the Rust path separator.
+    /// But a string annotation on the live path is captured verbatim and is never
+    /// validated as an expression (no `eval_str`/`get_type_hints`), so a member such
+    /// as `x: "Foo::Bar"` reaches type lowering unchanged. Feeding it to
+    /// [`Path::from_py`] -- which asserts the absence of `::` in debug builds, the
+    /// profile Cargo uses to compile build scripts -- would abort generation. Such a
+    /// name can never match a generated local type, so treat it as absent and let the
+    /// caller fall back to a dynamic `PyAny`.
+    fn local_type_path(type_name: &str) -> Option<Path> {
+        // Ignore any subscript (`Foo[int]` -> `Foo`) so a parameterized reference to a
+        // generated local type resolves to that type -- matching `map_type` -- instead
+        // of being treated as non-local and redundantly re-preconverted in
+        // `preprocess_borrowed`. A path bearing `::` is never a single-segment local type.
+        let base = type_name
+            .split_once('[')
+            .map_or(type_name, |(head, _)| head);
+        (!base.contains("::")).then(|| Path::from_py(base))
+    }
+
+    /// Whether this type references a locally-generated mirror `enum`. A mirror enum
+    /// derives `Eq`/`Hash` (unlike a class newtype, which derives only `Debug`), so a
+    /// `set[Enum]` element can lower to a typed `HashSet<Enum>` instead of `Bound<PySet>`.
+    /// Resolution mirrors `map_type`: a subscript is ignored and the base must be a
+    /// single-segment local type registered as an enum.
+    fn is_local_enum(&self, local_types: &LocalTypes) -> bool {
+        let Self::Other(type_name) = self else {
+            return false;
+        };
+        Self::local_type_path(type_name)
+            .and_then(|path| local_types.get(&path))
+            .is_some_and(|local_type| local_type.is_enum)
+    }
+
+    /// Whether this type lowers to a Rust type usable as a `HashMap`/`HashSet` key:
+    /// a primitive with `Eq + Hash`, or a locally-generated mirror `enum` (which
+    /// derives `Eq + Hash`; see `syntax::enumeration`). A generated *class* newtype
+    /// derives only `Debug` and is deliberately excluded, so a `dict`/`set` keyed on a
+    /// class degrades to the untyped `Bound<PyDict>`/`Bound<PySet>`. Shared by the dict
+    /// and set gates so the two can never drift.
+    fn is_hashable_key(&self, local_types: &LocalTypes) -> bool {
+        self.is_hashable() || self.is_local_enum(local_types)
+    }
+
     fn map_type(self, local_types: &LocalTypes) -> OutputType {
         // Get the inner name of the type
         let Self::Other(type_name) = self else {
@@ -441,8 +482,10 @@ impl Type {
         let type_name_without_delimiters = type_name
             .split_once('[')
             .map_or(type_name.as_ref(), |s| s.0);
-        if let Some(relative_path) = local_types.get(&Path::from_py(type_name_without_delimiters)) {
-            let relative_path = &relative_path.rust_path;
+        if let Some(relative_path) = Self::local_type_path(type_name_without_delimiters)
+            .and_then(|path| local_types.get(&path))
+        {
+            let relative_path = relative_path.rust_path();
             return OutputType::new(quote!(#relative_path), quote!(&#relative_path));
         }
 
@@ -560,6 +603,44 @@ mod tests {
             output.owned.to_string().contains("numpy :: PyUntypedArray"),
             "unexpected owned type: {}",
             output.owned,
+        );
+    }
+}
+
+#[cfg(test)]
+mod colon_bearing_annotation_tests {
+    use super::*;
+
+    /// A live-path string annotation is captured verbatim and never validated as an
+    /// expression, so a member such as `x: "Foo::Bar"` reaches type lowering
+    /// unchanged. It must degrade to a dynamic `PyAny` rather than abort the
+    /// (debug-profile) build through `Path::from_py`'s `::` assertion.
+    #[test]
+    fn colon_bearing_type_name_falls_back_to_pyany() {
+        let output = Type::Other("Foo::Bar".to_owned()).into_rs(&LocalTypes::default());
+        assert!(
+            output.owned.to_string().contains("PyAny"),
+            "a non-Python type name must degrade to PyAny: {}",
+            output.owned,
+        );
+    }
+
+    /// The same name flowing through the preconversion path must not panic either. An
+    /// unmapped `Other` type is a pass-through, so its single `IntoPyObject` conversion now
+    /// happens at the call sink and `preprocess_borrowed` emits nothing (rather than a
+    /// redundant `into_bound_py_any` binding); the property under test is that a
+    /// colon-bearing name is handled without panicking.
+    #[test]
+    fn colon_bearing_type_name_preprocess_does_not_panic() {
+        let ident = quote::format_ident!("value");
+        let tokens = Type::Other("Foo::Bar".to_owned()).preprocess_borrowed(
+            &ident,
+            &LocalTypes::default(),
+            false,
+        );
+        assert!(
+            tokens.is_empty(),
+            "an unmapped Other type is a pass-through with no preprocessing: {tokens}",
         );
     }
 }

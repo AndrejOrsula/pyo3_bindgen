@@ -5,7 +5,24 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Canonical spelling rustc uses when comparing Unicode identifiers.
 pub(crate) fn canonical_rust_name(name: &str) -> String {
-    name.nfc().collect()
+    // A raw identifier (`r#foo`) names the SAME symbol as its bare spelling `foo` to
+    // rustc, so strip a leading `r#` before comparison. Without this, the `*Methods`
+    // trait of a class whose name is a raw-escapable keyword (`match` -> `r#match` ->
+    // trait `r#matchMethods`) and a sibling type literally named `matchMethods` land in
+    // different symbol-table buckets yet collide at compile time (E0428) -- a silent
+    // miscompile the string comparison misses. `#` is not a valid identifier character
+    // (Python XID or generated), so the only strings reaching here with an `r#` prefix
+    // are genuine raw-keyword idents; stripping it can never merge two legitimately
+    // distinct symbols.
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    // An ASCII string is already in NFC (no character decomposes or recomposes), so skip
+    // building the normalization iterator on the overwhelmingly common ASCII-identifier
+    // case -- this runs on every symbol-table operation (reserve/claim/allocate/lookup).
+    if name.is_ascii() {
+        name.to_owned()
+    } else {
+        name.nfc().collect()
+    }
 }
 
 /// Rust item role used to select the stable fallback prefix for an invalid Python name.
@@ -92,20 +109,53 @@ pub(crate) fn conflicts_with_inherent_class_method(name: &Ident) -> bool {
     INHERENT_CLASS_METHODS.contains(&name.as_py())
 }
 
+/// Method/const names carried by the always-implemented root and marker traits
+/// (`PyObjectBase` / `PyTypeMarker`) on the external-IR path. A Python member with one
+/// of these names would shadow or be ambiguous with the generic handle/downcast API for
+/// a concrete newtype, so on that path they are reserved and renamed exactly like
+/// [`INHERENT_CLASS_METHODS`]. These traits are not emitted on the live path, so the
+/// reservation is applied there only.
+pub(crate) const RESERVED_ROOT_TRAIT_METHODS: [&str; 6] = [
+    "__pyo3_obj",
+    "try_downcast",
+    "downcast",
+    "__from_obj",
+    "__into_obj",
+    "PY_CLASS",
+];
+
+pub(crate) fn conflicts_with_root_trait_method(name: &Ident) -> bool {
+    RESERVED_ROOT_TRAIT_METHODS.contains(&name.as_py())
+}
+
 /// Convert a Python enum member into the canonical UpperCamelCase Rust variant.
+///
+/// Python identifiers are Unicode (PEP 3131) and so are Rust's, so the word
+/// characters kept here are the Unicode-alphanumeric ones -- the same class
+/// [`rust_ident`] sanitizes against. Restricting them to ASCII would silently drop
+/// the non-ASCII letters of a member such as `café` (yielding the wrong variant
+/// `Caf`) or erase an entirely non-ASCII member down to nothing. Anything the case
+/// mapping still leaves invalid as a Rust identifier is rejected by the `syn` parse
+/// below, exactly as before.
 pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
     let mut rust_name = String::new();
     let mut uppercase_next = true;
-    for character in python_name.chars() {
-        if character.is_ascii_alphanumeric() {
-            if rust_name.is_empty() && character.is_ascii_digit() {
+    // Normalize to NFC *before* filtering. A decomposed member (e.g. `e` + U+0301)
+    // carries its accent as a separate combining mark, which is not alphanumeric and
+    // would be dropped by the filter below -- silently turning `café` into `Cafe` and
+    // colliding it with a distinct `cafe` member. Recomposing first keeps the accent
+    // on its base letter, so composed and decomposed spellings yield one variant.
+    for character in python_name.nfc() {
+        if character.is_alphanumeric() {
+            if rust_name.is_empty() && character.is_numeric() {
+                // A Rust identifier may not start with a digit.
                 rust_name.push('V');
             }
             if uppercase_next {
-                rust_name.push(character.to_ascii_uppercase());
+                rust_name.extend(character.to_uppercase());
                 uppercase_next = false;
             } else {
-                rust_name.push(character.to_ascii_lowercase());
+                rust_name.extend(character.to_lowercase());
             }
         } else {
             uppercase_next = true;
@@ -116,9 +166,24 @@ pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
         return None;
     }
 
-    let ident = Ident::from_py(&rust_name);
-    syn::parse_str::<syn::Ident>(ident.as_rs()).ok()?;
-    Some(ident)
+    // Emit the spelling rustc itself would canonicalize to, so that two members
+    // differing only in Unicode composition are one and the same variant name here
+    // -- and are therefore caught by the caller's collision check rather than by
+    // rustc, after the fact, as a duplicate variant. (Case mapping a Unicode letter
+    // can denormalize, so this NFC pass is still needed after the loop.)
+    let ident = Ident::from_py(&canonical_rust_name(&rust_name));
+    if syn::parse_str::<syn::Ident>(ident.as_rs()).is_ok() {
+        return Some(ident);
+    }
+
+    // The one non-empty, case-mapped spelling `syn` still rejects is the reserved
+    // word `Self` (a member literally named `self`/`Self`/`SELF`), which has no raw
+    // identifier form. Prefix a disambiguator so such a member yields a renamed
+    // variant instead of aborting the whole enum. Genuinely unrepresentable names
+    // (alphanumeric-but-non-XID such as `²`) still return `None`, as before.
+    let prefixed = Ident::from_py(&canonical_rust_name(&format!("V{rust_name}")));
+    syn::parse_str::<syn::Ident>(prefixed.as_rs()).ok()?;
+    Some(prefixed)
 }
 
 /// Collision-checking symbol table for one Rust namespace.
@@ -181,6 +246,14 @@ impl NameAllocator {
         }
     }
 
+    /// Reserve the root/marker trait method names. External-IR path only -- those
+    /// traits are not emitted on the live path. See [`RESERVED_ROOT_TRAIT_METHODS`].
+    pub(crate) fn reserve_root_trait_methods(&mut self) {
+        for name in RESERVED_ROOT_TRAIT_METHODS {
+            self.reserve_generated(name);
+        }
+    }
+
     pub(crate) fn reserve_generated_module_values(
         &mut self,
         provenance: bool,
@@ -220,6 +293,18 @@ impl NameAllocator {
 
     pub(crate) fn resolved(&self, python_name: &Ident) -> Option<syn::Ident> {
         self.resolved.get(python_name.as_rs()).cloned()
+    }
+
+    /// Every Rust identifier resolved for a Python member so far. Used to seed the
+    /// inherent-forwarder collision set with the newtype's own inherent methods
+    /// (constructors, static/class methods) whose Rust ident may differ from the
+    /// member's Python name (`__init__` -> `new`), so a synthesized diamond forwarder
+    /// cannot duplicate one of them (E0201).
+    pub(crate) fn resolved_idents(&self) -> Vec<String> {
+        self.resolved
+            .values()
+            .map(|ident| ident.to_string())
+            .collect()
     }
 
     pub(crate) fn validate_resolutions(&self) -> Result<()> {
@@ -336,5 +421,63 @@ mod tests {
         assert_eq!(enum_variant_ident("RED").unwrap().as_rs(), "Red");
         assert_eq!(enum_variant_ident("rgb_array").unwrap().as_rs(), "RgbArray");
         assert_eq!(enum_variant_ident("2d").unwrap().as_rs(), "V2d");
+    }
+
+    /// Python identifiers are Unicode (PEP 3131); non-ASCII letters must survive
+    /// instead of being silently dropped from the variant name.
+    #[test]
+    fn enum_variants_keep_unicode_letters() {
+        assert_eq!(enum_variant_ident("café").unwrap().as_rs(), "Café");
+        assert_eq!(
+            enum_variant_ident("caf\u{e9}_au_lait").unwrap().as_rs(),
+            "CaféAuLait"
+        );
+        assert_eq!(enum_variant_ident("日本").unwrap().as_rs(), "日本");
+        assert_eq!(enum_variant_ident("Ω_max").unwrap().as_rs(), "ΩMax");
+    }
+
+    /// Variant idents are emitted in the NFC form rustc canonicalizes to, so the
+    /// caller's collision check (which hashes the raw spelling) agrees with the
+    /// clash rustc would later flag. Case mapping a Unicode letter can otherwise
+    /// yield a non-NFC sequence.
+    #[test]
+    fn enum_variant_output_is_nfc() {
+        for name in ["café", "ΩMax", "日本_mode", "Straße"] {
+            let ident = enum_variant_ident(name).unwrap();
+            let nfc: String = ident.as_rs().nfc().collect();
+            assert_eq!(
+                ident.as_rs(),
+                nfc,
+                "variant ident for '{name}' must be emitted in NFC form",
+            );
+        }
+    }
+
+    /// A member with no identifier-usable characters still has no variant name.
+    #[test]
+    fn enum_variants_reject_nameless_members() {
+        assert!(enum_variant_ident("").is_none());
+        assert!(enum_variant_ident("__").is_none());
+        assert!(enum_variant_ident("!?").is_none());
+    }
+
+    /// Composition-independence: a decomposed member (base letter + combining mark)
+    /// must yield the same variant as its composed spelling instead of silently
+    /// losing the accent and colliding with a distinct un-accented member.
+    #[test]
+    fn enum_variants_are_composition_independent() {
+        let composed = enum_variant_ident("caf\u{e9}").unwrap();
+        let decomposed = enum_variant_ident("cafe\u{301}").unwrap();
+        assert_eq!(decomposed.as_rs(), composed.as_rs());
+        assert_eq!(decomposed.as_rs(), "Café");
+    }
+
+    /// A member named `self`/`Self` upper-camel-cases to the reserved word `Self`,
+    /// which has no raw-identifier form; it must be renamed, not abort the enum.
+    #[test]
+    fn enum_variant_self_member_is_renamed_not_rejected() {
+        assert_eq!(enum_variant_ident("self").unwrap().as_rs(), "VSelf");
+        assert_eq!(enum_variant_ident("Self").unwrap().as_rs(), "VSelf");
+        assert_eq!(enum_variant_ident("SELF").unwrap().as_rs(), "VSelf");
     }
 }

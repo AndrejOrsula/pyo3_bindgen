@@ -13,6 +13,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
 
 const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
+// The class base lists (`direct_base_classes`/`base_classes`) are excluded from the
+// fingerprint -- on the live path they are `__mro__`-derived generation scratch whose
+// capture depends on the deduplication toggle, and a real base change already shifts the
+// hash through the members `dir()` reports.
 
 #[derive(Serialize)]
 struct ImportedModuleFingerprint<'a> {
@@ -25,6 +29,13 @@ pub(crate) struct GenerationStats {
     counts: HashMap<Path, GeneratedCounts>,
     emitted_modules: HashSet<Path>,
     emitted_enums: HashSet<Path>,
+    /// `Module::input_hash()` results memoized by module name, recorded during
+    /// `generate()` and reused by `collect_report_entries()`. The live path's
+    /// imported-module fingerprint serializes the module's whole subtree, and both
+    /// call sites would otherwise compute the identical value twice per module.
+    /// Keyed by name, like `counts`/`emitted_modules`: names are unique after
+    /// `Codegen::canonicalize` (see `get_duplicate_modules`).
+    input_hashes: HashMap<Path, String>,
 }
 
 pub(crate) struct GenerationState<'a> {
@@ -32,15 +43,60 @@ pub(crate) struct GenerationState<'a> {
     stats: &'a mut GenerationStats,
 }
 
-/// One local Python type resolved to both its internal path representation and a
-/// validated Rust syntax path.
+/// One local Python type resolved to its internal path representation, alongside a
+/// lazily materialized Rust syntax path.
 ///
-/// Building this value is fallible and contextual; downstream type lowering never
-/// needs to parse an already-resolved path or panic on an invalid raw identifier.
+/// Building this value is fallible and contextual, but the fallible part is only the
+/// *validation* of the emitted Rust path: `resolve_local_type` still proves at
+/// construction time (eagerly, at the same point and in the same order as before)
+/// that the path is parseable -- either cheaply via [`Path::is_syn_parseable`], or by
+/// running the parse outright and surfacing the original error. The comparatively
+/// expensive `syn` tokenization itself is deferred to [`Self::rust_path`] and, for the
+/// overwhelmingly common shape, never runs at all: this type is constructed M x T
+/// times (~56k for numpy) but its `syn::Path` is read only a few hundred times.
+/// Downstream type lowering therefore still never parses an already-resolved path and
+/// still never panics on an invalid raw identifier.
+///
+/// Note the [`std::cell::OnceCell`] makes `LocalType` (and thus `LocalTypes`) `!Sync`,
+/// which is harmless today (generation is single-threaded) but would have to become a
+/// `once_cell::sync::OnceCell` before this stage could be parallelized per module.
 #[derive(Clone)]
 pub(crate) struct LocalType {
     pub(crate) path: Path,
-    pub(crate) rust_path: syn::Path,
+    /// Lazily materialized `syn` form of [`Self::path`]. Emptiness is *not* a validity
+    /// signal: `resolve_local_type` leaves the cell empty precisely when
+    /// [`Path::is_syn_parseable`] has already proven the deferred parse will succeed,
+    /// and otherwise fills it eagerly. Read only through [`Self::rust_path`].
+    rust_path: std::cell::OnceCell<syn::Path>,
+    /// Whether the referenced local type is a generated mirror `enum` (as opposed to a
+    /// class newtype). A mirror enum derives `Eq`/`Hash`, so a `set[Enum]` element can
+    /// lower to a typed `HashSet<Enum>` instead of the untyped `Bound<PySet>`; a class
+    /// newtype derives only `Debug` and cannot.
+    ///
+    /// Populated from `enum_types`, which is the *non-newtype base* set — enums AND
+    /// type-vars ([`Codegen::get_non_newtype_base_types`]) — so a type-var path carries
+    /// `is_enum = true`. This over-approximation is inert: type-vars are deliberately
+    /// excluded from `all_types`/`local_types` (see [`Codegen::get_all_types`]), so the
+    /// sole reader ([`crate::typing::Type::is_local_enum`]) never resolves a type-var and
+    /// the flag is only ever observed for genuine enum/class paths. A future change that
+    /// registers type-vars as local types must first narrow this to an enums-only source,
+    /// or a `set[TypeVar]` would mis-lower to an uncompilable `HashSet<PyAny>`.
+    pub(crate) is_enum: bool,
+}
+
+impl LocalType {
+    /// The emitted Rust path as a `syn::Path`, parsing it on first access and caching
+    /// the result. The parse only ever runs on a string [`Path::is_syn_parseable`]
+    /// could not cheaply prove -- and any such string was already parsed eagerly in
+    /// `resolve_local_type`, so the `unreachable!()` is genuinely unreachable: an empty
+    /// cell here means the eager validation proved the parse succeeds.
+    pub(crate) fn rust_path(&self) -> &syn::Path {
+        self.rust_path.get_or_init(|| {
+            (&self.path)
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("validated by Path::is_syn_parseable"))
+        })
+    }
 }
 
 pub(crate) type LocalTypes = HashMap<Path, LocalType>;
@@ -248,14 +304,50 @@ impl Module {
             .iter()
             .map(|submodule| Self::from_ir(cfg, submodule))
             .collect::<Result<Vec<_>>>()?;
-        let enums = ir
-            .enums
-            .iter()
-            .map(|py_enum| PyEnum::from_ir(cfg, py_enum))
-            .collect::<Result<Vec<_>>>()?;
+        let mut enums = Vec::new();
+        let mut enum_fallback_classes: Vec<crate::schema::ClassIr> = Vec::new();
+        for py_enum in &ir.enums {
+            match PyEnum::from_ir(cfg, py_enum) {
+                Ok(parsed) => enums.push(parsed),
+                // Opt-in fallback: an enum that cannot be mirrored as a Rust enum
+                // (unrepresentable/colliding member idents, a dangling alias target, or no
+                // members) degrades to an owning Python object wrapper instead of aborting
+                // the whole generation. This mirrors the live path's enum fallback
+                // (`Module::parse`), but carries the distinct `enum_ir_mirror_fallback` code
+                // so report consumers can tell the live and IR fallbacks apart. The schema
+                // validator has already rejected an `EnumIr` sharing a dotted path with a
+                // `ClassIr` (`register_definition`), so this synthesized class cannot
+                // duplicate a real one.
+                Err(err) if cfg.enum_ir_class_fallback => {
+                    crate::report::warn(
+                        &mut diagnostics,
+                        "enum_ir_mirror_fallback",
+                        py_enum.name.clone(),
+                        format!(
+                            "External-IR enum '{name}' could not be generated as a Rust enum \
+                             ({err}). Falling back to a Python object wrapper; references to it \
+                             lower to the owning newtype and `set[{name}]` lowers to \
+                             `Bound<PySet>` instead of `HashSet<_>`.",
+                            name = py_enum.name,
+                        ),
+                    );
+                    enum_fallback_classes.push(crate::schema::ClassIr {
+                        name: py_enum.name.clone(),
+                        base_classes: Vec::new(),
+                        docstring: py_enum.docstring.clone(),
+                        methods: Vec::new(),
+                        properties: Vec::new(),
+                    });
+                }
+                // Flag off (the default): the loud abort is
+                // preserved exactly -- identical to the previous `collect::<Result<_>>()?`.
+                Err(err) => return Err(err),
+            }
+        }
         let classes = ir
             .classes
             .iter()
+            .chain(enum_fallback_classes.iter())
             .map(|class| Class::from_ir(cfg, class, &mut diagnostics))
             .collect::<Result<Vec<_>>>()?;
         let type_vars = ir
@@ -407,6 +499,12 @@ impl Module {
             // Expand each attribute to a tuple of (attr, attr_name, attr_module, attr_type)
             .filter_map(|attr_name| {
                 if let Ok(attr) = module.getattr(attr_name.as_py()) {
+                    // Reject on the name alone before the `__module__`/type introspection:
+                    // an attribute discarded by name never needs its defining module or
+                    // type object fetched.
+                    if !cfg.is_name_allowed(&attr_name) {
+                        return None;
+                    }
 
                     let attr_module = Path::from_py(
                         &attr
@@ -429,9 +527,9 @@ impl Module {
                     None
                 }
             })
-            // Filter attributes based on various configurable conditions
-            .filter(|(_attr, attr_name, attr_module, attr_type)| {
-                cfg.is_attr_allowed(attr_name, attr_module, attr_type)
+            // Filter attributes based on the remaining (module-path) conditions.
+            .filter(|(_attr, _attr_name, attr_module, _attr_type)| {
+                cfg.is_module_allowed(attr_module)
             })
             // Iterate over the remaining attributes and parse them
             .try_for_each(|(attr, attr_name, attr_module, attr_type)| {
@@ -467,8 +565,14 @@ impl Module {
                             return Ok(());
                         }
 
-                        // Determine if the import overwrites a submodule
-                        let import_overwrites_submodule = submodules_to_process.contains(&attr_name);
+                        // Determine if the import overwrites a submodule. Only divert the
+                        // import when the submodule will actually be emitted: with
+                        // traversal disabled no `mod` is generated for it, so a same-named
+                        // re-export whose origin is resolvable (e.g. an in-module alias) is
+                        // valid and must not be silently dropped by the traversal-gated
+                        // conflict handling below.
+                        let import_overwrites_submodule =
+                            cfg.traverse_submodules && submodules_to_process.contains(&attr_name);
 
                         // Generate the import
                         let import = Import::new(origin, attr_name_full);
@@ -596,19 +700,40 @@ impl Module {
                         .iter()
                         .find(|import| import.target == full_submodule_name)
                     {
+                        // A same-named attribute (e.g. `from .foo import Foo as foo`)
+                        // shadows the `foo` submodule. Rust cannot bind both a module
+                        // and another item under one name, so the attribute wins and
+                        // the submodule is not emitted. Only the shadowing member is
+                        // recovered below; any OTHER members of the submodule are
+                        // unreachable through this name and are dropped. Surface that,
+                        // rather than dropping the whole submodule silently.
+                        crate::report::warn(
+                            &mut diagnostics.borrow_mut(),
+                            "submodule_shadowed_by_import",
+                            full_submodule_name.to_py(),
+                            format!(
+                                "Submodule '{full_submodule_name}' is shadowed by a same-named imported attribute; the attribute is generated instead. Members of the submodule other than that attribute will not be generated."
+                            ),
+                        );
                         if let Ok(submodule) = py
                             .import(full_submodule_name.to_py().as_str())
                             .map_err(crate::PyBindgenError::from)
                             .and_then(|module| Self::parse(cfg, &module))
                         {
                             // It could be any attribute, so all of them need to be checked
-                            if let Some(mut import) = submodule
+                            if let Some(import) = submodule
                                 .imports
                                 .into_iter()
                                 .find(|import| import.target == conflicting_import.origin)
                             {
-                                import.target = conflicting_import.target.clone();
-                                imports.push(import);
+                                // Rebuild through `Import::new` rather than reassigning
+                                // `target` in place: `import_type` is a cached function
+                                // of (origin, target), so mutating `target` alone would
+                                // leave it stale. Reconstructing keeps the invariant.
+                                imports.push(Import::new(
+                                    import.origin,
+                                    conflicting_import.target.clone(),
+                                ));
                             }
                             if let Some(mut class) = submodule
                                 .classes
@@ -698,11 +823,13 @@ impl Module {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
         all_types: &[(Path, Path)],
+        all_classes: &HashMap<Path, &Class>,
         enum_types: &HashSet<Path>,
         import_mode: &ImportMode,
         state: &mut GenerationState<'_>,
@@ -761,21 +888,37 @@ impl Module {
         scoped_function_names
             .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
 
-        // Get all local types mapped to their emitted Rust paths. Resolve and parse
-        // once, with Python-type context, so type lowering cannot panic on a raw name
-        // whose definition was sanitized (for example, `Self` -> `s_Self`).
-        let resolve_local_type = |python_path: Path, relative_path: Path| {
-            let rust_path: syn::Path = (&relative_path).try_into().map_err(|error| {
-                crate::PyBindgenError::CodegenError(format!(
-                    "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
-                    relative_path.to_rs()
-                ))
-            })?;
+        // Get all local types mapped to their emitted Rust paths. The *validity* of the
+        // emitted Rust path (e.g. that a sanitized raw name like `Self` -> `s_Self`
+        // parses) is still decided here, at the same point and in the same iteration
+        // order as before, so a sanitizer bug still surfaces as the identical error at
+        // the identical moment. Only the comparatively expensive `syn` tokenization is
+        // deferred: for the overwhelmingly common shape a cheap allocation-free segment
+        // scan (`Path::is_syn_parseable`) proves the parse would succeed and leaves it to
+        // the first (rare) read of `LocalType::rust_path`; only the rest is parsed
+        // eagerly here. This closure runs `all_types.len()` times per module -- M x T,
+        // ~56k for numpy -- so skipping the tokenizer on the common path is the win.
+        let resolve_local_type = |python_path: Path, relative_path: Path, is_enum: bool| {
+            let rust_path = if relative_path.is_syn_parseable() {
+                // Proven parseable: defer the tokenizer to `LocalType::rust_path`.
+                std::cell::OnceCell::new()
+            } else {
+                // Undecided by the cheap scan: parse now so any failure is reported here,
+                // with the byte-identical message and ordering as the original eager code.
+                let parsed: syn::Path = (&relative_path).try_into().map_err(|error| {
+                    crate::PyBindgenError::CodegenError(format!(
+                        "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
+                        relative_path.to_rs()
+                    ))
+                })?;
+                std::cell::OnceCell::from(parsed)
+            };
             Result::Ok((
                 python_path,
                 LocalType {
                     path: relative_path,
                     rust_path,
+                    is_enum,
                 },
             ))
         };
@@ -811,12 +954,18 @@ impl Module {
                     Path::from(&emitted_rust_path[emitted_rust_path.len() - suffix_len..]);
                 let imported_rust_path = imported_rust_root.concat(&emitted_suffix);
                 let relative_path = rust_module_path.relative_to(&imported_rust_path, false);
+                // Both aliases re-export the same origin type, so they share its kind.
+                let origin_is_enum = enum_types.contains(python_path);
                 imported_local_types.push(resolve_local_type(
                     short_python_path,
                     relative_path.clone(),
+                    origin_is_enum,
                 )?);
-                imported_local_types
-                    .push(resolve_local_type(qualified_python_path, relative_path)?);
+                imported_local_types.push(resolve_local_type(
+                    qualified_python_path,
+                    relative_path,
+                    origin_is_enum,
+                )?);
             }
         }
         let local_types = all_types
@@ -824,7 +973,8 @@ impl Module {
             .cloned()
             .map(|(python_path, rust_path)| {
                 let relative_path = rust_module_path.relative_to(&rust_path, false);
-                resolve_local_type(python_path, relative_path)
+                let is_enum = enum_types.contains(&python_path);
+                resolve_local_type(python_path, relative_path, is_enum)
             })
             .chain(imported_local_types.into_iter().map(Result::Ok))
             // On the external-IR path, expose the generic `PyCollection<T>`
@@ -836,7 +986,7 @@ impl Module {
             .chain(import_mode.is_static().then(|| {
                 let key = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
                 let relative_path = rust_module_path.relative_to(&key, false);
-                resolve_local_type(key, relative_path)
+                resolve_local_type(key, relative_path, false)
             }))
             .collect::<Result<LocalTypes>>()?;
 
@@ -884,7 +1034,7 @@ impl Module {
                     enum_types,
                     state.diagnostics,
                     import_mode,
-                    &self.classes,
+                    all_classes,
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
@@ -946,6 +1096,7 @@ impl Module {
                     cfg,
                     top_level_modules,
                     all_types,
+                    all_classes,
                     enum_types,
                     import_mode,
                     state,
@@ -987,13 +1138,38 @@ impl Module {
             let generator_version = env!("CARGO_PKG_VERSION");
             let module_name = self.name.to_py();
             let input_hash = self.input_hash()?;
+            // Memoize the (potentially whole-subtree-serializing) input hash so
+            // `collect_report_entries` reuses it instead of recomputing. First writer
+            // wins so a hypothetical name collision cannot diverge from the value
+            // emitted into the provenance tokens below.
+            state
+                .stats
+                .input_hashes
+                .entry(self.name.clone())
+                .or_insert_with(|| input_hash.clone());
+            // A module that puts its own `str` type at module scope (e.g. `builtins`'s
+            // newtype) shadows the primitive, so `&str` would bind to that item (E0308).
+            // Two things land at module scope: the module's own generated items
+            // (`declares_item_named`) *and* generated re-export aliases (`use ... as str;`),
+            // the latter in the type namespace for every non-value kind. Qualify the
+            // provenance consts iff either names `str`, so every other module's bytes are
+            // unchanged (no corpus module aliases or declares a type named `str`).
+            let str_shadowed = self.declares_item_named("str")
+                || emitted_imports.iter().any(|emitted_import| {
+                    !emitted_import.kind.is_value() && emitted_import.alias == "str"
+                });
+            let str_ty: syn::Type = if str_shadowed {
+                syn::parse_quote!(&::core::primitive::str)
+            } else {
+                syn::parse_quote!(&str)
+            };
             quote::quote! {
                 #[doc(hidden)]
-                pub const PYO3_BINDGEN_GENERATOR_VERSION: &str = #generator_version;
+                pub const PYO3_BINDGEN_GENERATOR_VERSION: #str_ty = #generator_version;
                 #[doc(hidden)]
-                pub const PYO3_BINDGEN_MODULE_NAME: &str = #module_name;
+                pub const PYO3_BINDGEN_MODULE_NAME: #str_ty = #module_name;
                 #[doc(hidden)]
-                pub const PYO3_BINDGEN_INPUT_HASH: &str = #input_hash;
+                pub const PYO3_BINDGEN_INPUT_HASH: #str_ty = #input_hash;
             }
         } else {
             proc_macro2::TokenStream::new()
@@ -1238,6 +1414,26 @@ impl Module {
         Ok(())
     }
 
+    /// Whether this module emits a top-level item (class newtype, mirror enum, or type
+    /// variable) under the given Rust identifier. Mirrors the emission name set built by
+    /// `class_rust_ident`/`enum_rust_ident`/`rust_ident`. Used to detect when a generated
+    /// item shadows a primitive at module scope (e.g. `builtins`'s `str`), so the
+    /// module-level provenance consts can be qualified out of that shadow. This covers a
+    /// module's *own* generated items only; generated re-export aliases (`use ... as str;`)
+    /// also land at module scope and are checked separately at the provenance call site.
+    fn declares_item_named(&self, name: &str) -> bool {
+        self.classes
+            .iter()
+            .filter_map(class_rust_ident)
+            .chain(self.enums.iter().filter_map(enum_rust_ident))
+            .chain(
+                self.type_vars
+                    .iter()
+                    .filter_map(|type_var| rust_ident(type_var.name.name(), SymbolKind::TypeVar)),
+            )
+            .any(|ident| ident == name)
+    }
+
     pub(crate) fn collect_report_entries(
         &self,
         cfg: &Config,
@@ -1256,7 +1452,10 @@ impl Module {
             } else {
                 "imported_module".to_owned()
             },
-            input_hash: self.input_hash()?,
+            input_hash: match stats.input_hashes.get(&self.name) {
+                Some(cached) => cached.clone(),
+                None => self.input_hash()?,
+            },
             source_hash: self
                 .source_code
                 .as_ref()
@@ -1419,6 +1618,16 @@ impl Module {
                 false
             }
         });
+
+        // The prelude re-exports carry no inherent order -- they lower to a single
+        // `pub use ...::{...}` group -- yet `__all__` is otherwise emitted verbatim. Some
+        // modules (numpy, for one) build `__all__` from a `set`, whose iteration order is
+        // randomized per interpreter process (`PYTHONHASHSEED`). Preserving that order
+        // makes the generated bindings, and their input-hash fingerprint, differ from run
+        // to run -- non-reproducible output that also defeats `--check` drift detection.
+        // Sort by the Python-facing name for a stable, reproducible order independent of
+        // how upstream happened to construct `__all__`.
+        index_attr_names.sort_unstable_by(|a, b| a.as_py().cmp(b.as_py()));
 
         Ok(index_attr_names)
     }
@@ -1677,7 +1886,7 @@ mod tests {
 
         assert_eq!(
             module.input_hash().unwrap(),
-            "fnv1a64:a57225823a4fa0e7",
+            "fnv1a64:e23ef539c7644113",
             "changing the imported-module fingerprint alters input hashes",
         );
     }
@@ -1783,11 +1992,13 @@ mod tests {
         let mut stats = GenerationStats::default();
         let mut state = GenerationState::new(&mut diagnostics, &mut stats);
         let known_modules: HashSet<Path> = HashSet::default();
+        let all_classes: HashMap<Path, &Class> = HashMap::default();
         let tokens = module
             .generate(
                 &Config::default(),
                 &top_level_modules,
                 &[],
+                &all_classes,
                 &HashSet::default(),
                 &ImportMode::Static(&known_modules),
                 &mut state,

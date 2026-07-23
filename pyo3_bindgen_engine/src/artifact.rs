@@ -185,6 +185,17 @@ pub struct RustArtifact {
 
 impl RustArtifact {
     /// Parse and canonically format generated Rust tokens.
+    ///
+    /// Deliberately single-threaded, and it must stay that way. Sharding the crate across
+    /// threads was measured and rejected on three independent grounds:
+    /// 1. Real targets carry 4-10 top-level items with essentially all mass inside one
+    ///    `pub mod`, so a depth-0 split is byte-identical but buys no parallelism at all.
+    /// 2. `prettyplease`'s line breaking is depth-sensitive (margin 89, indent 4), so
+    ///    formatting a *nested* item standalone and re-indenting it is **not**
+    ///    byte-identical -- any signature whose rendered width lands in the band
+    ///    `(89 - 4 * depth, 89]` wraps differently in place than it does in isolation.
+    /// 3. `proc_macro2::TokenStream` and `syn`'s AST types are `!Send`, so every shard
+    ///    boundary would additionally cost a full `String` round-trip.
     pub fn from_tokens(tokens: TokenStream) -> PyBindgenResult<Self> {
         let file = syn::parse2(tokens)?;
         Ok(Self {

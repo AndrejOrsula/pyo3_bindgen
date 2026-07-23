@@ -80,6 +80,22 @@ impl Path {
             .join("::")
     }
 
+    /// Whether [`Self::to_rs`] is *guaranteed* to be accepted by
+    /// `syn::parse_str::<syn::Path>`, decided without allocating the joined string
+    /// or invoking the tokenizer (every segment is checked in place via
+    /// [`Ident::is_syn_parseable_segment`]).
+    ///
+    /// Conservative in the same direction as the per-segment check: `false` means
+    /// "undecided, parse eagerly to be sure", never "invalid". `leading_colon` is
+    /// deliberately not consulted -- `to_rs()` renders it as a leading empty
+    /// segment and `syn` accepts an absolute `::a::b` path whenever `a::b` parses,
+    /// so it can never turn an otherwise-parseable path unparseable. The empty path
+    /// (no segments) is reported unparseable, so it reaches the eager parser and
+    /// surfaces `syn`'s own end-of-input error unchanged.
+    pub(crate) fn is_syn_parseable(&self) -> bool {
+        !self.segments.is_empty() && self.segments.iter().all(Ident::is_syn_parseable_segment)
+    }
+
     pub fn to_py(&self) -> String {
         self.segments
             .iter()
@@ -294,8 +310,16 @@ impl Path {
 /// avoids interpreter execution by resolving the module/attribute seam purely from
 /// the set of modules known to the IR.
 pub enum ImportMode<'a> {
-    /// Resolve imports by probing the live Python interpreter.
+    /// Resolve imports by probing the live Python interpreter, re-declaring every
+    /// inherited member on each subclass (no supertrait dedup). Retained as the
+    /// opt-out of [`ImportMode::LiveDeduped`].
     Live,
+    /// Resolve imports like [`ImportMode::Live`] (probing the live interpreter), but
+    /// emit the *deduplicated* object model: each class carries only its own members,
+    /// inheriting the rest through `*Methods` supertrait bounds, with default-bodied
+    /// trait methods, `#[repr(transparent)]` newtypes and zero-cost upcasts. This is
+    /// the default live mode.
+    LiveDeduped,
     /// Resolve imports against a static set of known module paths (IR path).
     Static(&'a rustc_hash::FxHashSet<Path>),
 }
@@ -304,14 +328,22 @@ impl ImportMode<'_> {
     /// Resolve the import token stream for `path` under this mode.
     pub fn resolve(&self, path: &Path) -> proc_macro2::TokenStream {
         match self {
-            Self::Live => pyo3::Python::attach(|py| path.import_quote(py)),
+            Self::Live | Self::LiveDeduped => pyo3::Python::attach(|py| path.import_quote(py)),
             Self::Static(known_modules) => path.import_quote_static(known_modules),
         }
     }
 
-    /// Whether this is the external-IR (`pyo3`-free) resolution mode. Gates the
-    /// IR-only codegen branches (default-bodied trait methods reaching the handle via
-    /// the synthetic root accessor, `#[repr(transparent)]` newtypes, etc.).
+    /// Whether this mode emits the deduplicated object model: supertrait-inherited
+    /// members, default-bodied trait methods reaching the handle via the synthetic root
+    /// accessor, `#[repr(transparent)]` newtypes, and zero-cost upcasts. True for both
+    /// the external-IR path and the default live path ([`ImportMode::LiveDeduped`]).
+    pub fn uses_dedup_model(&self) -> bool {
+        matches!(self, Self::Static(_) | Self::LiveDeduped)
+    }
+
+    /// Whether this is the external-IR (`pyo3`-free) resolution mode. Gates the few
+    /// genuinely IR-specific branches (e.g. the `PyCollection<T>` local-type key, which
+    /// the live path never needs).
     pub fn is_static(&self) -> bool {
         matches!(self, Self::Static(_))
     }
@@ -455,5 +487,112 @@ mod tests {
         let path = Path::from_rs("long::path::to");
         let _syn_path: syn::Path = (&path).try_into().unwrap();
         let _syn_path: syn::Path = path.try_into().unwrap();
+    }
+
+    /// The load-bearing soundness guarantee behind lazy `LocalType::rust_path`:
+    /// `Path::is_syn_parseable` must be a *strict subset* of what
+    /// `syn::parse_str::<syn::Path>` accepts. If it ever over-accepts, the deferred
+    /// `OnceCell::get_or_init` in `module.rs` hits `unreachable!()` -- a panic at a
+    /// non-`Result` read site. This asserts the subset property directly
+    /// (`is_syn_parseable(p) ==> syn accepts p.to_rs()`) over an adversarial corpus
+    /// of segment spellings, in single-, two- and four-segment paths, with
+    /// `leading_colon` both ways. It is the `Path`-level analogue of
+    /// `ident_fast_path_matches_syn_parse` and is what makes the `unreachable!()`
+    /// safe. Note the `Path` model cannot represent an interior empty segment or a
+    /// trailing `::` (`Ident::from_rs` requires a non-empty spelling and `from_rs`
+    /// filters empties); the wholly-empty path is exercised separately below.
+    #[test]
+    fn is_syn_parseable_is_a_subset_of_syn_parse() {
+        // A wide mix: plain idents, the four path keywords, strict keywords `syn`
+        // rejects bare (`fn`/`type`/...), the reserved wildcard, raw idents both
+        // valid and forbidden, weak keywords, unicode idents, and non-identifiers.
+        let segments = [
+            "a",
+            "_a",
+            "A9",
+            "value",
+            "Value",
+            "super",
+            "self",
+            "Self",
+            "crate",
+            "fn",
+            "type",
+            "struct",
+            "match",
+            "as",
+            "true",
+            "async",
+            "_",
+            "r#type",
+            "r#fn",
+            "r#match",
+            "r#async",
+            "r#union",
+            "r#_",
+            "r#crate",
+            "r#self",
+            "r#Self",
+            "r#super",
+            "union",
+            "macro_rules",
+            "café",
+            "中文",
+            "9bad",
+            "a-b",
+            "a+b",
+        ];
+
+        let build = |lc: bool, parts: &[&str]| Path {
+            leading_colon: lc,
+            segments: parts.iter().map(|s| Ident::from_rs(s)).collect(),
+        };
+
+        let mut proven_parseable = 0_usize;
+        let check = |path: &Path, proven: &mut usize| {
+            if path.is_syn_parseable() {
+                assert!(
+                    syn::parse_str::<syn::Path>(&path.to_rs()).is_ok(),
+                    "is_syn_parseable over-accepted {:?} (to_rs = {:?}), which syn rejects",
+                    path,
+                    path.to_rs(),
+                );
+                *proven += 1;
+            }
+        };
+
+        for &s1 in &segments {
+            for lc in [false, true] {
+                check(&build(lc, &[s1]), &mut proven_parseable);
+            }
+            for &s2 in &segments {
+                for lc in [false, true] {
+                    check(&build(lc, &[s1, s2]), &mut proven_parseable);
+                    check(
+                        &build(lc, &["super", s1, "modx", s2]),
+                        &mut proven_parseable,
+                    );
+                }
+            }
+        }
+
+        // Guard against a vacuous pass: the fast path must actually fire on the
+        // common relative shapes, otherwise the test would prove nothing.
+        assert!(
+            proven_parseable > 0,
+            "is_syn_parseable never fired -- the subset check was vacuous",
+        );
+        assert!(Path::from_rs("super::super::modx::Foo").is_syn_parseable());
+        assert!(Path::from_rs("self").is_syn_parseable());
+        assert!(Path::from_rs("::a::b").is_syn_parseable());
+    }
+
+    /// The empty path is reported unparseable, so it reaches the eager parser rather
+    /// than the lazy cell -- there `syn::parse_str` yields its own end-of-input
+    /// error instead of the lazy `unreachable!()` ever being considered.
+    #[test]
+    fn is_syn_parseable_rejects_empty_path() {
+        assert!(!Path::default().is_syn_parseable());
+        assert!(syn::parse_str::<syn::Path>(&Path::default().to_rs()).is_err());
     }
 }

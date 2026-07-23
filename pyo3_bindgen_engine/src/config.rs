@@ -34,8 +34,42 @@ pub struct Config {
     #[builder(default = true)]
     pub generate_enums: bool,
     /// Exact Python enum paths that should keep using owning Python object wrappers instead of Rust mirror enums.
+    ///
+    /// Only applies to the live-introspection path. On the external-IR path every enum in
+    /// the supplied schema is emitted as a Rust mirror enum; to keep an owning wrapper
+    /// there, model the type as a `ClassIr` rather than an `EnumIr` (`Module::from_ir`
+    /// does not consult this list). To keep a *non-representable* external-IR enum from
+    /// aborting generation, see `enum_ir_class_fallback`.
     #[builder(default)]
     pub enum_raw_fallback_paths: Vec<String>,
+    /// External-IR path only: when an `EnumIr` cannot be represented as a Rust mirror enum
+    /// (unrepresentable or colliding member/alias idents, a dangling alias target, or no
+    /// members), emit an owning Python object wrapper for it instead of aborting the whole
+    /// generation. Mirrors the live path's enum fallback (`Module::parse`), but is reported
+    /// under the distinct `enum_ir_mirror_fallback` code so consumers can tell the two apart.
+    ///
+    /// Off by default: a mirror enum silently degrading to an opaque newtype is a public-API
+    /// change (every signature that named the enum lowers to the newtype, and `set[E]`
+    /// degrades from `HashSet<E>` to `Bound<PySet>`) that must be requested explicitly.
+    /// Deliberately NOT folded into `lenient_external_ir`. Has no effect on the
+    /// live-introspection path, which already falls back rather than aborting.
+    #[builder(default = false)]
+    pub enum_ir_class_fallback: bool,
+    /// External-IR path only: treat mirror enums whose Python representation is the member
+    /// STRING (e.g. Blender RNA enum properties) rather than a Python `enum.Enum` class.
+    ///
+    /// RNA-derived "enums" are plain string-valued `bpy` properties -- `obj.rotation_mode`
+    /// is the `str` `'XYZ'`, and there is no backing `bpy.types.Object_rotation_mode` class
+    /// to import. When set, mirror enums round-trip via their string value
+    /// (`as_py_name`/`from_py_name`) instead of importing a Python enum class and reading its
+    /// `.name`, so the generated runtime conversion does not fail with an `AttributeError`
+    /// for a class that does not exist.
+    ///
+    /// Off by default: every other consumer's enums are real Python enum classes, so the
+    /// class-import mirror is correct there and the default preserves it byte-for-byte. Has
+    /// no effect on the live-introspection path.
+    #[builder(default = false)]
+    pub enum_ir_string_backed: bool,
     /// Flag that determines whether to generate code for type variables.
     #[builder(default = true)]
     pub generate_type_vars: bool,
@@ -54,11 +88,71 @@ pub struct Config {
     pub generate_provenance: bool,
 
     /// List of blocklisted attribute names that are skipped during the code generation.
+    ///
+    /// Only applies to the live-introspection path; the external-IR path emits exactly
+    /// the members present in the supplied schema.
     #[builder(default = DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES.iter().map(|&s| s.to_string()).collect())]
     pub blocklist_names: Vec<String>,
     /// Flag that determines whether private attributes are considered while parsing the Python code.
+    ///
+    /// Only applies to the live-introspection path; the external-IR path emits exactly
+    /// the members present in the supplied schema.
     #[builder(default = false)]
     pub include_private: bool,
+
+    /// When enabled (the default), inherited members are deduplicated across the class
+    /// hierarchy on the live-introspection path: each class that participates in in-scope
+    /// inheritance carries only its own members and inherits the rest through `*Methods`
+    /// supertrait bounds (the compact external-IR object model), while classes that cannot
+    /// benefit stay on the flat model. Deduplication is therefore a strict size win -- it
+    /// never enlarges the output and shrinks it dramatically for deep hierarchies. When
+    /// disabled, every inherited member is re-declared on each subclass (the historical
+    /// behavior).
+    ///
+    /// Only applies to the live-introspection path; the external-IR path always emits the
+    /// deduplicated model.
+    ///
+    /// Deduplication adopts the external-IR object model and inherits its one documented
+    /// limitation: when a class multiply-inherits a same-named method that two ancestors in
+    /// *different* modules declare independently, a caller that imports both ancestor
+    /// `*Methods` traits sees an ambiguous call (module-local generation cannot synthesize
+    /// the disambiguating forwarder across modules). The non-deduplicated model re-declares
+    /// the member on the subclass, avoiding this; disable deduplication to fall back to it
+    /// if such a hierarchy is hit.
+    #[builder(default = true)]
+    pub deduplicate_inherited_members: bool,
+
+    /// When enabled (the default), each newtype on the deduplicated object model carries an
+    /// inherent `pub fn` forwarder per callable own/inherited trait method, so the name resolves
+    /// to a single inherent item and stays directly callable (`obj.name(py)`) without importing
+    /// the owning `*Methods` trait, and same-module diamonds bind unambiguously.
+    ///
+    /// When disabled, those forwarders are omitted: own and inherited members are reachable only
+    /// through the `*Methods` traits (bring the trait into scope, then call `obj.name(py)` or
+    /// `<T as CMethods>::name(&obj, py)`). This drops one `pub fn` per method -- a large size
+    /// reduction for wide hierarchies -- in exchange for the direct-inherent-call ergonomics and
+    /// the automatic diamond disambiguation.
+    ///
+    /// Applies wherever the deduplicated object model is emitted: the external-IR path (always)
+    /// and the deduplicated live-introspection path. A flat live class has no `*Methods` trait
+    /// indirection and is unaffected.
+    #[builder(default = true)]
+    pub generate_inherent_forwarders: bool,
+
+    /// External-IR path only. When enabled, the schema validator accepts two RNA-style shapes it
+    /// otherwise rejects, emitting the historical (pinned-generator) lowering instead of halting:
+    ///
+    /// - a required positional parameter that follows a defaulted one (a Python-invalid signature
+    ///   that RNA routinely encodes as metadata) -- lowered exactly as any other parameter, since
+    ///   a Python default never affects the emitted Rust signature; and
+    /// - a flag (`is_flag`) or open (`is_open`) enum -- emitted as a plain Rust mirror enum with
+    ///   the flag/open semantics dropped (a single member is representable; bitwise combinations
+    ///   are not).
+    ///
+    /// Disabled by default: the strict path refuses both rather than emit a Python-divergent or
+    /// lossy binding. Has no effect on the live-introspection path.
+    #[builder(default = false)]
+    pub lenient_external_ir: bool,
 
     /// Flag that determines whether to also generate code for the dependencies of the target
     /// modules. The dependent modules are discovered from the (external) imports of the targets.
@@ -90,23 +184,37 @@ impl Config {
         attr_module: &Path,
         _attr_type: &pyo3::Bound<pyo3::types::PyType>,
     ) -> bool {
-        if
-        // Skip private attributes if `include_private` is disabled
-        (!self.include_private &&
-            (attr_name.as_py().starts_with('_') ||
-             attr_module.iter().any(|segment| segment.as_py().starts_with('_')))) ||
-        // Skip blocklisted attributes
-        self.blocklist_names.iter().any(|blocklist_match| {
-            attr_name.as_py() == blocklist_match
-        }) ||
-        // Skip `__future__` attributes
-        attr_module.iter().any(|segment| segment.as_py() == "__future__") ||
-        // Skip `typing` attributes
-        attr_module.iter().any(|segment| segment.as_py() == "typing")
-        {
-            false
-        } else {
-            true
+        self.is_name_allowed(attr_name) && self.is_module_allowed(attr_module)
+    }
+
+    /// Name-only half of [`Config::is_attr_allowed`]: the rejections that depend solely on
+    /// the attribute's own name -- a private `_` prefix (when `include_private` is disabled)
+    /// or a blocklisted name. Split out so a caller can discard an attribute -- the majority
+    /// on a class, dominated by dunders -- by name alone, before paying for the
+    /// `__module__` lookup and type object the module-path checks would otherwise require.
+    pub(crate) fn is_name_allowed(&self, attr_name: &Ident) -> bool {
+        if !self.include_private && attr_name.as_py().starts_with('_') {
+            return false;
         }
+        !self
+            .blocklist_names
+            .iter()
+            .any(|blocklist_match| attr_name.as_py() == blocklist_match)
+    }
+
+    /// Module-path half of [`Config::is_attr_allowed`]: the rejections that depend on the
+    /// attribute type's defining module -- a private segment (when `include_private` is
+    /// disabled), or a `__future__`/`typing` segment. Apply only after [`Config::is_name_allowed`].
+    pub(crate) fn is_module_allowed(&self, attr_module: &Path) -> bool {
+        if !self.include_private
+            && attr_module
+                .iter()
+                .any(|segment| segment.as_py().starts_with('_'))
+        {
+            return false;
+        }
+        !attr_module
+            .iter()
+            .any(|segment| segment.as_py() == "__future__" || segment.as_py() == "typing")
     }
 }

@@ -98,11 +98,22 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
         for generated_name in [
             crate::syntax::class::ROOT_TRAIT_NAME,
             crate::syntax::class::PY_TYPE_MARKER_NAME,
-            crate::syntax::class::COLLECTION_WRAPPER_NAME,
         ] {
             register_rust_type_symbol(
                 &mut root_type_symbols,
                 generated_name,
+                "<generated root support>",
+            )?;
+        }
+        // The `PyCollection` wrapper is emitted (and thus reserved) ONLY when a
+        // collection type is actually used -- mirroring `Codegen::has_any_collection`
+        // and the conditional `generate_collection_wrapper` emission. Reserving it for
+        // every class-bearing schema would falsely reject a class-only IR that defines a
+        // user type literally named `PyCollection`.
+        if schema_mentions_collection(&schema.modules, cfg) {
+            register_rust_type_symbol(
+                &mut root_type_symbols,
+                crate::syntax::class::COLLECTION_WRAPPER_NAME,
                 "<generated root support>",
             )?;
         }
@@ -134,55 +145,70 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
     Ok(ValidatedSchema(schema))
 }
 
+fn function_mentions_collection(function: &crate::schema::FunctionIr) -> bool {
+    function.return_type.contains("Collection[")
+        || function
+            .params
+            .iter()
+            .any(|parameter| parameter.annotation.contains("Collection["))
+}
+
+fn property_mentions_collection(property: &crate::schema::PropertyIr) -> bool {
+    property.py_type.contains("Collection[")
+        || property
+            .setter_type
+            .as_deref()
+            .is_some_and(|annotation| annotation.contains("Collection["))
+}
+
+/// Walk the emitted module tree looking for what needs generated root-type support.
+/// `count_classes` selects the reservation scope: with it set, the mere presence of an
+/// emitted class counts (the root trait + type marker back every class); with it clear,
+/// only an actually-used collection counts (the `PyCollection` wrapper). Collection use
+/// inside a class's own methods/properties always counts regardless.
+fn scan_root_support(
+    modules: &[crate::schema::ModuleIr],
+    cfg: &crate::Config,
+    parent_emitted: bool,
+    top_level: bool,
+    count_classes: bool,
+) -> bool {
+    modules.iter().any(|module| {
+        let emits_namespace = !top_level || !module.name.contains('.') || cfg.traverse_submodules;
+        let emitted = parent_emitted && emits_namespace;
+        (emitted
+            && ((count_classes && cfg.generate_classes && !module.classes.is_empty())
+                || (cfg.generate_functions
+                    && module.functions.iter().any(function_mentions_collection))
+                || (cfg.generate_properties
+                    && module.properties.iter().any(property_mentions_collection))
+                || (cfg.generate_classes
+                    && module.classes.iter().any(|class| {
+                        (cfg.generate_functions
+                            && class.methods.iter().any(function_mentions_collection))
+                            || (cfg.generate_properties
+                                && class.properties.iter().any(property_mentions_collection))
+                    }))))
+            || scan_root_support(
+                &module.submodules,
+                cfg,
+                emitted && cfg.traverse_submodules,
+                false,
+                count_classes,
+            )
+    })
+}
+
+/// Whether the crate needs the root trait + type marker: any emitted class or any used
+/// collection. Matches `Codegen`'s `has_any_class() || has_any_collection()` gate.
 fn schema_requires_root_support(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
-    fn function_mentions_collection(function: &crate::schema::FunctionIr) -> bool {
-        function.return_type.contains("Collection[")
-            || function
-                .params
-                .iter()
-                .any(|parameter| parameter.annotation.contains("Collection["))
-    }
+    scan_root_support(modules, cfg, true, true, true)
+}
 
-    fn property_mentions_collection(property: &crate::schema::PropertyIr) -> bool {
-        property.py_type.contains("Collection[")
-            || property
-                .setter_type
-                .as_deref()
-                .is_some_and(|annotation| annotation.contains("Collection["))
-    }
-
-    fn scan(
-        modules: &[crate::schema::ModuleIr],
-        cfg: &crate::Config,
-        parent_emitted: bool,
-        top_level: bool,
-    ) -> bool {
-        modules.iter().any(|module| {
-            let emitted = parent_emitted
-                && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
-            (emitted
-                && ((cfg.generate_classes && !module.classes.is_empty())
-                    || (cfg.generate_functions
-                        && module.functions.iter().any(function_mentions_collection))
-                    || (cfg.generate_properties
-                        && module.properties.iter().any(property_mentions_collection))
-                    || (cfg.generate_classes
-                        && module.classes.iter().any(|class| {
-                            (cfg.generate_functions
-                                && class.methods.iter().any(function_mentions_collection))
-                                || (cfg.generate_properties
-                                    && class.properties.iter().any(property_mentions_collection))
-                        }))))
-                || scan(
-                    &module.submodules,
-                    cfg,
-                    emitted && cfg.traverse_submodules,
-                    false,
-                )
-        })
-    }
-
-    scan(modules, cfg, true, true)
+/// Whether the crate actually uses a collection type (so the `PyCollection` wrapper is
+/// emitted). Matches `Codegen::has_any_collection`.
+fn schema_mentions_collection(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
+    scan_root_support(modules, cfg, true, true, false)
 }
 
 fn validate_modules(
@@ -250,7 +276,11 @@ fn validate_modules(
             }
             for method in &class.methods {
                 let method_path = owned_member_path("method", &method.name, &class.name)?;
-                validate_function_parameters(&method_path, &method.params)?;
+                validate_function_parameters(
+                    &method_path,
+                    &method.params,
+                    cfg.lenient_external_ir,
+                )?;
                 register_definition(definition_paths, &method_path, "method")?;
                 let method_name = method_path
                     .rsplit_once('.')
@@ -308,9 +338,9 @@ fn validate_modules(
         for py_enum in &module.enums {
             validate_dotted_path("enum", &py_enum.name)?;
             validate_owner("enum", &py_enum.name, "module", &module.name)?;
-            if py_enum.is_flag || py_enum.is_open {
+            if !cfg.lenient_external_ir && (py_enum.is_flag || py_enum.is_open) {
                 return Err(PyBindgenError::CodegenError(format!(
-                    "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented",
+                    "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented, or enable lenient external IR to emit a plain mirror enum with the flag/open semantics dropped",
                     py_enum.name, py_enum.is_flag, py_enum.is_open
                 )));
             }
@@ -342,7 +372,11 @@ fn validate_modules(
         for function in &module.functions {
             validate_dotted_path("function", &function.name)?;
             validate_owner("function", &function.name, "module", &module.name)?;
-            validate_function_parameters(&function.name, &function.params)?;
+            validate_function_parameters(
+                &function.name,
+                &function.params,
+                cfg.lenient_external_ir,
+            )?;
             register_definition(definition_paths, &function.name, "function")?;
             if namespace_emitted && cfg.generate_functions {
                 let python_ident = crate::syntax::Ident::from_py(
@@ -454,6 +488,13 @@ fn validate_modules(
         }
         if namespace_emitted && cfg.traverse_submodules {
             for submodule in &module.submodules {
+                // Validate the raw submodule name before lowering it to an `Ident`,
+                // exactly as every sibling item kind above does. The recursive
+                // `validate_modules` call below re-checks it, but only after this loop
+                // has already constructed an `Ident` from it -- and `Ident::from_py`
+                // asserts non-emptiness, so an empty submodule name would abort here
+                // instead of returning this clean error.
+                validate_dotted_path("module", &submodule.name)?;
                 let python_ident = crate::syntax::Ident::from_py(
                     submodule
                         .name
@@ -604,6 +645,7 @@ fn validate_prelude_targets(
 fn validate_function_parameters(
     function: &str,
     parameters: &[crate::schema::ParameterIr],
+    lenient: bool,
 ) -> Result<()> {
     use crate::schema::ParameterKindIr;
 
@@ -687,7 +729,11 @@ fn validate_function_parameters(
             ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword => {
                 if parameter.has_default {
                     saw_positional_default = true;
-                } else if saw_positional_default {
+                } else if saw_positional_default && !lenient {
+                    // A required positional after a defaulted one is Python-invalid, but a
+                    // default never reaches the emitted Rust signature (`has_default` is
+                    // metadata only), so the lowering is order-independent -- lenient IR
+                    // accepts it and emits the same code the pinned generator did.
                     return Err(PyBindgenError::CodegenError(format!(
                         "external IR function '{function}' required positional parameter '{}' follows a defaulted parameter",
                         parameter.name

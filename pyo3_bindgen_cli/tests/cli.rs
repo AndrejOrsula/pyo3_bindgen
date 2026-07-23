@@ -314,6 +314,67 @@ class Choice(Enum):
         assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 
+    /// The `--ir` failure paths run before any interpreter exists. Building their
+    /// failure report must therefore never reach Python, or the process aborts
+    /// instead of writing the report the caller asked for.
+    #[test]
+    fn test_cli_writes_failure_report_for_unparsable_ir_without_python() {
+        let temp_dir = temp_dir("ir_parse_failed_report");
+        let ir_path = temp_dir.join("schema.json");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        fs::write(&ir_path, "{ not valid json").unwrap();
+
+        let mut cmd = cli_command();
+        cmd.args(["--ir"])
+            .arg(&ir_path)
+            .args(["--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Failed to parse IR file"));
+
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "ir_parse_failed"));
+        assert_eq!(report_json["python"], serde_json::Value::Null);
+    }
+
+    /// Same guarantee for an IR file that cannot even be read.
+    #[test]
+    fn test_cli_writes_failure_report_for_unreadable_ir_without_python() {
+        let temp_dir = temp_dir("ir_read_failed_report");
+        let ir_path = temp_dir.join("does-not-exist.json");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+
+        let mut cmd = cli_command();
+        cmd.args(["--ir"])
+            .arg(&ir_path)
+            .args(["--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Failed to read IR file"));
+
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "ir_read_failed"));
+        assert_eq!(report_json["python"], serde_json::Value::Null);
+    }
+
     #[test]
     fn test_cli_rejects_concurrent_writer_for_same_artifact_set() {
         // Arrange
@@ -768,6 +829,95 @@ class Choice(Enum):
             "--output/--output-dir and --report must refer to different files",
         ));
         assert!(!output.exists());
+    }
+
+    /// A symlinked directory component COMBINED WITH `..` must still collapse to the same
+    /// identity as its plain spelling. Lexically folding `..` before canonicalizing (a
+    /// former regression) drops the symlink `link` from `link/../bindings.rs` and keys it
+    /// differently from `sub/bindings.rs`, letting the report silently overwrite the
+    /// bindings. Canonicalizing the raw path first (`realpath`) resolves both to one file.
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_symlinked_parent_dotdot_output_report_alias() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange: `link` -> `sub/deep`, so `link/../bindings.rs` == `sub/bindings.rs`.
+        let temp_dir = temp_dir("rejects_symlinked_parent_dotdot_output_report_alias");
+        let deep_dir = temp_dir.join("sub").join("deep");
+        fs::create_dir_all(&deep_dir).unwrap();
+        symlink(&deep_dir, temp_dir.join("link")).unwrap();
+        let output = temp_dir.join("sub").join("bindings.rs");
+
+        // Act
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "sub/bindings.rs",
+                "--report",
+                "link/../bindings.rs",
+            ])
+            .assert();
+
+        // Assert
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert!(!output.exists());
+    }
+
+    /// `--include-private`, `--blocklist-name` and `--no-deduplicate-inherited-members`
+    /// only affect live introspection; passing any with `--ir` is a usage error, not a
+    /// silent no-op.
+    #[test]
+    fn test_cli_ir_conflicts_with_live_only_flags() {
+        for flag in [
+            ["--include-private"].as_slice(),
+            ["--blocklist-name", "foo"].as_slice(),
+            ["--no-deduplicate-inherited-members"].as_slice(),
+        ] {
+            let mut cmd = cli_command();
+            cmd.args(["--ir", "some.json"])
+                .args(flag)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("cannot be used with"));
+        }
+    }
+
+    /// The dedup flag's functional effect (not just its `--ir` conflict): `pathlib` has a
+    /// deep, documented class hierarchy that deduplicates by default (emitting the synthetic
+    /// `PyObjectBase` root trait and shrinking the output), and
+    /// `--no-deduplicate-inherited-members` turns that off.
+    #[test]
+    fn test_cli_deduplicates_by_default_and_flag_disables_it() {
+        let default_assert = cli_command().args(["-m", "pathlib"]).assert().success();
+        let default_stdout =
+            String::from_utf8_lossy(&default_assert.get_output().stdout).into_owned();
+
+        let flat_assert = cli_command()
+            .args(["-m", "pathlib", "--no-deduplicate-inherited-members"])
+            .assert()
+            .success();
+        let flat_stdout = String::from_utf8_lossy(&flat_assert.get_output().stdout).into_owned();
+
+        assert!(
+            default_stdout.contains("trait PyObjectBase"),
+            "pathlib should deduplicate by default, emitting the root-support trait",
+        );
+        assert!(
+            !flat_stdout.contains("trait PyObjectBase"),
+            "--no-deduplicate-inherited-members should disable the deduplicated object model",
+        );
+        assert!(
+            default_stdout.len() < flat_stdout.len(),
+            "deduplicated pathlib ({}) should be smaller than the flat output ({})",
+            default_stdout.len(),
+            flat_stdout.len(),
+        );
     }
 
     #[cfg(unix)]

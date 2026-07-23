@@ -97,6 +97,29 @@ pub struct GeneratedBindings {
     pub report: GenerationReport,
 }
 
+/// Internal knobs that affect only the generation *report*, never the emitted tokens.
+///
+/// Deliberately private: every variation it expresses is unobservable through the public
+/// API, because the callers that disable a knob are exactly the ones that drop or
+/// overwrite the field it populates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GenerationOptions {
+    /// Hash the whole token stream into `report.outputs` as kind `"token_stream"`.
+    ///
+    /// Costs one full render-and-hash pass over the entire generated crate (tens of
+    /// milliseconds on large targets), so it is skipped by callers that discard or
+    /// replace `outputs` before anyone can observe it.
+    token_stream_metadata: bool,
+}
+
+impl Default for GenerationOptions {
+    fn default() -> Self {
+        Self {
+            token_stream_metadata: true,
+        }
+    }
+}
+
 impl Codegen {
     fn select_source_mode(&mut self, requested: SourceMode) -> Result<()> {
         match self.source_mode {
@@ -300,10 +323,16 @@ impl Codegen {
         let mut combined = self.external_ir_schema.take().unwrap_or(SchemaIr {
             modules: Vec::new(),
         });
-        combined.modules.extend(schema.modules.iter().cloned());
+        // Move (not clone) the incoming modules into the retained accumulator, then drive
+        // `from_ir` off the validated tail. `validate_schema` only borrows the module list
+        // and returns it unchanged (`into_schema` is order- and count-preserving), so the
+        // freshly appended modules keep their positions at `[start..]` -- avoiding a full
+        // deep clone of the incoming schema tree on every `--ir` load.
+        let start = combined.modules.len();
+        combined.modules.extend(schema.modules);
         let combined = validate_schema(combined, &self.cfg)?.into_schema();
-        self.modules.reserve(schema.modules.len());
-        for module_ir in &schema.modules {
+        self.modules.reserve(combined.modules.len() - start);
+        for module_ir in &combined.modules[start..] {
             self.modules.push(Module::from_ir(&self.cfg, module_ir)?);
         }
         self.external_ir_schema = Some(combined);
@@ -331,11 +360,29 @@ impl Codegen {
 
     /// Generate the Rust FFI bindings for all modules added to the engine.
     pub fn generate(self) -> Result<proc_macro2::TokenStream> {
-        Ok(self.generate_with_report()?.tokens)
+        // The report is dropped wholesale here (this is also the `import_python!` path),
+        // so do not pay for the token-stream hash nobody will read.
+        Ok(self
+            .generate_with_report_inner(GenerationOptions {
+                token_stream_metadata: false,
+            })?
+            .tokens)
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
-    pub fn generate_with_report(mut self) -> Result<GeneratedBindings> {
+    pub fn generate_with_report(self) -> Result<GeneratedBindings> {
+        self.generate_with_report_inner(GenerationOptions::default())
+    }
+
+    /// The shared body of the generation entry points, parameterized by report-only options.
+    ///
+    /// Kept by-value (`mut self`) exactly like the public wrappers: the pipeline mutates
+    /// the module tree in place while canonicalizing, and a borrowing receiver would be a
+    /// breaking change to the public surface.
+    fn generate_with_report_inner(
+        mut self,
+        options: GenerationOptions,
+    ) -> Result<GeneratedBindings> {
         if self.modules.is_empty() {
             return Err(PyBindgenError::CodegenError(
                 "There are no modules for which to generate bindings".to_string(),
@@ -364,6 +411,14 @@ impl Codegen {
         // expects the full transitive closure.
         if self.uses_external_ir() {
             self.expand_ir_base_closures();
+        } else if self.cfg.deduplicate_inherited_members && self.cfg.generate_classes {
+            // Deduplicated live path: Python's `__mro__` already gave each class its full
+            // ancestor closure at parse time, so no C3 expansion is needed here -- only
+            // reconcile the captured hierarchy against the set of generated classes and
+            // drop members reachable through an in-scope ancestor's supertrait. Gated on
+            // `generate_classes` so a classes-disabled build marks no participants and thus
+            // emits no (otherwise dead) root-support block -- mirroring `has_any_class`.
+            self.deduplicate_live_inheritance();
         }
         self.validate_root_type_namespace()?;
 
@@ -378,12 +433,23 @@ impl Codegen {
         };
         let import_mode = if self.uses_external_ir() {
             ImportMode::Static(&all_module_paths)
+        } else if self.cfg.deduplicate_inherited_members {
+            // Live introspection, but emit the compact deduplicated object model
+            // (supertrait inheritance) rather than re-declaring every inherited member
+            // on each subclass.
+            ImportMode::LiveDeduped
         } else {
             ImportMode::Live
         };
 
         // Generate the bindings for all modules
         let all_types = self.get_all_types();
+        // Global class registry (full Python path -> its `Class`), the member-carrying
+        // counterpart to `all_types`. The inherent-forwarder diamond resolution needs the
+        // ancestor member lists, which `all_types` discards; threaded down the same path so
+        // rule (b) can resolve a colliding name against ancestors in ANY module, not just
+        // the owning one.
+        let all_classes = self.get_all_classes();
         // Full paths of every generated base that is not a class newtype (enums and
         // type-vars), used to keep base-class resolution kind-aware (neither can be a
         // newtype supertrait/ancestor). The parameter is threaded as `enum_types`.
@@ -400,6 +466,7 @@ impl Codegen {
                         &self.cfg,
                         &self.modules,
                         &all_types,
+                        &all_classes,
                         &enum_types,
                         &import_mode,
                         &mut generation_state,
@@ -408,23 +475,37 @@ impl Codegen {
                 .collect::<Result<_>>()?
         };
 
-        // External-IR path: emit the synthetic universal base trait exactly once, at
-        // the generated root (sibling of the top-level modules). Per-class supertrait
-        // bounds and impls resolve it via a module-relative path, and it also defines
-        // the generic `PyCollection<T>` wrapper. Emitted when at least one class exists
-        // *or* a collection type is used (otherwise `Type::Collection` would reference
-        // an undefined `PyCollection`). A class-free, collection-free IR module stays
-        // byte-identical to the live path. The live path never emits the root trait.
-        let tokens =
-            if self.uses_external_ir() && (self.has_any_class() || self.has_any_collection()) {
-                let mut tokens = crate::syntax::class::generate_root_trait();
-                tokens.extend(module_tokens);
-                tokens
-            } else {
-                module_tokens
-            };
+        // Deduplicated object model (external-IR path and the default live path): emit
+        // the synthetic universal base trait (plus the generic type marker and the
+        // dotted-path resolver) exactly once, at the generated root (sibling of the
+        // top-level modules); per-class supertrait bounds and impls resolve it via a
+        // module-relative path. Emitted when at least one class exists *or* a collection
+        // type is used. The generic `PyCollection<T>` wrapper is emitted only when a
+        // collection type is actually used (external-IR only), so a class-only module
+        // does not carry it as dead code. The non-deduplicated live path
+        // (`deduplicate_inherited_members = false`) emits none of this support.
+        // The `PyCollection<T>` wrapper is only wired up on the external-IR path (the live
+        // path always lowers `Type::Collection` to `Bound<PyAny>` -- see the IR-gated
+        // local-type key in `module.rs`), so `has_any_collection` only forces root support
+        // for external IR. On the live path root support rides solely on there being a
+        // deduplication participant, keeping a collection-annotated but participant-free
+        // live module byte-identical to its non-deduplicated build.
+        let emit_root_support = (self.uses_external_ir()
+            && (self.has_any_class() || self.has_any_collection()))
+            || self.has_any_dedup_participant();
+        let tokens = if emit_root_support {
+            let mut tokens = crate::syntax::class::generate_root_trait();
+            if self.has_any_collection() {
+                tokens.extend(crate::syntax::class::generate_collection_wrapper());
+            }
+            tokens.extend(module_tokens);
+            tokens
+        } else {
+            module_tokens
+        };
 
-        let report = self.report_for_tokens(&tokens, generation_diagnostics, &generation_stats)?;
+        let report =
+            self.report_for_tokens(&tokens, generation_diagnostics, &generation_stats, options)?;
         Ok(GeneratedBindings { tokens, report })
     }
 
@@ -440,6 +521,23 @@ impl Codegen {
         self.cfg.generate_classes && any_class(&self.modules, self.cfg.traverse_submodules)
     }
 
+    /// Whether any generated class (recursively) uses the deduplicated object model and
+    /// thus references the synthetic root trait. On the adaptive live path a module whose
+    /// classes are all isolated (flat) needs no root trait, so it stays byte-identical to
+    /// the non-deduplicated output.
+    fn has_any_dedup_participant(&self) -> bool {
+        fn any_participant(modules: &[Module]) -> bool {
+            modules.iter().any(|module| {
+                module
+                    .classes
+                    .iter()
+                    .any(crate::syntax::Class::is_dedup_participant)
+                    || any_participant(&module.submodules)
+            })
+        }
+        any_participant(&self.modules)
+    }
+
     /// Whether any module (recursively) uses a collection-protocol type that lowers to
     /// the generic `PyCollection<T>` wrapper. Gates emission of that wrapper on the
     /// external-IR path even when no class exists.
@@ -451,14 +549,30 @@ impl Codegen {
 
     fn validate_root_type_namespace(&self) -> Result<()> {
         let mut symbols = crate::syntax::naming::SymbolTable::new("type");
-        if self.uses_external_ir() && (self.has_any_class() || self.has_any_collection()) {
+        // Reserve the emitted root-support type names whenever root support is emitted:
+        // on the external-IR path (any class or collection) OR on the live path once a
+        // class participates in deduplication. Kept in lock-step with `emit_root_support`
+        // so a Python module literally named `PyObjectBase`/`PyTypeMarker` over a
+        // deduplicating hierarchy is rejected here rather than silently emitting a
+        // colliding `pub trait` + `pub mod` at the crate root (E0428).
+        if (self.uses_external_ir() && (self.has_any_class() || self.has_any_collection()))
+            || self.has_any_dedup_participant()
+        {
             for generated_name in [
                 crate::syntax::class::ROOT_TRAIT_NAME,
                 crate::syntax::class::PY_TYPE_MARKER_NAME,
-                crate::syntax::class::COLLECTION_WRAPPER_NAME,
             ] {
                 symbols.register(generated_name, "generated root support")?;
             }
+        }
+        // `PyCollection` is emitted only when a collection type is actually used, so its
+        // name is reserved only then -- otherwise a class-only IR containing a user type
+        // named `PyCollection` would be falsely rejected for a wrapper never emitted.
+        if self.uses_external_ir() && self.has_any_collection() {
+            symbols.register(
+                crate::syntax::class::COLLECTION_WRAPPER_NAME,
+                "generated root support",
+            )?;
         }
         for module in &self.modules {
             if let Some(ident) = crate::syntax::naming::rust_ident(
@@ -498,7 +612,12 @@ impl Codegen {
         output_path: impl AsRef<std::path::Path>,
     ) -> Result<GenerationReport> {
         let output_path = output_path.as_ref();
-        let GeneratedBindings { tokens, mut report } = self.generate_with_report()?;
+        // `report.outputs` is replaced with the written-file entry below, so the
+        // token-stream hash would be computed only to be thrown away.
+        let GeneratedBindings { tokens, mut report } =
+            self.generate_with_report_inner(GenerationOptions {
+                token_stream_metadata: false,
+            })?;
         let artifact = crate::RustArtifact::from_tokens(tokens)?;
         artifact.write(output_path)?;
         report.outputs = vec![OutputMetadata::from_path_bytes(
@@ -873,11 +992,13 @@ impl Codegen {
         Ok(crate::report::stable_hash(bytes))
     }
 
-    /// Expand every IR class's `base_classes` to its full nearest-first transitive
-    /// ancestor closure (cycle-guarded, deduplicated). Lets an IR author supply only
-    /// the direct bases: the emission of supertrait bounds, empty ancestor impls, and
-    /// zero-cost upcasts requires every ancestor to be present, so a partial list would
-    /// otherwise leave an ancestor trait unimplemented (compile error).
+    /// Expand every IR class's `base_classes` to its full ancestor closure in C3
+    /// linearization (Python MRO) order (cycle-guarded, deduplicated). Lets an IR
+    /// author supply only the direct bases: the emission of supertrait bounds, empty
+    /// ancestor impls, and zero-cost upcasts requires every ancestor to be present, so
+    /// a partial list would otherwise leave an ancestor trait unimplemented (compile
+    /// error). The nearest-first MRO order additionally lets the inherent-forwarder
+    /// diamond winner match Python's method resolution exactly.
     fn expand_ir_base_closures(&mut self) {
         // Full class path -> its author-supplied direct base paths.
         let mut direct: HashMap<Path, Vec<Path>> = HashMap::default();
@@ -891,41 +1012,258 @@ impl Codegen {
         }
         collect_direct(&self.modules, &mut direct);
 
-        fn visit(
-            bases: &[Path],
+        // C3 linearization -- Python's MRO. The inherent-forwarder winner selection
+        // relies on `base_classes` being true nearest-first order; a plain DFS pre-
+        // order diverges from C3 for a diamond whose override sits on a non-leftmost
+        // branch, which would bind an inherited call to the wrong ancestor. Results are
+        // memoized. An author-supplied hierarchy that is not C3-consistent (which
+        // Python itself would reject) degrades gracefully -- the remaining candidates
+        // are appended in order -- so generation stays total instead of looping.
+        fn merge(mut sequences: Vec<Vec<Path>>) -> Vec<Path> {
+            let mut result = Vec::new();
+            loop {
+                sequences.retain(|sequence| !sequence.is_empty());
+                if sequences.is_empty() {
+                    return result;
+                }
+                let head = sequences
+                    .iter()
+                    .map(|sequence| &sequence[0])
+                    .find(|candidate| {
+                        !sequences
+                            .iter()
+                            .any(|sequence| sequence[1..].contains(candidate))
+                    })
+                    .cloned()
+                    // Not C3-linearizable: force progress with the first head so a
+                    // malformed hierarchy degrades instead of looping forever.
+                    .unwrap_or_else(|| sequences[0][0].clone());
+                // A valid C3 head only ever sits at a sequence front, so removing every
+                // occurrence is equivalent there and additionally guarantees
+                // termination in the degraded branch above.
+                for sequence in &mut sequences {
+                    sequence.retain(|path| *path != head);
+                }
+                result.push(head);
+            }
+        }
+
+        fn linearize(
+            class: &Path,
             direct: &HashMap<Path, Vec<Path>>,
-            ordered: &mut Vec<Path>,
-            seen: &mut HashSet<Path>,
+            memo: &mut HashMap<Path, Vec<Path>>,
+            stack: &mut HashSet<Path>,
+        ) -> Vec<Path> {
+            if let Some(cached) = memo.get(class) {
+                return cached.clone();
+            }
+            // Cycle guard: cycles are rejected upstream, but never recurse forever.
+            if !stack.insert(class.clone()) {
+                return vec![class.clone()];
+            }
+            let bases = direct.get(class).cloned().unwrap_or_default();
+            let mut sequences: Vec<Vec<Path>> = bases
+                .iter()
+                .map(|base| linearize(base, direct, memo, stack))
+                .collect();
+            if !bases.is_empty() {
+                sequences.push(bases);
+            }
+            let mut mro = vec![class.clone()];
+            mro.extend(merge(sequences));
+            stack.remove(class);
+            memo.insert(class.clone(), mro.clone());
+            mro
+        }
+
+        fn apply(
+            modules: &mut [Module],
+            direct: &HashMap<Path, Vec<Path>>,
+            memo: &mut HashMap<Path, Vec<Path>>,
         ) {
-            for base in bases {
-                if seen.insert(base.clone()) {
-                    ordered.push(base.clone());
-                    if let Some(next) = direct.get(base) {
-                        visit(next, direct, ordered, seen);
+            for module in modules.iter_mut() {
+                for class in module.classes.iter_mut() {
+                    let mut mro = linearize(&class.name, direct, memo, &mut HashSet::default());
+                    // `base_classes` is the ancestor closure only; drop the class head.
+                    if !mro.is_empty() {
+                        mro.remove(0);
+                    }
+                    class.base_classes = mro;
+                }
+                apply(&mut module.submodules, direct, memo);
+            }
+        }
+        let mut memo: HashMap<Path, Vec<Path>> = HashMap::default();
+        apply(&mut self.modules, &direct, &mut memo);
+    }
+
+    /// Deduplicated live path: filter every class's parse-captured hierarchy to the
+    /// in-scope generated class newtypes and drop members that an in-scope ancestor
+    /// already carries on its `*Methods` supertrait. Reuses the same supertrait / empty
+    /// ancestor-impl / upcast emission as the external-IR path; see
+    /// [`crate::syntax::Class::deduplicate_inherited`].
+    fn deduplicate_live_inheritance(&mut self) {
+        // Every generated class newtype path (the resolution target of a supertrait bound
+        // / ancestor impl). A base or member-owner outside this set is out of scope and
+        // stays re-declared. Only classes whose name yields a valid Rust identifier are
+        // actually emitted (`Class::generate` skips the rest), so a class that would be
+        // skipped is excluded here too -- otherwise a descendant could drop members it
+        // inherited from an un-nameable ancestor that emits no trait to inherit through.
+        let mut class_paths: HashSet<Path> = HashSet::default();
+        fn collect(modules: &[Module], out: &mut HashSet<Path>) {
+            for module in modules {
+                for class in &module.classes {
+                    if crate::syntax::naming::rust_ident(
+                        class.name.name(),
+                        crate::syntax::naming::SymbolKind::Class,
+                    )
+                    .is_some()
+                    {
+                        out.insert(class.name.clone());
+                    }
+                }
+                collect(&module.submodules, out);
+            }
+        }
+        collect(&self.modules, &mut class_paths);
+
+        // Phase 1: filter each class's captured hierarchy to the in-scope classes and
+        // record, in a stable order, the stats the per-component cost model needs. Members
+        // are NOT dropped yet -- only classes whose whole component is deduplicated may
+        // drop them (a flat class has no supertrait to inherit through).
+        struct ClassStat {
+            path: Path,
+            saving: i64,
+            own: usize,
+            ancestors: usize,
+            bases: Vec<Path>,
+        }
+        let mut stats: Vec<ClassStat> = Vec::new();
+        fn gather(
+            modules: &mut [Module],
+            class_paths: &HashSet<Path>,
+            cfg: &crate::Config,
+            stats: &mut Vec<ClassStat>,
+        ) {
+            for module in modules.iter_mut() {
+                for class in module.classes.iter_mut() {
+                    let (dropped_units, saving) =
+                        class.filter_bases_report_droppable(class_paths, cfg);
+                    stats.push(ClassStat {
+                        path: class.name.clone(),
+                        // Estimated bytes the flat model would re-emit for the members this
+                        // class would drop -- the direct saving of deduplicating it.
+                        saving,
+                        // Members that survive deduplication -- each still costs an inherent
+                        // forwarder (two for a mutable property). `forwarder_units` is the
+                        // pre-drop total (members are only removed later, for deduplicated
+                        // components), so subtract the dropped units.
+                        own: class.forwarder_units() - dropped_units,
+                        ancestors: class.ancestor_count(),
+                        bases: class.base_class_paths().to_vec(),
+                    });
+                }
+                gather(&mut module.submodules, class_paths, cfg, stats);
+            }
+        }
+        gather(&mut self.modules, &class_paths, &self.cfg, &mut stats);
+
+        // Union-find over class indices: union each class with each of its in-scope bases
+        // so one inheritance component ends up under a single representative.
+        let index: HashMap<Path, usize> = stats
+            .iter()
+            .enumerate()
+            .map(|(i, stat)| (stat.path.clone(), i))
+            .collect();
+        let mut parent: Vec<usize> = (0..stats.len()).collect();
+        fn find(parent: &mut [usize], mut node: usize) -> usize {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        }
+        for (i, stat) in stats.iter().enumerate() {
+            for base in &stat.bases {
+                if let Some(&j) = index.get(base) {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
                     }
                 }
             }
         }
+        let roots: Vec<usize> = (0..stats.len()).map(|i| find(&mut parent, i)).collect();
 
-        fn closure(owner: &Path, start: &[Path], direct: &HashMap<Path, Vec<Path>>) -> Vec<Path> {
-            let mut ordered = Vec::new();
-            let mut seen = HashSet::default();
-            // Seed with the owner so a base that cycles back never lists the class as
-            // its own ancestor.
-            seen.insert(owner.clone());
-            visit(start, direct, &mut ordered, &mut seen);
-            ordered
+        // Aggregate each component's estimated saving / own-member / ancestor totals and
+        // class count.
+        let mut totals: HashMap<usize, (i64, usize, usize, usize)> = HashMap::default();
+        for (i, stat) in stats.iter().enumerate() {
+            let entry = totals.entry(roots[i]).or_default();
+            entry.0 += stat.saving;
+            entry.1 += stat.own;
+            entry.2 += stat.ancestors;
+            entry.3 += 1;
         }
 
-        fn apply(modules: &mut [Module], direct: &HashMap<Path, Vec<Path>>) {
+        // Byte-scale cost of the deduplicated model, weighed against each component's
+        // estimated saving (the flat re-emissions it removes, already byte-estimated per
+        // member incl. docstrings) and the one-time root-support block. The costs are the
+        // extra inherent forwarder per surviving own member, the per-ancestor empty impl +
+        // two upcast impls, and the per-participant root/marker/repr tax. Coarse
+        // approximations -- a misestimate only costs some size, never correctness.
+        const COST_PER_OWN: i64 = 140;
+        const COST_PER_ANCESTOR: i64 = 415;
+        const COST_PER_CLASS: i64 = 320;
+        // The synthetic root trait + type marker + dotted-path resolver is emitted ONCE per
+        // generation as soon as ANY component deduplicates (see `emit_root_support`), and
+        // the non-deduplicated build never emits it. It is a generation-global fixed cost
+        // the per-component sums omit, so charge it globally: only deduplicate when the
+        // summed saving across every beneficial component clears it. Otherwise a generation
+        // with only marginal hierarchies would grow by this fixed block rather than shrink
+        // -- the exact "strict size win" violation this guards against. Measured at ~3626
+        // bytes; rounded up here for a small conservative margin.
+        const ROOT_SUPPORT_COST: i64 = 3640;
+
+        let component_net: HashMap<usize, i64> = totals
+            .iter()
+            .map(|(&root, &(saving, own, ancestors, count))| {
+                let cost = COST_PER_OWN * own as i64
+                    + COST_PER_ANCESTOR * ancestors as i64
+                    + COST_PER_CLASS * count as i64;
+                (root, saving - cost)
+            })
+            .collect();
+        // Only components that individually shrink contribute; the root block is paid once
+        // for all of them, so deduplicate every beneficial component iff their combined
+        // saving beats it.
+        let total_beneficial: i64 = component_net.values().copied().filter(|net| *net > 0).sum();
+        let enable_dedup = total_beneficial > ROOT_SUPPORT_COST;
+        let dedup_component: HashMap<usize, bool> = component_net
+            .iter()
+            .map(|(&root, &net)| (root, enable_dedup && net > 0))
+            .collect();
+
+        // Phase 2: for deduplicated components drop the inherited members; for every class
+        // record its component's decision so `Class::generate` picks the right model.
+        let decision: HashMap<Path, bool> = stats
+            .iter()
+            .enumerate()
+            .map(|(i, stat)| (stat.path.clone(), dedup_component[&roots[i]]))
+            .collect();
+        fn apply(modules: &mut [Module], decision: &HashMap<Path, bool>) {
             for module in modules.iter_mut() {
                 for class in module.classes.iter_mut() {
-                    class.base_classes = closure(&class.name, &class.direct_base_classes, direct);
+                    let deduplicate = decision.get(&class.name).copied().unwrap_or(false);
+                    if deduplicate {
+                        class.apply_inheritance_dedup();
+                    }
+                    class.set_dedup_participant(deduplicate);
                 }
-                apply(&mut module.submodules, direct);
+                apply(&mut module.submodules, decision);
             }
         }
-        apply(&mut self.modules, &direct);
+        apply(&mut self.modules, &decision);
     }
 
     fn get_all_types(&self) -> Vec<(Path, Path)> {
@@ -968,6 +1306,36 @@ impl Codegen {
             .collect()
     }
 
+    /// Global registry mapping every generated class's full Python path to its
+    /// [`crate::syntax::Class`],
+    /// recursively across all modules. The member-carrying sibling of [`Self::get_all_types`]:
+    /// that map keeps only `(python_path, rust_path)` pairs and discards the method/property
+    /// lists that the inherent-forwarder diamond resolution needs. Honors the same
+    /// `generate_classes` / `traverse_submodules` gates as `get_all_types`, so a forwarder is
+    /// only ever resolved to a trait that was actually generated. First occurrence wins on a
+    /// duplicate name, mirroring `get_all_types`'s `unique_by`.
+    fn get_all_classes(&self) -> HashMap<Path, &crate::syntax::Class> {
+        fn collect<'a>(
+            modules: &'a [Module],
+            cfg: &Config,
+            out: &mut HashMap<Path, &'a crate::syntax::Class>,
+        ) {
+            for module in modules {
+                if cfg.generate_classes {
+                    for class in &module.classes {
+                        out.entry(class.name.clone()).or_insert(class);
+                    }
+                }
+                if cfg.traverse_submodules {
+                    collect(&module.submodules, cfg, out);
+                }
+            }
+        }
+        let mut out = HashMap::default();
+        collect(&self.modules, &self.cfg, &mut out);
+        out
+    }
+
     /// Collect the full paths of every generated base that is NOT a class newtype —
     /// enums and type-vars — recursively. Used to keep base-class resolution
     /// kind-aware: such a base has no `<Base>Methods` trait and is not a
@@ -1002,6 +1370,7 @@ impl Codegen {
         tokens: &proc_macro2::TokenStream,
         mut generation_diagnostics: Vec<GenerationDiagnostic>,
         generation_stats: &GenerationStats,
+        options: GenerationOptions,
     ) -> Result<GenerationReport> {
         let mut modules = Vec::<ModuleReport>::new();
         let mut diagnostics = Vec::<GenerationDiagnostic>::new();
@@ -1015,12 +1384,13 @@ impl Codegen {
             )?;
         }
         diagnostics.append(&mut generation_diagnostics);
-        let token_text = tokens.to_string();
-        let outputs = vec![OutputMetadata::from_bytes(
-            "token_stream",
-            None,
-            token_text.as_bytes(),
-        )];
+        // Streamed, not materialized: the hash and byte count are identical to those of
+        // `tokens.to_string()`, without allocating that (multi-megabyte) rendering.
+        let outputs = if options.token_stream_metadata {
+            vec![OutputMetadata::from_display("token_stream", None, tokens)]
+        } else {
+            Vec::new()
+        };
         if self.uses_external_ir() {
             // External-IR path: do not attach to a Python interpreter for metadata.
             Ok(GenerationReport::new_with_python(

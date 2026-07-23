@@ -60,7 +60,14 @@ fn expand(args: &parser::Args) -> syn::Result<proc_macro2::TokenStream> {
     // the preload failure as a warning rather than swallowing it silently or aborting.
     #[cfg(unix)]
     if let Err(err) = utils::try_load_libpython_symbols() {
+        // On PyPy/GraalPy this global-symbol preload is inapplicable and fails on every
+        // call, so a warning there is pure noise on every macro expansion rather than a
+        // signal of a real problem. Surface it only on interpreters where it is
+        // meaningful (CPython).
+        #[cfg(not(any(PyPy, GraalPy)))]
         eprintln!("warning: pyo3_bindgen: failed to preload libpython symbols: {err}");
+        #[cfg(any(PyPy, GraalPy))]
+        let _ = &err;
     }
 
     let module_name = &args.module_name;

@@ -174,6 +174,31 @@ fn bindgen_generated_output_contains_matching_provenance() {
 }
 
 #[test]
+fn bindgen_provenance_qualifies_str_when_module_shadows_primitive() {
+    // A module that emits its own module-scope `str` type (like `builtins`) shadows the
+    // primitive, so the provenance consts must be qualified to `&::core::primitive::str`
+    // or they fail to compile (E0308). The sibling test above pins the unqualified `&str`
+    // for a normal module; this pins the qualified form for a shadowing one, so both
+    // directions of the `str_shadowed` branch have a fast, non-ignored guard (the only
+    // other coverage is the `#[ignore]`d `builtins` compile sweep).
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str("class str:\n    pass\n", "mod_bindgen_shadow_str")
+        .unwrap()
+        .generate()
+        .unwrap();
+
+    let generated_code = prettyplease::unparse(&syn::parse_str(&generated.to_string()).unwrap());
+    assert!(
+        generated_code.contains("pub const PYO3_BINDGEN_MODULE_NAME: &::core::primitive::str ="),
+        "a module declaring `str` must qualify provenance consts out of the shadowing newtype"
+    );
+    assert!(
+        !generated_code.contains("pub const PYO3_BINDGEN_MODULE_NAME: &str ="),
+        "the bare `&str` form would bind to the module-scope `str` newtype (E0308)"
+    );
+}
+
+#[test]
 fn imported_module_input_hash_tracks_inspected_api_shape() {
     pyo3::Python::initialize();
     let ((first_hash, first_tokens), (second_hash, second_tokens)) = pyo3::Python::attach(|py| {
@@ -488,23 +513,27 @@ fn bindgen_class_uses_owning_wrapper_contract() {
                     }
                     ::std::result::Result::Ok(Self { obj: obj.unbind() })
                 }
+                #[inline]
                 pub fn bind<'py>(
                     &self,
                     py: ::pyo3::marker::Python<'py>,
                 ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
                     self.obj.bind(py)
                 }
+                #[inline]
                 pub fn as_any<'py>(
                     &self,
                     py: ::pyo3::marker::Python<'py>,
                 ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
                     self.bind(py)
                 }
+                #[inline]
                 pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
                     Self {
                         obj: self.obj.clone_ref(py),
                     }
                 }
+                #[inline]
                 pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny> {
                     self.obj
                 }
@@ -1102,4 +1131,482 @@ mod tests {{
         String::from_utf8_lossy(&output.stderr)
     );
     let _ = std::fs::remove_dir_all(&crate_dir);
+}
+
+fn config_without_dedup() -> pyo3_bindgen_engine::Config {
+    pyo3_bindgen_engine::Config::builder()
+        .deduplicate_inherited_members(false)
+        .build()
+}
+
+/// A block of `count` distinct instance methods, each with parameters and a docstring, so a
+/// hierarchy sharing them clears the deduplication cost model's break-even by a wide margin
+/// -- keeping the dedup tests robust to exact cost-constant tuning.
+fn documented_methods(count: usize) -> String {
+    (0..count)
+        .map(|i| {
+            format!(
+                "    def m{i}(self, a: int, b: str, c: float) -> int:\n\
+                \x20       \"\"\"Documentation for method m{i}: a reasonably long description so \
+                the emitted method is substantial.\"\"\"\n\
+                \x20       ...\n"
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn live_deduplicates_inherited_members_via_supertraits() {
+    // A deep hierarchy: `Base` carries the bulk of the members (enough to clear the cost
+    // model's root-support break-even), inherited by `Mid` and `Leaf`. Deduplication should
+    // share them through `*Methods` supertrait bounds rather than re-declaring them on
+    // every subclass.
+    let base_methods = documented_methods(20);
+    let code = format!(
+        "class Base:\n\
+        {base_methods}\
+        class Mid(Base):\n\
+        \x20   def mid_only(self): ...\n\
+        class Leaf(Mid):\n\
+        \x20   def leaf_only(self): ...\n"
+    );
+    let dedup = generate_bindings(&code, "mod_dedup_deep");
+    let flat = generate_bindings_with_config(&code, "mod_dedup_deep", config_without_dedup());
+
+    // Deduplication gives subclasses a supertrait bound; the flat model leaves the trait
+    // standalone.
+    assert!(
+        dedup.contains("pub trait MidMethods: "),
+        "deduplicated Mid must inherit a supertrait:\n{dedup}"
+    );
+    assert!(
+        dedup.contains("pub trait LeafMethods: "),
+        "deduplicated Leaf must inherit a supertrait:\n{dedup}"
+    );
+    assert!(
+        flat.contains("pub trait LeafMethods {") && flat.contains("pub trait MidMethods {"),
+        "the flat model must leave every subclass trait standalone:\n{flat}"
+    );
+    assert!(
+        !dedup.contains("pub trait LeafMethods {") && !dedup.contains("pub trait MidMethods {"),
+        "deduplication must not leave a subclass trait standalone:\n{dedup}"
+    );
+
+    // Nothing is lost: `Leaf` implements its ancestors' traits, so an inherited member
+    // like `m0` stays callable through them.
+    assert!(
+        dedup.contains("BaseMethods for Leaf"),
+        "Leaf must implement BaseMethods so inherited members stay callable:\n{dedup}"
+    );
+
+    // Per-member reduplication factor: an inherited method is emitted only on its owner
+    // under dedup (its `*Methods` declaration plus the owner's own inherent forwarder),
+    // reached by every subclass through the supertrait -- but re-declared on all three
+    // classes under the flat model. So the flat count is exactly 3x the dedup count. The
+    // aggregate size check below would miss a *partial* drop (one subclass keeps the member)
+    // that still nets smaller; this pins it exactly.
+    let dedup_m0 = dedup.matches("fn m0<'py>").count();
+    let flat_m0 = flat.matches("fn m0<'py>").count();
+    assert!(
+        dedup_m0 > 0,
+        "m0 must still be emitted on its owner under dedup:\n{dedup}"
+    );
+    assert_eq!(
+        flat_m0,
+        3 * dedup_m0,
+        "the flat model must re-declare m0 on all 3 classes, dedup only on its owner \
+         (dedup {dedup_m0} vs flat {flat_m0})"
+    );
+
+    // Strict size win for a deep hierarchy.
+    assert!(
+        dedup.len() < flat.len(),
+        "deduplicated output ({}) must be smaller than the flat output ({})",
+        dedup.len(),
+        flat.len()
+    );
+}
+
+#[test]
+fn live_keeps_an_isolated_class_on_the_flat_model() {
+    // A class with no in-scope base and no in-scope subclass cannot exploit the
+    // deduplicated object model, so it stays flat even with deduplication enabled -- and
+    // the whole module is byte-identical to the non-deduplicated build (zero overhead).
+    let code = indoc::indoc! { r#"
+        class Standalone:
+            def solo(self): ...
+            def only(self): ...
+    "# };
+    let dedup = generate_bindings(code, "mod_dedup_isolated");
+    let flat = generate_bindings_with_config(code, "mod_dedup_isolated", config_without_dedup());
+
+    assert!(
+        dedup.contains("pub trait StandaloneMethods {"),
+        "an isolated class must stay on the flat model:\n{dedup}"
+    );
+    assert_eq!(
+        dedup, flat,
+        "an all-isolated module must be byte-identical with deduplication on or off"
+    );
+}
+
+#[test]
+fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
+    // A deduplicated subclass inherits INSTANCE methods through the `*Methods` supertrait,
+    // but static methods, class methods and the constructor (`__init__`) lower to INHERENT
+    // items that Rust does not inherit across newtypes. They must therefore stay
+    // re-declared on the subclass -- dropping them would silently make them uncallable
+    // (e.g. a subclass with no own `__init__` would lose its constructor). Regression test
+    // for that member-loss bug.
+    let instance_methods = documented_methods(20);
+    let code = format!(
+        "class Base:\n\
+        \x20   def __init__(self, x: int): ...\n\
+        \x20   @staticmethod\n\
+        \x20   def make() -> int: ...\n\
+        \x20   @classmethod\n\
+        \x20   def from_thing(cls, t: int): ...\n\
+        {instance_methods}\
+        class Derived(Base):\n\
+        \x20   def own(self): ...\n\
+        class Derived2(Base):\n\
+        \x20   def own2(self): ...\n"
+    );
+    let dedup = generate_bindings(&code, "mod_dedup_ctor");
+
+    // The subclasses are deduplicated (their instance methods come through the supertrait).
+    assert!(
+        dedup.contains("pub trait DerivedMethods: "),
+        "Derived must be deduplicated for this test to be meaningful:\n{dedup}"
+    );
+    assert!(
+        dedup.contains("BaseMethods for Derived"),
+        "Derived must inherit Base's instance methods via the supertrait:\n{dedup}"
+    );
+
+    // The inherited constructor / static / class methods must appear on Base AND on both
+    // deduplicated subclasses (3 occurrences each) -- they are re-declared, never dropped,
+    // because they lower to inherent items Rust does not inherit across newtypes.
+    for (name, kind) in [
+        ("new", "constructor"),
+        ("make", "static method"),
+        ("from_thing", "class method"),
+    ] {
+        let count = dedup.matches(&format!("pub fn {name}<'py>")).count();
+        assert_eq!(
+            count, 3,
+            "inherited {kind} `{name}` must stay on both deduplicated subclasses \
+             (Base + Derived + Derived2 = 3 occurrences), found {count}:\n{dedup}"
+        );
+    }
+}
+
+/// `count` no-parameter methods each carrying a large docstring, so documentation dominates
+/// their emitted size. A hierarchy sharing them shrinks dramatically with docs on but barely
+/// at all with docs off -- the case the cost model must not misjudge into a size increase.
+fn big_doc_methods(count: usize) -> String {
+    let doc = "x".repeat(2000);
+    (0..count)
+        .map(|i| {
+            format!("    def m{i}(self) -> int:\n        \"\"\"{doc}\"\"\"\n        return {i}\n")
+        })
+        .collect()
+}
+
+#[test]
+fn live_dedup_never_grows_a_docs_disabled_build() {
+    // Regression for the strict-win violation: `estimated_flat_size` used the RAW docstring
+    // length and ignored `generate_docs`, so with documentation disabled the cost model
+    // over-credited phantom docstring bytes the flat model never emits and could deduplicate
+    // a hierarchy whose real (doc-less) saving does not clear the root-support block --
+    // enlarging the output. These big-docstring, no-parameter methods shrink under dedup
+    // with docs on, but with docs off dedup must decline rather than grow.
+    let methods = big_doc_methods(20);
+    let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
+
+    // Docs on: the hierarchy still deduplicates and shrinks.
+    let dedup_docs = generate_bindings(&code, "mod_bigdoc");
+    let flat_docs = generate_bindings_with_config(&code, "mod_bigdoc", config_without_dedup());
+    assert!(
+        dedup_docs.len() < flat_docs.len(),
+        "with docs on, the big-docstring hierarchy must shrink under dedup (dedup {} vs flat {})",
+        dedup_docs.len(),
+        flat_docs.len()
+    );
+
+    // Docs off: the real saving is tiny, so dedup must never enlarge the output.
+    let docs_off_dedup = pyo3_bindgen_engine::Config::builder()
+        .generate_docs(false)
+        .build();
+    let docs_off_flat = pyo3_bindgen_engine::Config::builder()
+        .generate_docs(false)
+        .deduplicate_inherited_members(false)
+        .build();
+    let dedup = generate_bindings_with_config(&code, "mod_bigdoc", docs_off_dedup);
+    let flat = generate_bindings_with_config(&code, "mod_bigdoc", docs_off_flat);
+    assert!(
+        dedup.len() <= flat.len(),
+        "with documentation disabled, deduplication must never enlarge the output \
+         (dedup {} vs flat {} bytes)",
+        dedup.len(),
+        flat.len()
+    );
+}
+
+#[test]
+fn live_dedup_does_not_overcount_whitespace_collapsed_docstrings() {
+    // The other half of the strict-win fix (and the originally reproduced case): docstrings
+    // dominated by whitespace runs, which `format_docstring` collapses to almost nothing
+    // before emission. The cost model must credit the *emitted* (collapsed) size, not the
+    // raw docstring length -- else it over-credits the saving and deduplicates a hierarchy
+    // whose real emission is tiny, enlarging the output.
+    let pad = " ".repeat(4000);
+    let methods: String = (0..4)
+        .map(|i| format!("    def m{i}(self):\n        \"\"\"A{pad}B\"\"\"\n        ...\n"))
+        .collect();
+    let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
+    let dedup = generate_bindings(&code, "mod_ws_doc");
+    let flat = generate_bindings_with_config(&code, "mod_ws_doc", config_without_dedup());
+    assert!(
+        dedup.len() <= flat.len(),
+        "whitespace-collapsed docstrings must not be over-counted into a size increase \
+         (dedup {} vs flat {})",
+        dedup.len(),
+        flat.len()
+    );
+}
+
+#[test]
+fn live_dedup_declines_a_marginal_hierarchy_and_stays_flat() {
+    // An in-scope hierarchy whose members are trivial (no docstrings, no parameters) saves
+    // too little to clear the one-time root-support block, so the strict-win gate must
+    // decline to deduplicate it, leaving the output byte-identical to the non-deduplicated
+    // build. Guards the global `total_beneficial > ROOT_SUPPORT_COST` threshold: deleting it
+    // would let this marginal hierarchy grow by the root block.
+    let code = indoc::indoc! { r#"
+        class Base:
+            def a(self): ...
+            def b(self): ...
+        class Sub(Base):
+            def c(self): ...
+    "# };
+    let dedup = generate_bindings(code, "mod_marginal");
+    let flat = generate_bindings_with_config(code, "mod_marginal", config_without_dedup());
+    assert_eq!(
+        dedup, flat,
+        "a marginal (trivial-member) hierarchy must decline dedup and stay byte-identical"
+    );
+}
+
+#[test]
+fn live_dedup_emits_no_root_support_when_classes_disabled() {
+    // With class generation disabled the deduplication pass must not run: it would mark
+    // participants and emit the (now dead) root-support block, growing the output over the
+    // classes-disabled baseline.
+    let methods = documented_methods(20);
+    let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
+    let cfg = pyo3_bindgen_engine::Config::builder()
+        .generate_classes(false)
+        .build();
+    let generated = generate_bindings_with_config(&code, "mod_no_classes", cfg);
+    assert!(
+        !generated.contains("trait PyObjectBase"),
+        "a classes-disabled build must not emit the root-support trait:\n{generated}"
+    );
+    assert!(
+        !generated.contains("pub struct Base"),
+        "a classes-disabled build must not emit any class:\n{generated}"
+    );
+}
+
+#[test]
+fn live_dedup_rejects_a_module_named_like_the_root_trait() {
+    // A top-level module named `PyObjectBase` collides with the synthetic root trait emitted
+    // for a deduplicating hierarchy. This must be rejected at generation time -- as the
+    // external-IR path already does -- not silently emitted as a colliding `pub trait` +
+    // `pub mod` at the crate root (E0428).
+    let methods = documented_methods(20);
+    let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
+    let result = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
+        .module_from_str(&code, "PyObjectBase")
+        .unwrap()
+        .generate();
+    assert!(
+        result.is_err(),
+        "a module named like the root-support trait must be rejected when its classes \
+         deduplicate"
+    );
+}
+
+#[test]
+fn live_dedup_hierarchy_compiles_and_runs() {
+    // The live deduplicated object model (member drops derived from `__mro__`) is otherwise
+    // only string-matched. Compile and RUN a Base -> Mid -> Leaf hierarchy and call an
+    // inherited instance method on a `Leaf`, proving the dropped members stay reachable
+    // through the `*Methods` supertraits (a wrong drop would be an E0599 / missing method).
+    let padding = documented_methods(20);
+    let code_py = format!(
+        "class Base:\n\
+        \x20   def __init__(self, start: int):\n\
+        \x20       self._n = start\n\
+        \x20   def base_value(self) -> int:\n\
+        \x20       return self._n\n\
+        {padding}\
+        class Mid(Base):\n\
+        \x20   def mid_tag(self) -> str:\n\
+        \x20       return \"mid\"\n\
+        class Leaf(Mid):\n\
+        \x20   def leaf_tag(self) -> str:\n\
+        \x20       return \"leaf\"\n"
+    );
+    let generated_code = generate_bindings(&code_py, "mod_dedup_rt");
+    // Sanity: the hierarchy actually deduplicated (else it would not exercise inheritance).
+    assert!(
+        generated_code.contains("BaseMethods for Leaf"),
+        "Leaf must inherit BaseMethods for this test to be meaningful:\n{generated_code}"
+    );
+
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_dedup_rt_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        indoc::indoc! { r#"
+            [package]
+            name = "pyo3_bindgen_dedup_rt_smoke"
+            version = "0.0.0"
+            edition = "2021"
+            publish = false
+
+            [dependencies]
+            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
+        "# },
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_dedup_rt::{{self, Leaf, BaseMethods, MidMethods}};
+
+    #[test]
+    fn deduplicated_hierarchy_runs() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_dedup_rt::pyo3_embed_python_source_code(py)?;
+            let leaf = Leaf::new(py, 10)?;
+            // Inherited from Base (dropped from Leaf, reached via the BaseMethods supertrait).
+            assert_eq!(leaf.base_value(py)?, 10);
+            // Inherited from Mid (via the MidMethods supertrait).
+            assert_eq!(leaf.mid_tag(py)?, "mid");
+            // Leaf's own method (inherent forwarder).
+            assert_eq!(leaf.leaf_tag(py)?, "leaf");
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "deduplicated hierarchy runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&crate_dir);
+}
+
+/// Python source with enough shape variety (classes, inheritance, enums, defaults,
+/// docstrings with escapes and non-ASCII) that its token stream exercises every rendering
+/// path the streamed hash must reproduce.
+const NONTRIVIAL_SOURCE: &str = indoc::indoc! { r#"
+    from enum import Enum
+
+    class Color(Enum):
+        """A palette with "quotes", a backslash \\ and non-ASCII: αβγ."""
+        RED = 1
+        GREEN = 2
+
+    class Base:
+        def describe(self, verbose: bool = False) -> str: ...
+
+    class Derived(Base):
+        tag: str = "derived"
+        def scale(self, factor: float = 1.5, *args: int, **kwargs: str) -> list[float]: ...
+
+    def free_function(values: list[int], lookup: dict[str, float]) -> tuple[int, ...]: ...
+"# };
+
+/// The `token_stream` output metadata is produced by streaming the token stream's
+/// `Display` rendering through the hasher rather than materializing it. Pin that path to
+/// the semantics it replaced -- `stable_hash(tokens.to_string().as_bytes())` paired with
+/// `tokens.to_string().len()` -- so a future `proc_macro2` whose rendering (or whose
+/// `Formatter` usage) drifts cannot silently change reported hashes.
+#[test]
+fn token_stream_output_hash_matches_materialized_rendering() {
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_streamed_hash")
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    let materialized = generated.tokens.to_string();
+    // Guard against the oracle degenerating into a trivial stream.
+    assert!(
+        materialized.len() > 1000,
+        "expected a nontrivial token stream, got {} bytes",
+        materialized.len()
+    );
+
+    assert_eq!(generated.report.outputs.len(), 1);
+    let output = &generated.report.outputs[0];
+    assert_eq!(output.kind, "token_stream");
+    assert_eq!(
+        output.hash,
+        pyo3_bindgen_engine::stable_hash(materialized.as_bytes()),
+        "streamed hash must equal the hash of the materialized rendering"
+    );
+    assert_eq!(
+        output.bytes,
+        materialized.len(),
+        "reported byte count must equal the materialized rendering's length"
+    );
+}
+
+/// `generate` skips the token-stream output metadata that `generate_with_report` collects.
+/// That knob is report-only, so it must not reach emission: both entry points must produce
+/// byte-identical bindings for the same input.
+#[test]
+fn generate_matches_generate_with_report_tokens() {
+    let without_report = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_report_knob")
+        .unwrap()
+        .generate()
+        .unwrap();
+    let with_report = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_report_knob")
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    assert_eq!(without_report.to_string(), with_report.tokens.to_string());
+    // The report-only difference the knob is allowed to make.
+    assert_eq!(with_report.report.outputs.len(), 1);
 }

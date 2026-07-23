@@ -2,6 +2,8 @@ use super::Type;
 use crate::{PyBindgenError, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyModule;
 use std::str::FromStr;
 
 impl TryFrom<pyo3::Bound<'_, pyo3::types::PyAny>> for Type {
@@ -116,8 +118,37 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
 
 fn is_python_enum_type(value: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool> {
     let py = value.py();
-    let enum_type = py.import("enum")?.getattr(pyo3::intern!(py, "Enum"))?;
-    Ok(value.is_subclass(enum_type.as_any())?)
+    Ok(value.is_subclass(enum_class(py)?.as_any())?)
+}
+
+/// The `enum.Enum` base class, imported once per interpreter process. `is_python_enum_type`
+/// is the first check for *every* converted type, so re-importing `enum` per call was pure
+/// overhead on plain `int`/`str`/custom-class annotations.
+fn enum_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static ENUM: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    Ok(ENUM
+        .get_or_try_init(py, || py.import("enum")?.getattr("Enum").map(Bound::unbind))?
+        .bind(py)
+        .clone())
+}
+
+/// The `types` module, imported once per interpreter process (used by [`has_runtime_type`]).
+fn types_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    static TYPES: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    Ok(TYPES
+        .get_or_try_init(py, || py.import("types").map(Bound::unbind))?
+        .bind(py)
+        .clone())
+}
+
+/// The `typing` module, imported once per interpreter process (used by
+/// [`is_genuine_typing_runtime`]).
+fn typing_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    static TYPING: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    Ok(TYPING
+        .get_or_try_init(py, || py.import("typing").map(Bound::unbind))?
+        .bind(py)
+        .clone())
 }
 
 fn stable_python_type_name(value: &pyo3::Bound<'_, pyo3::types::PyType>) -> Option<String> {
@@ -145,8 +176,14 @@ fn has_runtime_type(value: &pyo3::Bound<'_, pyo3::types::PyAny>, module: &str, n
     let py = value.py();
     let runtime_type = value.get_type();
     // Canonical identity remains reliable when aliases expose different metadata. Python 3.14,
-    // for example, aliases `types.UnionType` to `typing.Union`.
-    py.import(module)
+    // for example, aliases `types.UnionType` to `typing.Union`. The module is imported once per
+    // process (`types` at both call sites); only the per-annotation attribute lookup remains.
+    let runtime_module = if module == "types" {
+        types_module(py)
+    } else {
+        py.import(module)
+    };
+    runtime_module
         .and_then(|runtime_module| runtime_module.getattr(name))
         .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
 }
@@ -169,7 +206,7 @@ fn is_genuine_typing_runtime(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> boo
     else {
         return false;
     };
-    py.import("typing")
+    typing_module(py)
         .and_then(|typing| typing.getattr(runtime_name.as_str()))
         .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
 }
@@ -430,10 +467,16 @@ impl std::str::FromStr for Type {
                     )));
                 }
             }
-            "dict" | "Dict" | "Mapping" => Self::PyDict {
+            "dict" | "Dict" => Self::PyDict {
                 key_type: Box::new(Self::Unknown),
                 value_type: Box::new(Self::Unknown),
             },
+            // `Mapping` is any mapping, not specifically a `dict`; a non-`dict` mapping
+            // (`types.MappingProxyType`, a custom `collections.abc.Mapping`) fails
+            // `Bound<PyDict>` extraction in return position. Degrade to `PyAny` -- which
+            // also matches how subscripted `Mapping[...]` already resolves. `dict`/`Dict`
+            // stay `PyDict`: every `dict` subclass passes `PyDict_Check`.
+            "Mapping" => Self::PyAny,
             frozenset if frozenset.starts_with("frozenset[") && frozenset.ends_with(']') => {
                 let inner_type = Self::from_str(
                     frozenset
@@ -532,38 +575,15 @@ impl std::str::FromStr for Type {
                 param_types: vec![Self::PyEllipsis],
                 return_annotation: Box::new(Self::Unknown),
             },
-            callable if callable.starts_with("Callable[") && callable.ends_with(']') => {
-                let mut inner_types = callable
-                    .strip_prefix("Callable[")
-                    .unwrap_or_else(|| unreachable!())
-                    .strip_suffix(']')
-                    .unwrap_or_else(|| unreachable!())
-                    .split(',')
-                    .map(|x| x.trim().to_owned())
-                    .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',')?;
-                // debug_assert!(!inner_types.is_empty());
-                let inner_types = inner_types
-                    .iter()
-                    .map(|x| Self::from_str(x))
-                    .collect::<Result<Vec<_>>>()?;
-                Self::PyFunction {
-                    param_types: match inner_types.len() {
-                        1 => Vec::default(),
-                        _ => inner_types[..inner_types.len() - 1].to_owned(),
-                    },
-                    return_annotation: Box::new(
-                        inner_types
-                            .last()
-                            .unwrap_or_else(|| unreachable!())
-                            .to_owned(),
-                    ),
-                }
-            }
-            "Callable" | "callable" => Self::PyFunction {
-                param_types: vec![Self::PyEllipsis],
-                return_annotation: Box::new(Self::Unknown),
-            },
+            // `Callable`/`Callable[...]` denotes any callable object, not specifically a
+            // `def`/`lambda`. `Bound<PyFunction>` only extracts real Python functions, so
+            // a builtin, bound method, `functools.partial`, or callable instance fails
+            // extraction in return position and is over-restricted in argument position.
+            // Degrade to `PyAny` -- the faithful, always-extractable handle -- exactly as
+            // for `Iterable`/`Iterator`. (The literal `"function"` above stays
+            // `PyFunction`: that name is only produced for a genuine function type.)
+            "Callable" | "callable" => Self::PyAny,
+            callable if callable.starts_with("Callable[") && callable.ends_with(']') => Self::PyAny,
             "module" => Self::PyModule,
             #[cfg(not(PyPy))]
             "super" => Self::PySuper,

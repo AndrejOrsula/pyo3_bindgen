@@ -1,4 +1,4 @@
-use super::{FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
+use super::{Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
 use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
@@ -42,6 +42,26 @@ fn param_binding_suffix(name: &Ident) -> &str {
 }
 
 impl Function {
+    /// Rough byte size this method contributes when re-emitted as a trait method under the
+    /// flat model: a fixed base for the signature and body plus its docstring, which
+    /// dominates the variance (a documented method is many times larger than a trivial
+    /// one). The deduplication cost model sums this over the members a subclass would
+    /// otherwise re-declare, so a hierarchy of heavily-documented methods correctly reads
+    /// as a large saving while a handful of trivial accessors does not.
+    pub(crate) fn estimated_flat_size(&self, cfg: &Config) -> i64 {
+        // A method emits nothing under the flat model when class-method generation is
+        // disabled, so deduplicating it saves nothing.
+        if !cfg.generate_functions {
+            return 0;
+        }
+        const BASE: i64 = 200;
+        // Each parameter widens the signature and adds body preprocessing (tuple/dict
+        // packing) -- material for wide APIs like `argparse`'s `add_argument`.
+        const PER_PARAM: i64 = 90;
+        BASE + PER_PARAM * self.parameters.len() as i64
+            + crate::utils::text::emitted_docstring_len(cfg, self.docstring.as_deref())
+    }
+
     pub fn parse(
         _cfg: &Config,
         function: &pyo3::Bound<pyo3::types::PyAny>,
@@ -74,6 +94,15 @@ impl Function {
                 .map(|param| {
                     let param = param?;
 
+                    // The parameter name is taken verbatim, with no normalization and no
+                    // duplicate check, because `inspect` is only NEARLY a guarantee of
+                    // both: a source-defined parameter is NFKC by construction (CPython
+                    // normalizes identifiers at compile time, PEP 3131), so two source
+                    // parameters can never differ by normalization alone -- but a
+                    // hand-assigned `__signature__` can carry such a pair, since
+                    // `inspect.Parameter` validates its name with `str.isidentifier()`
+                    // alone, which does not normalize. The canonical-binding pass at the
+                    // end of `finalize_parameters` is the backstop for that case.
                     let name = Ident::try_from_py(
                         &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
                         || format!("function '{name}' has a parameter with an empty name"),
@@ -341,7 +370,7 @@ impl Function {
         // Names already used by real (non-`_`) parameters, so a synthetic name can
         // never collide with one — e.g. a signature mixing `_` with a real parameter
         // literally named `_arg1` (both would otherwise become `_arg1` → E0415).
-        let mut taken: std::collections::HashSet<String> = parameters
+        let mut taken: rustc_hash::FxHashSet<String> = parameters
             .iter()
             .filter(|p| p.name.as_rs() != "r#_")
             .map(|p| p.name.as_rs().to_string())
@@ -377,14 +406,40 @@ impl Function {
                 class_path,
                 typ: MethodType::Unknown,
             } => {
-                *typ = FunctionType::Method {
-                    class_path: class_path.clone(),
-                    typ: if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
-                        MethodType::InstanceMethod
-                    } else {
-                        MethodType::StaticMethod
-                    },
-                };
+                let class_path = class_path.clone();
+                match parameters.first().map(|p| p.name.as_rs()) {
+                    // A leading `self` receiver -> instance method; the shared
+                    // receiver-strip below removes it.
+                    Some("r#self") => {
+                        *typ = FunctionType::Method {
+                            class_path,
+                            typ: MethodType::InstanceMethod,
+                        };
+                    }
+                    // A leading class/metaclass receiver -> class method by convention.
+                    // `cls` is the ordinary spelling; `mcs`/`mcls`/`metacls` are the
+                    // conventional metaclass-method receivers (e.g. stdlib
+                    // `enum.EnumMeta`). Unlike a genuine `ClassMethod` (whose bound
+                    // signature already omits the implicit class receiver), this one
+                    // carries an explicit receiver parameter that must be stripped here.
+                    // Classifying it as a static method instead -- the previous behavior
+                    // -- would forward the receiver to Python as an ordinary positional
+                    // argument, so every call would raise `TypeError` from the duplicated
+                    // class receiver.
+                    Some("cls" | "mcs" | "mcls" | "metacls") => {
+                        parameters.remove(0);
+                        *typ = FunctionType::Method {
+                            class_path,
+                            typ: MethodType::ClassMethod,
+                        };
+                    }
+                    _ => {
+                        *typ = FunctionType::Method {
+                            class_path,
+                            typ: MethodType::StaticMethod,
+                        };
+                    }
+                }
             }
             FunctionType::Method { .. } => {}
             FunctionType::Function | FunctionType::Closure => {
@@ -403,7 +458,18 @@ impl Function {
                                 "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
                             ),
                         );
-                        parameters[0].name = Ident::from_rs("__unknown_self__");
+                        // Route the rename through the same collision-avoiding
+                        // allocation as the `_` -> `_arg{N}` branch above. A parameter
+                        // literally named `__unknown_self__` alongside this renamed
+                        // receiver would otherwise share the binding `p___unknown_self__`
+                        // (E0415: identifier bound more than once). `taken` already holds
+                        // every other parameter's Rust name; the un-collided common case
+                        // keeps the name `__unknown_self__` verbatim.
+                        let mut candidate = String::from("__unknown_self__");
+                        while !taken.insert(candidate.clone()) {
+                            candidate.push('_');
+                        }
+                        parameters[0].name = Ident::from_rs(&candidate);
                         parameters[0].annotation = Type::Unknown;
                     } else {
                         crate::report::warn(
@@ -512,6 +578,59 @@ impl Function {
                 },
             ];
         }
+
+        // Final pass, deliberately last: it must observe the parameter list exactly as
+        // emitted, i.e. after the `_` -> `_arg{N}` renames, the `__unknown_self__`
+        // rename, the leading-receiver strip and both wholesale `*args`/`**kwargs`
+        // replacements above.
+        //
+        // rustc canonicalizes identifiers to NFC, so two parameters whose Rust spellings
+        // differ only by Unicode normalization (`é` U+00E9 vs `e` + U+0301) bind the one
+        // identifier `p_é` twice -> E0415 "identifier bound more than once". Real Python
+        // source cannot produce such a pair (CPython NFKC-normalizes identifiers at
+        // compile time, PEP 3131) and the external-IR path already rejects it in
+        // `schema_validation::validate_function_parameters`, but a hand-assigned
+        // `__signature__` can: `inspect.Parameter` validates its name with
+        // `str.isidentifier()` alone, which does not normalize. Rename the later member
+        // of each canonical collision so every binding stays unique.
+        //
+        // `canonical_rust_name` is the identity on ASCII, so an ASCII-only signature --
+        // every real target -- allocates the same names it always did and the emitted
+        // bytes are unchanged. The set is kept SEPARATE from `taken` above on purpose:
+        // `canonical_rust_name` also strips `r#`, which would merge `r#self` into `self`
+        // and perturb the existing `_arg{N}`/`__unknown_self__` allocation.
+        let mut canonical_bindings: rustc_hash::FxHashSet<String> =
+            rustc_hash::FxHashSet::default();
+        for param in parameters.iter_mut() {
+            let mut candidate = param_binding_suffix(&param.name).to_owned();
+            let mut renamed = false;
+            // Append to the `r#`-STRIPPED suffix, never to `as_rs()`: `r#self` + `_`
+            // would yield `r#self_`, a raw spelling of a non-keyword, which is a
+            // different identifier again and merely relocates the collision.
+            while !canonical_bindings.insert(super::naming::canonical_rust_name(&format!(
+                "p_{candidate}"
+            ))) {
+                candidate.push('_');
+                renamed = true;
+            }
+            if renamed {
+                crate::report::warn(
+                    diagnostics,
+                    "function_parameter_binding_collision",
+                    name.to_py(),
+                    format!(
+                        "Function '{name}' has parameters whose Rust bindings collide after Unicode normalization; parameter '{}' is bound as 'p_{candidate}'.",
+                        param.name.as_py(),
+                    ),
+                );
+                // Only the Rust-side spelling changes: `as_py()` must keep the exact
+                // Python name, which is the keyword actually sent at the call site for a
+                // keyword-only parameter (the same reason the `_` -> `_arg{N}` rename
+                // above uses `with_rs_override` rather than `Ident::from_rs`).
+                let original_py_name = param.name.as_py().to_owned();
+                param.name = Ident::with_rs_override(&original_py_name, &candidate);
+            }
+        }
     }
 
     /// Whether this function's signature (parameters or return) references a
@@ -565,7 +684,9 @@ impl Function {
                     );
                     aliased_ident
                 } else if matches!(self.typ, FunctionType::Method { .. })
-                    && super::naming::conflicts_with_inherent_class_method(name)
+                    && (super::naming::conflicts_with_inherent_class_method(name)
+                        || (import_mode.uses_dedup_model()
+                            && super::naming::conflicts_with_root_trait_method(name)))
                 {
                     let aliased_ident = name_allocator.allocate(&format!("py_{}", name.as_py()));
                     crate::report::warn(
@@ -638,6 +759,11 @@ impl Function {
             .map(|param| Result::Ok(param.annotation.clone().into_rs_borrowed(local_types)))
             .collect::<Result<Vec<_>>>()?;
         let return_type = self.return_annotation.clone().into_rs_owned(local_types);
+        // The actual Rust identifier the method is emitted under. For an instance
+        // method it is `function_ident`; a callable is renamed to `call`. Captured
+        // here so the external-IR inherent forwarder (below) can name the trait
+        // method it delegates to.
+        let mut method_ident = function_ident.clone();
         let fn_contract = match &self.typ {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod,
@@ -658,6 +784,7 @@ impl Function {
             } => {
                 let call_fn_ident = name_allocator.allocate("call");
                 name_allocator.record_resolution(self.name.name(), &call_fn_ident);
+                method_ident = call_fn_ident.clone();
                 quote::quote! {
                     fn #call_fn_ident<'py>(
                         &self,
@@ -670,6 +797,12 @@ impl Function {
                 typ: MethodType::Constructor,
                 ..
             } => {
+                // The `new`/`call` slots are allocated on demand here, after any
+                // deduplication has already dropped inherited members. A base with an
+                // instance method literally named `new` therefore keeps this constructor at
+                // `new1` on the flat build but frees the `new` slot on a deduplicated
+                // subclass -- cosmetic only: `T::new(..)` binds the constructor and
+                // `x.new(..)` the instance method regardless of the allocated name.
                 let new_fn_ident = name_allocator.allocate("new");
                 name_allocator.record_resolution(self.name.name(), &new_fn_ident);
                 quote::quote! {
@@ -718,7 +851,7 @@ impl Function {
                 // External-IR path: the body becomes a trait *default* method, where
                 // `Self` is generic, so reach the handle via the synthetic root trait
                 // accessor instead of the concrete inherent `self.bind(py)`.
-                if import_mode.is_static() {
+                if import_mode.uses_dedup_model() {
                     quote::quote! {
                         self.__pyo3_obj().bind(py)
                     }
@@ -743,6 +876,22 @@ impl Function {
                 );
                 return Ok(FunctionImplementation::empty_method());
             }
+        };
+        // The instance/callable dispatcher already evaluates to `&Bound<PyAny>`
+        // (`self.bind(py)` / `self.__pyo3_obj().bind(py)`), so the `.as_any()` the call sites
+        // would otherwise append is an identity no-op. Only the module/class/static
+        // dispatchers -- an imported module or type handle -- need the widening, so apply it
+        // once here rather than emitting a redundant `.as_any()` on every instance call.
+        let function_dispatcher = if matches!(
+            &self.typ,
+            FunctionType::Method {
+                typ: MethodType::InstanceMethod | MethodType::Callable,
+                ..
+            }
+        ) {
+            function_dispatcher
+        } else {
+            quote::quote! { #function_dispatcher.as_any() }
         };
 
         // Function body: positional args
@@ -873,30 +1022,30 @@ impl Function {
         {
             if has_keyword_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher.as_any(), #positional_args, Some(&#keyword_args))
+                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher, #positional_args, Some(&#keyword_args))
                 }
             } else if has_positional_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call1(#function_dispatcher.as_any(), #positional_args)
+                    ::pyo3::types::PyAnyMethods::call1(#function_dispatcher, #positional_args)
                 }
             } else {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call0(#function_dispatcher.as_any())
+                    ::pyo3::types::PyAnyMethods::call0(#function_dispatcher)
                 }
             }
         } else {
             let method_name = self.name.name().as_py();
             if has_keyword_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher.as_any(), ::pyo3::intern!(py, #method_name), #positional_args, Some(&#keyword_args))
+                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args, Some(&#keyword_args))
                 }
             } else if has_positional_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method1(#function_dispatcher.as_any(), ::pyo3::intern!(py, #method_name), #positional_args)
+                    ::pyo3::types::PyAnyMethods::call_method1(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args)
                 }
             } else {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method0(#function_dispatcher.as_any(), ::pyo3::intern!(py, #method_name))
+                    ::pyo3::types::PyAnyMethods::call_method0(#function_dispatcher, ::pyo3::intern!(py, #method_name))
                 }
             }
         };
@@ -917,17 +1066,27 @@ impl Function {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
                 ..
             } => {
-                if import_mode.is_static() {
+                if import_mode.uses_dedup_model() {
                     // External-IR path: the full method (with body) becomes a
                     // default-bodied trait method; the per-type impl stays empty.
+                    // The newtype also gets an inherent forwarder to this trait
+                    // method, so a call resolves unambiguously regardless of which
+                    // ancestor `*Methods` traits the caller has in scope.
                     FunctionImplementation::Method(TraitMethod {
                         trait_fn: impl_fn,
                         impl_fn: TokenStream::new(),
+                        forwarders: vec![Forwarder {
+                            ident: method_ident,
+                            params: quote::quote! { #(#param_idents: #param_types),* },
+                            args: quote::quote! { #(#param_idents),* },
+                            ret: return_type,
+                        }],
                     })
                 } else {
                     FunctionImplementation::Method(TraitMethod {
                         trait_fn: quote::quote! { #fn_contract ; },
                         impl_fn,
+                        forwarders: Vec::new(),
                     })
                 }
             }
@@ -1029,5 +1188,92 @@ impl ParameterKind {
             ParameterKindIr::KeywordOnly => Self::KeywordOnly,
             ParameterKindIr::VarKeyword => Self::VarKeyword,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a plain positional-or-keyword parameter from its Python spelling.
+    fn py_param(name: &str) -> Parameter {
+        Parameter {
+            name: Ident::from_py(name),
+            kind: ParameterKind::PositionalOrKeyword,
+            annotation: Type::Unknown,
+            has_default: false,
+        }
+    }
+
+    /// Two parameters that differ only by Unicode normalization bind the same `p_`
+    /// identifier to rustc (which canonicalizes to NFC), so the later one must be
+    /// renamed -- while keeping its real Python keyword reachable via `as_py()`.
+    #[test]
+    fn nfc_parameter_binding_collision_is_renamed() {
+        let mut parameters = vec![py_param("\u{e9}"), py_param("e\u{301}")];
+        let mut typ = FunctionType::Function;
+        let mut diagnostics = Vec::new();
+
+        let first_rs = parameters[0].name.as_rs().to_owned();
+        let second_rs = parameters[1].name.as_rs().to_owned();
+
+        Function::finalize_parameters(
+            &mut parameters,
+            &mut typ,
+            &Path::from_py("pkg.run"),
+            &mut diagnostics,
+        );
+
+        // The FIRST occurrence always keeps its binding; only later members of a
+        // collision are renamed. This pins the rename to signature order.
+        assert_eq!(parameters[0].name.as_rs(), first_rs);
+        assert_eq!(parameters[1].name.as_rs(), format!("{second_rs}_"));
+        // Only the Rust-side spelling changed: both keyword names are intact.
+        assert_eq!(parameters[0].name.as_py(), "\u{e9}");
+        assert_eq!(parameters[1].name.as_py(), "e\u{301}");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "function_parameter_binding_collision");
+    }
+
+    /// Byte-neutrality guard: `canonical_rust_name` is the identity on ASCII, so an
+    /// ASCII-only signature -- every real target -- must round-trip through
+    /// `finalize_parameters` with exactly the names (and the zero diagnostics) it
+    /// produced before the collision pass existed, including the `r#`-escaped keyword
+    /// spellings and the synthetic `_arg{N}` allocation the pass runs after.
+    #[test]
+    fn ascii_parameters_are_untouched_by_binding_collision_pass() {
+        let mut parameters = ["value", "self", "type", "_", "_arg0"]
+            .into_iter()
+            .map(py_param)
+            .collect::<Vec<_>>();
+        // A static method keeps every parameter: no receiver strip, no `self` rewrite.
+        let mut typ = FunctionType::Method {
+            class_path: Path::from_py("pkg.Cls"),
+            typ: MethodType::StaticMethod,
+        };
+        let mut diagnostics = Vec::new();
+
+        Function::finalize_parameters(
+            &mut parameters,
+            &mut typ,
+            &Path::from_py("pkg.Cls.run"),
+            &mut diagnostics,
+        );
+
+        assert_eq!(
+            parameters
+                .iter()
+                .map(|param| param.name.as_rs())
+                .collect::<Vec<_>>(),
+            ["value", "r#self", "r#type", "_arg3", "_arg0"]
+        );
+        assert_eq!(
+            parameters
+                .iter()
+                .map(|param| param.name.as_py())
+                .collect::<Vec<_>>(),
+            ["value", "self", "type", "_", "_arg0"]
+        );
+        assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
     }
 }

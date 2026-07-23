@@ -110,6 +110,28 @@ impl OutputMetadata {
         }
     }
 
+    /// Describe an output from a [`std::fmt::Display`] value without ever materializing
+    /// its rendering.
+    ///
+    /// Exactly equivalent to `Self::from_bytes(kind, path, value.to_string().as_bytes())`
+    /// -- same hash, same byte count -- but it streams the rendering through the hasher
+    /// instead of buffering it. On multi-megabyte token streams that removes the single
+    /// largest transient allocation in the generation pipeline.
+    #[must_use]
+    pub(crate) fn from_display(
+        kind: impl Into<String>,
+        path: Option<String>,
+        value: &impl std::fmt::Display,
+    ) -> Self {
+        let (hash, bytes) = stable_hash_display(value);
+        Self {
+            kind: kind.into(),
+            path,
+            hash,
+            bytes,
+        }
+    }
+
     /// Describe a path-backed output without using its display form for I/O.
     #[must_use]
     pub fn from_path_bytes(kind: impl Into<String>, path: Option<&Path>, bytes: &[u8]) -> Self {
@@ -118,9 +140,15 @@ impl OutputMetadata {
 }
 
 impl GenerationReport {
+    /// An report describing no generation at all, used to carry a standalone failure.
+    ///
+    /// Its `python` field is always `None`: nothing was introspected, so there is no
+    /// interpreter to describe. This also keeps the constructor callable before (or
+    /// entirely without) interpreter initialization, which the external-IR failure
+    /// paths rely on.
     #[must_use]
     pub fn empty() -> Self {
-        Self::new(Vec::new(), Vec::new(), Vec::new())
+        Self::new_with_python(Vec::new(), Vec::new(), Vec::new(), None)
     }
 
     pub(crate) fn new(
@@ -217,6 +245,49 @@ pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
     format!("fnv1a64:{:016x}", hasher.finish())
 }
 
+/// Stream a [`std::fmt::Display`] rendering into the stable hash without materializing it,
+/// returning `(hash, rendered byte length)`.
+///
+/// Bit-for-bit equivalent to the pair
+/// `(stable_hash(value.to_string().as_bytes()), value.to_string().len())`: [`ToString`] is
+/// itself defined as `write!(buf, "{value}")`, so the sink below observes the exact same
+/// `&str` fragments, in the same order, that would have been concatenated into the
+/// intermediate `String`. Fragment *boundaries* are irrelevant because FNV-1a is a
+/// byte-at-a-time state machine, so `hasher.write` is associative over any splitting of
+/// the same byte sequence.
+///
+/// `format_args!("{value}")` carries no width, precision or fill, exactly as `to_string()`
+/// does not, so even a `Display` impl that consulted [`std::fmt::Formatter`] options would
+/// see the same (empty) ones on both paths. `proc_macro2`'s `Display for TokenStream`
+/// reads none of them regardless -- it writes tokens straight through. The equivalence is
+/// pinned against a silent upstream rendering change by
+/// `token_stream_output_hash_matches_materialized_rendering` in `tests/bindgen.rs`.
+fn stable_hash_display(value: &impl std::fmt::Display) -> (String, usize) {
+    /// A `fmt::Write` sink that hashes and counts, but never stores.
+    struct Sink {
+        hasher: StableFnv1a64,
+        len: usize,
+    }
+
+    impl std::fmt::Write for Sink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.hasher.write(s.as_bytes());
+            self.len += s.len();
+            Ok(())
+        }
+    }
+
+    let mut sink = Sink {
+        hasher: StableFnv1a64::default(),
+        len: 0,
+    };
+    // `Sink::write_str` is infallible, so the only way this can fail is a `Display` impl
+    // that returns `Err` on its own -- in which case the caller would have observed a
+    // panic from `to_string()` instead. Nothing in this crate's hashed values does so.
+    let _ = std::fmt::Write::write_fmt(&mut sink, format_args!("{value}"));
+    (format!("fnv1a64:{:016x}", sink.hasher.finish()), sink.len)
+}
+
 struct StableFnv1a64(u64);
 
 impl Default for StableFnv1a64 {
@@ -307,4 +378,71 @@ fn python_metadata() -> Option<PythonMetadata> {
                 .and_then(|value| value.extract::<String>().ok()),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{stable_hash, stable_hash_display, OutputMetadata};
+
+    /// A token stream exercising the rendering features that could plausibly make the
+    /// streamed and materialized paths disagree: joint punctuation (which suppresses the
+    /// separating space), nested groups of every delimiter, raw identifiers, non-ASCII
+    /// and escaped string literals, doc comments, and lifetimes.
+    fn adversarial_tokens() -> proc_macro2::TokenStream {
+        quote::quote! {
+            #[doc = " A docstring with \"quotes\", a backslash \\ and non-ASCII: αβγ 🦀."]
+            pub struct r#struct<'a, T: ?Sized + 'a> {
+                pub r#type: &'a T,
+                pub tuple: (u8, [i64; 4], { }),
+            }
+
+            impl<'a, T: ?Sized + 'a> r#struct<'a, T> {
+                pub fn shifts(x: i32) -> i32 {
+                    let y = x << 2 >> 1;
+                    let z = if y >= 0 && y != 1 { y..=3 } else { 0..=0 };
+                    let _ = ::core::option::Option::<u8>::None;
+                    z.start() + y - -1
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stable_hash_display_matches_materialized_rendering() {
+        let tokens = adversarial_tokens();
+        let rendered = tokens.to_string();
+        // A trivial stream would not distinguish the two paths.
+        assert!(rendered.len() > 200);
+
+        let (hash, bytes) = stable_hash_display(&tokens);
+        assert_eq!(hash, stable_hash(rendered.as_bytes()));
+        assert_eq!(bytes, rendered.len());
+    }
+
+    #[test]
+    fn from_display_matches_from_bytes() {
+        let tokens = adversarial_tokens();
+        let rendered = tokens.to_string();
+
+        assert_eq!(
+            OutputMetadata::from_display("token_stream", None, &tokens),
+            OutputMetadata::from_bytes("token_stream", None, rendered.as_bytes())
+        );
+    }
+
+    #[test]
+    fn stable_hash_display_matches_on_empty_and_single_token_streams() {
+        for tokens in [
+            proc_macro2::TokenStream::new(),
+            quote::quote!(x),
+            quote::quote!(""),
+        ] {
+            let rendered = tokens.to_string();
+            assert_eq!(
+                stable_hash_display(&tokens),
+                (stable_hash(rendered.as_bytes()), rendered.len()),
+                "streamed hash diverged for `{rendered}`"
+            );
+        }
+    }
 }

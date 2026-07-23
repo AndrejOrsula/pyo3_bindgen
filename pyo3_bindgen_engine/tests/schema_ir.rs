@@ -387,6 +387,115 @@ fn external_ir_enum_alias_requires_exact_python_target() {
     );
 }
 
+/// A tiny RNA-flavoured schema: a string-valued enum plus a class property typed by it.
+/// Mirrors the Blender case where `obj.rotation_mode` is the `str` `'XYZ'` and there is no
+/// backing `bpy.types.*` enum class to import.
+fn rna_enum_schema() -> SchemaIr {
+    let mut module = empty_module("pkg", false);
+    module.enums.push(EnumIr {
+        name: "pkg.RotationMode".to_owned(),
+        kind: EnumKindIr::StrEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "XYZ".to_owned(),
+                value_repr: "'XYZ'".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "XZY".to_owned(),
+                value_repr: "'XZY'".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+    module.classes.push(ClassIr {
+        name: "pkg.Object".to_owned(),
+        base_classes: vec![],
+        docstring: None,
+        methods: vec![],
+        properties: vec![PropertyIr {
+            name: "rotation_mode".to_owned(),
+            py_type: "pkg.RotationMode".to_owned(),
+            setter_type: None,
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    });
+    SchemaIr {
+        modules: vec![module],
+    }
+}
+
+fn generate_rna_enum(string_backed: bool) -> String {
+    let cfg = Config::builder()
+        .enum_ir_string_backed(string_backed)
+        .build();
+    Codegen::new(cfg)
+        .modules_from_ir(rna_enum_schema())
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string()
+}
+
+/// With `enum_ir_string_backed` ON, the mirror enum round-trips through its member STRING:
+/// `into_py_any` builds a `PyString` from `as_py_name`, and `extract` reads a `String`
+/// straight off the object and maps it back via `from_py_name`. There is no Python enum
+/// class to import, so neither `is_instance` nor a `.name` `getattr` appears.
+#[test]
+fn external_ir_string_backed_enum_round_trips_via_member_string() {
+    let tokens = generate_rna_enum(true);
+
+    // `into_py_any` emits the member string, not a class import + `getattr(class, name)`.
+    assert!(
+        tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
+        "string-backed into_py_any must build a PyString from as_py_name: {tokens}"
+    );
+    // `extract` reads a `String` directly off `obj` and feeds it to `from_py_name`.
+    assert!(
+        tokens.contains(":: std :: string :: String , > (obj . as_any ())"),
+        "string-backed extract must read a String straight off obj: {tokens}"
+    );
+    assert!(
+        tokens.contains("Self :: from_py_name (& member_name)"),
+        "string-backed extract must map the member string via from_py_name: {tokens}"
+    );
+    // No Python enum class is imported: neither the class-import `is_instance` guard (its
+    // enum-specific error message) nor the `.name` read of the class-import mirror is present.
+    assert!(
+        !tokens.contains("expected Python enum member of"),
+        "string-backed enum must not emit the class-import is_instance guard: {tokens}"
+    );
+    assert!(
+        !tokens.contains(":: std :: string :: String , > (& name_attr)"),
+        "string-backed extract must not read `.name` off an enum member: {tokens}"
+    );
+}
+
+/// With the flag OFF (the default), the historical class-import mirror is retained
+/// unchanged: `extract` guards with `is_instance` and reads `.name`, and `into_py_any`
+/// resolves the member off the imported Python enum class.
+#[test]
+fn external_ir_class_import_enum_is_retained_by_default() {
+    let tokens = generate_rna_enum(false);
+
+    assert!(
+        tokens.contains("expected Python enum member of"),
+        "default enum must keep the class-import is_instance guard: {tokens}"
+    );
+    assert!(
+        tokens.contains(":: std :: string :: String , > (& name_attr)"),
+        "default extract must read `.name` off the enum member: {tokens}"
+    );
+    assert!(
+        !tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
+        "default into_py_any must not build a PyString from as_py_name: {tokens}"
+    );
+}
+
 /// (b') The same IR regenerated twice yields a stable, content-derived drift hash.
 #[test]
 fn ir_input_hash_is_stable_across_regenerations() {
@@ -1006,6 +1115,483 @@ fn multiple_inheritance_exposes_every_direct_base_trait() {
     );
 }
 
+/// One `self`-receiver instance method for the forwarder-shape tests below.
+fn instance_method_ir(qualified_name: &str, extra_params: &[&str]) -> FunctionIr {
+    let mut params = vec![ParameterIr {
+        name: "self".to_owned(),
+        kind: ParameterKindIr::PositionalOrKeyword,
+        annotation: String::new(),
+        has_default: false,
+    }];
+    params.extend(extra_params.iter().map(|param| ParameterIr {
+        name: (*param).to_owned(),
+        kind: ParameterKindIr::PositionalOrKeyword,
+        annotation: "int".to_owned(),
+        has_default: false,
+    }));
+    FunctionIr {
+        name: qualified_name.to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Instance,
+        },
+        params,
+        return_type: "int".to_owned(),
+        docstring: None,
+    }
+}
+
+/// A same-named override must (a) leave the ancestor's per-type impl EMPTY — the
+/// broken body-splice is gone — and (b) carry an inherent forwarder that delegates to
+/// the class's own `Methods` trait via UFCS. The inherent method is what makes the
+/// name unambiguous for a caller importing both traits.
+#[test]
+fn override_emits_empty_ancestor_impl_and_inherent_forwarder() {
+    let mut module = empty_module("pkg", true);
+    let mut a = class("pkg.A", vec![]);
+    a.methods = vec![instance_method_ir("pkg.A.foo", &["a"])];
+    let mut b = class("pkg.B", vec!["pkg.A".to_owned()]);
+    b.methods = vec![instance_method_ir("pkg.B.foo", &["a"])];
+    module.classes = vec![a, b];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("impl AMethods for B { }"),
+        "the ancestor impl must be empty (no body splice): {tokens}",
+    );
+    assert!(
+        tokens.contains("< Self as BMethods > :: foo"),
+        "B must carry an inherent forwarder delegating to its own trait: {tokens}",
+    );
+}
+
+/// A diamond where two ancestors declare the same name, and the child declares none,
+/// must synthesize an inherent forwarder on the child delegating to the NEAREST
+/// ancestor's trait (MRO order).
+#[test]
+fn diamond_synthesizes_inherent_forwarder_to_nearest_ancestor() {
+    let mut module = empty_module("pkg", true);
+    let mut p1 = class("pkg.P1", vec![]);
+    p1.methods = vec![instance_method_ir("pkg.P1.bar", &["a"])];
+    let mut p2 = class("pkg.P2", vec![]);
+    p2.methods = vec![instance_method_ir("pkg.P2.bar", &["a"])];
+    let j = class("pkg.J", vec!["pkg.P1".to_owned(), "pkg.P2".to_owned()]);
+    module.classes = vec![p1, p2, j];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // P1 forwards `bar` to itself (rule (a)); J forwards the inherited `bar` to its
+    // nearest ancestor P1 (rule (b)) -> two `P1Methods::bar` delegations. P2 only
+    // forwards `bar` to itself -> exactly one `P2Methods::bar` delegation. If J wrongly
+    // picked the farther ancestor P2, the P2 count would be two.
+    assert_eq!(
+        tokens.matches("< Self as P1Methods > :: bar").count(),
+        2,
+        "J must forward the inherited 'bar' to its nearest ancestor P1: {tokens}",
+    );
+    assert_eq!(
+        tokens.matches("< Self as P2Methods > :: bar").count(),
+        1,
+        "only the nearest ancestor wins the forwarder (P2 keeps only its own): {tokens}",
+    );
+}
+
+/// A non-linear diamond: `XD(XB, XC)`, `XB(X)`, `XC(X)` where `XC` overrides `foo`.
+/// Python's C3 MRO is `[XD, XB, XC, X]`, so `XD.foo` resolves to `XC.foo`. A DFS pre-
+/// order of the bases would instead reach `X` before `XC` and bind the inherited
+/// forwarder to the wrong (farther) ancestor -- a silent, still-compiling mis-binding.
+#[test]
+fn nonlinear_diamond_forwarder_targets_c3_nearest_not_dfs() {
+    let mut module = empty_module("pkg", true);
+    let mut x = class("pkg.X", vec![]);
+    x.methods = vec![instance_method_ir("pkg.X.foo", &["a"])];
+    let xb = class("pkg.XB", vec!["pkg.X".to_owned()]);
+    let mut xc = class("pkg.XC", vec!["pkg.X".to_owned()]);
+    xc.methods = vec![instance_method_ir("pkg.XC.foo", &["a"])];
+    let xd = class("pkg.XD", vec!["pkg.XB".to_owned(), "pkg.XC".to_owned()]);
+    module.classes = vec![x, xb, xc, xd];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // XC forwards `foo` to itself (rule a); XD forwards the inherited `foo` to its C3-
+    // nearest declarer XC (rule b) -> two `XCMethods::foo`. X forwards `foo` to itself
+    // only -> one `XMethods::foo`. A DFS winner would flip these counts (picking X).
+    assert_eq!(
+        tokens.matches("< Self as XCMethods > :: foo").count(),
+        2,
+        "XD must forward inherited 'foo' to its C3-nearest ancestor XC: {tokens}",
+    );
+    assert_eq!(
+        tokens.matches("< Self as XMethods > :: foo").count(),
+        1,
+        "the farther ancestor X must not win the diamond forwarder: {tokens}",
+    );
+}
+
+/// A constructor (`__init__` -> inherent `pub fn new`) whose class also inherits a
+/// method literally named `new` from two ancestors must NOT emit a second inherent
+/// `new` (the rule-(b) diamond forwarder) -- that is `E0201`. The constructor's Rust
+/// ident (`new`) differs from its Python name (`__init__`), so the collision is caught
+/// by the emitted-ident set, not the Python-name `owns_name` check.
+#[test]
+fn constructor_new_does_not_duplicate_inherited_new_forwarder() {
+    let mut module = empty_module("pkg", true);
+    let mut n1 = class("pkg.N1", vec![]);
+    n1.methods = vec![instance_method_ir("pkg.N1.new", &["a"])];
+    let mut n2 = class("pkg.N2", vec![]);
+    n2.methods = vec![instance_method_ir("pkg.N2.new", &["a"])];
+    let mut nc = class("pkg.NC", vec!["pkg.N1".to_owned(), "pkg.N2".to_owned()]);
+    nc.methods = vec![FunctionIr {
+        name: "pkg.NC.__init__".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Constructor,
+        },
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: String::new(),
+            has_default: false,
+        }],
+        return_type: String::new(),
+        docstring: None,
+    }];
+    module.classes = vec![n1, n2, nc];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub fn new"),
+        "NC must still emit its constructor: {tokens}",
+    );
+    // Only N1's OWN rule-(a) forwarder delegates to `N1Methods::new`; NC must NOT add a
+    // second (rule-b) one, or the two inherent `new` methods collide (E0201).
+    assert_eq!(
+        tokens.matches("< Self as N1Methods > :: new").count(),
+        1,
+        "the constructor must suppress NC's rule-(b) 'new' forwarder (else E0201): {tokens}",
+    );
+}
+
+/// A member named `downcast` collides with the generic `PyObjectBase::downcast`
+/// implemented for every newtype. On the external-IR path it must be renamed (to
+/// `py_downcast`) so it neither shadows the generic downcast nor makes an inherited
+/// call ambiguous, while the generic downcast itself is still emitted.
+#[test]
+fn member_named_downcast_is_renamed_off_the_root_trait_api() {
+    let mut module = empty_module("pkg", true);
+    let mut d = class("pkg.Down", vec![]);
+    d.methods = vec![instance_method_ir("pkg.Down.downcast", &["a"])];
+    module.classes = vec![d];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("py_downcast"),
+        "a 'downcast' member must be renamed to 'py_downcast': {tokens}",
+    );
+    assert!(
+        tokens.contains("fn downcast < U"),
+        "the generic PyObjectBase::downcast must still be emitted: {tokens}",
+    );
+}
+
+/// An `IntEnum` whose member value exceeds `i64::MAX` must compile: the mirror carries
+/// an explicit `#[repr(i128)]` so the discriminant literal does not overflow the
+/// default `isize` discriminant type.
+#[test]
+fn int_enum_large_value_gets_repr_i128() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.Flags".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "SMALL".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "BIG".to_owned(),
+                value_repr: "18446744073709551615".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("repr (i128)"),
+        "an all-integer IntEnum must carry #[repr(i128)]: {tokens}",
+    );
+    assert!(
+        tokens.contains("= 18446744073709551615"),
+        "the large member value must be mirrored as an explicit discriminant: {tokens}",
+    );
+}
+
+/// An `IntEnum` with a non-integer / missing `value_repr` on any member emits NO
+/// discriminants at all (all-or-nothing), so a partial set can never auto-assign a
+/// colliding discriminant (E0081).
+#[test]
+fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.Mixed".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "A".to_owned(),
+                value_repr: "10".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "B".to_owned(),
+                value_repr: String::new(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("repr (i128)"),
+        "a mixed-value IntEnum must not carry #[repr(i128)]: {tokens}",
+    );
+    assert!(
+        !tokens.contains("= 10"),
+        "a mixed-value IntEnum must emit no discriminants (all-or-nothing): {tokens}",
+    );
+    assert!(
+        !tokens.contains("PartialOrd"),
+        "without value discriminants, an IntEnum must not derive `Ord` -- it would silently follow declaration order and disagree with Python: {tokens}",
+    );
+}
+
+/// Two canonical `IntEnum` members with the SAME integer value cannot emit explicit
+/// discriminants -- `#[repr(i128)] enum { A = 5, B = 5 }` is E0081. The all-or-nothing
+/// gate must reject on non-uniqueness, not just non-parseability, dropping discriminants
+/// and the value-mirroring `Ord` entirely.
+#[test]
+fn int_enum_duplicate_values_emit_no_discriminants_and_no_ord() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.Dup".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "A".to_owned(),
+                value_repr: "5".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "B".to_owned(),
+                value_repr: "5".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("repr (i128)"),
+        "a duplicate-value IntEnum must not carry #[repr(i128)]: {tokens}",
+    );
+    assert!(
+        !tokens.contains("= 5"),
+        "duplicate values must not be emitted as discriminants (E0081): {tokens}",
+    );
+    assert!(
+        !tokens.contains("PartialOrd"),
+        "without discriminants, no `Ord` may be derived: {tokens}",
+    );
+}
+
+/// A `value_repr` such as "+5" parses as an integer but is not a valid raw discriminant
+/// token (`= + 5`). The discriminant must be the CANONICAL decimal of the parsed value.
+#[test]
+fn int_enum_plus_prefixed_value_emits_canonical_discriminant() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.Signed".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "P".to_owned(),
+                value_repr: "+5".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "Q".to_owned(),
+                value_repr: "10".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("= 5"),
+        "the '+5' value must emit as the canonical discriminant `= 5`: {tokens}",
+    );
+    assert!(
+        !tokens.contains("= + 5"),
+        "the raw '+5' token is not a valid discriminant and must not be emitted: {tokens}",
+    );
+}
+
+/// A metaclass-convention receiver (`mcs`/`mcls`/`metacls`) on an `Unknown`-kind IR
+/// method is a class method too: the receiver must be stripped, not forwarded to Python
+/// as a positional (which would raise `TypeError` at every call).
+#[test]
+fn unknown_method_ir_with_metacls_receiver_is_a_classmethod() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.make".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Unknown,
+        },
+        params: vec![
+            ParameterIr {
+                name: "metacls".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: String::new(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "value".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("p_value"),
+        "the real argument must survive: {tokens}",
+    );
+    assert!(
+        !tokens.contains("p_metacls"),
+        "the implicit 'metacls' receiver must be stripped, not forwarded to Python: {tokens}",
+    );
+    assert!(
+        !tokens.contains("fn make < 'py > (& self"),
+        "a metaclass classmethod is an associated function, not an instance method: {tokens}",
+    );
+}
+
+/// A class-only IR uses no collection type, so `Codegen` emits no `PyCollection<T>`
+/// wrapper -- and validation must NOT reserve that name, or a user class literally named
+/// `PyCollection` would be falsely rejected. The validation and codegen reservation sites
+/// must agree on "collection actually used".
+#[test]
+fn class_only_ir_with_type_named_pycollection_is_accepted() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.PyCollection", vec![])];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("a class-only IR must not reserve the collection-wrapper name")
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("PyCollection < T"),
+        "no collection is used, so the generic PyCollection<T> wrapper must not be emitted: {tokens}",
+    );
+}
+
 /// A base that resolves to an enum is not a class newtype: no `<Enum>Methods` trait
 /// exists and no `#[repr(transparent)]` upcast is sound, so malformed ancestry must be
 /// rejected rather than silently weakened.
@@ -1068,6 +1654,122 @@ fn unsupported_flag_and_open_enums_are_rejected_in_external_ir() {
             "unexpected error: {error}",
         );
     }
+}
+
+#[test]
+fn lenient_external_ir_emits_flag_and_open_enums_as_plain_mirrors() {
+    for (is_flag, is_open) in [(true, false), (false, true), (true, true)] {
+        let mut module = empty_module("pkg", true);
+        module.enums.push(EnumIr {
+            name: "pkg.Permission".to_owned(),
+            kind: EnumKindIr::IntEnum,
+            variants: vec![
+                EnumVariantIr {
+                    py_name: "READ".to_owned(),
+                    value_repr: "1".to_owned(),
+                },
+                EnumVariantIr {
+                    py_name: "WRITE".to_owned(),
+                    value_repr: "2".to_owned(),
+                },
+            ],
+            aliases: vec![],
+            docstring: None,
+            is_flag,
+            is_open,
+        });
+
+        let tokens = Codegen::new(Config {
+            lenient_external_ir: true,
+            ..Config::default()
+        })
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("lenient IR must accept flag/open enum semantics")
+        .generate()
+        .expect("lenient flag/open enum must generate")
+        .to_string();
+
+        assert!(
+            tokens.contains("enum Permission")
+                && tokens.contains("Read")
+                && tokens.contains("Write"),
+            "a flag/open enum must lower to a plain mirror enum under lenient IR: {tokens}"
+        );
+    }
+}
+
+#[test]
+fn lenient_external_ir_accepts_required_positional_after_default() {
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "first".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: true,
+            },
+            ParameterIr {
+                name: "second".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::new(Config {
+        lenient_external_ir: true,
+        ..Config::default()
+    })
+    .modules_from_ir(SchemaIr {
+        modules: vec![module],
+    })
+    .expect("lenient IR must accept a required positional after a defaulted one")
+    .generate()
+    .expect("lenient required-after-default must generate")
+    .to_string();
+
+    assert!(
+        tokens.contains("fn run"),
+        "the function must lower normally under lenient IR: {tokens}"
+    );
+
+    // Leniency is surgical: it relaxes only the Python-signature quirks, not the
+    // structural parameter grammar. A variadic with a default is still a hard error.
+    let mut broken = empty_module("pkg", false);
+    broken.functions.push(FunctionIr {
+        name: "pkg.bad".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "args".to_owned(),
+            kind: ParameterKindIr::VarPositional,
+            annotation: String::new(),
+            has_default: true,
+        }],
+        return_type: String::new(),
+        docstring: None,
+    });
+    let error = Codegen::new(Config {
+        lenient_external_ir: true,
+        ..Config::default()
+    })
+    .modules_from_ir(SchemaIr {
+        modules: vec![broken],
+    })
+    .expect_err("lenient IR must still reject a variadic with a default");
+    assert!(
+        error
+            .to_string()
+            .contains("variadic parameter 'args' cannot have a default"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -1394,6 +2096,98 @@ fn class_method_ir_preserves_receiver_shaped_bound_parameters() {
             "a receiver-shaped bound argument must not turn the class method into an instance method: {tokens}",
         );
     }
+}
+
+/// An `Unknown`-kind method whose first parameter is `cls` is a classmethod by
+/// convention: its explicit `cls` receiver must be stripped (like `self` for an
+/// instance method), not forwarded to Python. Forwarding it -- the previous
+/// behavior, which fell through to a static method -- would duplicate the class
+/// receiver and raise `TypeError` on every call.
+#[test]
+fn unknown_method_ir_with_cls_receiver_is_a_classmethod() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.make".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Unknown,
+        },
+        params: vec![
+            ParameterIr {
+                name: "cls".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: String::new(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "value".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("p_value"),
+        "the real argument must survive: {tokens}",
+    );
+    assert!(
+        !tokens.contains("p_cls"),
+        "the implicit 'cls' receiver must be stripped, not forwarded to Python: {tokens}",
+    );
+    assert!(
+        !tokens.contains("fn make < 'py > (& self"),
+        "a classmethod is an associated function over an already-bound class: {tokens}",
+    );
+}
+
+/// The symmetric `self`-receiver case still resolves to an instance method.
+#[test]
+fn unknown_method_ir_with_self_receiver_is_an_instance_method() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.step".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Unknown,
+        },
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: String::new(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn step < 'py > (& self"),
+        "a leading 'self' receiver must resolve to an instance method: {tokens}",
+    );
 }
 
 #[test]
@@ -1791,6 +2585,48 @@ fn setter_type_is_honored() {
     );
 }
 
+/// An `Optional[<in-IR class>]` property must lower per the contract rows
+/// `Optional[T]` -> `Option<T_owned>` / `Option<T_param>` and class-reference -> newtype
+/// (docs/EXTERNAL_IR_LOWERING_CONTRACT.md): the getter returns
+/// `PyResult<Option<A>>` and the setter takes `p_value: Option<A>` — never a degraded
+/// `Bound<PyAny>` and never a dangling reference. Downstream IR emitters
+/// author exactly this shape, and no other test exercises `Optional[Class]` in
+/// property position.
+#[test]
+fn optional_class_property_lowers_to_option_of_newtype() {
+    let a = class("pkg.A", vec![]);
+    let mut b = class("pkg.B", vec![]);
+    b.properties = vec![PropertyIr {
+        name: "parent".to_owned(),
+        py_type: "Optional[pkg.A]".to_owned(),
+        setter_type: None,
+        readonly: false,
+        docstring: None,
+        setter_docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![a, b];
+    let ir = SchemaIr {
+        modules: vec![module],
+    };
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("fn parent < 'py > (& self , py : :: pyo3 :: marker :: Python < 'py > ,) -> :: pyo3 :: PyResult < :: std :: option :: Option < A > >"),
+        "the getter must return `PyResult<Option<A>>` (Option of the class newtype): {tokens}"
+    );
+    assert!(
+        tokens.contains("p_value : :: std :: option :: Option < A >"),
+        "the setter must take `p_value: Option<A>` (by-value Option of the class newtype): {tokens}"
+    );
+}
+
 /// A `*args`/`**kwargs` IR parameter must lower to the same synthetic tuple/dict type
 /// the live path forces by kind, regardless of the supplied annotation string.
 #[test]
@@ -2043,11 +2879,16 @@ fn external_ir_codegen_contract_is_frozen() {
         tokens.contains("fn helper"),
         "missing free function `helper`: {tokens}"
     );
-    // The synthetic universal-base machinery (emitted once when any class exists) carries
-    // the generic `PyCollection` wrapper the external-IR path lowers collection types to.
+    // The synthetic universal-base machinery is emitted once when any class exists.
     assert!(
-        tokens.contains("struct PyCollection"),
-        "missing generic `PyCollection` wrapper emitted with the root trait: {tokens}"
+        tokens.contains("trait PyObjectBase"),
+        "missing the synthetic universal base trait emitted with any class: {tokens}"
+    );
+    // But the generic `PyCollection` wrapper is NOT carried by this class-only IR (no
+    // collection type is used), so it is not dead-emitted.
+    assert!(
+        !tokens.contains("struct PyCollection"),
+        "a class-only IR must not emit the unused `PyCollection` wrapper: {tokens}"
     );
 }
 
@@ -3310,5 +4151,424 @@ fn external_ir_str_enum_does_not_derive_ord() {
     assert!(
         !tokens.contains("PartialOrd"),
         "StrEnum mirror must not derive PartialOrd/Ord: {tokens}"
+    );
+}
+
+#[test]
+fn raw_keyword_methods_trait_collision_is_rejected() {
+    // Regression: a class named after a raw-escapable keyword (`match` -> `r#match`)
+    // emits a `*Methods` supertrait spelled `r#matchMethods`, which rustc treats as the
+    // SAME identifier as a sibling type literally named `matchMethods` (E0428). The
+    // symbol table must reject it -- at parity with the non-keyword `Foo`/`FooMethods`
+    // case -- rather than silently emit uncompilable bindings. Guards the `r#`-stripping
+    // in `canonical_rust_name`.
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.match", vec![]),
+        class("pkg.matchMethods", vec![]),
+    ];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("raw-keyword *Methods trait must not silently collide with a sibling type");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust type symbol collision 'matchMethods'"),
+        "unexpected error: {error}",
+    );
+}
+
+#[test]
+fn free_function_self_rename_avoids_parameter_collision() {
+    // Regression: a free function whose first parameter is `self` has that receiver
+    // renamed to `__unknown_self__`; a second parameter literally named
+    // `__unknown_self__` must not share the same Rust binding `p___unknown_self__`
+    // (E0415: bound more than once). The rename is routed through the same
+    // collision-avoider as the `_` -> `_arg{N}` branch, so the receiver takes a distinct
+    // suffixed name.
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.f".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "self".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: String::new(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "__unknown_self__".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: String::new(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    // The literal parameter keeps `p___unknown_self__`; the renamed receiver is bumped to
+    // a distinct binding with an extra underscore. Both distinct spellings must appear --
+    // pre-fix they collapsed to one and rustc rejected the duplicate binding.
+    assert!(
+        tokens.contains("p___unknown_self__"),
+        "literal __unknown_self__ parameter binding missing: {tokens}"
+    );
+    assert!(
+        tokens.contains("p___unknown_self___"),
+        "renamed receiver must take a distinct, collision-avoided binding: {tokens}"
+    );
+}
+
+/// The external-IR path must keep HARD-ERRORING on parameter names that collide only
+/// after NFC normalization -- for a class method just as for a free function. The
+/// canonical-binding pass in `Function::finalize_parameters` is a live-path backstop and
+/// must NOT be mistaken for a licence to soften this validator into a warn-and-rename:
+/// an IR producer emitting such a pair has a bug the consumer needs told about, and
+/// silently renaming would change the generated API behind its back.
+#[test]
+fn canonically_equivalent_method_parameter_names_are_rejected() {
+    let mut module = empty_module("pkg", false);
+    let mut cls = class("pkg.Cls", vec![]);
+    cls.methods = vec![FunctionIr {
+        name: "pkg.Cls.run".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Instance,
+        },
+        params: ["self", "\u{e9}", "e\u{301}"]
+            .into_iter()
+            .map(|name| ParameterIr {
+                name: name.to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            })
+            .collect(),
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    module.classes = vec![cls];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("Rust normalizes identifiers to NFC before binding parameters");
+
+    assert!(
+        error.to_string().contains("colliding Rust parameter name"),
+        "unexpected error: {error}"
+    );
+}
+
+// --- External-IR enum class-fallback (`enum_ir_class_fallback`) -----------------------------
+
+/// A plain `enum.Enum` whose two canonical members `red` and `RED` both case-fold to the
+/// same Rust variant `Red`, so it cannot be mirrored as a Rust enum.
+fn colliding_color_enum(name: &str) -> EnumIr {
+    EnumIr {
+        name: name.to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "red".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "RED".to_owned(),
+                value_repr: "2".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }
+}
+
+/// Removes a throwaway compile-fixture crate directory when the guard drops.
+struct TempCrateDir(std::path::PathBuf);
+
+impl Drop for TempCrateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Write `source` into a throwaway crate that depends on the pinned pyo3 and run
+/// `cargo check --offline`, asserting it compiles. `tag` disambiguates the temp dir.
+fn assert_ir_source_compiles(source: &str, tag: &str) {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_enum_fallback_{tag}_{}_{}",
+        std::process::id(),
+        unique,
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    let _guard = TempCrateDir(crate_dir.clone());
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
+    // `cargo check` reuses already-cached crate sources and can run offline.
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        r#"[package]
+name = "pyo3_bindgen_enum_fallback_fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+pyo3 = { version = "=0.29.0", default-features = false, features = ["py-clone"] }
+"#,
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+
+    let output =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .arg("check")
+            .arg("--quiet")
+            .arg("--offline")
+            .current_dir(&crate_dir)
+            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+            .output()
+            .expect("cargo check must spawn");
+
+    assert!(
+        output.status.success(),
+        "generated enum-fallback crate failed to compile\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Default config: a non-representable enum still aborts the whole generation loudly, exactly
+/// as before this flag existed (this is the `Err(err) => return Err(err)` arm).
+#[test]
+fn ir_enum_variant_collision_aborts_by_default() {
+    let mut module = empty_module("pkg", false);
+    module.enums = vec![colliding_color_enum("pkg.Color")];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("a colliding-member enum must abort generation under the default config");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Rust enum variant name collision"),
+        "unexpected error: {error}"
+    );
+}
+
+/// With `enum_ir_class_fallback`, the same collision degrades to an owning newtype plus a
+/// distinct `enum_ir_mirror_fallback` warning, instead of aborting.
+#[test]
+fn ir_enum_variant_collision_falls_back_to_class() {
+    let mut module = empty_module("pkg", false);
+    module.enums = vec![colliding_color_enum("pkg.Color")];
+
+    let cfg = Config::builder().enum_ir_class_fallback(true).build();
+    let generated = Codegen::new(cfg)
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("the fallback flag must turn the abort into a class wrapper")
+        .generate_with_report()
+        .expect("fallback generation must succeed");
+
+    // A distinct IR-path code, so report consumers can tell it apart from the live path's
+    // `enum_mirror_fallback`.
+    assert!(
+        generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "enum_ir_mirror_fallback"
+                && diagnostic.path.as_deref() == Some("pkg.Color")
+        }),
+        "expected an `enum_ir_mirror_fallback` warning at `pkg.Color`: {:?}",
+        generated.report.diagnostics
+    );
+
+    let tokens = generated.tokens.to_string();
+    assert!(
+        tokens.contains("pub struct Color") && !tokens.contains("pub enum Color"),
+        "the fallen-back enum must emit an owning newtype, not a Rust enum:\n{tokens}"
+    );
+}
+
+/// End-to-end compile oracle: a property typed with the fallen-back enum lowers to the owning
+/// newtype, `set[E]` degrades from `HashSet<E>` to `Bound<PySet>` (a newtype derives only
+/// `Debug`, so `HashSet<E>` would not compile), and the whole crate compiles with no dangling
+/// reference to the dropped enum.
+#[test]
+fn ir_enum_fallback_reference_lowers_and_compiles() {
+    let mut module = empty_module("m", true);
+    module.enums = vec![colliding_color_enum("m.Color")];
+    module.classes = vec![ClassIr {
+        name: "m.Holder".to_owned(),
+        base_classes: vec![],
+        docstring: None,
+        methods: vec![],
+        properties: vec![
+            PropertyIr {
+                name: "m.Holder.tone".to_owned(),
+                py_type: "m.Color".to_owned(),
+                setter_type: None,
+                readonly: true,
+                docstring: None,
+                setter_docstring: None,
+            },
+            PropertyIr {
+                name: "m.Holder.tones".to_owned(),
+                py_type: "set[m.Color]".to_owned(),
+                setter_type: None,
+                readonly: true,
+                docstring: None,
+                setter_docstring: None,
+            },
+        ],
+    }];
+
+    let cfg = Config::builder().enum_ir_class_fallback(true).build();
+    let generated = Codegen::new(cfg)
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("fallback IR must build")
+        .generate()
+        .expect("fallback IR must generate")
+        .to_string();
+
+    // The fallen-back enum is now a class newtype...
+    assert!(
+        generated.contains("pub struct Color") && !generated.contains("pub enum Color"),
+        "fallen-back enum must lower to a newtype:\n{generated}"
+    );
+    // ...so `set[Color]` degrades to `Bound<PySet>`, never a typed `HashSet<Color>`.
+    assert!(
+        generated.contains("PySet") && !generated.contains("HashSet < Color >"),
+        "set[Color] over a fallen-back enum must degrade to Bound<PySet>:\n{generated}"
+    );
+
+    assert_ir_source_compiles(&generated, "reference");
+}
+
+/// The remaining `classify_variants` error sites (no members, an alias targeting a missing
+/// canonical member, an unrepresentable member ident) all warn and fall back rather than
+/// aborting when the flag is on.
+#[test]
+fn ir_enum_fallback_covers_classify_variants_error_sites() {
+    let build = |py_enum: EnumIr| {
+        let name = py_enum.name.clone();
+        let mut module = empty_module("pkg", false);
+        module.enums = vec![py_enum];
+        let cfg = Config::builder().enum_ir_class_fallback(true).build();
+        let generated = Codegen::new(cfg)
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .unwrap_or_else(|error| panic!("fallback must not abort for {name}: {error}"))
+            .generate_with_report()
+            .unwrap_or_else(|error| panic!("fallback must generate for {name}: {error}"));
+        assert!(
+            generated.report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "enum_ir_mirror_fallback"
+                    && diagnostic.path.as_deref() == Some(name.as_str())
+            }),
+            "expected an `enum_ir_mirror_fallback` warning for {name}: {:?}",
+            generated.report.diagnostics
+        );
+        let tokens = generated.tokens.to_string();
+        assert!(
+            tokens.contains("pub struct") && !tokens.contains("pub enum"),
+            "{name} must fall back to a newtype:\n{tokens}"
+        );
+    };
+
+    // No members at all.
+    build(EnumIr {
+        name: "pkg.Empty".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+    // Alias pointing at a canonical member that does not exist.
+    build(EnumIr {
+        name: "pkg.Dangling".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "REAL".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![EnumAliasIr {
+            py_name: "ALIAS".to_owned(),
+            target_py_name: "MISSING".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+    // A member whose only character is alphanumeric-but-non-XID (`\u{b2}`, superscript two),
+    // so `enum_variant_ident` returns `None`.
+    build(EnumIr {
+        name: "pkg.Unrepresentable".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "\u{b2}".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    });
+}
+
+/// Byte-neutrality: when every enum in the schema is representable, the fallback path is
+/// unreachable, so toggling the flag must not perturb a single output byte.
+#[test]
+fn ir_enum_class_fallback_is_byte_neutral_for_representable_enums() {
+    let off = Codegen::new(Config::default())
+        .modules_from_ir(sample_schema())
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+    let on = Codegen::new(Config::builder().enum_ir_class_fallback(true).build())
+        .modules_from_ir(sample_schema())
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        off, on,
+        "enabling `enum_ir_class_fallback` must be byte-neutral when no enum fails to lower"
     );
 }

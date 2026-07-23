@@ -21,6 +21,32 @@ pub enum PropertyOwner {
 }
 
 impl Property {
+    /// Rough byte size this property contributes under the flat model: a base for the
+    /// getter (and setter, when mutable) plus the *emitted* docstrings. See
+    /// [`super::Function::estimated_flat_size`].
+    pub(crate) fn estimated_flat_size(&self, cfg: &Config) -> i64 {
+        // A property emits nothing under the flat model when property generation is
+        // disabled, so deduplicating it saves nothing.
+        if !cfg.generate_properties {
+            return 0;
+        }
+        const GETTER_BASE: i64 = 200;
+        const SETTER_BASE: i64 = 200;
+        let mut size =
+            GETTER_BASE + crate::utils::text::emitted_docstring_len(cfg, self.docstring.as_deref());
+        if self.is_mutable {
+            size += SETTER_BASE
+                + crate::utils::text::emitted_docstring_len(cfg, self.setter_docstring.as_deref());
+        }
+        size
+    }
+
+    /// Whether the property has a setter. The deduplicated model emits a second inherent
+    /// forwarder for it, so it counts as two forwarder units in the cost model.
+    pub(crate) fn is_mutable(&self) -> bool {
+        self.is_mutable
+    }
+
     pub(crate) fn plan_module_names(&self, name_allocator: &mut super::naming::NameAllocator) {
         let name = self.name.name();
         let Some(ident) = super::naming::rust_ident(name, super::naming::SymbolKind::Function)
@@ -211,6 +237,22 @@ impl Property {
         local_types: &super::LocalTypes,
         import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
+        // A property whose name cannot be lowered to a valid Rust identifier (even
+        // with the fallback prefix) can emit neither a getter nor a setter. Skip the
+        // whole property consistently, rather than silently dropping the getter
+        // (`generate_getter` returns an empty method) while `generate_setter` hard-
+        // errors -- which would abort the entire enclosing binding over one oddly
+        // named mutable attribute. `plan_module_names` already skips the same names.
+        if super::naming::rust_ident(self.name.name(), super::naming::SymbolKind::Function)
+            .is_none()
+        {
+            return Ok(match self.owner {
+                PropertyOwner::Module => {
+                    FunctionImplementation::Function(proc_macro2::TokenStream::new())
+                }
+                PropertyOwner::Class => FunctionImplementation::Method(TraitMethod::empty()),
+            });
+        }
         Ok(match self.owner {
             PropertyOwner::Module => {
                 let mut functions = proc_macro2::TokenStream::new();
@@ -234,11 +276,13 @@ impl Property {
             PropertyOwner::Class => {
                 let mut trait_fn = proc_macro2::TokenStream::new();
                 let mut impl_fn = proc_macro2::TokenStream::new();
+                let mut forwarders = Vec::new();
 
                 // Getter
                 let getter = self.generate_getter(cfg, name_allocator, local_types, import_mode)?;
                 trait_fn.extend(getter.trait_fn);
                 impl_fn.extend(getter.impl_fn);
+                forwarders.extend(getter.forwarders);
 
                 // Setter (if mutable)
                 if self.is_mutable {
@@ -246,9 +290,14 @@ impl Property {
                         self.generate_setter(cfg, name_allocator, local_types, import_mode)?;
                     trait_fn.extend(setter.trait_fn);
                     impl_fn.extend(setter.impl_fn);
+                    forwarders.extend(setter.forwarders);
                 }
 
-                FunctionImplementation::Method(TraitMethod { trait_fn, impl_fn })
+                FunctionImplementation::Method(TraitMethod {
+                    trait_fn,
+                    impl_fn,
+                    forwarders,
+                })
             }
         })
     }
@@ -262,6 +311,7 @@ impl Property {
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
+        let mut forwarders = Vec::new();
 
         // Documentation
         if cfg.generate_docs {
@@ -305,11 +355,12 @@ impl Property {
             }
             PropertyOwner::Class => {
                 let param_name = self.name.name().as_py();
-                // External-IR path: emit the getter as a *default-bodied* trait method
-                // reaching the handle generically via the synthetic root accessor
-                // (`Self` is generic in a default body); leave the per-type impl empty.
-                let is_ir = import_mode.is_static();
-                let obj_access = if is_ir {
+                // Deduplicated model (external-IR or live participant): emit the getter as
+                // a *default-bodied* trait method reaching the handle generically via the
+                // synthetic root accessor (`Self` is generic in a default body); leave the
+                // per-type impl empty.
+                let uses_dedup_model = import_mode.uses_dedup_model();
+                let obj_access = if uses_dedup_model {
                     quote::quote! { self.__pyo3_obj().bind(py) }
                 } else {
                     quote::quote! { self.bind(py) }
@@ -324,11 +375,18 @@ impl Property {
                         )?)
                     }
                 };
-                if is_ir {
+                if uses_dedup_model {
                     // Move the (already-emitted) docstring into the trait, then append
-                    // the default-bodied method.
+                    // the default-bodied method. The newtype gets an inherent forwarder
+                    // to it (a no-argument getter), so the name resolves unambiguously.
                     trait_fn.extend(std::mem::take(&mut impl_fn));
                     trait_fn.extend(method);
+                    forwarders.push(super::Forwarder {
+                        ident: function_ident.clone(),
+                        params: proc_macro2::TokenStream::new(),
+                        args: proc_macro2::TokenStream::new(),
+                        ret: param_type.clone(),
+                    });
                 } else {
                     trait_fn.extend(quote::quote! {
                         fn #function_ident<'py>(
@@ -341,7 +399,11 @@ impl Property {
             }
         }
 
-        Ok(TraitMethod { trait_fn, impl_fn })
+        Ok(TraitMethod {
+            trait_fn,
+            impl_fn,
+            forwarders,
+        })
     }
 
     pub fn generate_setter(
@@ -353,6 +415,7 @@ impl Property {
     ) -> Result<TraitMethod> {
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
+        let mut forwarders = Vec::new();
 
         // Documentation
         if cfg.generate_docs {
@@ -396,10 +459,11 @@ impl Property {
                 });
             }
             PropertyOwner::Class => {
-                // External-IR path: emit the setter as a *default-bodied* trait method
-                // (see the getter above); leave the per-type impl empty.
-                let is_ir = import_mode.is_static();
-                let obj_access = if is_ir {
+                // Deduplicated model (external-IR or live participant): emit the setter as
+                // a *default-bodied* trait method (see the getter above); leave the
+                // per-type impl empty.
+                let uses_dedup_model = import_mode.uses_dedup_model();
+                let obj_access = if uses_dedup_model {
                     quote::quote! { self.__pyo3_obj().bind(py) }
                 } else {
                     quote::quote! { self.bind(py) }
@@ -414,9 +478,15 @@ impl Property {
                         ::pyo3::types::PyAnyMethods::setattr(#obj_access, ::pyo3::intern!(py, #param_name), p_value)
                     }
                 };
-                if is_ir {
+                if uses_dedup_model {
                     trait_fn.extend(std::mem::take(&mut impl_fn));
                     trait_fn.extend(method);
+                    forwarders.push(super::Forwarder {
+                        ident: function_ident.clone(),
+                        params: quote::quote! { p_value: #param_type },
+                        args: quote::quote! { p_value },
+                        ret: quote::quote! { () },
+                    });
                 } else {
                     trait_fn.extend(quote::quote! {
                         fn #function_ident<'py>(
@@ -430,6 +500,10 @@ impl Property {
             }
         }
 
-        Ok(TraitMethod { trait_fn, impl_fn })
+        Ok(TraitMethod {
+            trait_fn,
+            impl_fn,
+            forwarders,
+        })
     }
 }

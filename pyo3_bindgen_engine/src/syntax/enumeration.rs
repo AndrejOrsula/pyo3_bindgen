@@ -320,14 +320,41 @@ impl PyEnum {
             }
         }
 
-        // Only `IntEnum` gets a derived `Ord`: its members carry a genuine
-        // integer value that an explicit Rust discriminant (below) can mirror
-        // exactly. `StrEnum` members order by their string *value*, which a
-        // Rust discriminant cannot represent, so deriving `Ord` there would
-        // silently fall back to declaration order and disagree with Python.
-        let derive_ord =
-            matches!(self.kind, PyEnumKind::IntEnum).then(|| quote::quote! { PartialOrd, Ord, });
-        let variant_defs = self.variants.iter().map(|variant| {
+        // Explicit integer discriminants (and the derived `Ord` that relies on them)
+        // are sound only when EVERY canonical member has a parseable AND UNIQUE integer
+        // value. A missing / non-numeric / beyond-`i128` value would force Rust to
+        // auto-assign a colliding discriminant, and a duplicate value is itself a
+        // repeated discriminant -- both are E0081. This always holds on the live path
+        // (integer members within `i128`; equal-valued members fold into aliases, never
+        // repeated variants); the IR path may violate it, so it is all-or-nothing.
+        let int_values: Option<Vec<i128>> = matches!(self.kind, PyEnumKind::IntEnum)
+            .then(|| {
+                self.variants
+                    .iter()
+                    .map(|variant| variant.value_repr.parse::<i128>().ok())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten()
+            .filter(|values| {
+                // Reject duplicates: `#[repr(i128)] enum { A = 5, B = 5 }` is E0081.
+                let mut seen = rustc_hash::FxHashSet::default();
+                values.iter().all(|value| seen.insert(*value))
+            });
+        // Only an `IntEnum` with a full, unique value set gets a derived `Ord`: an
+        // explicit discriminant then mirrors Python's integer ordering exactly. Without
+        // the discriminants (a `StrEnum`, or an `IntEnum` whose values are not all
+        // parseable/unique), a derived `Ord` would silently fall back to declaration
+        // order and disagree with Python, so it is omitted.
+        let derive_ord = int_values
+            .is_some()
+            .then(|| quote::quote! { PartialOrd, Ord, });
+        // `#[repr(i128)]` widens the discriminant type so a large Python int (e.g. a
+        // 64-bit bitmask member above `i64::MAX`) fits instead of overflowing the
+        // default `isize`.
+        let repr_attr = int_values
+            .is_some()
+            .then(|| quote::quote! { #[repr(i128)] });
+        let variant_defs = self.variants.iter().enumerate().map(|(index, variant)| {
             let variant_ident: syn::Ident = (&variant.rust_ident).try_into()?;
             let py_name = &variant.py_name;
             let doc = format!(
@@ -338,21 +365,14 @@ impl PyEnum {
             // rustc rejects `#[doc(alias = X)]` when X equals the item's own name.
             let doc_alias = (py_name != &variant_ident.to_string())
                 .then(|| quote::quote! { #[doc(alias = #py_name)] });
-            // For `IntEnum`, mirror the real Python value as an explicit
-            // discriminant so the derived `Ord` above matches Python's int
-            // ordering instead of silently following declaration order.
-            let discriminant = (self.kind == PyEnumKind::IntEnum)
-                .then(|| {
-                    // `value_repr` for an int is a plain `repr(int)` string
-                    // (e.g. "3" or "-5"); validate it parses as an integer
-                    // before splicing it in as a raw token stream, so a
-                    // malformed/unexpected repr falls back to no
-                    // discriminant instead of emitting bad tokens.
-                    variant.value_repr.parse::<i128>().ok()?;
-                    variant.value_repr.parse::<proc_macro2::TokenStream>().ok()
-                })
-                .flatten()
-                .map(|value| quote::quote! { = #value });
+            // Mirror the real Python value as an explicit discriminant so the derived
+            // `Ord` above matches Python's int ordering instead of declaration order.
+            // Emit the CANONICAL decimal of the parsed `i128` (not the raw `value_repr`)
+            // so a `"+5"` or `"007"` repr cannot yield an invalid discriminant token.
+            let discriminant = int_values.as_ref().map(|values| {
+                let value = proc_macro2::Literal::i128_unsuffixed(values[index]);
+                quote::quote! { = #value }
+            });
             Result::Ok(quote::quote! {
                 #[doc = #doc]
                 #doc_alias
@@ -408,7 +428,68 @@ impl PyEnum {
         let from_name_match_arms =
             from_name_match_arms.collect::<Result<proc_macro2::TokenStream>>()?;
 
+        // The class-import mirror assumes the enum maps to a real Python `enum.Enum` class
+        // that can be imported and whose members carry a `.name`. External-IR enums whose
+        // Python representation is the member STRING (e.g. Blender RNA enum properties) have
+        // no such class, so under `enum_ir_string_backed` the round-trip goes through the
+        // member string (`as_py_name`/`from_py_name`) with no `#object_import`. The two
+        // branches share everything except the `into_py_any`/`extract` bodies; the default
+        // (false) branch is byte-identical to the historical output.
+        let (into_py_any_body, extract_body) = if cfg.enum_ir_string_backed {
+            (
+                quote::quote! {
+                    // String-backed external-IR enum: the Python representation IS the member
+                    // string (there is no backing Python enum class to import).
+                    ::std::result::Result::Ok(
+                        ::pyo3::types::PyString::new(py, self.as_py_name()).into_any(),
+                    )
+                },
+                quote::quote! {
+                    // String-backed external-IR enum: the Python value is the member string,
+                    // so extract it directly and map it back through `from_py_name` (no
+                    // Python enum class to import, no `is_instance`).
+                    let member_name = ::pyo3::types::PyAnyMethods::extract::<
+                        ::std::string::String,
+                    >(obj.as_any())?;
+                    Self::from_py_name(&member_name)
+                },
+            )
+        } else {
+            (
+                quote::quote! {
+                    // A mirrored enum represents the real Python enum class. Import/member
+                    // failures must remain visible instead of silently changing the argument
+                    // type to `str`.
+                    let enum_type = #object_import;
+                    ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
+                },
+                quote::quote! {
+                    let py = obj.py();
+                    let expected_type = #object_import;
+                    if !::pyo3::types::PyAnyMethods::is_instance(
+                        obj.as_any(),
+                        expected_type.as_any(),
+                    )? {
+                        return ::std::result::Result::Err(
+                            ::pyo3::exceptions::PyTypeError::new_err(
+                                ::std::format!("expected Python enum member of '{}'", #object_name),
+                            ),
+                        );
+                    }
+                    let name_attr = ::pyo3::types::PyAnyMethods::getattr(
+                        obj.as_any(),
+                        ::pyo3::intern!(py, "name"),
+                    )?;
+                    let member_name = ::pyo3::types::PyAnyMethods::extract::<
+                        ::std::string::String,
+                    >(&name_attr)?;
+                    Self::from_py_name(&member_name)
+                },
+            )
+        };
+
         output.extend(quote::quote! {
+            #repr_attr
             #[derive(Debug, Clone, Copy, PartialEq, Eq, #derive_ord Hash)]
             pub enum #enum_ident {
                 #variant_defs
@@ -441,11 +522,7 @@ impl PyEnum {
                     self,
                     py: ::pyo3::marker::Python<'py>,
                 ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-                    // A mirrored enum represents the real Python enum class. Import/member
-                    // failures must remain visible instead of silently changing the argument
-                    // type to `str`.
-                    let enum_type = #object_import;
-                    ::pyo3::types::PyAnyMethods::getattr(enum_type.as_any(), self.as_py_name())
+                    #into_py_any_body
                 }
             }
 
@@ -456,26 +533,7 @@ impl PyEnum {
                 fn extract(
                     obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
                 ) -> ::std::result::Result<Self, ::pyo3::PyErr> {
-                    let py = obj.py();
-                    let expected_type = #object_import;
-                    if !::pyo3::types::PyAnyMethods::is_instance(
-                        obj.as_any(),
-                        expected_type.as_any(),
-                    )? {
-                        return ::std::result::Result::Err(
-                            ::pyo3::exceptions::PyTypeError::new_err(
-                                ::std::format!("expected Python enum member of '{}'", #object_name),
-                            ),
-                        );
-                    }
-                    let name_attr = ::pyo3::types::PyAnyMethods::getattr(
-                        obj.as_any(),
-                        ::pyo3::intern!(py, "name"),
-                    )?;
-                    let member_name = ::pyo3::types::PyAnyMethods::extract::<
-                        ::std::string::String,
-                    >(&name_attr)?;
-                    Self::from_py_name(&member_name)
+                    #extract_body
                 }
             }
 

@@ -47,6 +47,21 @@ fn run(args: Args) -> Result<(), String> {
     if !args.blocklist_names.is_empty() {
         cfg.blocklist_names = args.blocklist_names.clone();
     }
+    if args.no_deduplicate_inherited_members {
+        cfg.deduplicate_inherited_members = false;
+    }
+    if args.no_inherent_forwarders {
+        cfg.generate_inherent_forwarders = false;
+    }
+    if args.lenient_ir {
+        cfg.lenient_external_ir = true;
+    }
+    if args.enum_class_fallback {
+        cfg.enum_ir_class_fallback = true;
+    }
+    if args.enum_string_backed {
+        cfg.enum_ir_string_backed = true;
+    }
 
     // Generate the bindings either from a pre-built IR file (`--ir`) or by live
     // introspection of the modules specified by `--module-name`.
@@ -697,12 +712,18 @@ fn artifact_identity_path(path: &Path) -> Result<PathBuf, String> {
             .join(path)
     };
 
+    // Canonicalize the raw path FIRST: `std::fs::canonicalize` is `realpath`, so it
+    // resolves symlink components AND `.`/`..` against the real filesystem. Lexically
+    // folding `..` beforehand is UNSOUND across symlinks -- `sym/../x` folds to `x`,
+    // dropping the symlink `sym` before it can be resolved, so two spellings of one
+    // real file would key differently and defeat the output/report collision guard.
     if let Ok(canonical) = std::fs::canonicalize(&absolute) {
         return Ok(canonical);
     }
 
     // Canonicalize the nearest existing ancestor so symlinked directories are
-    // resolved even when the artifact itself has not been created yet.
+    // resolved even when the artifact itself has not been created yet. Walking the raw
+    // path keeps any `..` inside the existing prefix resolved by `canonicalize`.
     let mut ancestor = absolute.as_path();
     let mut missing_components = Vec::new();
     while let Some(file_name) = ancestor.file_name() {
@@ -719,6 +740,8 @@ fn artifact_identity_path(path: &Path) -> Result<PathBuf, String> {
         }
     }
 
+    // No existing ancestor at all: fall back to a purely lexical normalization. There
+    // is no symlink left to resolve here, so folding `.`/`..` is sound.
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
         match component {
@@ -848,15 +871,48 @@ struct Args {
     #[arg(long)]
     /// Fail if generation emits more warnings than this budget
     pub warning_budget: Option<usize>,
-    #[arg(long)]
-    /// Include private Python attributes during introspection
+    #[arg(long, conflicts_with = "ir")]
+    /// Include private Python attributes during introspection (live-introspection only;
+    /// the --ir path emits exactly the members present in the schema)
     pub include_private: bool,
     #[arg(long = "no-traverse-submodules")]
     /// Do not recursively traverse Python submodules
     pub no_traverse_submodules: bool,
-    #[arg(long = "blocklist-name")]
-    /// Replace the default blocklisted Python attribute names
+    #[arg(long = "blocklist-name", conflicts_with = "ir")]
+    /// Replace the default blocklisted Python attribute names (live-introspection only;
+    /// the --ir path emits exactly the members present in the schema)
     pub blocklist_names: Vec<String>,
+    #[arg(long = "no-deduplicate-inherited-members", conflicts_with = "ir")]
+    /// Disable deduplication of inherited members: re-declare every inherited member on
+    /// each subclass (the historical, larger output). By default, inherited members are
+    /// shared through `*Methods` supertrait bounds wherever that shrinks the output
+    /// (live-introspection only; the --ir path always emits the deduplicated model)
+    pub no_deduplicate_inherited_members: bool,
+    #[arg(long = "no-inherent-forwarders")]
+    /// Omit the inherent `pub fn` forwarders on deduplicated-model newtypes: own and
+    /// inherited members are then reached only through the `*Methods` traits (bring the
+    /// trait into scope and call `obj.name(py)`). A large size reduction for wide
+    /// hierarchies; applies to the --ir path and the deduplicated live-introspection path
+    pub no_inherent_forwarders: bool,
+    #[arg(long = "lenient-ir", conflicts_with = "module_names")]
+    /// Accept RNA-style external IR the strict validator rejects: a required positional
+    /// parameter after a defaulted one (lowered unchanged, since a default never reaches
+    /// the Rust signature), and flag/open enums (emitted as plain mirror enums with the
+    /// flag/open semantics dropped). External-IR path only
+    pub lenient_ir: bool,
+    #[arg(long = "enum-class-fallback", conflicts_with = "module_names")]
+    /// Emit an owning Python object wrapper for any external-IR enum that cannot be
+    /// represented as a Rust mirror enum (colliding/unrepresentable member idents, a
+    /// dangling alias target, or no members), instead of aborting generation. References
+    /// to the enum then lower to the owning newtype and `set[E]` lowers to `Bound<PySet>`
+    /// rather than `HashSet<E>`. External-IR path only
+    pub enum_class_fallback: bool,
+    #[arg(long = "enum-string-backed", conflicts_with = "module_names")]
+    /// Treat external-IR mirror enums as string-backed: their Python representation is the
+    /// member string (e.g. Blender RNA enum properties like `obj.rotation_mode == 'XYZ'`),
+    /// not a Python `enum.Enum` class. Enums then round-trip via their string value instead
+    /// of importing a Python enum class that does not exist. External-IR path only
+    pub enum_string_backed: bool,
 }
 
 impl Args {
@@ -1136,6 +1192,89 @@ mod tests {
         let result = Args::try_parse_from(input);
 
         // Assert (one of `--ir` / `-m` is required)
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parser_no_inherent_forwarders_and_lenient_ir() {
+        // Arrange
+        let input = [
+            "",
+            "--ir",
+            "schema.json",
+            "--no-inherent-forwarders",
+            "--lenient-ir",
+        ];
+
+        // Act
+        let args = Args::parse_from(input);
+
+        // Assert
+        assert!(args.no_inherent_forwarders);
+        assert!(args.lenient_ir);
+    }
+
+    #[test]
+    fn test_parser_lenient_ir_conflicts_with_live_modules() {
+        // `--lenient-ir` is external-IR-only, so it cannot combine with live `-m` modules
+        // (and without `-m` the `--ir`-less form is rejected by `required_unless_present`).
+        let input = ["", "-m", "os", "--lenient-ir"];
+
+        // Act
+        let result = Args::try_parse_from(input);
+
+        // Assert
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parser_enum_class_fallback() {
+        // Arrange
+        let input = ["", "--ir", "schema.json", "--enum-class-fallback"];
+
+        // Act
+        let args = Args::parse_from(input);
+
+        // Assert
+        assert!(args.enum_class_fallback);
+    }
+
+    #[test]
+    fn test_parser_enum_class_fallback_conflicts_with_live_modules() {
+        // `--enum-class-fallback` is external-IR-only, so it cannot combine with live `-m`
+        // modules (the live path already falls back rather than aborting).
+        let input = ["", "-m", "os", "--enum-class-fallback"];
+
+        // Act
+        let result = Args::try_parse_from(input);
+
+        // Assert
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parser_enum_string_backed() {
+        // Arrange
+        let input = ["", "--ir", "schema.json", "--enum-string-backed"];
+
+        // Act
+        let args = Args::parse_from(input);
+
+        // Assert
+        assert!(args.enum_string_backed);
+    }
+
+    #[test]
+    fn test_parser_enum_string_backed_conflicts_with_live_modules() {
+        // `--enum-string-backed` is external-IR-only (RNA enum properties are strings, and
+        // the live path introspects real Python enum classes), so it cannot combine with
+        // live `-m` modules.
+        let input = ["", "-m", "os", "--enum-string-backed"];
+
+        // Act
+        let result = Args::try_parse_from(input);
+
+        // Assert
         assert!(result.is_err());
     }
 
