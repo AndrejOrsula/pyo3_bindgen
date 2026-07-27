@@ -21,8 +21,8 @@ produced from one Python annotation string.
 | `bool` | `bool` | `bool` |
 | `bytes` | `Vec<u8>` | `&[u8]` |
 | `bytearray` | `Bound<'py, PyByteArray>` | `&Bound<'py, PyByteArray>` |
-| `Optional[T]` | `Option<T_owned>` | `Option<T_param>` |
-| `list[T]` | `Vec<T_owned>` | `&[T_param]` |
+| `Optional[T]` | `Option<T_owned>` | `Option<T_owned>` |
+| `list[T]` | `Vec<T_owned>` | `&[T_owned]` |
 | `set[T]` where `T` is a **mirror enum** | `HashSet<T>` | `&HashSet<T>` |
 | `set[T]` where `T` is a class / non-hashable | `Bound<'py, PySet>` | `&Bound<'py, PySet>` |
 | `dict[K, V]`, `K` hashable or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
@@ -40,6 +40,12 @@ type your IR does not define lowers to `Bound<'py, PyAny>` (owned) — it is **n
 to the missing name. So you may prune types from the IR freely; references to pruned types degrade, they
 do not break the build. (Note: the owned type is `Bound<'py, PyAny>`, not `Py<PyAny>`.)
 
+**Container elements never borrow.** In parameter position only the *outermost* type borrows; a
+container's element type stays the owned `T_owned`. So an `Optional[str]` parameter is `Option<String>`
+(not `Option<&str>`), a `list[str]` parameter is `&[String]` (not `&[&str]`), and a `dict[str, int]`
+parameter is `&HashMap<String, i64>`. The `T_param` column is the *top-level* borrow; nested elements
+read from the `T_owned` column.
+
 ## Structural lowering
 
 | IR shape | Lowering |
@@ -51,6 +57,13 @@ do not break the build. (Note: the owned type is `Bound<'py, PyAny>`, not `Py<Py
 | static / class method | inherent `pub fn` on the newtype |
 | class with in-IR bases | `#[repr(transparent)]` newtype + `<Base>Methods` supertraits + zero-cost upcasts |
 | **base class not in the IR** | **hard error** — the one non-degradable rule (fix your IR: include the base, or drop the `base_classes` entry) |
+
+> **Emission-scope caveat.** "Not in the IR" means absent from the *schema*. A base that *is* in the IR
+> but lies outside the **emission scope** — e.g. it lives in a sibling submodule and `traverse_submodules`
+> is off — is not a hard error: its `<Base>Methods` supertrait and zero-cost upcast are dropped with a
+> `base_class_out_of_scope` **warning**, and the subclass still generates without that base's inherited
+> surface. Keep every class you name as a base inside the emitted set (the default
+> `traverse_submodules = true` does this) to retain the supertrait wiring.
 
 ## Enum semantics
 
@@ -105,9 +118,10 @@ output (name sets are sorted before emission). Guarded by
 | `--lenient-ir` | `lenient_external_ir` | accept the RNA-shaped IR in the tables above | off (strict) |
 | `--no-inherent-forwarders` | `generate_inherent_forwarders` (inverted) | drop the inherent per-method forwarders; members reached via `*Methods` traits | forwarders on |
 | `--enum-class-fallback` | `enum_ir_class_fallback` | degrade a non-representable enum to an owning class newtype instead of aborting (see "Non-representable enum fallback") | off (abort) |
+| `--enum-string-backed` | `enum_ir_string_backed` | round-trip a mirror enum's values as the member **name string** rather than importing a backing Python `enum` class — required when the IR's enums have no importable class (e.g. Blender RNA enums, whose names are synthetic) | off (import backing class) |
 
-Both, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are not
-renamed, removed, or repurposed without a major version bump and a CHANGELOG note.
+These flags, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are
+not renamed, removed, or repurposed without a major version bump and a CHANGELOG note.
 
 ## Raw-fallback escape hatch (IR path)
 

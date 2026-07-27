@@ -354,16 +354,35 @@ impl PyEnum {
         let repr_attr = int_values
             .is_some()
             .then(|| quote::quote! { #[repr(i128)] });
+        // Surface the otherwise-silent Ord/repr loss: an `IntEnum` whose members are not all
+        // parseable as unique `i128` values degrades to a plain mirror (no `#[repr(i128)]`, no
+        // derived `Ord`), so callers lose value-ordered comparison. Warn so it is observable.
+        if matches!(self.kind, PyEnumKind::IntEnum) && int_values.is_none() {
+            crate::report::warn(
+                diagnostics,
+                "enum_intenum_ord_dropped",
+                self.name.to_py(),
+                format!(
+                    "IntEnum '{}' has members whose integer values are missing, non-numeric, \
+                     out of i128 range, or duplicated; emitting a plain mirror without \
+                     #[repr(i128)] or a derived Ord.",
+                    self.name
+                ),
+            );
+        }
         let variant_defs = self.variants.iter().enumerate().map(|(index, variant)| {
             let variant_ident: syn::Ident = (&variant.rust_ident).try_into()?;
             let py_name = &variant.py_name;
             let doc = format!(
                 " Python enum member `{object_name}.{}` with value `{}`.",
-                variant.py_name, variant.value_repr
+                doc_span(&variant.py_name),
+                doc_span(&variant.value_repr)
             );
-            // Only emit the alias when it differs from the variant identifier:
-            // rustc rejects `#[doc(alias = X)]` when X equals the item's own name.
-            let doc_alias = (py_name != &variant_ident.to_string())
+            // Only emit the alias when it differs from the variant identifier (rustc rejects
+            // `#[doc(alias = X)]` when X equals the item's own name) AND is a legal alias
+            // payload -- a raw member name with a quote/whitespace would compile-error, so a
+            // validated IR must still yield a buildable crate: drop the alias, keep the member.
+            let doc_alias = (py_name != &variant_ident.to_string() && is_valid_doc_alias(py_name))
                 .then(|| quote::quote! { #[doc(alias = #py_name)] });
             // Mirror the real Python value as an explicit discriminant so the derived
             // `Ord` above matches Python's int ordering instead of declaration order.
@@ -387,9 +406,11 @@ impl PyEnum {
             let py_name = &alias.py_name;
             let doc = format!(
                 " Python enum alias `{object_name}.{}` for `{object_name}.{}` with value `{}`.",
-                alias.py_name, alias.target_py_name, alias.value_repr
+                doc_span(&alias.py_name),
+                doc_span(&alias.target_py_name),
+                doc_span(&alias.value_repr)
             );
-            let doc_alias = (py_name != &alias_ident.to_string())
+            let doc_alias = (py_name != &alias_ident.to_string() && is_valid_doc_alias(py_name))
                 .then(|| quote::quote! { #[doc(alias = #py_name)] });
             Result::Ok(quote::quote! {
                 #[doc = #doc]
@@ -685,4 +706,27 @@ fn stable_type_string_attr(
         .extract::<String>()
         .ok()
         .filter(|value| !value.is_empty())
+}
+
+/// Whether `value` is accepted by rustc as a `#[doc(alias = "...")]` payload. rustc rejects an
+/// empty alias, any leading/trailing whitespace, and any `"`/`'` or whitespace-other-than-a-
+/// plain-space (tab, newline, ...). A member whose Python name violates this still generates
+/// under its sanitized Rust ident; only the searchable alias is dropped, so a validated IR
+/// never yields a non-compiling crate.
+fn is_valid_doc_alias(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && !value
+            .chars()
+            .any(|c| c == '"' || c == '\'' || (c.is_whitespace() && c != ' '))
+}
+
+/// Neutralizes control characters (newlines, tabs, ...) in a value interpolated into a
+/// generated doc comment, so an IR-authored member name or value repr cannot inject a fenced
+/// code block (a rustdoc doctest) or otherwise break the single-line comment.
+fn doc_span(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }

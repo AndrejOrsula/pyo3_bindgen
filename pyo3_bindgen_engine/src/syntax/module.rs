@@ -228,6 +228,14 @@ impl Module {
     /// the drift gate deterministic and independent of any Python interpreter.
     pub fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
+        // The module's own name is validated here too (not only its children below): an empty
+        // name reaches `Path::name()` during generation and would otherwise surface far from
+        // the ingestion boundary.
+        if name.is_empty() {
+            return Err(crate::PyBindgenError::CodegenError(
+                "Module name must not be empty".to_owned(),
+            ));
+        }
 
         // Every emitted item derives its Rust ident from the last segment of its dotted
         // name via `Path::name()` (`segments.last()`), which panics on an empty path.
@@ -842,7 +850,7 @@ impl Module {
                 ))
             })?;
         let emitted_imports = if cfg.generate_imports {
-            self.emitted_imports(cfg, top_level_modules)?
+            self.emitted_imports(cfg, top_level_modules, state.diagnostics)?
         } else {
             Vec::new()
         };
@@ -1223,6 +1231,7 @@ impl Module {
         &'a self,
         cfg: &Config,
         top_level_modules: &[Self],
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<Vec<EmittedImport<'a>>> {
         let mut value_names = self.module_value_name_plan(cfg);
         let mut emitted = Vec::new();
@@ -1235,6 +1244,16 @@ impl Module {
                 .iter()
                 .find_map(|module| module.emitted_rust_path(&import.origin, cfg))
             else {
+                crate::report::warn(
+                    diagnostics,
+                    "import_origin_unresolved",
+                    import.target.to_py(),
+                    format!(
+                        "re-exported import '{}' -> '{}' was dropped: its origin is not an \
+                         emitted symbol in any top-level module.",
+                        import.target, import.origin
+                    ),
+                );
                 continue;
             };
             let mut alias = rust_ident(import.target.name(), kind).ok_or_else(|| {

@@ -81,6 +81,7 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
         &mut module_paths,
         &mut definition_paths,
         &mut class_paths,
+        0,
     )?;
     if cfg.generate_preludes {
         let canonical_module_paths = module_paths
@@ -211,6 +212,7 @@ fn schema_mentions_collection(modules: &[crate::schema::ModuleIr], cfg: &crate::
     scan_root_support(modules, cfg, true, true, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_modules(
     modules: &[crate::schema::ModuleIr],
     parent_module: Option<&str>,
@@ -219,7 +221,17 @@ fn validate_modules(
     module_paths: &mut rustc_hash::FxHashSet<String>,
     definition_paths: &mut rustc_hash::FxHashMap<String, &'static str>,
     class_paths: &mut rustc_hash::FxHashSet<String>,
+    depth: usize,
 ) -> Result<()> {
+    // Bound submodule-nesting recursion so a pathologically deep in-memory `SchemaIr` (the
+    // JSON path is already capped by serde's recursion limit) fails with a clear error
+    // instead of overflowing the stack.
+    const MAX_SUBMODULE_DEPTH: usize = 256;
+    if depth > MAX_SUBMODULE_DEPTH {
+        return Err(PyBindgenError::CodegenError(format!(
+            "external IR submodule nesting exceeds the supported depth ({MAX_SUBMODULE_DEPTH})"
+        )));
+    }
     for module in modules {
         // Flat dotted top-level IR is canonicalized under a synthetic root before
         // generation. With traversal disabled, that authored child is structural
@@ -526,6 +538,7 @@ fn validate_modules(
             module_paths,
             definition_paths,
             class_paths,
+            depth + 1,
         )?;
     }
     Ok(())

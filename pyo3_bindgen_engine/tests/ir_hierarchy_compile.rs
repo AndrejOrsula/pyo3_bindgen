@@ -530,6 +530,7 @@ fn contract_module() -> ModuleIr {
             property("m.Holder.colors", "set[m.Color]", false),
             property("m.Holder.opaque", "m.NotInThisIr", true),
             property("m.Holder.children", "Collection[m.Base]", true),
+            property("m.Holder.matrix", "Array[float; 2, 3]", true),
         ],
     };
     ModuleIr {
@@ -591,6 +592,13 @@ fn external_ir_contract_shapes_lower_as_documented() {
     assert!(
         generated.contains("PyCollection"),
         "Collection[...] must lower to the PyCollection wrapper:\n{generated}"
+    );
+    // A fixed-shape `Array[float; 2, 3]` lowers to a row-major nested fixed array
+    // `[[f64; 3]; 2]` -- guards the dimension-nesting (`.rev()`) in `into_rs`.
+    let compact = generated.replace(' ', "");
+    assert!(
+        compact.contains("[[f64;3];2]") || compact.contains("[[f64;3usize];2usize]"),
+        "Array[float; 2, 3] must lower to a nested fixed array [[f64; 3]; 2]:\n{generated}"
     );
 
     // Byte-determinism: the same IR regenerates byte-identically (no HashMap/HashSet

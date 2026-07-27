@@ -149,10 +149,13 @@ fn is_plain_ascii_ident(value: &str) -> bool {
     chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-/// Whether `value` is a Rust keyword that `syn` refuses to parse as a bare identifier
-/// (and which must therefore be `r#`-escaped). Covers the strict and reserved keyword sets
-/// (including the 2018 additions `async`/`await`/`dyn`/`try`); weak keywords such as
-/// `union` and `macro_rules` are *not* included because `syn` accepts them as identifiers.
+/// Whether `value` is a Rust keyword that must be `r#`-escaped to be used as a bare
+/// identifier. Covers the strict and reserved keyword sets (including the 2018 additions
+/// `async`/`await`/`dyn`/`try` and the edition-2024 reserved `gen`); weak keywords such as
+/// `union` and `macro_rules` are *not* included because they are valid identifiers.
+/// `gen` is escaped unconditionally (`r#gen` is valid in every edition) so generated code
+/// compiles in an edition-2024 downstream crate, even if the resolved `syn` still accepts a
+/// bare `gen`.
 fn is_rust_keyword(value: &str) -> bool {
     matches!(
         value,
@@ -206,6 +209,7 @@ fn is_rust_keyword(value: &str) -> bool {
             | "virtual"
             | "yield"
             | "try"
+            | "gen"
     )
 }
 
@@ -366,5 +370,13 @@ mod tests {
                 "py_to_rs fast path diverged from syn for {value:?}",
             );
         }
+    }
+
+    #[test]
+    fn gen_keyword_is_raw_escaped_for_edition_2024() {
+        // `gen` is a reserved keyword in Rust 2024: a bare `gen` item fails to compile in a
+        // 2024 downstream crate. `r#gen` is valid in every edition, so it is always escaped --
+        // independently of whether the resolved `syn` yet treats `gen` as a keyword.
+        assert_eq!(Ident::from_py("gen").as_rs(), "r#gen");
     }
 }

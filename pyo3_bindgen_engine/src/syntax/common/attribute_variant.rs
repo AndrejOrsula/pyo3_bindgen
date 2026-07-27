@@ -1,7 +1,4 @@
-use crate::{
-    syntax::{Ident, Path},
-    Result,
-};
+use crate::{syntax::Path, Result};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyModule;
@@ -76,13 +73,10 @@ impl AttributeVariant {
         // Closure and type-variable classification need the attribute type's defining
         // module and name. Fetch them lazily here -- the common submodule/class/function/
         // method attributes returned above never consult them.
-        let attr_type_name = Ident::from_py(
-            attr_type
-                .name()
-                .map(|n| n.to_string())
-                .unwrap_or_default()
-                .as_str(),
-        );
+        // `attr_type.name()` can be empty/absent for a pathological metaclass; keep it a raw
+        // string (an empty one is harmless here) rather than `Ident::from_py`, which
+        // debug-asserts on empty input. It is only compared against the literal "partial".
+        let attr_type_name = attr_type.name().map(|n| n.to_string()).unwrap_or_default();
         let attr_type_module = Path::from_py(
             &attr_type
                 .getattr(pyo3::intern!(py, "__module__"))
@@ -91,7 +85,7 @@ impl AttributeVariant {
         );
 
         let is_closure =
-            attr_type_module.to_py().as_str() == "functools" && attr_type_name.as_py() == "partial";
+            attr_type_module.to_py().as_str() == "functools" && attr_type_name == "partial";
         if is_closure {
             return Ok(Self::Closure);
         }

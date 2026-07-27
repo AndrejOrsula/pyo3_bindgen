@@ -436,6 +436,28 @@ impl std::str::FromStr for Type {
                 let inner_type = Self::from_str(elem_str.trim())?;
                 Self::FixedArray(Box::new(inner_type), dims)
             }
+            // Capitalized `typing` spellings of the PEP 585 builtin generics. A forward-ref
+            // or external-IR string such as "List[int]" (also "typing.List[int]", whose
+            // prefix is stripped above) must lower identically to the live-object path, which
+            // normalizes `typing.List` to the `list` builtin. Rewrite only the head and defer
+            // to the lowercase arm below; without this the annotation silently degrades to
+            // `PyAny` under `from __future__ import annotations`. Only the *subscripted* forms
+            // are handled -- a bare `List`/`Set`/... is far more likely to be a user class.
+            g if g.ends_with(']') && g.starts_with("List[") => {
+                Self::from_str(&["list", &g["List".len()..]].concat())?
+            }
+            g if g.ends_with(']') && g.starts_with("Dict[") => {
+                Self::from_str(&["dict", &g["Dict".len()..]].concat())?
+            }
+            g if g.ends_with(']') && g.starts_with("Set[") => {
+                Self::from_str(&["set", &g["Set".len()..]].concat())?
+            }
+            g if g.ends_with(']') && g.starts_with("FrozenSet[") => {
+                Self::from_str(&["frozenset", &g["FrozenSet".len()..]].concat())?
+            }
+            g if g.ends_with(']') && g.starts_with("Tuple[") => {
+                Self::from_str(&["tuple", &g["Tuple".len()..]].concat())?
+            }
             dict if dict.starts_with("dict[") && dict.ends_with(']') => {
                 let mut inner_types = dict
                     .strip_prefix("dict[")
@@ -857,6 +879,31 @@ mod tests {
         assert_eq!(
             parsed_python_annotation(pyo3::ffi::c_str!("'package.Widget'")),
             Type::Other("package.Widget".to_owned())
+        );
+    }
+
+    #[test]
+    fn capitalized_typing_generics_lower_like_lowercase_builtins() {
+        // Under `from __future__ import annotations` a `typing.List[int]` forward ref reaches
+        // `from_str` as the string "List[int]"; it must lower identically to "list[int]"
+        // (Vec<i64>) instead of degrading to PyAny.
+        for (upper, lower) in [
+            ("List[int]", "list[int]"),
+            ("Dict[str, int]", "dict[str, int]"),
+            ("Set[int]", "set[int]"),
+            ("FrozenSet[int]", "frozenset[int]"),
+            ("Tuple[int, str]", "tuple[int, str]"),
+        ] {
+            assert_eq!(
+                upper.parse::<Type>().unwrap(),
+                lower.parse::<Type>().unwrap(),
+                "capitalized `{upper}` must lower like `{lower}`",
+            );
+        }
+        // A bare capitalized name (no subscript) stays a user-class reference, not a container.
+        assert_eq!(
+            "Listener".parse::<Type>().unwrap(),
+            Type::Other("Listener".to_owned())
         );
     }
 
