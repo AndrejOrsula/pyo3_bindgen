@@ -19,7 +19,7 @@ usage() {
 Usage: scripts/compile-sweep.sh [--tier stdlib|heavy|all] [--require-heavy]
 
 Generate real Python modules with pyo3_bindgen and assert the output compiles. This is a
-thin wrapper around `pyo3_bindgen_engine/tests/compile_sweep.rs`, which owns the target
+thin wrapper around `crates/pyo3_bindgen_engine/tests/compile_sweep.rs`, which owns the target
 matrix, so the script and CI can never drift apart.
 
   --tier stdlib    stdlib targets only (hermetic: no third-party package required)

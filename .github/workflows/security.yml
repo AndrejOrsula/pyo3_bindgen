@@ -23,10 +23,10 @@ jobs:
         include:
           - manifest: Cargo.toml
             fixture_dir: ""
-          - manifest: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
-            fixture_dir: pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
-          - manifest: pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
-            fixture_dir: pyo3_bindgen_engine/tests/fixtures/numpy_consumer
+          - manifest: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
+            fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
+          - manifest: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
+            fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

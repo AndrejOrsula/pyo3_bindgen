@@ -1729,8 +1729,9 @@ mod tests {{
             .env(
                 "CARGO_TARGET_DIR",
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .expect("engine crate must have a workspace parent")
+                    .ancestors()
+                    .find(|directory| directory.join("Cargo.lock").is_file())
+                    .expect("engine crate must belong to a locked workspace")
                     .join("target/property-safety-runtime"),
             )
             .output()

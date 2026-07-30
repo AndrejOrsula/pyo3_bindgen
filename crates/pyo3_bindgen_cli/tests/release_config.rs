@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> Option<PathBuf> {
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = crate_dir.parent()?.to_owned();
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    manifest.contains("[workspace]").then_some(root)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|directory| {
+            std::fs::read_to_string(directory.join("Cargo.toml"))
+                .is_ok_and(|manifest| manifest.contains("[workspace]"))
+        })
+        .map(Path::to_path_buf)
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -206,6 +209,59 @@ fn minor_version(version: &str) -> String {
 }
 
 #[test]
+fn workspace_layout_separates_publishable_crates_from_examples() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let manifest =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
+    let members = bounded_section(&manifest, "members = [", "]", "workspace manifest");
+    let default_members =
+        bounded_section(&manifest, "default-members = [", "]", "workspace manifest");
+
+    for package in [
+        "pyo3_bindgen",
+        "pyo3_bindgen_cli",
+        "pyo3_bindgen_engine",
+        "pyo3_bindgen_macros",
+    ] {
+        let package_path = format!("crates/{package}");
+        assert!(
+            root.join(&package_path).join("Cargo.toml").is_file(),
+            "{package} should live under crates/"
+        );
+        assert!(
+            !root.join(package).exists(),
+            "{package} should not remain at the workspace root"
+        );
+        assert!(
+            members.contains(&format!("\"{package_path}\""))
+                && default_members.contains(&format!("\"{package_path}\"")),
+            "{package_path} should be an explicit workspace and default member"
+        );
+    }
+
+    assert!(
+        members.contains("\"examples\"") && !default_members.contains("\"examples\""),
+        "examples should be a non-default workspace member"
+    );
+    let examples_manifest = std::fs::read_to_string(root.join("examples/Cargo.toml"))
+        .expect("examples manifest should exist");
+    assert!(
+        examples_manifest.contains("publish = false"),
+        "examples package must remain unpublished"
+    );
+    for dependency in ["pyo3_bindgen", "pyo3_bindgen_engine", "pyo3_bindgen_macros"] {
+        assert!(
+            manifest.contains(&format!(
+                "{dependency} = {{ path = \"crates/{dependency}\","
+            )),
+            "{dependency} workspace dependency should use its crates/ path"
+        );
+    }
+}
+
+#[test]
 fn release_version_examples_track_workspace_package_version() {
     let Some(root) = workspace_root() else {
         return;
@@ -224,7 +280,7 @@ fn release_version_examples_track_workspace_package_version() {
     );
 
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("pyo3_bindgen/src/lib.rs"))
+    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version);
 
@@ -261,7 +317,7 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
 
     for fixture in ["num_complex_consumer", "numpy_consumer"] {
         let fixture = root
-            .join("pyo3_bindgen_engine/tests/fixtures")
+            .join("crates/pyo3_bindgen_engine/tests/fixtures")
             .join(fixture);
         let manifest = std::fs::read_to_string(fixture.join("Cargo.toml.fixture"))
             .expect("feature consumer manifest should exist");
@@ -279,12 +335,12 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
     }
 
     for source in [
-        "pyo3_bindgen_engine/tests/bindgen.rs",
-        "pyo3_bindgen_engine/tests/gymnasium_dogfood.rs",
-        "pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs",
-        "pyo3_bindgen_engine/tests/module_methods.rs",
-        "pyo3_bindgen_engine/tests/property_safety.rs",
-        "pyo3_bindgen_engine/tests/schema_ir.rs",
+        "crates/pyo3_bindgen_engine/tests/bindgen.rs",
+        "crates/pyo3_bindgen_engine/tests/gymnasium_dogfood.rs",
+        "crates/pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs",
+        "crates/pyo3_bindgen_engine/tests/module_methods.rs",
+        "crates/pyo3_bindgen_engine/tests/property_safety.rs",
+        "crates/pyo3_bindgen_engine/tests/schema_ir.rs",
     ] {
         let source_text =
             std::fs::read_to_string(root.join(source)).expect("consumer test source should exist");
@@ -960,8 +1016,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "security workflow should refresh advisory evidence on a schedule"
     );
     for required in [
-        "pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
-        "pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
+        "crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
+        "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
         "Cargo.toml.fixture",
         "Cargo.lock.fixture",
         "EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1; cargo-deny 0.20.2",
@@ -1012,7 +1068,7 @@ fn pyo3_version_examples_track_workspace_pin() {
     let pyo3_minor_version = minor_version(&pyo3_version);
 
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("pyo3_bindgen/src/lib.rs"))
+    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
 
@@ -1051,7 +1107,7 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
     );
 
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("pyo3_bindgen/src/lib.rs"))
+    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
 
     for (name, document) in [

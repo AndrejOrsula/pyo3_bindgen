@@ -79,12 +79,16 @@ On its own, the generated Rust code does not provide any performance benefits ov
 
 ## Overview
 
-The workspace contains these packages:
+Publishable packages live under [`crates/`](crates/README.md); runnable,
+non-publishable usage examples live under [`examples/`](examples/):
 
-- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
-- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
-- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/pyo3_bindgen_engine):** The underlying engine for generation of bindings
-- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/pyo3_bindgen_macros):** Procedural macros for in-place generation
+- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
+- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
+- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
+- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
+
+Design notes, regression records, and release material are indexed under
+[`docs/`](docs/README.md).
 
 Features of `pyo3_bindgen`:
 
@@ -229,7 +233,7 @@ macro before generation begins.
 
 This project is in early development, and as such, the API of the generated bindings is not yet stable.
 
-- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some preliminary results for version `0.3` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer):
+- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some preliminary results for version `0.3` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer):
   - `sys`: 1.24 ms (0.66k total LoC)
   - `os`: 8.38 ms (3.88k total LoC)
   - `numpy`: 1.02 s (294k total LoC)

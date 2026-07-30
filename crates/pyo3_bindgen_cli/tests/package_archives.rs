@@ -8,15 +8,18 @@ const PACKAGES: &[&str] = &[
     "pyo3_bindgen_macros",
 ];
 
-fn workspace_root() -> PathBuf {
+fn workspace_root() -> Option<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("CLI crate should have a parent directory")
-        .to_path_buf()
+        .ancestors()
+        .find(|directory| {
+            std::fs::read_to_string(directory.join("Cargo.toml"))
+                .is_ok_and(|manifest| manifest.contains("[workspace]"))
+        })
+        .map(Path::to_path_buf)
 }
 
 fn source_workspace() -> Option<(PathBuf, String)> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
     manifest.contains("[workspace]").then_some((root, manifest))
 }
@@ -85,7 +88,7 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
         .expect("workspace README should be readable");
 
     for package in PACKAGES {
-        let package_dir = root.join(package);
+        let package_dir = root.join("crates").join(package);
         assert_eq!(
             std::fs::read(package_dir.join("LICENSE-MIT"))
                 .expect("package MIT license should be readable"),
@@ -146,7 +149,7 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
     assert!(readme.contains(&format!("{release_root}LICENSE-APACHE")));
     assert!(!readme.contains("](LICENSE-MIT)"));
     assert!(!readme.contains("](LICENSE-APACHE)"));
-    assert!(!readme.contains("](./pyo3_bindgen_engine/"));
+    assert!(!readme.contains("](./crates/pyo3_bindgen_engine/"));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 **Audience:** tools that emit a `SchemaIr` JSON document for pyo3_bindgen's `--ir` path. This is the lowering guarantee producers can target instead of reverse-engineering the emitter.
 
 **Scope & stability.** The mappings below are the intended, tested contract of the `--ir` path. They are
-guarded by the fixture in `pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs`
+guarded by the fixture in `crates/pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs`
 (`external_ir_contract_shapes_lower_as_documented` + the flag-enum and no-forwarders oracles): every row
 that changes must change that fixture too. Treat a mapping change as an **emission-changing** release
 (see "Versioning").

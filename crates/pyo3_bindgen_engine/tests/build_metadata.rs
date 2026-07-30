@@ -29,12 +29,8 @@ fn pyo3_version_parser_rejects_non_exact_requirements() {
 #[test]
 fn compiled_pyo3_version_matches_resolved_manifest() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let expected = [
-        manifest_dir.join("Cargo.toml"),
-        manifest_dir.join("../Cargo.toml"),
-    ]
-    .into_iter()
-    .find_map(|path| {
+    let expected = manifest_dir.ancestors().find_map(|directory| {
+        let path = directory.join("Cargo.toml");
         let manifest = std::fs::read_to_string(path).ok()?;
         build_support::parse_pyo3_version(&manifest).map(str::to_owned)
     });

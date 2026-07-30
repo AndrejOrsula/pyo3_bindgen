@@ -1,21 +1,18 @@
 [workspace]
 members = [
+    # Publishable packages
+    "crates/pyo3_bindgen",
+    "crates/pyo3_bindgen_cli",
+    "crates/pyo3_bindgen_engine",
+    "crates/pyo3_bindgen_macros",
     # Examples of usage
     "examples",
-    # Public API
-    "pyo3_bindgen",
-    # CLI tool
-    "pyo3_bindgen_cli",
-    # The underlying engine
-    "pyo3_bindgen_engine",
-    # Procedural macros
-    "pyo3_bindgen_macros",
 ]
 default-members = [
-    "pyo3_bindgen",
-    "pyo3_bindgen_cli",
-    "pyo3_bindgen_engine",
-    "pyo3_bindgen_macros",
+    "crates/pyo3_bindgen",
+    "crates/pyo3_bindgen_cli",
+    "crates/pyo3_bindgen_engine",
+    "crates/pyo3_bindgen_macros",
 ]
 resolver = "2"
 
@@ -31,9 +28,9 @@ rust-version = "1.83"
 version = "0.6.0"
 
 [workspace.dependencies]
-pyo3_bindgen = { path = "pyo3_bindgen", version = "0.6.0" }
-pyo3_bindgen_engine = { path = "pyo3_bindgen_engine", version = "0.6.0" }
-pyo3_bindgen_macros = { path = "pyo3_bindgen_macros", version = "0.6.0" }
+pyo3_bindgen = { path = "crates/pyo3_bindgen", version = "0.6.0" }
+pyo3_bindgen_engine = { path = "crates/pyo3_bindgen_engine", version = "0.6.0" }
+pyo3_bindgen_macros = { path = "crates/pyo3_bindgen_macros", version = "0.6.0" }
 
 assert_cmd = { version = "=2.1.1" }
 clap = { version = ">=4.5, <4.6", features = ["derive"] }
