@@ -111,7 +111,10 @@ Without these generator features, `complex` remains a `Bound<PyComplex>` and an
 > Live generation imports and introspects the requested Python modules. Imports,
 > descriptors, and package initialization can execute arbitrary code with the
 > generator process's privileges. Only introspect trusted Python environments;
-> use a reviewed external `SchemaIr` for untrusted or isolated inputs.
+> use a reviewed external `SchemaIr` for untrusted or isolated inputs. Temporary
+> restoration of known standard-library sentinels handles synchronous callbacks,
+> but is not a transaction: cyclic or deferred finalizers can run later and retain
+> their ordinary Python side effects.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
@@ -218,7 +221,9 @@ pyo3_bindgen -m os sys numpy -o bindings.rs
 
 The IR path does not initialize, attach to, or execute a Python interpreter. The
 generator itself still builds on PyO3 and may retain the platform's normal
-`libpython` link/load requirement.
+`libpython` link/load requirement. Release packaging uses a shared, linkable
+CPython because static-only interpreters can fail while linking the procedural
+macro before generation begins.
 
 ## Status
 

@@ -376,6 +376,66 @@ class Choice(Enum):
     }
 
     #[test]
+    fn test_cli_rejects_direct_ir_artifact_aliases_without_clobbering_input() {
+        let temp_dir = temp_dir("rejects_direct_ir_artifact_aliases");
+        let original = minimal_ir_json();
+
+        for (case, write_argument) in [("output", "--output"), ("report", "--report")] {
+            let ir_path = temp_dir.join(format!("{case}.json"));
+            fs::write(&ir_path, &original).unwrap();
+
+            let mut cmd = cli_command();
+            cmd.arg("--ir")
+                .arg(&ir_path)
+                .arg(write_argument)
+                .arg(&ir_path)
+                .assert()
+                .failure()
+                .stderr(
+                    predicate::str::contains("--ir")
+                        .and(predicate::str::contains("must refer to different files")),
+                );
+
+            assert_eq!(
+                fs::read_to_string(&ir_path).unwrap(),
+                original,
+                "{write_argument} must not replace its IR input"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_symlinked_ir_artifact_alias_without_clobbering_input() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("rejects_symlinked_ir_artifact_alias");
+        let ir_path = temp_dir.join("schema.json");
+        let ir_alias = temp_dir.join("schema-alias.json");
+        let original = minimal_ir_json();
+        fs::write(&ir_path, &original).unwrap();
+        symlink(&ir_path, &ir_alias).unwrap();
+
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_alias)
+            .arg("--output")
+            .arg(&ir_path)
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("--ir")
+                    .and(predicate::str::contains("must refer to different files")),
+            );
+
+        assert_eq!(fs::read_to_string(&ir_path).unwrap(), original);
+        assert!(fs::symlink_metadata(ir_alias)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
     fn test_cli_rejects_concurrent_writer_for_same_artifact_set() {
         // Arrange
         let temp_dir = temp_dir("rejects_concurrent_writer_for_same_artifact_set");
@@ -383,6 +443,10 @@ class Choice(Enum):
         let marker = temp_dir.join("import-started");
         let output = temp_dir.join("bindings.rs");
         let report = temp_dir.join("report.json");
+        let first_temp = temp_dir.join("first-temp");
+        let second_temp = temp_dir.join("second-temp");
+        fs::create_dir_all(&first_temp).unwrap();
+        fs::create_dir_all(&second_temp).unwrap();
         write_slow_python_module(&python_dir);
 
         let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
@@ -390,6 +454,9 @@ class Choice(Enum):
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
             .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .env("TMPDIR", &first_temp)
+            .env("TMP", &first_temp)
+            .env("TEMP", &first_temp)
             .args(["-m", "slow_bindgen_module", "--output"])
             .arg(&output)
             .arg("--report")
@@ -406,6 +473,9 @@ class Choice(Enum):
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", temp_dir.join("second-marker"))
             .env("PYO3_BINDGEN_TEST_DELAY", "0")
+            .env("TMPDIR", &second_temp)
+            .env("TMP", &second_temp)
+            .env("TEMP", &second_temp)
             .args(["-m", "slow_bindgen_module", "--output"])
             .arg(&output)
             .arg("--report")
@@ -429,6 +499,220 @@ class Choice(Enum):
             report_json["outputs"][0]["hash"],
             pyo3_bindgen::stable_hash(&bindings)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_late_parent_symlink_before_any_artifact_delivery() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("rejects_late_parent_symlink");
+        let python_dir = temp_dir.join("python");
+        let marker = temp_dir.join("import-started");
+        let real_dir = temp_dir.join("real");
+        let alias_dir = temp_dir.join("alias");
+        let output = real_dir.join("bindings.rs");
+        let report = alias_dir.join("bindings.rs");
+        fs::create_dir_all(&real_dir).unwrap();
+        write_slow_python_module(&python_dir);
+
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let child = child
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path(&marker);
+
+        // The report parent was missing when identities and locks were captured.
+        // Retarget it while generation is paused so it now aliases the output.
+        symlink(&real_dir, &alias_dir).unwrap();
+
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("changed identity during generation"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !output.exists(),
+            "the whole write set must be revalidated before output delivery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_case_only_symlink_retarget_before_artifact_delivery() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("rejects_case_only_symlink_retarget");
+        let python_dir = temp_dir.join("python");
+        let marker = temp_dir.join("import-started");
+        let lower_dir = temp_dir.join("target");
+        let upper_dir = temp_dir.join("TARGET");
+        let alias_dir = temp_dir.join("alias");
+        fs::create_dir_all(&lower_dir).unwrap();
+        match fs::create_dir(&upper_dir) {
+            Ok(()) => {}
+            // A case-insensitive Unix volume cannot model this regression.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+            Err(error) => panic!("failed to create case-distinct fixture: {error}"),
+        }
+        if lower_dir.canonicalize().unwrap() == upper_dir.canonicalize().unwrap() {
+            return;
+        }
+        symlink(&lower_dir, &alias_dir).unwrap();
+        write_slow_python_module(&python_dir);
+        let requested_output = alias_dir.join("bindings.rs");
+
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let child = child
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&requested_output)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path(&marker);
+
+        fs::remove_file(&alias_dir).unwrap();
+        symlink(&upper_dir, &alias_dir).unwrap();
+
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("changed identity during generation"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !lower_dir.join("bindings.rs").exists() && !upper_dir.join("bindings.rs").exists(),
+            "a retargeted path must fail before writing either frozen or current destination"
+        );
+    }
+
+    #[test]
+    fn test_cli_rejects_invalid_report_targets_before_generation_or_side_effects() {
+        let temp_dir = temp_dir("rejects_invalid_report_targets");
+        let python_dir = temp_dir.join("python");
+        write_slow_python_module(&python_dir);
+
+        for (case, report, expected_error) in [
+            (
+                "trailing-separator",
+                "report/",
+                "must end in a normal file name",
+            ),
+            (
+                "trailing-current-dir",
+                "report/.",
+                "must end in a normal file name",
+            ),
+            (
+                "trailing-parent-dir",
+                "created/..",
+                "must end in a normal file name",
+            ),
+            (
+                "existing-directory",
+                "report-directory",
+                "is not a regular file",
+            ),
+        ] {
+            let case_dir = temp_dir.join(case);
+            fs::create_dir_all(&case_dir).unwrap();
+            if case == "existing-directory" {
+                fs::create_dir(case_dir.join(report)).unwrap();
+            }
+            let marker = case_dir.join("import-started");
+            let output = case_dir.join("bindings.rs");
+
+            let mut cmd = cli_command();
+            cmd.current_dir(&case_dir)
+                .env("PYTHONPATH", &python_dir)
+                .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+                .env("PYO3_BINDGEN_TEST_DELAY", "0")
+                .args([
+                    "-m",
+                    "slow_bindgen_module",
+                    "--output",
+                    "bindings.rs",
+                    "--report",
+                    report,
+                ])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(expected_error));
+
+            assert!(!marker.exists(), "{case} reached Python generation");
+            assert!(!output.exists(), "{case} delivered output");
+            assert!(
+                !case_dir.join("created").exists(),
+                "{case} created a rejected parent directory"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cli_relative_artifacts_remain_bound_to_invocation_directory_after_python_chdir() {
+        let temp_dir = temp_dir("relative_artifacts_survive_python_chdir");
+        let invocation_dir = temp_dir.join("invocation");
+        let changed_dir = temp_dir.join("changed");
+        let python_dir = temp_dir.join("python");
+        fs::create_dir_all(&invocation_dir).unwrap();
+        fs::create_dir_all(&changed_dir).unwrap();
+        fs::create_dir_all(&python_dir).unwrap();
+        fs::write(
+            python_dir.join("chdir_bindgen_module.py"),
+            r#"
+import os
+os.chdir(os.environ["PYO3_BINDGEN_TEST_CHDIR"])
+
+def ready():
+    return True
+"#,
+        )
+        .unwrap();
+
+        let mut cmd = cli_command();
+        cmd.current_dir(&invocation_dir)
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_CHDIR", &changed_dir)
+            .args([
+                "-m",
+                "chdir_bindgen_module",
+                "--output",
+                "bindings.rs",
+                "--report",
+                "report.json",
+            ])
+            .assert()
+            .success();
+
+        let output = invocation_dir.join("bindings.rs");
+        let report = invocation_dir.join("report.json");
+        assert!(fs::read_to_string(&output)
+            .unwrap()
+            .contains("pub fn ready"));
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+        assert_eq!(
+            report_json["outputs"][0]["path"],
+            output.display().to_string()
+        );
+        assert!(!changed_dir.join("bindings.rs").exists());
+        assert!(!changed_dir.join("report.json").exists());
     }
 
     #[cfg(windows)]
@@ -525,13 +809,13 @@ class Choice(Enum):
     }
 
     #[test]
-    fn test_cli_check_error_is_not_masked_by_report_write_failure() {
-        // Arrange: stale output guarantees a check failure; a directory cannot be
-        // replaced by the report file on any supported platform.
+    fn test_cli_check_rejects_report_directory_before_reading_output() {
+        // An unusable report path is rejected before check-mode generation or reads.
         let temp_dir = temp_dir("check_error_is_not_masked_by_report_write_failure");
         let output = temp_dir.join("bindings.rs");
         let report_directory = temp_dir.join("report-directory");
-        fs::write(&output, "stale bindings\n").unwrap();
+        let original = "stale bindings\n";
+        fs::write(&output, original).unwrap();
         fs::create_dir(&report_directory).unwrap();
 
         // Act
@@ -543,18 +827,15 @@ class Choice(Enum):
             .arg(&report_directory)
             .assert();
 
-        // Assert: the primary check diagnostic remains the leading failure.
-        assert.failure().stderr(
-            predicate::str::contains("generated output drift detected")
-                .and(predicate::str::contains("Failed to write report")),
-        );
+        assert
+            .failure()
+            .stderr(predicate::str::contains("is not a regular file"));
+        assert_eq!(fs::read_to_string(output).unwrap(), original);
         assert!(report_directory.is_dir());
     }
 
     #[test]
-    fn test_cli_output_write_failure_is_reported_instead_of_masked() {
-        // Arrange: an existing directory at the output path guarantees the final
-        // artifact write fails, while the report path stays normally writable.
+    fn test_cli_rejects_output_directory_before_writing_report() {
         let temp_dir = temp_dir("output_write_failure_is_reported_instead_of_masked");
         let output_directory = temp_dir.join("bindings.rs");
         let report = temp_dir.join("report.json");
@@ -569,19 +850,10 @@ class Choice(Enum):
             .arg(&report)
             .assert();
 
-        // Assert: the write failure is surfaced on stderr, and the report file
-        // records the failure rather than staying stale or unwritten.
         assert
             .failure()
-            .stderr(predicate::str::contains("Failed to write to file"));
-        let report_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_write_failed"));
-        assert_eq!(report_json["outputs"], serde_json::json!([]));
+            .stderr(predicate::str::contains("is not a regular file"));
+        assert!(!report.exists());
         assert!(output_directory.is_dir());
     }
 
@@ -646,11 +918,11 @@ class Choice(Enum):
         assert_eq!(fs::read_to_string(output).unwrap(), original);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn test_cli_rejects_case_insensitive_output_report_alias_before_writing() {
-        // Arrange: neither spelling exists, so collision detection cannot rely on
-        // canonicalizing a pre-existing final component.
+    fn test_cli_conservatively_rejects_case_varied_output_report_paths() {
+        // Arrange: neither spelling exists, so collision detection cannot rely on a
+        // pre-existing file identity. The mounted filesystem may be case-insensitive
+        // even when the host OS normally uses case-sensitive volumes.
         let temp_dir = temp_dir("rejects_case_insensitive_output_report_alias");
 
         // Act
@@ -672,6 +944,55 @@ class Choice(Enum):
             "--output/--output-dir and --report must refer to different files",
         ));
         assert!(!temp_dir.join("bindings.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_hard_linked_output_report_alias_before_writing() {
+        let temp_dir = temp_dir("rejects_hard_linked_output_report_alias");
+        let output = temp_dir.join("bindings.rs");
+        let report = temp_dir.join("report.json");
+        let original = "existing bindings\n";
+        fs::write(&output, original).unwrap();
+        fs::hard_link(&output, &report).unwrap();
+
+        let mut cmd = cli_command();
+        cmd.args(["-m", "sys", "--output"])
+            .arg(&output)
+            .args(["--report"])
+            .arg(&report)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--output/--output-dir and --report must refer to different files",
+            ));
+
+        assert_eq!(fs::read_to_string(output).unwrap(), original);
+        assert_eq!(fs::read_to_string(report).unwrap(), original);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cli_rejects_missing_case_and_unicode_normalization_aliases_on_macos() {
+        let temp_dir = temp_dir("rejects_macos_missing_artifact_aliases");
+
+        for (case, output, report) in [
+            ("case", "Bindings.rs", "bindings.rs"),
+            ("normalization", "\u{e9}.rs", "e\u{301}.rs"),
+        ] {
+            let case_dir = temp_dir.join(case);
+            fs::create_dir(&case_dir).unwrap();
+            let mut cmd = cli_command();
+            cmd.current_dir(&case_dir)
+                .args(["-m", "sys", "--output", output, "--report", report])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "--output/--output-dir and --report must refer to different files",
+                ));
+
+            assert!(fs::read_dir(case_dir).unwrap().next().is_none());
+        }
     }
 
     #[cfg(windows)]
@@ -863,6 +1184,38 @@ class Choice(Enum):
             .assert();
 
         // Assert
+        assert.failure().stderr(predicate::str::contains(
+            "--output/--output-dir and --report must refer to different files",
+        ));
+        assert!(!output.exists());
+    }
+
+    /// A missing component before `..` must not stop identity resolution before the
+    /// symlink has been applied. Both arguments still name one not-yet-created file.
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_symlinked_missing_parent_dotdot_output_report_alias() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("rejects_symlinked_missing_parent_dotdot_output_report_alias");
+        let real_dir = temp_dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, temp_dir.join("alias")).unwrap();
+        let output = real_dir.join("bindings.rs");
+
+        let mut cmd = cli_command();
+        let assert = cmd
+            .current_dir(&temp_dir)
+            .args([
+                "-m",
+                "sys",
+                "--output",
+                "real/bindings.rs",
+                "--report",
+                "alias/missing/../bindings.rs",
+            ])
+            .assert();
+
         assert.failure().stderr(predicate::str::contains(
             "--output/--output-dir and --report must refer to different files",
         ));
@@ -1243,6 +1596,64 @@ class Permission(Flag):
         .to_string()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_rejects_ir_with_dotdot_after_file_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("rejects_ir_with_dotdot_after_file_symlink");
+        let request_dir = temp_dir.join("request");
+        let target_dir = temp_dir.join("target");
+        fs::create_dir_all(&request_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("file"), "not a directory").unwrap();
+        fs::write(target_dir.join("schema.json"), minimal_ir_json()).unwrap();
+        symlink(target_dir.join("file"), request_dir.join("link")).unwrap();
+
+        let requested_ir = request_dir.join("link").join("..").join("schema.json");
+        let report = temp_dir.join("report.json");
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&requested_ir)
+            .arg("--report")
+            .arg(&report)
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("Failed to read IR file"));
+
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "ir_read_failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_accepts_ir_with_dotdot_after_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("accepts_ir_with_dotdot_after_directory_symlink");
+        let request_dir = temp_dir.join("request");
+        let target_dir = temp_dir.join("target");
+        let deep_dir = target_dir.join("deep");
+        fs::create_dir_all(&request_dir).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(target_dir.join("schema.json"), minimal_ir_json()).unwrap();
+        symlink(&deep_dir, request_dir.join("link")).unwrap();
+
+        let requested_ir = request_dir.join("link").join("..").join("schema.json");
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&requested_ir)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("pub mod mymod"));
+    }
+
     #[test]
     fn test_cli_ir_generates_rust_to_stdout() {
         // Arrange: write a minimal SchemaIr JSON to a temp file
@@ -1381,8 +1792,7 @@ class Permission(Flag):
     }
 
     #[test]
-    fn test_cli_generation_error_is_not_masked_by_report_write_failure() {
-        // Arrange
+    fn test_cli_rejects_report_directory_before_live_introspection() {
         let temp_dir = temp_dir("generation_error_is_not_masked_by_report_write_failure");
         let report_directory = temp_dir.join("report-directory");
         fs::create_dir(&report_directory).unwrap();
@@ -1394,11 +1804,9 @@ class Permission(Flag):
             .arg(&report_directory)
             .assert();
 
-        // Assert: both facts are visible, with the generation error retained.
-        assert.failure().stderr(
-            predicate::str::contains("Failed to parse the content")
-                .and(predicate::str::contains("Failed to write report")),
-        );
+        assert
+            .failure()
+            .stderr(predicate::str::contains("is not a regular file"));
         assert!(report_directory.is_dir());
     }
 }

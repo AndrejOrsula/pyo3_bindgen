@@ -23,7 +23,11 @@ impl Import {
     }
 
     pub(crate) fn is_generated_reexport(&self) -> bool {
-        self.import_type == ImportType::SubmoduleReexport && self.origin != self.target
+        self.import_type != ImportType::ExternalImport && self.origin != self.target
+    }
+
+    pub(crate) fn is_nonidentity(&self) -> bool {
+        self.origin != self.target
     }
 
     pub fn generate(
@@ -32,23 +36,10 @@ impl Import {
         emitted_origin: &Path,
         alias: &syn::Ident,
     ) -> Result<proc_macro2::TokenStream> {
-        // For now, we only generate imports for submodule reexports
-        if self.import_type != ImportType::SubmoduleReexport {
-            return Ok(proc_macro2::TokenStream::new());
-        }
-
         // Skip identity imports
         if self.origin == self.target {
             return Ok(proc_macro2::TokenStream::new());
         }
-
-        // Determine the visibility of the import based on its type
-        let visibility = match self.import_type {
-            ImportType::ExternalImport | ImportType::PackageReexport => {
-                proc_macro2::TokenStream::new()
-            }
-            ImportType::SubmoduleReexport => quote::quote! { pub },
-        };
 
         // Generate the path to the target module
         let relative_path: std::result::Result<syn::Path, _> =
@@ -63,7 +54,7 @@ impl Import {
             };
 
             Ok(quote::quote! {
-                #visibility use #relative_path #maybe_alias;
+                pub use #relative_path #maybe_alias;
             })
         } else {
             Ok(proc_macro2::TokenStream::new())

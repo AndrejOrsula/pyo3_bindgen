@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
@@ -51,7 +51,7 @@ jobs:
           - stable
           - beta
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
@@ -70,7 +70,7 @@ jobs:
         if: ${{ matrix.toolchain == 'beta' }}
         with:
           toolchain: beta
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install pinned Python dogfood dependency
@@ -135,11 +135,8 @@ jobs:
       # The heavy third-party targets normally skip when absent. This lane makes
       # absence a hard failure and pins the packages whose surface is inspected.
       PYO3_BINDGEN_REQUIRE_HEAVY: "1"
-      # Deliberately outside the workspace `target/` so `rust-cache` neither saves nor
-      # prunes the throwaway crates' artifacts.
-      PYO3_BINDGEN_SWEEP_TARGET_DIR: ${{ runner.temp }}/sweep-target
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
@@ -148,7 +145,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: stable
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install pinned Python sweep dependencies
@@ -157,6 +154,11 @@ jobs:
           "numpy==2.2.4" "pandas==2.3.3" "scipy==1.15.3"
           "PyYAML==6.0.2" "requests==2.32.3" "gymnasium==1.3.0"
       - name: Warm the shared sweep target directory
+        env:
+          # Deliberately outside the workspace `target/` so `rust-cache` neither saves
+          # nor prunes the throwaway crates' artifacts. `runner` context is valid at
+          # step scope, but not in job-level `env`.
+          PYO3_BINDGEN_SWEEP_TARGET_DIR: ${{ runner.temp }}/sweep-target
         # The sweep spawns `cargo check` in throwaway crates that all share
         # PYO3_BINDGEN_SWEEP_TARGET_DIR. Building the pinned pyo3 once here keeps the
         # first batch from paying for it.
@@ -164,14 +166,16 @@ jobs:
           # Take the pyo3 pin from the workspace manifest (never hardcoded), matching what
           # build.rs exposes and the sweep crates consume, so the warmed pyo3 can never drift
           # from the one the batches build.
-          pyo3_version="$(sed -n 's/^pyo3 = { version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-          if [ -z "${pyo3_version}" ]; then echo "could not parse pyo3 pin from Cargo.toml" >&2; exit 1; fi
+          pyo3_requirement="$(sed -n 's/^pyo3 = { version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ -z "${pyo3_requirement}" ]; then echo "could not parse pyo3 pin from Cargo.toml" >&2; exit 1; fi
           mkdir -p "${PYO3_BINDGEN_SWEEP_TARGET_DIR}" "${RUNNER_TEMP}/sweep-warm/src"
           cd "${RUNNER_TEMP}/sweep-warm"
-          printf '[package]\nname = "sweep_warm"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n[workspace]\n[dependencies]\npyo3 = { version = "=%s", default-features = false, features = ["py-clone"] }\n' "${pyo3_version}" > Cargo.toml
+          printf '[package]\nname = "sweep_warm"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n[workspace]\n[dependencies]\npyo3 = { version = "%s", default-features = false, features = ["py-clone"] }\n' "${pyo3_requirement}" > Cargo.toml
           : > src/lib.rs
           CARGO_TARGET_DIR="${PYO3_BINDGEN_SWEEP_TARGET_DIR}" cargo check --quiet
       - name: Compile sweep
+        env:
+          PYO3_BINDGEN_SWEEP_TARGET_DIR: ${{ runner.temp }}/sweep-target
         # `--test-threads=1` is mandatory: the batches share one cargo target directory.
         # `--nocapture` keeps any `SKIPPED heavy target ...` notice visible; libtest hides
         # the output of passing tests, which would make an all-skipped run look green.
@@ -192,14 +196,14 @@ jobs:
           - windows-2025
           - macos-15
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: stable
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Native workspace test
@@ -214,7 +218,7 @@ jobs:
       PYO3_CROSS_PYTHON_VERSION: "3.10"
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
@@ -248,14 +252,14 @@ jobs:
           - "3.14"
           - "3.14t"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: stable
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python }}
       - name: Test interpreter boundary
@@ -266,7 +270,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
@@ -274,7 +278,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Test abi3-py310
@@ -287,14 +291,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
       - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: stable
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "pypy3.11"
       - name: Compile supported PyPy surface
@@ -318,7 +322,7 @@ jobs:
       PYO3_CROSS_PYTHON_IMPLEMENTATION: "GraalVM"
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
@@ -347,7 +351,7 @@ jobs:
           - manifest: pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
             fixture_dir: pyo3_bindgen_engine/tests/fixtures/numpy_consumer
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Materialize locked consumer fixture

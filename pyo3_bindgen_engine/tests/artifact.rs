@@ -69,6 +69,27 @@ fn rust_artifact_formats_hashes_and_checks_generated_code() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+#[test]
+fn rust_artifact_rejects_missing_final_name_before_creating_parent() {
+    let directory = temp_dir("artifact_missing_final_name");
+    let rejected_parent = directory.join("created");
+    let output = rejected_parent.join("..");
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let error = artifact.write(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("has no file name"));
+    assert!(
+        !rejected_parent.exists(),
+        "filename validation must run before parent creation"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn rust_artifact_writes_near_component_limit_destination_without_staging_leaks() {
@@ -118,6 +139,75 @@ fn text_check_rejects_non_utf8_existing_content() {
     let error = artifact.check(&output).unwrap_err();
 
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn text_check_rejects_a_directory_without_reading_it() {
+    let directory = temp_dir("artifact_check_directory");
+    let output = directory.join("bindings.rs");
+    std::fs::create_dir(&output).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let error = artifact.check(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("not a regular file"));
+    assert!(output.is_dir());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn text_check_rejects_a_symlink_without_following_it() {
+    use std::os::unix::fs::symlink;
+
+    let directory = temp_dir("artifact_check_symlink");
+    let target = directory.join("target.rs");
+    let output = directory.join("bindings.rs");
+    std::fs::write(&target, "pub fn generated() {}\n").unwrap();
+    symlink(&target, &output).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let error = artifact.check(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("symbolic link"));
+    assert!(std::fs::symlink_metadata(&output)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn text_check_rejects_a_unix_socket_without_opening_it() {
+    use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+
+    let directory = temp_dir("artifact_check_socket");
+    let output = directory.join("bindings.sock");
+    let listener = UnixListener::bind(&output).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let error = artifact.check(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("not a regular file"));
+    assert!(std::fs::symlink_metadata(&output)
+        .unwrap()
+        .file_type()
+        .is_socket());
+    drop(listener);
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -216,6 +306,52 @@ fn rust_artifact_refuses_a_symlink_destination() {
         .unwrap()
         .file_type()
         .is_symlink());
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn rust_artifact_refuses_a_directory_destination() {
+    let directory = temp_dir("artifact_directory_destination");
+    let output = directory.join("bindings.rs");
+    std::fs::create_dir(&output).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+
+    let error = artifact.write(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("not a regular file"));
+    assert!(output.is_dir(), "the destination directory must survive");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_artifact_refuses_a_unix_socket_destination() {
+    use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+
+    let directory = temp_dir("artifact_socket_destination");
+    let output = directory.join("bindings.sock");
+    let listener = UnixListener::bind(&output).unwrap();
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn replacement() {}
+    ))
+    .unwrap();
+
+    let error = artifact.write(&output).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("not a regular file"));
+    assert!(
+        std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "the destination socket must not be replaced"
+    );
+    drop(listener);
     let _ = std::fs::remove_dir_all(directory);
 }
 

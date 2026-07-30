@@ -95,6 +95,394 @@ fn builtin_classmethod_descriptor_keeps_bound_signature() {
 }
 
 #[test]
+fn live_builtin_subclass_annotations_keep_custom_identity() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            class UserId(int):
+                pass
+
+            class UserList(list):
+                pass
+
+            def echo_id(value: UserId) -> UserId:
+                return value
+
+            def echo_list(value: UserList) -> UserList:
+                return value
+        "# },
+        "mod_custom_builtin_subclasses",
+    );
+
+    assert!(
+        generated.contains("pub struct UserId {") && generated.contains("pub struct UserList {"),
+        "custom builtin subclasses must emit their own wrappers: {generated}"
+    );
+    assert!(
+        generated.contains("p_value: &UserId") && generated.contains("p_value: &UserList"),
+        "custom builtin subclass annotations must not flatten to primitive/container Rust types: {generated}"
+    );
+}
+
+#[cfg(not(Py_LIMITED_API))]
+#[test]
+fn live_datetime_annotation_is_not_flattened_to_date() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            import datetime
+
+            def identity(value: datetime.datetime) -> datetime.datetime:
+                return value
+        "# },
+        "mod_datetime_annotation",
+    );
+
+    assert!(
+        generated.contains("::pyo3::types::PyDateTime"),
+        "datetime.datetime must lower to PyDateTime: {generated}"
+    );
+    assert!(
+        !generated.contains("::pyo3::types::PyDate>"),
+        "datetime.datetime must not lower to PyDate: {generated}"
+    );
+}
+
+#[test]
+fn live_c_descriptors_remain_methods_and_plain_classes_keep_constructor() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            class Plain:
+                pass
+
+            class ListSubclass(list):
+                pass
+        "# },
+        "mod_c_descriptors",
+    );
+
+    let list_methods = generated
+        .split("pub trait ListSubclassMethods")
+        .nth(1)
+        .expect("ListSubclassMethods must be emitted");
+    assert!(
+        list_methods.contains("fn append<'py>(") && list_methods.contains("p_object:"),
+        "inherited C method descriptors must retain callable parameters: {generated}"
+    );
+
+    assert!(
+        generated.contains("#[automatically_derived]\n    impl Plain {")
+            && generated
+                .split("#[automatically_derived]\n    impl Plain {")
+                .skip(1)
+                .any(|plain_impl| plain_impl.contains("pub fn new<'py>(")),
+        "object.__init__ wrapper descriptor must seed a constructor for plain classes: {generated}"
+    );
+}
+
+#[test]
+fn live_slots_member_descriptor_emits_setter() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            class Slotted:
+                __slots__ = ("value",)
+        "# },
+        "mod_writable_slot",
+    );
+
+    assert!(
+        generated.contains("fn set_value<'py>("),
+        "writable __slots__ member descriptor must emit setter: {generated}"
+    );
+}
+
+#[test]
+fn live_literal_raw_identifier_keeps_python_lookup_name() {
+    let generated = generate_bindings("globals()['r#type'] = 7\n", "mod_literal_raw_identifier");
+
+    assert!(
+        generated.contains("::pyo3::intern!(py, \"r#type\")"),
+        "literal Python name r#type must not be looked up as type: {generated}"
+    );
+}
+
+#[test]
+fn live_zero_receiver_fallback_keeps_owning_class_path() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            import inspect
+
+            class Zero:
+                def method(self):
+                    return 1
+
+            Zero.method.__signature__ = inspect.Signature([])
+        "# },
+        "mod_zero_receiver",
+    );
+
+    assert!(
+        generated.contains("::pyo3::intern!(py, \"mod_zero_receiver\")"),
+        "fallback dispatcher must import owning module: {generated}"
+    );
+    assert!(
+        !generated.contains("::pyo3::intern!(py, \"mod_zero_receiver.Zero.method\")")
+            && !generated.contains("::pyo3::intern!(py, \"mod_zero_receiver.Zero\")"),
+        "fallback must not treat full method path as class import path: {generated}"
+    );
+}
+
+#[test]
+fn live_non_runtime_protocol_falls_back_to_untyped_alias() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            from typing import Protocol
+
+            class SupportsRun(Protocol):
+                def run(self) -> int: ...
+
+            def consume(value: SupportsRun) -> int:
+                return value.run()
+        "# },
+        "mod_protocol",
+    );
+
+    assert!(
+        generated.contains("pub type SupportsRun = ::pyo3::types::PyAny;"),
+        "non-runtime protocol must emit safe untyped alias: {generated}"
+    );
+    assert!(
+        !generated.contains("pub struct SupportsRun"),
+        "non-runtime protocol must not emit nominal wrapper with isinstance guard: {generated}"
+    );
+}
+
+#[test]
+fn live_quoted_and_forward_ref_annotations_resolve_local_class() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            from __future__ import annotations
+            import typing
+            from typing import ForwardRef, Optional
+
+            class User:
+                pass
+
+            def quoted(value: 'User') -> 'User':
+                return value
+
+            def forwarded(value):
+                return value
+
+            forwarded.__annotations__ = {
+                "value": ForwardRef("User"),
+                "return": ForwardRef("User"),
+            }
+
+            def textual(value: ForwardRef("User")) -> ForwardRef("User"):
+                return value
+
+            def nested(value: Optional[ForwardRef("User")]) -> Optional[ForwardRef("User")]:
+                return value
+
+            if hasattr(typing, "Annotated"):
+                Annotated = typing.Annotated
+
+                def annotated(value: Annotated[User, "metadata"]) -> Annotated[User, "metadata"]:
+                    return value
+            else:
+                # `typing.Annotated` was added in CPython 3.9. Keep the workspace's
+                # CPython 3.8 compatibility lane meaningful without requiring the
+                # optional `typing_extensions` package.
+                def annotated(value: User) -> User:
+                    return value
+        "# },
+        "mod_forward_refs",
+    );
+
+    for function in ["quoted", "forwarded", "textual", "annotated"] {
+        let signature = generated
+            .split(&format!("pub fn {function}<'py>("))
+            .nth(1)
+            .and_then(|rest| rest.split('{').next())
+            .unwrap_or_else(|| panic!("missing {function} signature: {generated}"));
+        assert!(
+            signature.contains("p_value: &User") && signature.contains("PyResult<User>"),
+            "{function} forward reference must resolve to local User wrapper: {signature}"
+        );
+    }
+
+    let nested = generated
+        .split("pub fn nested<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing nested signature: {generated}"));
+    assert!(
+        nested.contains("p_value: ::std::option::Option<User>")
+            && nested.contains("PyResult<::std::option::Option<User>>"),
+        "nested textual ForwardRef must resolve inside Optional: {nested}"
+    );
+}
+
+#[test]
+fn postponed_annotations_follow_wrapped_function_globals() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            from __future__ import annotations
+            import functools
+
+            _decorator_globals = {
+                "__name__": "foreign_decorators",
+                "functools": functools,
+            }
+            exec(
+                """
+            def decorate(function):
+                @functools.wraps(function)
+                def wrapper(*args, **kwargs):
+                    return function(*args, **kwargs)
+                return wrapper
+            """,
+                _decorator_globals,
+            )
+            _decorate = _decorator_globals["decorate"]
+
+            class int:
+                pass
+
+            @_decorate
+            def echo(value: int) -> int:
+                return value
+        "# },
+        "mod_cross_module_wrapper",
+    );
+
+    let signature = generated
+        .split("pub fn echo<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing wrapped function signature: {generated}"));
+    assert!(
+        signature.contains("p_value: &int") && signature.contains("PyResult<int>"),
+        "`inspect.signature` and annotation globals must follow the same wrapped function: \
+         {signature}"
+    );
+}
+
+#[test]
+fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            from __future__ import annotations
+
+            List = list
+            Dict = dict
+            Sequence = list
+            Type = type
+
+            def lists(value: List[int]) -> Sequence[str]:
+                return [str(item) for item in value]
+
+            def dictionaries(value: Dict[str, int]) -> Dict[str, int]:
+                return value
+
+            def types(value: Type[int]) -> Type[int]:
+                return value
+        "# },
+        "mod_builtin_type_aliases",
+    );
+
+    let lists = generated
+        .split("pub fn lists<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing aliased-list signature: {generated}"));
+    assert!(
+        lists.contains("p_value: &[i64]") && lists.contains("PyResult<Vec<::std::string::String>>"),
+        "aliases to `list` must retain concrete list semantics: {lists}"
+    );
+
+    let dictionaries = generated
+        .split("pub fn dictionaries<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing aliased-dict signature: {generated}"));
+    assert!(
+        dictionaries.contains("p_value: &::std::collections::HashMap<::std::string::String, i64>",)
+            && dictionaries
+                .contains("PyResult<::std::collections::HashMap<::std::string::String, i64>>",),
+        "aliases to `dict` must retain dictionary semantics: {dictionaries}"
+    );
+
+    let types = generated
+        .split("pub fn types<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing aliased-type signature: {generated}"));
+    assert!(
+        types.contains("p_value: &::pyo3::Bound<'py, ::pyo3::types::PyType>")
+            && types.contains("PyResult<::pyo3::Bound<'py, ::pyo3::types::PyType>>"),
+        "aliases to `type` must retain type-object semantics: {types}"
+    );
+}
+
+#[test]
+fn typing_extensions_metadata_is_an_alias_not_a_mutable_property() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            try:
+                from typing_extensions import Self as BackportSelf
+            except ImportError:
+                class _SelfMetadata:
+                    pass
+                _SelfMetadata.__module__ = "typing_extensions"
+                BackportSelf = _SelfMetadata()
+
+            try:
+                from typing_extensions import TypeAliasType as _TypeAliasType
+                BackportAlias = _TypeAliasType("BackportAlias", int)
+            except ImportError:
+                class _AliasMetadata:
+                    pass
+                _AliasMetadata.__module__ = "typing_extensions"
+                BackportAlias = _AliasMetadata()
+        "# },
+        "mod_typing_extensions_metadata",
+    );
+
+    assert!(
+        generated.contains("pub type BackportSelf = ::pyo3::types::PyAny;")
+            && generated.contains("pub type BackportAlias = ::pyo3::types::PyAny;"),
+        "typing_extensions metadata must be classified as an annotation alias: {generated}"
+    );
+    assert!(
+        !generated.contains("pub fn Backport") && !generated.contains("set_Backport"),
+        "typing_extensions metadata must not expose mutable property accessors: {generated}"
+    );
+}
+
+#[test]
+fn ir_string_backed_enum_config_does_not_change_live_enums() {
+    let generated = generate_bindings_with_config(
+        indoc::indoc! { r#"
+            from enum import Enum
+
+            class Color(Enum):
+                RED = "red"
+        "# },
+        "mod_live_enum_ir_config",
+        pyo3_bindgen_engine::Config {
+            enum_ir_string_backed: true,
+            ..Default::default()
+        },
+    );
+
+    assert!(
+        generated.contains("let enum_type =")
+            && !generated.contains("PyString::new(py, self.as_py_name())"),
+        "IR-only string-backed switch must not change live enum runtime conversion: {generated}"
+    );
+}
+
+#[test]
 fn bindgen_report_tracks_modules_outputs_and_warnings() {
     let cfg = pyo3_bindgen_engine::Config {
         generate_provenance: false,
@@ -889,18 +1277,20 @@ fn generated_fixture_compiles_and_runs() {
     let _ = std::fs::remove_dir_all(&crate_dir);
     std::fs::create_dir_all(crate_dir.join("src")).unwrap();
 
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
-        indoc::indoc! { r#"
-            [package]
-            name = "pyo3_bindgen_runtime_smoke"
-            version = "0.0.0"
-            edition = "2021"
-            publish = false
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_runtime_smoke"
+version = "0.0.0"
+edition = "2021"
+publish = false
 
-            [dependencies]
-            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
-        "# },
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
     )
     .unwrap();
 
@@ -1036,18 +1426,20 @@ fn generated_enum_fixture_compiles_and_runs() {
     let _ = std::fs::remove_dir_all(&crate_dir);
     std::fs::create_dir_all(crate_dir.join("src")).unwrap();
 
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
-        indoc::indoc! { r#"
-            [package]
-            name = "pyo3_bindgen_enum_runtime_smoke"
-            version = "0.0.0"
-            edition = "2021"
-            publish = false
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_enum_runtime_smoke"
+version = "0.0.0"
+edition = "2021"
+publish = false
 
-            [dependencies]
-            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
-        "# },
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
     )
     .unwrap();
 
@@ -1159,7 +1551,7 @@ fn documented_methods(count: usize) -> String {
 fn live_deduplicates_inherited_members_via_supertraits() {
     // A deep hierarchy: `Base` carries the bulk of the members (enough to clear the cost
     // model's root-support break-even), inherited by `Mid` and `Leaf`. Deduplication should
-    // share them through `*Methods` supertrait bounds rather than re-declaring them on
+    // share them through `*Methods` supertrait bounds rather than redeclaring them on
     // every subclass.
     let base_methods = documented_methods(20);
     let code = format!(
@@ -1201,7 +1593,7 @@ fn live_deduplicates_inherited_members_via_supertraits() {
 
     // Per-member reduplication factor: an inherited method is emitted only on its owner
     // under dedup (its `*Methods` declaration plus the owner's own inherent forwarder),
-    // reached by every subclass through the supertrait -- but re-declared on all three
+    // reached by every subclass through the supertrait -- but redeclared on all three
     // classes under the flat model. So the flat count is exactly 3x the dedup count. The
     // aggregate size check below would miss a *partial* drop (one subclass keeps the member)
     // that still nets smaller; this pins it exactly.
@@ -1214,7 +1606,7 @@ fn live_deduplicates_inherited_members_via_supertraits() {
     assert_eq!(
         flat_m0,
         3 * dedup_m0,
-        "the flat model must re-declare m0 on all 3 classes, dedup only on its owner \
+        "the flat model must redeclare m0 on all 3 classes, dedup only on its owner \
          (dedup {dedup_m0} vs flat {flat_m0})"
     );
 
@@ -1225,6 +1617,412 @@ fn live_deduplicates_inherited_members_via_supertraits() {
         dedup.len(),
         flat.len()
     );
+}
+
+#[test]
+fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
+    // `A` stores postponed, unqualified `Token` annotations that resolve through module
+    // `a`'s import. Module `c` declares a *different* Token. Replaying A's signature in
+    // C's ordinary local namespace therefore binds the wrong nominal wrapper and fails
+    // when delegated through AMethods. Conversely, A's unbound `ChildOnly` annotation
+    // must remain PyAny even though C declares that name: Python resolves annotations in
+    // the defining function's globals, never the subclass module's globals. Exercise a
+    // method plus mutable-property getter/setter so all inherited forwarder shapes stay
+    // covered.
+    pyo3::Python::initialize();
+    let generated = pyo3::Python::attach(|py| {
+        use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule, PyModuleMethods};
+
+        let package_name = "mod_live_owner_local_forwarder";
+        let package = PyModule::new(py, package_name).unwrap();
+        package.setattr("__path__", PyList::empty(py)).unwrap();
+        let types = PyModule::new(py, &format!("{package_name}.types")).unwrap();
+        let a = PyModule::new(py, &format!("{package_name}.a")).unwrap();
+        let b = PyModule::new(py, &format!("{package_name}.b")).unwrap();
+        let c = PyModule::new(py, &format!("{package_name}.c")).unwrap();
+        let sys_modules = py
+            .import("sys")
+            .unwrap()
+            .getattr("modules")
+            .unwrap()
+            .cast_into::<PyDict>()
+            .unwrap();
+        for (name, module) in [
+            (package_name.to_owned(), &package),
+            (format!("{package_name}.types"), &types),
+            (format!("{package_name}.a"), &a),
+            (format!("{package_name}.b"), &b),
+            (format!("{package_name}.c"), &c),
+        ] {
+            sys_modules.set_item(name, module).unwrap();
+        }
+        package.setattr("types", &types).unwrap();
+        package.setattr("a", &a).unwrap();
+        package.setattr("b", &b).unwrap();
+        package.setattr("c", &c).unwrap();
+
+        py.run(
+            pyo3::ffi::c_str!("class Token:\n    pass"),
+            Some(&types.dict()),
+            None,
+        )
+        .unwrap();
+        let a_source = std::ffi::CString::new(format!(
+            "from __future__ import annotations\n\
+             from {package_name}.types import Token\n\
+             class A:\n\
+             \x20   def collide(self, value: Token) -> Token:\n\
+             \x20       return value\n\
+             \x20   def child_only(self) -> ChildOnly:\n\
+             \x20       return None\n\
+             \x20   @property\n\
+             \x20   def item(self) -> Token:\n\
+             \x20       return Token()\n\
+             \x20   @item.setter\n\
+             \x20   def item(self, value: Token) -> None:\n\
+             \x20       pass\n\
+             {}",
+            documented_methods(20),
+        ))
+        .unwrap();
+        py.run(a_source.as_c_str(), Some(&a.dict()), None).unwrap();
+        py.run(
+            pyo3::ffi::c_str!(
+                "class B:\n\
+                 \x20   def collide(self, value: int) -> int:\n\
+                 \x20       return value\n\
+                 \x20   def child_only(self) -> int:\n\
+                 \x20       return 0\n\
+                 \x20   @property\n\
+                 \x20   def item(self) -> int:\n\
+                 \x20       return 0\n\
+                 \x20   @item.setter\n\
+                 \x20   def item(self, value: int) -> None:\n\
+                 \x20       pass"
+            ),
+            Some(&b.dict()),
+            None,
+        )
+        .unwrap();
+        let c_source = std::ffi::CString::new(format!(
+            "from {package_name}.a import A\n\
+             from {package_name}.b import B\n\
+             class Token:\n\
+             \x20   pass\n\
+             class ChildOnly:\n\
+             \x20   pass\n\
+             class C(A, B):\n\
+             \x20   pass"
+        ))
+        .unwrap();
+        py.run(c_source.as_c_str(), Some(&c.dict()), None).unwrap();
+
+        let tokens = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
+            generate_provenance: false,
+            ..Default::default()
+        })
+        .modules([
+            package.clone(),
+            types.clone(),
+            a.clone(),
+            b.clone(),
+            c.clone(),
+        ])
+        .unwrap()
+        .generate()
+        .unwrap();
+
+        for name in [
+            format!("{package_name}.c"),
+            format!("{package_name}.b"),
+            format!("{package_name}.a"),
+            format!("{package_name}.types"),
+            package_name.to_owned(),
+        ] {
+            sys_modules.del_item(name).unwrap();
+        }
+        prettyplease::unparse(&syn::parse2(tokens).unwrap())
+    });
+
+    assert!(
+        generated.contains("pub trait CMethods: "),
+        "fixture must select the deduplicated model:\n{generated}"
+    );
+    let c_impl = generated
+        .rsplit("impl C {")
+        .next()
+        .and_then(|rest| rest.split("\n        }").next())
+        .expect("C's inherent collision-forwarder impl must be generated");
+    assert!(
+        c_impl.contains("pub fn collide")
+            && c_impl.contains("pub fn child_only")
+            && c_impl.contains("pub fn item")
+            && c_impl.contains("pub fn set_item")
+            && c_impl.contains("<Self as super::a::AMethods>::collide")
+            && c_impl.contains("p_value: &super::types::Token")
+            && c_impl.contains("::pyo3::PyResult<super::types::Token>")
+            && c_impl.contains("<Self as super::a::AMethods>::child_only")
+            && !c_impl.contains("::pyo3::PyResult<ChildOnly>"),
+        "inherited collision wrappers must resolve annotations in A's namespace while \
+         spelling their Rust paths relative to C:\n{c_impl}"
+    );
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_live_owner_local_forwarder_{}_{}",
+        std::process::id(),
+        unique,
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_live_owner_local_forwarder"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py-clone"] }}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("check")
+        .arg("--quiet")
+        .arg("--offline")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&crate_dir);
+
+    assert!(
+        output.status.success(),
+        "cross-module live inherited forwarders failed to compile\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn live_dedup_falls_back_when_exact_output_would_grow() {
+    let base_name = format!("Base{}", "A".repeat(5_000));
+    let methods = documented_methods(20);
+    let code = format!(
+        "class {base_name}:\n\
+        {methods}\
+        class Derived({base_name}):\n\
+        \x20   def own(self): ...\n"
+    );
+
+    let adaptive = generate_bindings(&code, "mod_dedup_long_path");
+    let flat = generate_bindings_with_config(&code, "mod_dedup_long_path", config_without_dedup());
+
+    assert_eq!(
+        adaptive, flat,
+        "adaptive live dedup must choose the flat candidate when long emitted paths make \
+         the deduplicated candidate larger"
+    );
+}
+
+#[test]
+fn live_dedup_preserves_subclass_field_reannotations() {
+    let methods = documented_methods(20);
+    let code = format!(
+        "class Base:\n\
+        \x20   value: int = 0\n\
+        {methods}\
+        class Derived(Base):\n\
+        \x20   value: str\n"
+    );
+    let dedup = generate_bindings(&code, "mod_dedup_reannotated_field");
+    let derived_methods = dedup
+        .split("pub trait DerivedMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl DerivedMethods").next())
+        .expect("DerivedMethods trait must be generated");
+
+    assert!(
+        dedup.contains("pub trait DerivedMethods: "),
+        "fixture must select the deduplicated model:\n{dedup}"
+    );
+    assert!(
+        derived_methods.contains("fn value<'py>(")
+            && derived_methods.contains("::std::string::String")
+            && derived_methods.contains("p_value: &str"),
+        "a subclass field re-annotation must remain an own typed property instead of \
+         inheriting the base property's Rust type:\n{derived_methods}"
+    );
+}
+
+#[test]
+fn live_dedup_preserves_out_of_scope_intermediate_field_reannotations() {
+    let methods = documented_methods(20);
+    let code = format!(
+        "class Base:\n\
+        \x20   value: int = 0\n\
+        {methods}\
+        class _Middle(Base):\n\
+        \x20   value: str\n\
+        class Leaf(_Middle):\n\
+        \x20   pass\n"
+    );
+    let dedup = generate_bindings(&code, "mod_dedup_intermediate_reannotation");
+    let leaf_methods = dedup
+        .split("pub trait LeafMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl LeafMethods").next())
+        .expect("LeafMethods trait must be generated");
+
+    assert!(
+        dedup.contains("pub trait LeafMethods: "),
+        "fixture must select the deduplicated model:\n{dedup}"
+    );
+    let leaf_trait_header = dedup
+        .split("pub trait LeafMethods:")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .expect("LeafMethods supertrait header must be generated");
+    assert!(
+        leaf_trait_header.contains("BaseMethods"),
+        "an in-scope grandparent must be promoted across an out-of-scope direct base:\n\
+         {leaf_trait_header}"
+    );
+    assert!(
+        leaf_methods.contains("fn value<'py>(")
+            && leaf_methods.contains("::std::string::String")
+            && leaf_methods.contains("p_value: &str"),
+        "a field re-annotation on an out-of-scope intermediate base must remain on the \
+         generated leaf instead of inheriting an older base type:\n{leaf_methods}"
+    );
+}
+
+#[test]
+fn live_dedup_does_not_mutate_imported_module_fingerprints() {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        use pyo3::types::PyModule;
+
+        let source = std::ffi::CString::new(format!(
+            "class Base:\n{}class Derived(Base):\n    def own(self): ...\n",
+            documented_methods(20)
+        ))
+        .unwrap();
+        let module = PyModule::from_code(
+            py,
+            source.as_c_str(),
+            pyo3::ffi::c_str!("mod_dedup_fingerprint.py"),
+            pyo3::ffi::c_str!("mod_dedup_fingerprint"),
+        )
+        .unwrap();
+        let generate = |deduplicate_inherited_members| {
+            pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
+                deduplicate_inherited_members,
+                generate_provenance: true,
+                ..Default::default()
+            })
+            .module(&module)
+            .unwrap()
+            .generate_with_report()
+            .unwrap()
+        };
+
+        let adaptive = generate(true);
+        let flat = generate(false);
+        let adaptive_hash = &adaptive.report.modules[0].input_hash;
+        let flat_hash = &flat.report.modules[0].input_hash;
+        assert_eq!(
+            adaptive_hash, flat_hash,
+            "an imported-module fingerprint must not depend on emission deduplication"
+        );
+        let adaptive_source = prettyplease::unparse(&syn::parse2(adaptive.tokens).unwrap());
+        assert!(
+            adaptive_source.contains("pub trait DerivedMethods: "),
+            "fixture must select the deduplicated model:\n{adaptive_source}"
+        );
+        assert!(
+            adaptive_source.contains(&format!(
+                "PYO3_BINDGEN_INPUT_HASH: &str = \"{adaptive_hash}\""
+            )),
+            "provenance token and report must use the same pre-dedup fingerprint"
+        );
+    });
+}
+
+#[test]
+fn live_dedup_ignores_submodules_disabled_for_emission() {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
+
+        let package = PyModule::new(py, "mod_dedup_pkg").unwrap();
+        let submodule = PyModule::new(py, "mod_dedup_pkg.sub").unwrap();
+        let modules = py
+            .import("sys")
+            .unwrap()
+            .getattr("modules")
+            .unwrap()
+            .cast_into::<PyDict>()
+            .unwrap();
+        modules.set_item("mod_dedup_pkg", &package).unwrap();
+        modules.set_item("mod_dedup_pkg.sub", &submodule).unwrap();
+        let base_source =
+            std::ffi::CString::new(format!("class Base:\n{}", documented_methods(20))).unwrap();
+        py.run(base_source.as_c_str(), Some(&submodule.dict()), None)
+            .unwrap();
+        package
+            .setattr("Base", submodule.getattr("Base").unwrap())
+            .unwrap();
+        py.run(
+            pyo3::ffi::c_str!(
+                "class Derived(Base):\n    def own(self, value: int) -> int:\n        return value"
+            ),
+            Some(&package.dict()),
+            None,
+        )
+        .unwrap();
+
+        let generate = |deduplicate_inherited_members| {
+            let config = pyo3_bindgen_engine::Config {
+                traverse_submodules: false,
+                deduplicate_inherited_members,
+                generate_provenance: false,
+                ..Default::default()
+            };
+            let tokens = pyo3_bindgen_engine::Codegen::new(config)
+                .modules([package.clone(), submodule.clone()])
+                .unwrap()
+                .generate()
+                .unwrap();
+            prettyplease::unparse(&syn::parse2(tokens).unwrap())
+        };
+
+        let adaptive = generate(true);
+        let flat = generate(false);
+        assert_eq!(
+            adaptive, flat,
+            "a traversal-disabled base cannot participate in deduplication because its \
+             trait/newtype is not emitted"
+        );
+        assert!(
+            adaptive.contains("fn m0<'py>") && !adaptive.contains("BaseMethods for Derived"),
+            "Derived must retain inherited members on the flat model: {adaptive}"
+        );
+        modules.del_item("mod_dedup_pkg.sub").unwrap();
+        modules.del_item("mod_dedup_pkg").unwrap();
+    });
 }
 
 #[test]
@@ -1255,7 +2053,7 @@ fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
     // A deduplicated subclass inherits INSTANCE methods through the `*Methods` supertrait,
     // but static methods, class methods and the constructor (`__init__`) lower to INHERENT
     // items that Rust does not inherit across newtypes. They must therefore stay
-    // re-declared on the subclass -- dropping them would silently make them uncallable
+    // redeclared on the subclass -- dropping them would silently make them uncallable
     // (e.g. a subclass with no own `__init__` would lose its constructor). Regression test
     // for that member-loss bug.
     let instance_methods = documented_methods(20);
@@ -1285,7 +2083,7 @@ fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
     );
 
     // The inherited constructor / static / class methods must appear on Base AND on both
-    // deduplicated subclasses (3 occurrences each) -- they are re-declared, never dropped,
+    // deduplicated subclasses (3 occurrences each) -- they are redeclared, never dropped,
     // because they lower to inherent items Rust does not inherit across newtypes.
     for (name, kind) in [
         ("new", "constructor"),
@@ -1420,21 +2218,22 @@ fn live_dedup_emits_no_root_support_when_classes_disabled() {
 }
 
 #[test]
-fn live_dedup_rejects_a_module_named_like_the_root_trait() {
+fn live_dedup_falls_back_for_a_module_named_like_the_root_trait() {
     // A top-level module named `PyObjectBase` collides with the synthetic root trait emitted
-    // for a deduplicating hierarchy. This must be rejected at generation time -- as the
-    // external-IR path already does -- not silently emitted as a colliding `pub trait` +
-    // `pub mod` at the crate root (E0428).
+    // for a deduplicating hierarchy. Adaptive live generation can avoid that optional
+    // optimization, so it must fall back to the valid flat model rather than emitting a
+    // collision or rejecting an input the historical model supports.
     let methods = documented_methods(20);
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
-    let result = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
+    let generated = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
         .module_from_str(&code, "PyObjectBase")
         .unwrap()
-        .generate();
+        .generate()
+        .expect("a dedup-only root-support collision must fall back to the flat model");
+    let generated = prettyplease::unparse(&syn::parse2(generated).unwrap());
     assert!(
-        result.is_err(),
-        "a module named like the root-support trait must be rejected when its classes \
-         deduplicate"
+        generated.contains("pub mod PyObjectBase") && !generated.contains("trait PyObjectBase"),
+        "fallback must emit only the user module, without colliding root support:\n{generated}"
     );
 }
 
@@ -1452,10 +2251,10 @@ fn live_dedup_hierarchy_compiles_and_runs() {
         \x20   def base_value(self) -> int:\n\
         \x20       return self._n\n\
         {padding}\
-        class Mid(Base):\n\
+        class _Middle(Base):\n\
         \x20   def mid_tag(self) -> str:\n\
         \x20       return \"mid\"\n\
-        class Leaf(Mid):\n\
+        class Leaf(_Middle):\n\
         \x20   def leaf_tag(self) -> str:\n\
         \x20       return \"leaf\"\n"
     );
@@ -1473,18 +2272,20 @@ fn live_dedup_hierarchy_compiles_and_runs() {
     ));
     let _ = std::fs::remove_dir_all(&crate_dir);
     std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
-        indoc::indoc! { r#"
-            [package]
-            name = "pyo3_bindgen_dedup_rt_smoke"
-            version = "0.0.0"
-            edition = "2021"
-            publish = false
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_dedup_rt_smoke"
+version = "0.0.0"
+edition = "2021"
+publish = false
 
-            [dependencies]
-            pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
-        "# },
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1494,7 +2295,14 @@ fn live_dedup_hierarchy_compiles_and_runs() {
 
 #[cfg(test)]
 mod tests {{
-    use super::mod_dedup_rt::{{self, Leaf, BaseMethods, MidMethods}};
+    use super::mod_dedup_rt::{{self, BaseMethods, Leaf, LeafMethods}};
+
+    fn inherited_through_leaf_trait<T: LeafMethods>(
+        value: &T,
+        py: pyo3::Python<'_>,
+    ) -> pyo3::PyResult<i64> {{
+        value.base_value(py)
+    }}
 
     #[test]
     fn deduplicated_hierarchy_runs() -> pyo3::PyResult<()> {{
@@ -1503,7 +2311,10 @@ mod tests {{
             let leaf = Leaf::new(py, 10)?;
             // Inherited from Base (dropped from Leaf, reached via the BaseMethods supertrait).
             assert_eq!(leaf.base_value(py)?, 10);
-            // Inherited from Mid (via the MidMethods supertrait).
+            // Generic LeafMethods bounds must inherit BaseMethods even though the direct
+            // Python base is filtered from generated bindings.
+            assert_eq!(inherited_through_leaf_trait(&leaf, py)?, 10);
+            // Owned by the omitted intermediate, so retained directly on Leaf.
             assert_eq!(leaf.mid_tag(py)?, "mid");
             // Leaf's own method (inherent forwarder).
             assert_eq!(leaf.leaf_tag(py)?, "leaf");
@@ -1537,6 +2348,7 @@ mod tests {{
 /// docstrings with escapes and non-ASCII) that its token stream exercises every rendering
 /// path the streamed hash must reproduce.
 const NONTRIVIAL_SOURCE: &str = indoc::indoc! { r#"
+    from __future__ import annotations
     from enum import Enum
 
     class Color(Enum):

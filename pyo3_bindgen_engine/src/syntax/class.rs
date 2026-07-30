@@ -2,7 +2,7 @@ use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
     MethodType, Path, Property, PropertyOwner,
 };
-use crate::{report::GenerationDiagnostic, Config, Result};
+use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
 
@@ -35,8 +35,8 @@ pub(crate) const RESOLVE_PY_TYPE_FN_NAME: &str = "__pyo3_bindgen_resolve_py_type
 /// A collection property (`Type::Collection`, lowered in `typing::into_rs`) binds
 /// to `PyCollection<Element>`. The name is deliberately **generic**: it models any
 /// Python `__len__`/`__iter__`/`__getitem__` container, with no domain concept.
-/// `typing::into_rs` references it via a module-relative path injected into
-/// `local_types` under this reserved key by `Module::generate`.
+/// `typing::into_rs` references it via a dedicated module-relative support path
+/// carried by `LocalTypes`, separate from user-defined Python type names.
 pub(crate) const COLLECTION_WRAPPER_NAME: &str = "PyCollection";
 
 /// Emit the shared, language-neutral infrastructure declared once per generation on
@@ -146,17 +146,15 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
 
 /// Generic `PyCollection<T>` wrapper, emitted once per generation (external-IR path)
 /// only when a collection-protocol type is actually used -- a class-only IR would
-/// otherwise carry it as dead code. Depends on the marker trait from
-/// [`generate_root_trait`], so it must be emitted alongside (after) that block.
+/// otherwise carry it as dead code.
 pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
-    let marker_ident = quote::format_ident!("{}", PY_TYPE_MARKER_NAME);
     let collection_ident = quote::format_ident!("{}", COLLECTION_WRAPPER_NAME);
     quote::quote! {
         #[doc = "Generic, typed wrapper over a homogeneous Python collection."]
         #[doc = ""]
         #[doc = "Models any Python container implementing the collection protocol"]
-        #[doc = "(`__len__` + `__iter__` + `__getitem__`) whose elements are all of"]
-        #[doc = "the newtype `T`. Provides length, integer indexing, string-keyed"]
+        #[doc = "(`__len__` + `__iter__` + `__getitem__`) whose elements can be"]
+        #[doc = "extracted as `T`. Provides length, integer indexing, string-keyed"]
         #[doc = "lookup, and iteration. Emitted once per generation; a collection"]
         #[doc = "property binds to `PyCollection<Element>`."]
         #[derive(Debug)]
@@ -196,19 +194,25 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             }
         }
 
-        impl<T: #marker_ident> #collection_ident<T> {
+        impl<T> #collection_ident<T> {
             #[doc = "Element at integer `index`, or `None` if out of range."]
             #[doc = ""]
             #[doc = "Swallows Python `IndexError`/`KeyError` into `None`; any other"]
             #[doc = "Python error propagates."]
-            pub fn get(
+            pub fn get<'py>(
                 &self,
-                py: ::pyo3::marker::Python<'_>,
+                py: ::pyo3::marker::Python<'py>,
                 index: usize,
-            ) -> ::pyo3::PyResult<::std::option::Option<T>> {
+            ) -> ::pyo3::PyResult<::std::option::Option<T>>
+            where
+                T: ::pyo3::prelude::FromPyObjectOwned<'py>,
+            {
                 match ::pyo3::types::PyAnyMethods::get_item(self.obj.bind(py), index) {
                     ::std::result::Result::Ok(item) => ::std::result::Result::Ok(
-                        ::std::option::Option::Some(<T as #marker_ident>::__from_obj(item.unbind())),
+                        ::std::option::Option::Some(
+                            ::pyo3::types::PyAnyMethods::extract::<T>(&item)
+                                .map_err(::std::convert::Into::<::pyo3::PyErr>::into)?,
+                        ),
                     ),
                     ::std::result::Result::Err(err)
                         if err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py)
@@ -226,14 +230,20 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             #[doc = "`KeyError`/`IndexError`/`TypeError` into `None`, so calling it on a"]
             #[doc = "non-keyed collection simply yields `None`. Any other Python error"]
             #[doc = "propagates."]
-            pub fn get_by_key(
+            pub fn get_by_key<'py>(
                 &self,
-                py: ::pyo3::marker::Python<'_>,
+                py: ::pyo3::marker::Python<'py>,
                 key: &str,
-            ) -> ::pyo3::PyResult<::std::option::Option<T>> {
+            ) -> ::pyo3::PyResult<::std::option::Option<T>>
+            where
+                T: ::pyo3::prelude::FromPyObjectOwned<'py>,
+            {
                 match ::pyo3::types::PyAnyMethods::get_item(self.obj.bind(py), key) {
                     ::std::result::Result::Ok(item) => ::std::result::Result::Ok(
-                        ::std::option::Option::Some(<T as #marker_ident>::__from_obj(item.unbind())),
+                        ::std::option::Option::Some(
+                            ::pyo3::types::PyAnyMethods::extract::<T>(&item)
+                                .map_err(::std::convert::Into::<::pyo3::PyErr>::into)?,
+                        ),
                     ),
                     ::std::result::Result::Err(err)
                         if err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py)
@@ -247,14 +257,20 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             }
 
             #[doc = "Collect every element into a `Vec`, each wrapped as `T`."]
-            pub fn iter(
+            pub fn iter<'py>(
                 &self,
-                py: ::pyo3::marker::Python<'_>,
-            ) -> ::pyo3::PyResult<::std::vec::Vec<T>> {
+                py: ::pyo3::marker::Python<'py>,
+            ) -> ::pyo3::PyResult<::std::vec::Vec<T>>
+            where
+                T: ::pyo3::prelude::FromPyObjectOwned<'py>,
+            {
                 let bound = self.obj.bind(py);
                 let mut items = ::std::vec::Vec::new();
                 for item in ::pyo3::types::PyAnyMethods::try_iter(bound)? {
-                    items.push(<T as #marker_ident>::__from_obj(item?.unbind()));
+                    items.push(
+                        ::pyo3::types::PyAnyMethods::extract::<T>(&item?)
+                            .map_err(::std::convert::Into::<::pyo3::PyErr>::into)?,
+                    );
                 }
                 ::std::result::Result::Ok(items)
             }
@@ -365,9 +381,9 @@ fn newtype_path(
     (&segments).try_into().ok()
 }
 
-/// The live class hierarchy captured for the deduplicated path: `(direct_base_classes,
-/// base_classes, member_owners)` -- see [`Class::capture_live_hierarchy`].
-type CapturedHierarchy = (Vec<Path>, Vec<Path>, Vec<(String, Path)>);
+/// The transitive live class hierarchy captured for the deduplicated path:
+/// `(base_classes, member_owners)` -- see [`Class::capture_live_hierarchy`].
+type CapturedHierarchy = (Vec<Path>, Vec<(String, Path)>);
 
 /// The tokens produced by generating one class's own members.
 struct GeneratedMembers {
@@ -381,12 +397,25 @@ struct GeneratedMembers {
     /// `(python name, forwarders)` per own member, declaration order. Empty on the
     /// live path.
     forwarders: Vec<(String, Vec<super::Forwarder>)>,
-    /// Rust identifiers already claimed for this class's own members -- including the
-    /// inherent methods on `struct_impl` (constructors, static/class methods) whose
-    /// Rust ident may differ from the Python name. Seeds the inherent-forwarder
-    /// collision set so a synthesized diamond forwarder cannot duplicate one of them
-    /// (E0201). Empty on the live path.
-    inherent_idents: Vec<String>,
+    /// `(Python name, emitted Rust identifier)` for this class's own members, including
+    /// inherent constructors/static/class methods whose Rust ident may differ from the
+    /// Python name. The origin name is required to distinguish a real override from a
+    /// canonically equivalent but distinct inherited member. Empty on the live path.
+    resolved_members: Vec<(String, String)>,
+}
+
+struct LiveClassAnnotation {
+    name: Ident,
+    annotation: Type,
+    is_instance_field: bool,
+    owner: Path,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceAssignmentPermission {
+    Allowed,
+    Denied,
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -395,14 +424,18 @@ pub struct Class {
     /// Author-supplied direct bases. Kept separate from the expanded ancestor
     /// closure so multiple direct interfaces remain visible on `*Methods`.
     ///
-    /// Excluded from the serialized fingerprint: on the external-IR path the authoritative
-    /// bases are already hashed via the schema bytes (`ir_input_hash`); on the live path
-    /// the base lists are `__mro__`-derived generation scratch, and hashing them would make
-    /// the input hash depend on the deduplication toggle even when the emitted code is
-    /// byte-identical (a change in real bases already shifts the hash through the members
-    /// `dir()` reports).
-    #[serde(skip)]
+    /// Included in imported-module fingerprints: changing direct-base order can change
+    /// Python's MRO and the emitted supertrait/upcast surface without changing anything
+    /// returned by `dir()`. It is captured regardless of the deduplication toggle so the
+    /// fingerprint remains a property of the Python input, not of generation config.
+    /// External IR uses its source-schema hash instead.
     pub direct_base_classes: Vec<Path>,
+    /// Live-dedup generation scratch: the minimal in-scope ancestor frontier used as
+    /// supertraits after out-of-scope direct bases are removed. Kept separate from the
+    /// captured direct bases so imported-module identity remains the inspected Python
+    /// input rather than a generation optimization.
+    #[serde(skip)]
+    effective_direct_base_classes: Option<Vec<Path>>,
     /// Base-class paths, ordered nearest-first (empty for a root).
     ///
     /// Populated on the external-IR path (from the schema, expanded to the full
@@ -411,7 +444,8 @@ pub struct Class {
     /// path. Consumed by [`Self::generate`] to emit the supertrait bound, the empty
     /// ancestor impls, and the zero-cost upcast impls.
     ///
-    /// Excluded from the serialized fingerprint (see `direct_base_classes`).
+    /// Excluded from the serialized fingerprint because it is the transitive,
+    /// generation-only expansion of the serialized direct-base input above.
     #[serde(skip)]
     pub base_classes: Vec<Path>,
     /// Deduplicated live path only: for each member gathered from `dir()` (by Python
@@ -457,6 +491,13 @@ impl Class {
         // Initialize lists for all members of the class
         let mut methods = Vec::new();
         let mut properties = Vec::new();
+        let annotations = Self::parse_live_annotations(cfg, class, &name, diagnostics);
+        let annotation_indices = annotations
+            .iter()
+            .enumerate()
+            .map(|(index, annotation)| (annotation.name.as_py().to_owned(), index))
+            .collect::<rustc_hash::FxHashMap<_, _>>();
+        let mut used_property_annotation_owners = rustc_hash::FxHashMap::default();
 
         // Extract the list of all attribute names in the module.
         let attr_names = class
@@ -472,6 +513,10 @@ impl Class {
             .into_iter()
             .unique()
             .collect_vec();
+        let dir_names = attr_names
+            .iter()
+            .map(|name| name.as_py().to_owned())
+            .collect::<rustc_hash::FxHashSet<_>>();
 
         for attr_name in attr_names {
             // TODO: Try to first access the attribute via __dict__ because Python's descriptor protocol might change the attributes obtained via getattr()
@@ -498,6 +543,9 @@ impl Class {
             if !is_constructor_or_callable && !cfg.is_name_allowed(&attr_name) {
                 continue;
             }
+            let declared_annotation = annotation_indices
+                .get(attr_name.as_py())
+                .map(|index| &annotations[*index]);
 
             let attr_module = Path::from_py(
                 &attr
@@ -506,13 +554,82 @@ impl Class {
                     .unwrap_or_default(),
             );
             let attr_type = attr.get_type();
+            let runtime_variant =
+                AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)?;
+            let partialmethod_type = matches!(
+                runtime_variant,
+                AttributeVariant::Function | AttributeVariant::Method | AttributeVariant::Closure
+            )
+            .then(|| {
+                Self::exact_raw_partialmethod_type(py, class, &attr_name, &attr, &runtime_variant)
+            })
+            .flatten();
+            let annotation_order = declared_annotation.and_then(|annotation| {
+                Self::annotation_runtime_order(class, attr_name.as_py(), &annotation.owner)
+            });
+            let runtime_is_callable = matches!(
+                runtime_variant,
+                AttributeVariant::Function | AttributeVariant::Method
+            ) || partialmethod_type.is_some();
+            if declared_annotation.is_some_and(|annotation| !annotation.is_instance_field) {
+                let runtime_is_property_object =
+                    matches!(runtime_variant, AttributeVariant::Property)
+                        && Property::is_python_property_object(&attr)?;
+                // ClassVar/InitVar/KW_ONLY are declaration metadata, not runtime
+                // attributes. A callable or real property still visible through the MRO
+                // therefore remains an instance API even when the pseudo annotation is
+                // declared on a nearer subclass. (`None` means ownership could not be
+                // established, so retain the conservative skip.)
+                let runtime_override_wins = annotation_order.is_some()
+                    && (runtime_is_callable || runtime_is_property_object);
+                if !runtime_override_wins {
+                    continue;
+                }
+            }
+            let annotation_declares_effective_field = declared_annotation
+                .is_some_and(|annotation| annotation.is_instance_field)
+                && match annotation_order {
+                    Some(std::cmp::Ordering::Less) => true,
+                    Some(std::cmp::Ordering::Equal) => {
+                        !runtime_is_callable
+                            || declared_annotation.is_some_and(|annotation| {
+                                Self::is_exact_dataclass_field(
+                                    class,
+                                    &annotation.owner,
+                                    attr_name.as_py(),
+                                )
+                            })
+                    }
+                    Some(std::cmp::Ordering::Greater) | None => false,
+                };
 
-            if !is_constructor_or_callable && !cfg.is_module_allowed(&attr_module) {
+            if !is_constructor_or_callable
+                && !annotation_declares_effective_field
+                && !cfg.is_module_allowed(&attr_module)
+            {
                 continue;
             }
 
             let attr_name_full = name.join(&attr_name.clone().into());
-            match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)? {
+            // An own instance-field declaration is authoritative over the class/default
+            // value's runtime category. This matters for dataclass fields whose default is
+            // a function/class/module and for fields shadowing an inherited callable:
+            // the generated `__init__` stores an ordinary instance value even though
+            // `getattr(Class, name)` still sees the callable descriptor/default.
+            let variant = if annotation_declares_effective_field && !is_constructor_or_callable {
+                AttributeVariant::Property
+            } else if partialmethod_type.is_some() {
+                // `partialmethod` applies the descriptor protocol before returning the
+                // class attribute. Static/class sources therefore appear here as an
+                // exact `functools.partial`, normally classified as a class closure and
+                // dropped. Exact raw-descriptor evidence proves this partial is instead
+                // a real class API method; arbitrary partial-valued class attributes
+                // remain unsupported closures.
+                AttributeVariant::Method
+            } else {
+                runtime_variant
+            };
+            match variant {
                 AttributeVariant::Import => {
                     crate::report::warn(
                         diagnostics,
@@ -552,11 +669,13 @@ impl Class {
                         attr_name_full,
                         FunctionType::Method {
                             class_path: name.clone(),
-                            typ: match attr_name.as_py() {
-                                "__init__" => MethodType::Constructor,
-                                "__call__" => MethodType::Callable,
-                                _ => MethodType::Unknown,
-                            },
+                            typ: partialmethod_type.clone().unwrap_or_else(|| {
+                                match attr_name.as_py() {
+                                    "__init__" => MethodType::Constructor,
+                                    "__call__" => MethodType::Callable,
+                                    _ => MethodType::Unknown,
+                                }
+                            }),
                         },
                         diagnostics,
                     )?;
@@ -583,11 +702,77 @@ impl Class {
                     );
                 }
                 AttributeVariant::Property => {
-                    let property =
-                        Property::parse(cfg, &attr, attr_name_full, PropertyOwner::Class)?;
+                    let parsed_property = Property::parse_with_live_annotation(
+                        cfg,
+                        &attr,
+                        attr_name_full,
+                        PropertyOwner::Class,
+                        declared_annotation.map(|annotation| &annotation.annotation),
+                        diagnostics,
+                    )?;
+                    let mut property = parsed_property.property;
+                    let assignment_permission =
+                        Self::instance_assignment_permission(py, class, attr_name.as_py());
+                    // A Python `property` object's getter/setter signatures are the
+                    // authoritative annotations. Plain annotated values and slot/member
+                    // descriptors have no such accessor signatures, so use the owning
+                    // class's declaration instead of the descriptor/value object's type.
+                    let has_property_accessor = Property::is_python_property_object(&attr)?;
+                    if parsed_property.used_declared_annotation {
+                        if let Some(annotation) = declared_annotation {
+                            used_property_annotation_owners
+                                .insert(attr_name.as_py().to_owned(), annotation.owner.clone());
+                        }
+                    }
+                    if !has_property_accessor {
+                        if let Some(annotation) = declared_annotation {
+                            // A class annotation makes a plain class/default value an
+                            // instance field, but cannot make an inherited readonly data
+                            // descriptor writable: data descriptors take precedence over
+                            // the instance dictionary during assignment. Writable slots
+                            // retain the mutability already proven by `Property::parse`.
+                            let allow_instance_assignment =
+                                Self::annotated_field_is_mutable(py, class, attr_name.as_py())
+                                    && Self::annotation_allows_instance_assignment(
+                                        class,
+                                        attr_name.as_py(),
+                                    );
+                            property.apply_live_annotation(
+                                annotation.annotation.clone(),
+                                allow_instance_assignment,
+                            );
+                        }
+                    }
+                    // Explicit property setters and proven writable slot descriptors are
+                    // strong runtime API evidence, so an arbitrary custom `__setattr__`
+                    // remains fail-soft (`PyResult` reports any runtime rejection). A
+                    // generated frozen-dataclass setter is recognizable, however, and
+                    // deterministically rejects exact-class or frozen-field assignment.
+                    property.restrict_live_mutability(!matches!(
+                        assignment_permission,
+                        InstanceAssignmentPermission::Denied
+                    ));
                     properties.push(property);
                 }
             }
+        }
+
+        // Plain and dataclass fields may exist only in `__annotations__`: `dir(Class)`
+        // does not expose them until an instance receives a value. Add those declarations
+        // after ordinary attributes, preserving annotation order while avoiding duplicate
+        // accessors for descriptors/default values already handled above.
+        for annotation in annotations {
+            if !annotation.is_instance_field || dir_names.contains(annotation.name.as_py()) {
+                continue;
+            }
+            used_property_annotation_owners
+                .insert(annotation.name.as_py().to_owned(), annotation.owner.clone());
+            let is_mutable = Self::annotated_field_is_mutable(py, class, annotation.name.as_py());
+            properties.push(Property::from_live_annotation(
+                name.join(&annotation.name.into()),
+                annotation.annotation,
+                is_mutable,
+            ));
         }
 
         // Extract the docstring of the class
@@ -600,21 +785,25 @@ impl Class {
             }
         };
 
-        // Deduplicated live path: capture the class hierarchy (Python's `__mro__`, which
-        // is already the C3 linearization) and, per member, the nearest MRO class that
-        // owns it. `Codegen::deduplicate_live_inheritance` later filters these to the
-        // in-scope generated classes and drops members reachable through a supertrait.
-        // Left empty on the non-deduplicated live path so its output stays byte-identical.
-        let (direct_base_classes, base_classes, member_owners) =
-            if cfg.deduplicate_inherited_members {
-                Self::capture_live_hierarchy(class, &methods, &properties)?
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        // Direct bases are input identity, not generation scratch: capture them under
+        // every config so imported-module fingerprints detect MRO-only changes. The
+        // transitive MRO/member-owner data remains deduplication-only.
+        let direct_base_classes = Self::capture_live_direct_bases(class)?;
+        let (base_classes, member_owners) = if cfg.deduplicate_inherited_members {
+            Self::capture_live_hierarchy(
+                class,
+                &methods,
+                &properties,
+                &used_property_annotation_owners,
+            )?
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(Self {
             name,
             direct_base_classes,
+            effective_direct_base_classes: None,
             base_classes,
             member_owners,
             methods,
@@ -625,48 +814,627 @@ impl Class {
         })
     }
 
-    /// Capture the live class hierarchy for the deduplicated live path: direct bases
-    /// (`__bases__`), the transitive ancestor closure (`__mro__` minus the class itself,
-    /// nearest-first) and, per member, the dotted `module.qualname` of the nearest MRO
-    /// class whose `__dict__` owns it. All three use the canonical `module.qualname`
-    /// identity; [`Codegen::deduplicate_live_inheritance`] reconciles them against the
-    /// generated class names, so any ancestor/owner that is out of scope simply keeps its
-    /// member re-declared (never dropped) -- the partition is safe by construction.
+    /// Method binding declared by an exact raw `functools.partialmethod` descriptor.
+    ///
+    /// Attribute access erases the descriptor for static/class sources and yields an
+    /// ordinary `functools.partial`; classification must therefore consult the raw class
+    /// member. Requiring exact descriptor-type identity keeps arbitrary partial-valued
+    /// class attributes, and partialmethod subclasses with custom semantics, out of this
+    /// method-only path.
+    fn exact_raw_partialmethod_type(
+        py: Python<'_>,
+        class: &Bound<'_, pyo3::types::PyType>,
+        attr_name: &Ident,
+        bound_attr: &Bound<'_, PyAny>,
+        runtime_variant: &AttributeVariant,
+    ) -> Option<MethodType> {
+        let raw = crate::runtime_sentinels::inspect_getattr_static(py)
+            .ok()?
+            .call1((class, attr_name.as_py()))
+            .ok()?;
+        if !AttributeVariant::is_exact_functools_partialmethod(py, &raw).ok()? {
+            return None;
+        }
+
+        // Ordinary instance partialmethods expose a helper function on the class.
+        // Static/class sources instead expose an exact `functools.partial` whose
+        // captured callable is respectively unbound or genuinely bound to the class.
+        // Inspect the result of Python's real descriptor binding, avoiding mutable
+        // `builtins.staticmethod`/`builtins.classmethod` names and user-spoofable
+        // descriptor type metadata.
+        match runtime_variant {
+            AttributeVariant::Function | AttributeVariant::Method => {
+                Some(MethodType::InstanceMethod)
+            }
+            AttributeVariant::Closure
+                if AttributeVariant::is_exact_functools_partial(py, bound_attr).ok()? =>
+            {
+                let source = bound_attr.getattr(pyo3::intern!(py, "func")).ok()?;
+                Some(
+                    if Function::exact_bound_method_function(&source).is_some() {
+                        MethodType::ClassMethod
+                    } else {
+                        MethodType::StaticMethod
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_live_annotations(
+        cfg: &Config,
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        class_name: &Path,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+    ) -> Vec<LiveClassAnnotation> {
+        let py = class.py();
+        let Ok(mro) = class
+            .getattr(pyo3::intern!(py, "__mro__"))
+            .and_then(|mro| mro.try_iter())
+        else {
+            return Vec::new();
+        };
+
+        let mut annotations = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        // `__annotations__` itself is deliberately not inherited on modern Python.
+        // Walk the MRO nearest-first so a subclass declaration shadows its base, while
+        // annotation-only base fields (which `dir(Subclass)` omits) remain reachable on
+        // flat wrappers as well as deduplicated ones.
+        for owner in mro.filter_map(std::result::Result::ok) {
+            let owner_path =
+                Self::canonical_live_class_path(&owner).unwrap_or_else(|| class_name.clone());
+            let Ok(class_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
+                continue;
+            };
+            let is_dataclass = class_dict
+                .get_item(pyo3::intern!(py, "__dataclass_fields__"))
+                .is_ok();
+            let raw_annotations = match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
+                Ok(raw_annotations) => raw_annotations,
+                Err(_) if py.version_info() >= (3, 14) => {
+                    let lazy_annotations = (|| {
+                        let kwargs = pyo3::types::PyDict::new(py);
+                        kwargs.set_item(
+                            pyo3::intern!(py, "format"),
+                            Function::annotationlib_string_format(py)?,
+                        )?;
+                        crate::runtime_sentinels::attr(
+                            py,
+                            crate::runtime_sentinels::StdlibModule::Annotationlib,
+                            "get_annotations",
+                        )?
+                        .call((&owner,), Some(&kwargs))
+                    })();
+                    match lazy_annotations {
+                        Ok(annotations) => annotations,
+                        Err(_) => {
+                            crate::report::warn(
+                                diagnostics,
+                                "class_annotations_unreadable",
+                                owner_path.to_py(),
+                                format!(
+                                    "Class '{owner_path}' has unreadable deferred annotations. \
+                                         Its annotated fields will not be generated for \
+                                         '{class_name}'."
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => continue,
+            };
+            let Ok(items) = raw_annotations
+                .call_method0(pyo3::intern!(py, "items"))
+                .and_then(|items| items.try_iter())
+            else {
+                crate::report::warn(
+                    diagnostics,
+                    "class_annotations_unreadable",
+                    owner_path.to_py(),
+                    format!(
+                        "Class '{owner_path}' has an unreadable `__annotations__` mapping. \
+                         Its annotated fields will not be generated for '{class_name}'."
+                    ),
+                );
+                continue;
+            };
+            let annotation_globals = Self::live_class_globals(&owner);
+            for item in items {
+                let Ok(item) = item else {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_annotation_unreadable",
+                        owner_path.to_py(),
+                        format!(
+                            "Class '{owner_path}' yielded an unreadable annotation entry. \
+                             The entry was skipped."
+                        ),
+                    );
+                    continue;
+                };
+                let Ok((raw_name, annotation)) = item.extract::<(String, Py<PyAny>)>() else {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_annotation_unreadable",
+                        owner_path.to_py(),
+                        format!(
+                            "Class '{owner_path}' has an annotation entry without a string name. \
+                             The entry was skipped."
+                        ),
+                    );
+                    continue;
+                };
+                let Ok(name) = Ident::try_from_py(&raw_name, || {
+                    format!("class '{owner_path}' has an empty annotation name")
+                }) else {
+                    crate::report::warn(
+                        diagnostics,
+                        "class_annotation_name_invalid",
+                        owner_path.to_py(),
+                        format!(
+                            "Class '{owner_path}' has an empty annotation name. The entry was skipped."
+                        ),
+                    );
+                    continue;
+                };
+                if !seen.insert(raw_name) || !cfg.is_name_allowed(&name) {
+                    continue;
+                }
+
+                let annotation = annotation.bind(py);
+                let is_instance_field = !Self::is_non_instance_annotation(
+                    py,
+                    annotation,
+                    annotation_globals.as_ref(),
+                    is_dataclass,
+                );
+                let annotation = if !is_instance_field {
+                    Type::Unknown
+                } else {
+                    match Function::parse_live_annotation(
+                        annotation.clone(),
+                        annotation_globals.as_ref(),
+                    ) {
+                        Ok(annotation) => annotation,
+                        Err(error) => {
+                            let field_name = class_name.join(&name.clone().into());
+                            crate::report::warn(
+                                diagnostics,
+                                "class_annotation_parse_fallback",
+                                field_name.to_py(),
+                                format!(
+                                    "Class field annotation '{field_name}' could not be parsed: \
+                                     {error}. Falling back to an untyped Python object."
+                                ),
+                            );
+                            Type::Unknown
+                        }
+                    }
+                };
+                annotations.push(LiveClassAnnotation {
+                    name,
+                    annotation,
+                    is_instance_field,
+                    owner: owner_path.clone(),
+                });
+            }
+        }
+        annotations
+    }
+
+    fn live_class_globals<'py>(
+        class: &pyo3::Bound<'py, PyAny>,
+    ) -> Option<pyo3::Bound<'py, pyo3::types::PyDict>> {
+        let py = class.py();
+        let module_name = class
+            .getattr(pyo3::intern!(py, "__module__"))
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        let modules = py
+            .import(pyo3::intern!(py, "sys"))
+            .ok()?
+            .getattr(pyo3::intern!(py, "modules"))
+            .ok()?
+            .cast_into::<pyo3::types::PyDict>()
+            .ok()?;
+        let module = modules
+            .get_item(module_name.as_str())
+            .ok()
+            .flatten()?
+            .cast_into::<pyo3::types::PyModule>()
+            .ok()?;
+        Some(pyo3::types::PyModuleMethods::dict(&module))
+    }
+
+    fn is_non_instance_annotation(
+        py: Python<'_>,
+        annotation: &Bound<'_, PyAny>,
+        globals: Option<&Bound<'_, pyo3::types::PyDict>>,
+        is_dataclass: bool,
+    ) -> bool {
+        use crate::runtime_sentinels::{self, StdlibModule};
+
+        let class_var = runtime_sentinels::attr(py, StdlibModule::Typing, "ClassVar").ok();
+        let init_var = runtime_sentinels::attr(py, StdlibModule::Dataclasses, "InitVar").ok();
+        let kw_only = runtime_sentinels::optional_attr(py, StdlibModule::Dataclasses, "KW_ONLY")
+            .ok()
+            .flatten();
+
+        if let Ok(value) = annotation.extract::<String>() {
+            let Some(head) = Self::textual_annotation_head(&value) else {
+                return false;
+            };
+            let is_class_var = |value: &Bound<'_, PyAny>| {
+                class_var.as_ref().is_some_and(|class_var| {
+                    value.is(class_var)
+                        || value
+                            .getattr(pyo3::intern!(py, "__origin__"))
+                            .is_ok_and(|origin| origin.is(class_var))
+                })
+            };
+            let is_init_var = |value: &Bound<'_, PyAny>| {
+                init_var.as_ref().is_some_and(|init_var| {
+                    value.is(init_var) || value.is_instance(init_var).unwrap_or(false)
+                })
+            };
+            if let Some(binding) =
+                globals.and_then(|globals| Self::resolve_textual_annotation_binding(globals, &head))
+            {
+                return is_class_var(&binding)
+                    || (is_dataclass
+                        && (is_init_var(&binding)
+                            || kw_only
+                                .as_ref()
+                                .is_some_and(|sentinel| binding.is(sentinel))));
+            }
+            // With globals available, a missing or shadowed binding is not proven to be
+            // a pseudo-field. This also prevents a local `typing` object from making the
+            // textual spelling `typing.ClassVar[...]` disappear from the instance API.
+            if globals.is_some() {
+                return false;
+            }
+            // When no globals dictionary is available, retain conventional spellings as
+            // a best-effort fallback.
+            return matches!(
+                head.as_str(),
+                "ClassVar" | "typing.ClassVar" | "typing_extensions.ClassVar"
+            ) || (is_dataclass
+                && matches!(
+                    head.as_str(),
+                    "InitVar" | "KW_ONLY" | "dataclasses.InitVar" | "dataclasses.KW_ONLY"
+                ));
+        }
+
+        let is_class_var = class_var.as_ref().is_some_and(|class_var| {
+            annotation.is(class_var)
+                || annotation
+                    .getattr(pyo3::intern!(py, "__origin__"))
+                    .is_ok_and(|origin| origin.is(class_var))
+        });
+        let is_init_var = init_var.as_ref().is_some_and(|init_var| {
+            annotation.is(init_var) || annotation.is_instance(init_var).unwrap_or(false)
+        });
+        is_class_var
+            || (is_dataclass
+                && (is_init_var
+                    || kw_only
+                        .as_ref()
+                        .is_some_and(|kw_only| annotation.is(kw_only))))
+    }
+
+    /// Resolve an annotation head through exact module dictionaries only.
+    ///
+    /// This recognizes imported aliases such as `t.ClassVar` and `dc.InitVar` without
+    /// executing user-controlled `__getattr__` hooks. Every resolved value is still
+    /// checked by identity against the canonical sentinel by the caller.
+    fn resolve_textual_annotation_binding<'py>(
+        globals: &Bound<'py, pyo3::types::PyDict>,
+        head: &str,
+    ) -> Option<Bound<'py, PyAny>> {
+        let mut components = head.split('.');
+        let root = components.next()?;
+        if root.is_empty() {
+            return None;
+        }
+        let mut binding = globals.get_item(root).ok().flatten()?;
+        for component in components {
+            if component.is_empty() {
+                return None;
+            }
+            let module = binding.cast_into::<pyo3::types::PyModule>().ok()?;
+            binding = pyo3::types::PyModuleMethods::dict(&module)
+                .get_item(component)
+                .ok()
+                .flatten()?;
+        }
+        Some(binding)
+    }
+
+    fn textual_annotation_head(value: &str) -> Option<String> {
+        let mut value = value.trim();
+        while value.len() >= 2 {
+            let bytes = value.as_bytes();
+            if !matches!(
+                (bytes.first(), bytes.last()),
+                (Some(b'\''), Some(b'\'')) | (Some(b'"'), Some(b'"'))
+            ) {
+                break;
+            }
+            value = value[1..value.len() - 1].trim();
+        }
+        let compact = value
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>();
+        if compact.is_empty() {
+            return None;
+        }
+        if let Some((head, tail)) = compact.split_once('[') {
+            if !tail.ends_with(']') {
+                return None;
+            }
+            (!head.is_empty()).then(|| head.to_owned())
+        } else {
+            Some(compact)
+        }
+    }
+
+    fn is_exact_dataclass_field(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        owner_path: &Path,
+        name: &str,
+    ) -> bool {
+        let py = class.py();
+        let Ok(mro) = class
+            .getattr(pyo3::intern!(py, "__mro__"))
+            .and_then(|mro| mro.try_iter())
+        else {
+            return false;
+        };
+        mro.filter_map(std::result::Result::ok)
+            .find(|owner| Self::canonical_live_class_path(owner).as_ref() == Some(owner_path))
+            .and_then(|owner| owner.getattr(pyo3::intern!(py, "__dict__")).ok())
+            .and_then(|dict| {
+                dict.get_item(pyo3::intern!(py, "__dataclass_fields__"))
+                    .ok()
+            })
+            .is_some_and(|fields| fields.contains(name).unwrap_or(false))
+    }
+
+    fn exact_frozen_dataclass(py: Python<'_>, class: &pyo3::Bound<'_, PyAny>) -> bool {
+        class
+            .getattr(pyo3::intern!(py, "__dict__"))
+            .and_then(|dict| dict.get_item(pyo3::intern!(py, "__dataclass_params__")))
+            .and_then(|params| params.getattr(pyo3::intern!(py, "frozen")))
+            .and_then(|frozen| frozen.is_truthy())
+            .unwrap_or(false)
+    }
+
+    fn exact_dataclass_instance_field(
+        py: Python<'_>,
+        class: &pyo3::Bound<'_, PyAny>,
+        name: &str,
+    ) -> bool {
+        crate::runtime_sentinels::attr(
+            py,
+            crate::runtime_sentinels::StdlibModule::Dataclasses,
+            "fields",
+        )
+        .and_then(|fields| fields.call1((class,)))
+        .and_then(|fields| fields.try_iter())
+        .is_ok_and(|fields| {
+            fields.filter_map(std::result::Result::ok).any(|field| {
+                field
+                    .getattr(pyo3::intern!(py, "name"))
+                    .and_then(|name| name.extract::<String>())
+                    .is_ok_and(|field_name| field_name == name)
+            })
+        })
+    }
+
+    /// Classify whether `obj.<name> = value` reaches ordinary assignment.
+    ///
+    /// `object.__setattr__` is a positive proof. Frozen dataclasses generate a
+    /// recognizable chain: an exact frozen class rejects every name, while a subclass
+    /// passes only names absent from every frozen base's real instance fields. Multiple
+    /// frozen bases are checked until the chain reaches `object.__setattr__`. Arbitrary
+    /// custom setters remain unknown because introspection cannot prove their behavior.
+    fn instance_assignment_permission(
+        py: Python<'_>,
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        name: &str,
+    ) -> InstanceAssignmentPermission {
+        let Ok(actual_setattr) = class.getattr(pyo3::intern!(py, "__setattr__")) else {
+            return InstanceAssignmentPermission::Unknown;
+        };
+        let Ok(default_setattr) = py
+            .get_type::<PyAny>()
+            .getattr(pyo3::intern!(py, "__setattr__"))
+        else {
+            return InstanceAssignmentPermission::Unknown;
+        };
+        if actual_setattr.is(&default_setattr) {
+            return InstanceAssignmentPermission::Allowed;
+        }
+
+        let Ok(mro) = class
+            .getattr(pyo3::intern!(py, "__mro__"))
+            .and_then(|mro| mro.try_iter())
+        else {
+            return InstanceAssignmentPermission::Unknown;
+        };
+        let mut reached_actual = false;
+        for owner in mro.filter_map(std::result::Result::ok) {
+            let Ok(owner_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
+                continue;
+            };
+            let Ok(raw_setattr) = owner_dict.get_item(pyo3::intern!(py, "__setattr__")) else {
+                continue;
+            };
+            if !reached_actual {
+                if !raw_setattr.is(&actual_setattr) {
+                    continue;
+                }
+                reached_actual = true;
+            }
+            if raw_setattr.is(&default_setattr) {
+                return InstanceAssignmentPermission::Allowed;
+            }
+            if !Self::exact_frozen_dataclass(py, &owner) {
+                return InstanceAssignmentPermission::Unknown;
+            }
+            if owner.is(class) || Self::exact_dataclass_instance_field(py, &owner, name) {
+                return InstanceAssignmentPermission::Denied;
+            }
+            // A generated frozen setter delegates non-field names through
+            // `super(owner, self).__setattr__`; continue through every later setter.
+        }
+        InstanceAssignmentPermission::Unknown
+    }
+
+    fn annotated_field_is_mutable(
+        py: Python<'_>,
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        name: &str,
+    ) -> bool {
+        let has_instance_dict = class
+            .getattr(pyo3::intern!(py, "__dictoffset__"))
+            .and_then(|offset| offset.extract::<isize>())
+            .is_ok_and(|offset| offset != 0);
+        if !has_instance_dict {
+            return false;
+        }
+        matches!(
+            Self::instance_assignment_permission(py, class, name),
+            InstanceAssignmentPermission::Allowed
+        )
+    }
+
+    fn annotation_allows_instance_assignment(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        name: &str,
+    ) -> bool {
+        let py = class.py();
+        let Ok(mro) = class
+            .getattr(pyo3::intern!(py, "__mro__"))
+            .and_then(|mro| mro.try_iter())
+        else {
+            return false;
+        };
+        for owner in mro.filter_map(std::result::Result::ok) {
+            let Ok(owner_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
+                return false;
+            };
+            let Ok(raw_attribute) = owner_dict.get_item(name) else {
+                continue;
+            };
+            // Python data descriptors take precedence over the instance dictionary.
+            // Inspect the raw MRO entry rather than `getattr(class, name)`: a custom
+            // descriptor's `__get__` may otherwise hide the rejecting `__set__`.
+            let descriptor_type = raw_attribute.get_type();
+            let is_data_descriptor = ["__set__", "__delete__"]
+                .iter()
+                .any(|method| descriptor_type.hasattr(*method).unwrap_or(true));
+            return !is_data_descriptor;
+        }
+        false
+    }
+
+    /// Relative MRO order of the nearest annotation owner and raw runtime-member owner.
+    ///
+    /// An inherited dataclass/plain field whose default is a function must remain a
+    /// field on flat subclass wrappers. Conversely, a subclass method/property that
+    /// overrides an older inherited annotation is a real runtime override and keeps its
+    /// own classification.
+    fn annotation_runtime_order(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        name: &str,
+        annotation_owner: &Path,
+    ) -> Option<std::cmp::Ordering> {
+        let py = class.py();
+        let Ok(mro) = class
+            .getattr(pyo3::intern!(py, "__mro__"))
+            .and_then(|mro| mro.try_iter())
+        else {
+            return None;
+        };
+        let mut annotation_rank = None;
+        let mut runtime_rank = None;
+        for (rank, owner) in mro.filter_map(std::result::Result::ok).enumerate() {
+            if annotation_rank.is_none()
+                && Self::canonical_live_class_path(&owner).as_ref() == Some(annotation_owner)
+            {
+                annotation_rank = Some(rank);
+            }
+            if runtime_rank.is_none()
+                && owner
+                    .getattr(pyo3::intern!(py, "__dict__"))
+                    .and_then(|dict| dict.contains(name))
+                    .unwrap_or(false)
+            {
+                runtime_rank = Some(rank);
+            }
+            if annotation_rank.is_some() && runtime_rank.is_some() {
+                break;
+            }
+        }
+        match (annotation_rank, runtime_rank) {
+            (Some(annotation_rank), Some(runtime_rank)) => Some(annotation_rank.cmp(&runtime_rank)),
+            (Some(_), None) => Some(std::cmp::Ordering::Less),
+            _ => None,
+        }
+    }
+
+    fn canonical_live_class_path(typ: &pyo3::Bound<pyo3::types::PyAny>) -> Option<Path> {
+        let py = typ.py();
+        let module = typ
+            .getattr(pyo3::intern!(py, "__module__"))
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        let qualname = typ
+            .getattr(pyo3::intern!(py, "__qualname__"))
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        let dotted = if module.is_empty() || module == "builtins" {
+            qualname
+        } else {
+            format!("{module}.{qualname}")
+        };
+        (!dotted.is_empty()).then(|| Path::from_py(&dotted))
+    }
+
+    fn capture_live_direct_bases(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<Vec<Path>> {
+        let py = class.py();
+        Ok(class
+            .getattr(pyo3::intern!(py, "__bases__"))?
+            .try_iter()?
+            .filter_map(|base| base.ok())
+            .filter_map(|base| Self::canonical_live_class_path(&base))
+            .collect())
+    }
+
+    /// Capture the transitive live class hierarchy for the deduplicated path:
+    /// `__mro__` minus the class itself (nearest-first) and, per member, the dotted
+    /// `module.qualname` of the effective declaration. For properties, an annotation
+    /// actually used by an emitted accessor wins only when its declaration is nearer in
+    /// the MRO than the raw runtime owner; otherwise the nearest `__dict__` owner wins.
+    /// [`Codegen::deduplicate_live_inheritance`] reconciles these against generated
+    /// class names, so out-of-scope ancestors keep their members redeclared.
     ///
     /// [`Codegen::deduplicate_live_inheritance`]: crate::Codegen
     fn capture_live_hierarchy(
         class: &pyo3::Bound<pyo3::types::PyType>,
         methods: &[Function],
         properties: &[Property],
+        used_property_annotation_owners: &rustc_hash::FxHashMap<String, Path>,
     ) -> Result<CapturedHierarchy> {
         let py = class.py();
-
-        let canonical_path = |typ: &pyo3::Bound<pyo3::types::PyAny>| -> Option<Path> {
-            let module = typ
-                .getattr(pyo3::intern!(py, "__module__"))
-                .ok()?
-                .extract::<String>()
-                .ok()?;
-            let qualname = typ
-                .getattr(pyo3::intern!(py, "__qualname__"))
-                .ok()?
-                .extract::<String>()
-                .ok()?;
-            let dotted = if module.is_empty() || module == "builtins" {
-                qualname
-            } else {
-                format!("{module}.{qualname}")
-            };
-            (!dotted.is_empty()).then(|| Path::from_py(&dotted))
-        };
-
-        // Direct bases (`__bases__`), in declaration order.
-        let direct_base_classes: Vec<Path> = class
-            .getattr(pyo3::intern!(py, "__bases__"))?
-            .try_iter()?
-            .filter_map(|base| base.ok())
-            .filter_map(|base| canonical_path(&base))
-            .collect();
 
         // Full MRO (nearest-first, includes the class itself at index 0).
         let mro: Vec<pyo3::Bound<pyo3::types::PyAny>> = class
@@ -676,14 +1444,18 @@ impl Class {
             .collect();
 
         // Ancestor closure: the MRO minus the class head.
-        let base_classes: Vec<Path> = mro.iter().skip(1).filter_map(canonical_path).collect();
+        let base_classes: Vec<Path> = mro
+            .iter()
+            .skip(1)
+            .filter_map(Self::canonical_live_class_path)
+            .collect();
 
         // For each MRO class, its canonical path plus the names it owns directly
         // (`__dict__`); a member's owner is then the first MRO class that carries it.
         let mro_dicts: Vec<(Path, rustc_hash::FxHashSet<String>)> = mro
             .iter()
             .filter_map(|typ| {
-                let path = canonical_path(typ)?;
+                let path = Self::canonical_live_class_path(typ)?;
                 let names = typ
                     .getattr(pyo3::intern!(py, "__dict__"))
                     .ok()?
@@ -702,6 +1474,28 @@ impl Class {
                 .find(|(_, names)| names.contains(py_name))
                 .map(|(path, _)| path.clone())
         };
+        let nearest_owner = |runtime_owner: Option<Path>, annotation_owner: Option<Path>| match (
+            runtime_owner,
+            annotation_owner,
+        ) {
+            (Some(runtime_owner), Some(annotation_owner)) => {
+                let runtime_rank = mro_dicts
+                    .iter()
+                    .position(|(path, _)| path == &runtime_owner);
+                let annotation_rank = mro_dicts
+                    .iter()
+                    .position(|(path, _)| path == &annotation_owner);
+                if annotation_rank
+                    .zip(runtime_rank)
+                    .is_some_and(|(annotation_rank, runtime_rank)| annotation_rank < runtime_rank)
+                {
+                    Some(annotation_owner)
+                } else {
+                    Some(runtime_owner)
+                }
+            }
+            (runtime_owner, annotation_owner) => runtime_owner.or(annotation_owner),
+        };
         let mut member_owners: Vec<(String, Path)> = Vec::new();
         for method in methods {
             let py_name = method.name.name().as_py();
@@ -711,12 +1505,15 @@ impl Class {
         }
         for property in properties {
             let py_name = property.name.name().as_py();
-            if let Some(owner) = owner_of(py_name) {
+            if let Some(owner) = nearest_owner(
+                owner_of(py_name),
+                used_property_annotation_owners.get(py_name).cloned(),
+            ) {
                 member_owners.push((py_name.to_owned(), owner));
             }
         }
 
-        Ok((direct_base_classes, base_classes, member_owners))
+        Ok((base_classes, member_owners))
     }
 
     /// Deduplicated live path: reconcile the captured hierarchy against the set of
@@ -724,7 +1521,7 @@ impl Class {
     /// removes any member whose owner is an in-scope ancestor -- that member stays
     /// callable through the ancestor's `*Methods` supertrait, so nothing is lost. A
     /// member whose owner is out of scope (e.g. `object`, a C-level base, or a class not
-    /// being generated) is kept and re-declared, exactly as on the non-deduplicated path.
+    /// being generated) is kept and redeclared, exactly as on the non-deduplicated path.
     ///
     /// Returns the number of members dropped -- the direct size saving this class gets
     /// from the deduplicated model, weighed against the model's per-class overhead when
@@ -747,8 +1544,6 @@ impl Class {
         class_paths: &rustc_hash::FxHashSet<Path>,
         cfg: &Config,
     ) -> (usize, i64) {
-        self.direct_base_classes
-            .retain(|base| class_paths.contains(base));
         self.base_classes.retain(|base| class_paths.contains(base));
 
         let inherited = self.inherited_member_names();
@@ -762,9 +1557,7 @@ impl Class {
         }
         for property in &self.properties {
             if inherited.contains(property.name.name().as_py()) {
-                // A mutable property re-declares a getter and a setter, so it counts as two
-                // forwarder units (mirrors `forwarder_units`).
-                dropped_units += if property.is_mutable() { 2 } else { 1 };
+                dropped_units += property.forwarder_units();
                 saving += property.estimated_flat_size(cfg);
             }
         }
@@ -785,12 +1578,12 @@ impl Class {
 
     /// Names of members whose nearest MRO owner is an in-scope ancestor AND that are
     /// carried on a `*Methods` supertrait, so a subclass inherits them rather than
-    /// re-declaring them.
+    /// redeclaring them.
     ///
     /// Only instance/callable methods and properties lower to trait items (see
     /// [`super::Function::generate`] / [`super::Property::generate`]); static methods,
     /// class methods and constructors (`__init__`) lower to INHERENT `impl` items, which
-    /// Rust does not inherit across newtypes. Such a member must stay re-declared on the
+    /// Rust does not inherit across newtypes. Such a member must stay redeclared on the
     /// subclass -- exactly as the flat model does -- or it would be silently uncallable
     /// (e.g. a subclass with no own `__init__` would lose its constructor). Restricting
     /// the drop to trait-carried members is what keeps the partition lossless.
@@ -823,15 +1616,14 @@ impl Class {
     }
 
     /// Number of inherent forwarders the deduplicated model emits for this class's own
-    /// members: one per method and getter-only property, two for a mutable property
-    /// (getter + setter). The cost model charges the per-surviving-member forwarder tax
-    /// against this.
+    /// members: one per method and per emitted property accessor. The cost model charges
+    /// the per-surviving-member forwarder tax against this.
     pub(crate) fn forwarder_units(&self) -> usize {
         self.methods.len()
             + self
                 .properties
                 .iter()
-                .map(|property| if property.is_mutable() { 2 } else { 1 })
+                .map(Property::forwarder_units)
                 .sum::<usize>()
     }
 
@@ -857,6 +1649,10 @@ impl Class {
         self.is_dedup_participant = participate;
     }
 
+    pub(crate) fn set_effective_direct_bases(&mut self, bases: Vec<Path>) {
+        self.effective_direct_base_classes = Some(bases);
+    }
+
     /// Whether this class emits the deduplicated object model (and thus references the
     /// synthetic root trait). Always `false` on the external-IR path, which gates the root
     /// trait on [`crate::Codegen`]'s IR check instead.
@@ -872,6 +1668,7 @@ impl Class {
         cfg: &Config,
         ir: &crate::schema::ClassIr,
         diagnostics: &mut Vec<GenerationDiagnostic>,
+        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let base_classes: Vec<Path> = ir
@@ -884,19 +1681,22 @@ impl Class {
             .iter()
             .map(|method| {
                 let typ = FunctionType::from_ir_kind(&method.kind, Some(&name));
-                Function::from_ir(cfg, method, typ, diagnostics)
+                Function::from_ir(cfg, method, typ, diagnostics, local_annotation_types)
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
             .properties
             .iter()
-            .map(|property| Property::from_ir(cfg, property, PropertyOwner::Class))
+            .map(|property| {
+                Property::from_ir(cfg, property, PropertyOwner::Class, local_annotation_types)
+            })
             .collect::<Result<Vec<_>>>()?;
         let docstring = ir.docstring.clone();
 
         Ok(Self {
             name,
             direct_base_classes: base_classes.clone(),
+            effective_direct_base_classes: None,
             base_classes,
             member_owners: Vec::new(),
             methods,
@@ -1008,8 +1808,84 @@ impl Class {
             method_defs,
             method_impls,
             forwarders,
-            inherent_idents: scoped_function_names.resolved_idents(),
+            resolved_members: scoped_function_names.resolved_members(),
         })
+    }
+
+    /// Reject an inherited trait surface on which two distinct Python members become
+    /// the same Rust method after rustc's Unicode NFC/raw-identifier canonicalization.
+    ///
+    /// Each ancestor owns a separate `*Methods` trait and therefore allocates member
+    /// names independently. Two spellings such as NFD `e\u{301}` and NFC `é` can be
+    /// distinct Python attributes but the same Rust method. Letting both through makes
+    /// a descendant bound by both traits ambiguous (E0034); adding an inherent
+    /// forwarder would merely hide one of the Python attributes. This is therefore an
+    /// irreconcilable code-generation collision, not a recoverable diamond. Own
+    /// inherent/forwarding members are deliberately excluded: inherent lookup can
+    /// resolve those, and existing constructor-vs-inherited-method surfaces rely on
+    /// explicit UFCS for the shadowed trait method.
+    fn validate_forwarder_ident_collisions(
+        &self,
+        local_types: &super::LocalTypes,
+        enum_types: &rustc_hash::FxHashSet<Path>,
+        all_classes: &rustc_hash::FxHashMap<Path, &Class>,
+        cfg: &Config,
+        import_mode: &ImportMode,
+    ) -> Result<()> {
+        // canonical Rust ident -> (Python name, defining class)
+        let mut emitted: rustc_hash::FxHashMap<String, (String, String)> =
+            rustc_hash::FxHashMap::default();
+        let class_name = self.name.to_py();
+        let mut register = |python_name: &str, rust_ident: &str, owner: &str| -> Result<()> {
+            let canonical_ident = super::naming::canonical_rust_name(rust_ident);
+            if let Some((previous_python_name, previous_owner)) = emitted.get(&canonical_ident) {
+                if previous_python_name != python_name {
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "Class '{class_name}' exposes distinct Python members \
+                         '{previous_python_name}' (from '{previous_owner}') and \
+                         '{python_name}' (from '{owner}') as the same canonical Rust method \
+                         identifier '{canonical_ident}'; generated callers cannot address \
+                         both members unambiguously"
+                    )));
+                }
+                return Ok(());
+            }
+            emitted.insert(canonical_ident, (python_name.to_owned(), owner.to_owned()));
+            Ok(())
+        };
+
+        // Only resolvable class traits contribute methods to this descendant. Replay
+        // each ancestor's own member allocation to compare the exact emitted idents,
+        // including deterministic getter/setter and reserved-name renames.
+        for base in &self.base_classes {
+            if methods_trait_path(base, local_types, enum_types).is_none() {
+                continue;
+            }
+            let Some(ancestor) = all_classes.get(base) else {
+                continue;
+            };
+            // Replay each trait in the same owner-module annotation namespace used by
+            // its real emission. Even though this pass consumes only Rust identifiers,
+            // member generation still lowers complete signatures; using the descendant's
+            // short aliases could rebind a type or make validation fail before rule (b)
+            // gets a chance to synthesize the forwarder.
+            let ancestor_local_types =
+                local_types.scoped_to(ancestor.name.parent().unwrap_or_default());
+            let ancestor_members = ancestor.generate_members(
+                cfg,
+                &ancestor_local_types,
+                &mut Vec::new(),
+                import_mode,
+            )?;
+            let owner = base.to_py();
+            for (python_name, forwarders) in ancestor_members.forwarders {
+                for forwarder in forwarders {
+                    register(python_name.as_str(), &forwarder.ident.to_string(), &owner)?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Build the inherent `pub fn` forwarders emitted on this newtype's own inherent
@@ -1020,13 +1896,13 @@ impl Class {
     ///   `<Self as CMethods>::name`.
     /// - Rule (b): a name declared by two or more of this class's ancestors that this
     ///   class does NOT itself declare (a diamond). Without an inherent method such a
-    ///   name is ambiguous (E0034) or uncallable (E0599) for every caller import
-    ///   combination. The nearest ancestor (MRO order) wins; the forwarder delegates to
-    ///   `<Self as WinnerMethods>::name`. Ancestors are resolved through `all_classes`,
-    ///   the GLOBAL class registry, so a diamond whose colliding ancestors live in
-    ///   DIFFERENT modules is handled identically to a same-module one: the winner trait
-    ///   is nameable from the subclass's module (module-relative via `local_types`), and
-    ///   the forwarder compiles across the one generated crate.
+    ///   name is ambiguous (E0034) or uncallable (E0599) on a concrete newtype for some
+    ///   caller import combinations. The nearest ancestor (MRO order) wins; the
+    ///   forwarder delegates to `<Self as WinnerMethods>::name`. Ancestors are resolved
+    ///   through `all_classes`, the GLOBAL class registry, so a diamond whose colliding
+    ///   ancestors live in DIFFERENT modules is handled identically to a same-module
+    ///   one: the winner trait is nameable from the subclass's module (module-relative
+    ///   via `local_types`), and the forwarder compiles across the one generated crate.
     ///
     /// Limitations (each keeps generation total and warns rather than failing):
     /// - When the MRO-nearest declarer's trait is not resolvable (an enum, a type-var, or
@@ -1038,13 +1914,16 @@ impl Class {
     ///   so no forwarder is emitted; a caller importing two other (instance-method)
     ///   ancestor traits can still hit E0034. Reported as
     ///   `class_forwarder_winner_not_callable`.
+    /// - A generic receiver bounded only by `T: ChildMethods` has no access to Child's
+    ///   inherent methods. Same-named ancestor supertrait methods therefore still require
+    ///   explicit UFCS (`<T as WinnerMethods>::name(...)`) in generic code.
     #[allow(clippy::too_many_arguments)]
     fn inherent_forwarders(
         &self,
         struct_ident: &syn::Ident,
         trait_ident: &syn::Ident,
         member_forwarders: &[(String, Vec<super::Forwarder>)],
-        own_inherent_idents: &[String],
+        own_resolved_members: &[(String, String)],
         local_types: &super::LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
@@ -1062,8 +1941,12 @@ impl Class {
         let mut emitted: rustc_hash::FxHashSet<String> = super::naming::INHERENT_CLASS_METHODS
             .iter()
             .chain(super::naming::RESERVED_ROOT_TRAIT_METHODS.iter())
-            .map(|name| (*name).to_owned())
-            .chain(own_inherent_idents.iter().cloned())
+            .map(|name| super::naming::canonical_rust_name(name))
+            .chain(
+                own_resolved_members
+                    .iter()
+                    .map(|(_, name)| super::naming::canonical_rust_name(name)),
+            )
             .collect();
 
         let render = |forwarder: &super::Forwarder, trait_path: &proc_macro2::TokenStream| {
@@ -1092,7 +1975,9 @@ impl Class {
         let own_trait_path = quote::quote! { #trait_ident };
         for (_py_name, fwds) in member_forwarders {
             for forwarder in fwds {
-                emitted.insert(forwarder.ident.to_string());
+                emitted.insert(super::naming::canonical_rust_name(
+                    &forwarder.ident.to_string(),
+                ));
                 forwarders_tokens.extend(render(forwarder, &own_trait_path));
             }
         }
@@ -1172,9 +2057,18 @@ impl Class {
             // Replay the winner's member generation to recover the exact emitted
             // forwarder (ident and signature) for this name -- its Rust ident may have
             // been renamed by the winner's own collision handling, so it cannot be
-            // reconstructed by hand.
-            let winner_members =
-                winner_class.generate_members(cfg, local_types, &mut Vec::new(), import_mode)?;
+            // reconstructed by hand. Resolve annotations in the winner's owner-module
+            // namespace while keeping Rust paths relative to this descendant module;
+            // using the descendant's short aliases can change the nominal signature
+            // and make the UFCS delegation ill-typed.
+            let winner_local_types =
+                local_types.scoped_to(winner_class.name.parent().unwrap_or_default());
+            let winner_members = winner_class.generate_members(
+                cfg,
+                &winner_local_types,
+                &mut Vec::new(),
+                import_mode,
+            )?;
             let Some((_, fwds)) = winner_members
                 .forwarders
                 .iter()
@@ -1204,7 +2098,7 @@ impl Class {
             };
             for forwarder in fwds {
                 let ident = forwarder.ident.to_string();
-                if !emitted.insert(ident) {
+                if !emitted.insert(super::naming::canonical_rust_name(&ident)) {
                     // An inherited name whose Rust ident already exists on the newtype
                     // (another forwarder or boilerplate). Skip rather than emit a
                     // duplicate inherent method (E0201).
@@ -1496,7 +2390,7 @@ impl Class {
             method_defs,
             method_impls,
             forwarders: member_forwarders,
-            inherent_idents: member_inherent_idents,
+            resolved_members: member_resolved_members,
         } = self.generate_members(cfg, local_types, diagnostics, import_mode)?;
 
         // Add the implementation block for the struct
@@ -1513,6 +2407,14 @@ impl Class {
         let struct_ident_str = struct_ident.to_string();
 
         if import_mode.uses_dedup_model() {
+            self.validate_forwarder_ident_collisions(
+                local_types,
+                enum_types,
+                all_classes,
+                cfg,
+                import_mode,
+            )?;
+
             // External-IR path: emit a supertrait hierarchy so a descendant newtype
             // inherits its ancestors' methods/properties. This type's OWN members are
             // carried as default-bodied methods (emitted by `Function::generate` /
@@ -1544,11 +2446,53 @@ impl Class {
                 (&relative).try_into()?
             };
 
-            // Every direct base contributes its `Methods` interface. Ancestors remain
-            // transitively available through those traits and are separately used for
-            // concrete impls/upcasts below.
-            let direct_supertraits = self
-                .direct_base_classes
+            // Every effective direct base contributes its `Methods` interface. On the
+            // static path, traversal may omit an authored direct base while retaining an
+            // in-scope grandparent. Promote the minimal emitted ancestor frontier so
+            // `T: DerivedMethods` still implies every reachable emitted base trait.
+            let static_effective_bases = import_mode.is_static().then(|| {
+                let candidates = self
+                    .base_classes
+                    .iter()
+                    .filter(|base| all_classes.contains_key(*base))
+                    .collect::<Vec<_>>();
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|base| {
+                        !candidates.iter().copied().any(|nearer| {
+                            nearer != *base
+                                && all_classes
+                                    .get(nearer)
+                                    .is_some_and(|class| class.base_classes.contains(*base))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let direct_supertrait_bases = static_effective_bases.unwrap_or_else(|| {
+                self.effective_direct_base_classes
+                    .as_deref()
+                    .unwrap_or(&self.direct_base_classes)
+                    .iter()
+                    .collect()
+            });
+            if import_mode.is_static() {
+                for authored_base in &self.direct_base_classes {
+                    if !all_classes.contains_key(authored_base) {
+                        crate::report::warn(
+                            diagnostics,
+                            "base_class_out_of_scope",
+                            self.name.to_py(),
+                            format!(
+                                "Base class '{authored_base}' of '{}' is outside the emitted \
+                                 traversal scope; promoting its nearest emitted ancestors.",
+                                self.name
+                            ),
+                        );
+                    }
+                }
+            }
+            let direct_supertraits = direct_supertrait_bases
                 .iter()
                 .filter_map(|direct_base| {
                     let resolved = methods_trait_path(direct_base, local_types, enum_types);
@@ -1601,7 +2545,7 @@ impl Class {
                     &struct_ident,
                     &trait_ident,
                     &member_forwarders,
-                    &member_inherent_idents,
+                    &member_resolved_members,
                     local_types,
                     enum_types,
                     all_classes,

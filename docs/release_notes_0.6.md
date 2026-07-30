@@ -128,11 +128,17 @@ drift check, and atomic replacement implementation. Missing parent directories
 are created. Existing Unix permissions and Windows ACLs are retained; new Unix
 files use `0600`. Final symlink destinations are rejected. Windows artifact
 paths reject Win32 aliases, reserved device names, forbidden/control characters,
-trailing dots/spaces, and UTF-16 NUL before any filesystem call. Output and report
-paths must resolve to distinct artifacts, and per-artifact locks serialize
-concurrent writers. If Windows reports that a partial replacement may have moved
-or removed the destination, the synchronized staged replacement is preserved and
-its recovery path is returned in the error.
+leading/trailing spaces, trailing dots, and UTF-16 NUL before any filesystem
+call. The IR input, output, and report paths must resolve to three distinct
+artifacts. Per-artifact locks serialize cooperating writers using the same
+account on the same host and lock-root namespace, including hard-link and
+same-directory aliases. They do not coordinate across accounts, hosts, or
+separate Unix mount namespaces.
+Path revalidation and atomic publication assume the IR, output, and report parent
+directories are trusted and are not concurrently replaced or renamed by an
+uncooperative process. If Windows reports that a partial replacement may have
+moved or removed the destination, the synchronized staged replacement is preserved
+and its recovery path is returned in the error.
 
 ## Warning policy and known fallbacks
 

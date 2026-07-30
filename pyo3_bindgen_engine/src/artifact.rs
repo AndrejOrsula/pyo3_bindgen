@@ -2,11 +2,10 @@
 
 use crate::{stable_hash, PyBindgenResult};
 use proc_macro2::TokenStream;
-#[cfg(not(windows))]
 use std::fs::OpenOptions;
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -140,9 +139,16 @@ impl TextArtifact {
         stable_hash(self.bytes())
     }
 
-    /// Compare the artifact to an existing file.
+    /// Compare the artifact to an existing regular file.
+    ///
+    /// Symbolic links and other non-regular paths are rejected. The opened handle is
+    /// revalidated before reading; Unix additionally uses no-follow and nonblocking
+    /// open flags so a concurrent path swap cannot redirect or block the check.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
-        let existing = std::fs::read_to_string(path)?;
+        let path = path.as_ref();
+        let mut file = open_regular_file_for_read(path)?;
+        let mut existing = String::new();
+        file.read_to_string(&mut existing)?;
         Ok(if existing == self.contents {
             ArtifactStatus::Current
         } else {
@@ -153,8 +159,8 @@ impl TextArtifact {
     /// Atomically replace a file with this artifact on success.
     ///
     /// The file is staged and synchronized in the destination directory before
-    /// replacement. Existing destination permissions are preserved, and a final
-    /// symbolic-link destination is rejected. New files are published with a
+    /// replacement. Existing destination permissions are preserved; symbolic links
+    /// and other non-regular destinations are rejected. New files are published with a
     /// private mode on Unix; callers can pre-create a file when another final
     /// mode is required. Windows preserves an existing file's ACL and attributes;
     /// its ACL-preserving replacement API has no supported write-through mode,
@@ -175,6 +181,63 @@ impl AsRef<str> for TextArtifact {
     fn as_ref(&self) -> &str {
         self.contents()
     }
+}
+
+fn reject_non_regular_path(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+    if metadata.file_type().is_symlink() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "artifact path {} must not be a symbolic link destination",
+                path.display()
+            ),
+        ))
+    } else if metadata.file_type().is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "artifact path {} exists but is not a regular file",
+                path.display()
+            ),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    reject_non_regular_path(path, &file.metadata()?)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    reject_non_regular_path(path, &file.metadata()?)?;
+    Ok(file)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+    reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
+    let file = File::open(path)?;
+    reject_non_regular_path(path, &file.metadata()?)?;
+    Ok(file)
 }
 
 /// Canonically formatted Rust source generated from a token stream.
@@ -246,12 +309,27 @@ impl AsRef<str> for RustArtifact {
 }
 
 fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("artifact path {} has no file name", path.display()),
+        )
+    })?;
     let destination_permissions = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "artifact path {} must not be a symbolic link destination",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "artifact path {} exists but is not a regular file",
                     path.display()
                 ),
             ));
@@ -267,12 +345,6 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
-    path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("artifact path {} has no file name", path.display()),
-        )
-    })?;
     let destination_exists = destination_permissions.is_some();
     let (temp_path, mut temp_file) = loop {
         let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);

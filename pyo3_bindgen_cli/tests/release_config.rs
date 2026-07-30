@@ -172,6 +172,9 @@ fn workspace_dependency_version(root: &Path, dependency: &str) -> String {
 
 fn workspace_pyo3_version(root: &Path) -> String {
     workspace_dependency_version(root, "pyo3")
+        .strip_prefix('=')
+        .unwrap_or_else(|| panic!("workspace PyO3 dependency should use an exact =X.Y.Z pin"))
+        .to_owned()
 }
 
 fn release_notes_path(root: &Path, release_minor_version: &str) -> PathBuf {
@@ -274,6 +277,318 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
             "feature consumer lockfile should resolve the workspace PyO3 version"
         );
     }
+
+    for source in [
+        "pyo3_bindgen_engine/tests/bindgen.rs",
+        "pyo3_bindgen_engine/tests/gymnasium_dogfood.rs",
+        "pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs",
+        "pyo3_bindgen_engine/tests/module_methods.rs",
+        "pyo3_bindgen_engine/tests/property_safety.rs",
+        "pyo3_bindgen_engine/tests/schema_ir.rs",
+    ] {
+        let source_text =
+            std::fs::read_to_string(root.join(source)).expect("consumer test source should exist");
+        assert!(
+            source_text.contains(r#"env!("PYO3_BINDGEN_PYO3_VERSION")"#)
+                && source_text.contains(r#"version = "={pyo3_version}""#)
+                && !source_text.contains(&format!(r#"version = "{pyo3_version}""#)),
+            "{source} temporary consumers must use the exact workspace PyO3 pin",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_scripts_stabilize_relative_tool_overrides_before_chdir() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirectory(PathBuf);
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_executable(path: &Path, source: &str) {
+        std::fs::write(path, source).expect("wrapper source should be writable");
+        let mut permissions = std::fs::metadata(path)
+            .expect("wrapper metadata should be readable")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions).expect("wrapper should become executable");
+    }
+
+    fn assert_success(name: &str, output: &Output) {
+        assert!(
+            output.status.success(),
+            "{name} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let root = root
+        .canonicalize()
+        .expect("workspace root should canonicalize");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should follow the Unix epoch")
+        .as_nanos();
+    let test_directory = TestDirectory(std::env::temp_dir().join(format!(
+        "pyo3-bindgen-release-relative-tools-{}-{nonce}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )));
+    let tools = test_directory.0.join("tools");
+    std::fs::create_dir_all(&tools).expect("wrapper directory should be creatable");
+    let cargo_wrapper = tools.join("cargo-wrapper");
+    let python_wrapper = tools.join("python-wrapper");
+    let git_wrapper = tools.join("git-wrapper");
+    let curl_wrapper = tools.join("curl-wrapper");
+    let cargo_log = test_directory.0.join("cargo-cwds.log");
+    let python_log = test_directory.0.join("python-cwds.log");
+    write_executable(
+        &cargo_wrapper,
+        r#"#!/usr/bin/env bash
+set -Eeuo pipefail
+printf '%s\n' "$PWD" >> "${RELEASE_TEST_CARGO_LOG:?}"
+if [[ "${1:-}" == +* ]]; then
+    shift
+fi
+exec "${RELEASE_TEST_REAL_CARGO:?}" "$@"
+"#,
+    );
+    write_executable(
+        &python_wrapper,
+        r#"#!/usr/bin/env bash
+set -Eeuo pipefail
+printf '%s\n' "$PWD" >> "${RELEASE_TEST_PYTHON_LOG:?}"
+exec "${RELEASE_TEST_REAL_PYTHON:?}" "$@"
+"#,
+    );
+    write_executable(&git_wrapper, "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(&curl_wrapper, "#!/usr/bin/env bash\nexit 0\n");
+
+    let rustc = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .expect("the current Rust compiler should be runnable");
+    assert_success("rustc --version", &rustc);
+    let rust_version = String::from_utf8_lossy(&rustc.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("rustc should report a version")
+        .to_owned();
+    assert!(
+        rust_version.split('.').count() == 3
+            && rust_version
+                .split('.')
+                .all(|component| component.parse::<u64>().is_ok()),
+        "current rustc version must be exact X.Y.Z, got {rust_version}"
+    );
+
+    let mut python_candidates = Vec::<OsString>::new();
+    if let Some(configured) = std::env::var_os("PYO3_PYTHON") {
+        python_candidates.push(configured);
+    }
+    python_candidates.push(OsString::from("python3"));
+    let (real_python, python_version) = python_candidates
+        .into_iter()
+        .find_map(|candidate| {
+            let output = Command::new(&candidate)
+                .args([
+                    "-c",
+                    "import sys, sysconfig; print(sys.implementation.name); \
+                     print('.'.join(map(str, sys.version_info[:3]))); \
+                     print(int(sysconfig.get_config_var('Py_ENABLE_SHARED') == 1))",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let facts = String::from_utf8(output.stdout).ok()?;
+            let mut facts = facts.lines();
+            let implementation = facts.next()?;
+            let version = facts.next()?;
+            let shared = facts.next()?;
+            (implementation == "cpython" && shared == "1").then(|| (candidate, version.to_owned()))
+        })
+        .expect("release script regression needs a shared local CPython");
+
+    let real_cargo = PathBuf::from(env!("CARGO"));
+    let real_cargo = if real_cargo.is_absolute() {
+        real_cargo
+    } else {
+        std::env::current_dir()
+            .expect("test process should have a current directory")
+            .join(real_cargo)
+    };
+    let rejected_pyo3_overrides = [
+        "PYO3_BUILD_EXTENSION_MODULE",
+        "PYO3_CONFIG_FILE",
+        "PYO3_CROSS",
+        "PYO3_CROSS_LIB_DIR",
+        "PYO3_CROSS_PYTHON_VERSION",
+        "PYO3_CROSS_PYTHON_IMPLEMENTATION",
+        "PYO3_NO_PYTHON",
+        "PYO3_PRINT_CONFIG",
+        "PYO3_USE_ABI3_FORWARD_COMPATIBILITY",
+        "PYO3_USE_STABLE_ABI_FORWARD_COMPATIBILITY",
+        "UNSAFE_PYO3_SKIP_VERSION_CHECK",
+    ];
+    let command = |script: &Path, cargo_bin: &str, python_bin: &str| {
+        let mut command = Command::new(script);
+        command
+            .arg("--check")
+            .current_dir(&test_directory.0)
+            .env("CARGO_BIN", cargo_bin)
+            .env("PYTHON_BIN", python_bin)
+            .env_remove("GIT_BIN")
+            .env_remove("CURL_BIN")
+            .env("RELEASE_RUST_TOOLCHAIN", &rust_version)
+            .env("RELEASE_PYTHON_VERSION", &python_version)
+            .env("RELEASE_TEST_REAL_CARGO", &real_cargo)
+            .env("RELEASE_TEST_REAL_PYTHON", &real_python)
+            .env("RELEASE_TEST_CARGO_LOG", &cargo_log)
+            .env("RELEASE_TEST_PYTHON_LOG", &python_log)
+            .env_remove("CARGO_REGISTRY_TOKEN");
+        for variable in rejected_pyo3_overrides {
+            command.env_remove(variable);
+        }
+        command
+    };
+
+    let preflight = root.join("scripts/release-preflight.sh");
+    let publisher = root.join("scripts/publish-workspace.sh");
+    let relative_cargo = "./tools/cargo-wrapper";
+    let relative_python = "./tools/python-wrapper";
+    let mut relative_preflight = command(&preflight, relative_cargo, relative_python);
+    relative_preflight.env("GIT_BIN", "./tools/git-wrapper");
+    let output = relative_preflight
+        .output()
+        .expect("relative-wrapper preflight should run");
+    assert_success("release preflight with relative wrappers", &output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("check OK"),
+        "preflight should reach its post-chdir check result"
+    );
+
+    let mut relative_publisher = command(&publisher, relative_cargo, relative_python);
+    relative_publisher
+        .env("GIT_BIN", "./tools/git-wrapper")
+        .env("CURL_BIN", "./tools/curl-wrapper");
+    let output = relative_publisher
+        .output()
+        .expect("relative-wrapper publisher should run");
+    assert_success("workspace publisher with relative wrappers", &output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("check OK"),
+        "publisher and its inherited preflight should reach their check results"
+    );
+
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut lookup_paths = vec![tools.clone()];
+    lookup_paths.extend(std::env::split_paths(&original_path));
+    let lookup_path =
+        std::env::join_paths(lookup_paths).expect("wrapper PATH should be representable");
+    let mut bare_lookup = command(&preflight, "cargo-wrapper", "python-wrapper");
+    bare_lookup.env("PATH", lookup_path);
+    let output = bare_lookup
+        .output()
+        .expect("bare PATH-wrapper preflight should run");
+    assert_success("release preflight with bare PATH wrappers", &output);
+
+    let not_executable = tools.join("not-executable");
+    std::fs::write(&not_executable, "#!/usr/bin/env bash\nexit 0\n")
+        .expect("non-executable fixture should be writable");
+    let output = command(&preflight, "./tools/not-executable", relative_python)
+        .output()
+        .expect("non-executable override check should run");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("not an executable file"),
+        "non-executable override must fail closed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut function_override = command(&preflight, "release_test_cargo_function", relative_python);
+    function_override.env(
+        "BASH_FUNC_release_test_cargo_function%%",
+        "() { return 0; }",
+    );
+    let output = function_override
+        .output()
+        .expect("function-only override check should run");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("required executable not found in PATH"),
+        "function-only override must fail closed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut git_function_override = command(&preflight, relative_cargo, relative_python);
+    git_function_override
+        .env("GIT_BIN", "release_test_git_function")
+        .env("BASH_FUNC_release_test_git_function%%", "() { return 0; }");
+    let output = git_function_override
+        .output()
+        .expect("function-only Git override check should run");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("required executable not found in PATH"),
+        "function-only Git override must fail closed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut curl_function_override = command(&publisher, relative_cargo, relative_python);
+    curl_function_override
+        .env("CURL_BIN", "release_test_curl_function")
+        .env("BASH_FUNC_release_test_curl_function%%", "() { return 0; }");
+    let output = curl_function_override
+        .output()
+        .expect("function-only curl override check should run");
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("required executable not found in PATH"),
+        "function-only curl override must fail closed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let cargo_cwds = std::fs::read_to_string(&cargo_log).expect("cargo wrapper log should exist");
+    let cargo_cwds = cargo_cwds.lines().collect::<Vec<_>>();
+    assert!(
+        cargo_cwds.len() >= 4
+            && cargo_cwds
+                .iter()
+                .all(|directory| Path::new(directory) == root),
+        "every Cargo wrapper invocation should survive the scripts' chdir: {cargo_cwds:?}"
+    );
+    let python_cwds =
+        std::fs::read_to_string(&python_log).expect("Python wrapper log should exist");
+    assert!(
+        python_cwds
+            .lines()
+            .any(|directory| Path::new(directory) == root),
+        "Python wrapper should be reusable after chdir: {python_cwds:?}"
+    );
 }
 
 #[test]
@@ -302,6 +617,25 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("release preflight should exist");
     let workspace_publisher = std::fs::read_to_string(root.join("scripts/publish-workspace.sh"))
         .expect("workspace publisher should exist");
+
+    for variable in [
+        "PYO3_BUILD_EXTENSION_MODULE",
+        "PYO3_CONFIG_FILE",
+        "PYO3_CROSS",
+        "PYO3_CROSS_LIB_DIR",
+        "PYO3_CROSS_PYTHON_VERSION",
+        "PYO3_CROSS_PYTHON_IMPLEMENTATION",
+        "PYO3_NO_PYTHON",
+        "PYO3_PRINT_CONFIG",
+        "PYO3_USE_ABI3_FORWARD_COMPATIBILITY",
+        "PYO3_USE_STABLE_ABI_FORWARD_COMPATIBILITY",
+        "UNSAFE_PYO3_SKIP_VERSION_CHECK",
+    ] {
+        assert!(
+            release_preflight.contains(variable) && workspace_publisher.contains(variable),
+            "both release scripts must reject the PyO3 override {variable}"
+        );
+    }
 
     for (name, workflow) in [
         ("Rust", rust_workflow.as_str()),
@@ -361,6 +695,16 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "Rust workflow should cover {required}"
         );
     }
+    assert!(
+        rust_workflow.contains(
+            r#"pyo3 = { version = "%s", default-features = false, features = ["py-clone"] }"#
+        ) && rust_workflow.contains(r#""${pyo3_requirement}" > Cargo.toml"#),
+        "the compile-sweep warmup must preserve the exact workspace PyO3 requirement"
+    );
+    assert!(
+        !rust_workflow.contains(r#"pyo3 = { version = "=%s""#),
+        "the compile-sweep warmup must not prepend a second `=` to the workspace requirement"
+    );
     let windows_msrv_job = rust_workflow
         .split_once("  windows-msrv-cross-check:")
         .and_then(|(_, jobs)| jobs.split_once("\n  python-compatibility:"))
@@ -434,20 +778,57 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     assert!(
         publish_workflow.contains("RELEASE_RUST_TOOLCHAIN: \"1.97.0\"")
-            && release_preflight.contains("RELEASE_RUST_TOOLCHAIN:-1.97.0")
-            && workspace_publisher.contains("RELEASE_RUST_TOOLCHAIN:-1.97.0")
+            && release_preflight.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
+            && workspace_publisher.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
+            && release_preflight.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
+            && workspace_publisher.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
             && !release_preflight.contains("+stable")
             && !workspace_publisher.contains("+stable"),
         "release packaging and publication should use one exact Rust toolchain"
     );
     assert!(
         publish_workflow.contains("RELEASE_PYTHON_VERSION: \"3.10.20\"")
-            && release_preflight.contains("RELEASE_PYTHON_VERSION:-3.10.20")
-            && workspace_publisher.contains("RELEASE_PYTHON_VERSION:-3.10.20")
+            && release_preflight.contains("PINNED_PYTHON_VERSION=\"3.10.20\"")
+            && workspace_publisher.contains("PINNED_PYTHON_VERSION=\"3.10.20\"")
+            && release_preflight.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
+            && workspace_publisher.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
+            && release_preflight.contains("sys.implementation.name")
+            && release_preflight.contains("release requires CPython")
+            && release_preflight.contains("Py_ENABLE_SHARED")
+            && release_preflight.contains("Py_ENABLE_SHARED\") == 1")
+            && release_preflight.contains("release requires a shared, linkable CPython")
             && release_preflight.contains("export PYO3_PYTHON")
             && workspace_publisher.contains("export PYO3_PYTHON"),
-        "release packaging should use one exact Python interpreter"
+        "release packaging should use one exact shared Python interpreter"
     );
+    for (name, script) in [
+        ("release preflight", release_preflight.as_str()),
+        ("workspace publisher", workspace_publisher.as_str()),
+    ] {
+        let normal_pin_gate = bounded_section(
+            script,
+            "if [[ \"$CHECK_ONLY\" == false ]]; then",
+            "actual_python",
+            name,
+        );
+        for required in [
+            "[[ \"$RUST_TOOLCHAIN\" == \"$PINNED_RUST_TOOLCHAIN\" ]]",
+            "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}",
+            "[[ \"$PYTHON_VERSION\" == \"$PINNED_PYTHON_VERSION\" ]]",
+            "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}",
+        ] {
+            assert!(
+                normal_pin_gate.contains(required),
+                "{name} should enforce checked-in release pins in normal mode: {required}"
+            );
+        }
+        assert!(
+            script.contains(
+                "--check accepts exact-version overrides for local structural validation"
+            ),
+            "{name} should document that only check mode permits exact-version overrides"
+        );
+    }
     assert!(
         release_preflight.contains("--locked")
             && workspace_publisher.contains("--locked")
@@ -456,14 +837,14 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     assert!(
         release_preflight
-            .matches("git status --porcelain=v1 --untracked-files=all")
+            .matches("\"$GIT_BIN\" status --porcelain=v1 --untracked-files=all")
             .count()
             == 2
-            && release_preflight.contains("tree_status=\"$(git status")
-            && release_preflight.contains("final_tree_status=\"$(git status")
+            && release_preflight.contains(r#"tree_status="$("$GIT_BIN" status"#)
+            && release_preflight.contains(r#"final_tree_status="$("$GIT_BIN" status"#)
             && release_preflight.contains("die \"could not inspect working tree\"")
             && release_preflight.contains("die \"could not re-inspect working tree\"")
-            && !release_preflight.contains("[[ -z \"$(git status"),
+            && !release_preflight.contains(r#"[[ -z "$("$GIT_BIN" status"#),
         "release preflight must fail when either working-tree inspection fails"
     );
     let token_check_position = release_preflight
@@ -481,7 +862,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     assert!(
         release_preflight.contains(
-            "final_tag_commit=\"$(git rev-parse --verify \"refs/tags/${expected_tag}^{commit}\")\""
+            r#"final_tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")""#
         ) && release_preflight.contains("[[ \"$final_tag_commit\" == \"$head_commit\" ]]")
             && release_preflight
                 .contains("local tag ${expected_tag} changed during package verification"),
@@ -494,14 +875,14 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "workspace publisher",
     );
     for required in [
-        "current_head=\"$(git rev-parse --verify \"HEAD^{commit}\")\" ||",
+        r#"current_head="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" ||"#,
         "[[ \"$current_head\" == \"$release_head\" ]]",
-        "tree_status=\"$(git status --porcelain=v1 --untracked-files=all)\" ||",
+        r#"tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" ||"#,
         "[[ -z \"$tree_status\" ]]",
-        "current_tag=\"$(git rev-parse --verify \"refs/tags/${expected_tag}^{commit}\")\" ||",
+        r#"current_tag="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" ||"#,
         "[[ \"$current_tag\" == \"$release_head\" ]]",
         "unset CARGO_REGISTRY_TOKEN",
-        "git ls-remote --exit-code \"$public_remote\"",
+        "\"$GIT_BIN\" ls-remote --exit-code \"$public_remote\"",
         "[[ \"$public_tag_commit\" == \"$release_head\" ]]",
     ] {
         assert!(
@@ -511,9 +892,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     assert!(
         workspace_publisher.contains(
-            "release_head=\"$(git -C \"$REPOSITORY_ROOT\" rev-parse --verify 'HEAD^{commit}')\" ||"
+            r#"release_head="$("$GIT_BIN" -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" ||"#
         ) && workspace_publisher
-            .contains("post_preflight_head=\"$(git rev-parse --verify 'HEAD^{commit}')\" ||")
+            .contains(r#"post_preflight_head="$("$GIT_BIN" rev-parse --verify 'HEAD^{commit}')" ||"#)
             && workspace_publisher.contains("[[ \"$post_preflight_head\" == \"$release_head\" ]]")
             && workspace_publisher.contains("repository_url")
             && workspace_publisher.contains("public_remote"),
@@ -633,17 +1014,11 @@ fn pyo3_version_examples_track_workspace_pin() {
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
     let public_docs = std::fs::read_to_string(root.join("pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
-    let dogfood =
-        std::fs::read_to_string(root.join("pyo3_bindgen_engine/tests/gymnasium_dogfood.rs"))
-            .expect("gymnasium dogfood test should exist");
-    let bindgen = std::fs::read_to_string(root.join("pyo3_bindgen_engine/tests/bindgen.rs"))
-        .expect("bindgen integration test should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
 
     let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     let api_snippet = format!("targets the `pyo3` `{pyo3_minor_version}` API");
     let release_notes_snippet = format!("PyO3 `{pyo3_minor_version}`");
-    let fixture_snippet = format!("pyo3 = {{ version = \"{pyo3_version}\"");
 
     assert!(
         readme.contains(&dependency_snippet),
@@ -660,14 +1035,6 @@ fn pyo3_version_examples_track_workspace_pin() {
     assert!(
         notes.contains(&release_notes_snippet),
         "release notes should name the workspace pyo3 minor version"
-    );
-    assert!(
-        dogfood.contains(&fixture_snippet),
-        "gymnasium dogfood fixture should compile against the workspace pyo3 version"
-    );
-    assert!(
-        bindgen.matches(&fixture_snippet).count() >= 2,
-        "generated runtime fixtures should compile against the workspace pyo3 version"
     );
 }
 

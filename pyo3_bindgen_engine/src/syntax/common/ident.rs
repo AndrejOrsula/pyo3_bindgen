@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct Ident {
     /// The Rust-side spelling: a valid Rust identifier (a `r#`-escaped raw
     /// identifier if the Python name collides with a Rust keyword) used for the
@@ -24,10 +24,9 @@ impl Ident {
 
     pub fn from_py(value: &str) -> Self {
         debug_assert!(!value.is_empty());
-        Self {
-            rs: Self::py_to_rs(value),
-            py_override: None,
-        }
+        let rs = Self::py_to_rs(value);
+        let py_override = (Self::rs_as_py(&rs) != value).then(|| value.to_owned());
+        Self { rs, py_override }
     }
 
     pub(crate) fn try_from_py(
@@ -105,7 +104,7 @@ impl Ident {
     /// Deliberately CONSERVATIVE: a `false` verdict only means "cannot cheaply
     /// prove acceptance", never "syn would reject it" -- the caller must fall back
     /// to the real parser on `false`. Over-accepting, by contrast, is unsound (it
-    /// would let an unparseable path skip the eager check and later panic in
+    /// would let an unparsable path skip the eager check and later panic in
     /// [`super::super::module::LocalType::rust_path`]), so the rules below are a
     /// verified strict subset of syn's behavior (`syn` 2.0, cross-checked by
     /// `is_syn_parseable_is_a_subset_of_syn_parse` in `path.rs`):
@@ -227,39 +226,6 @@ impl TryFrom<&Ident> for syn::Ident {
     }
 }
 
-// `Eq`/`Hash`/`Ord` are implemented manually (rather than derived) so that identity
-// is defined solely by the Rust-side spelling (`rs`); a Python-name override is
-// generation-time display metadata, not part of what makes two identifiers "the
-// same" for collision-detection/fingerprinting purposes. This also matches the
-// behavior of the previous single-`String`-field representation exactly.
-impl std::cmp::PartialEq for Ident {
-    fn eq(&self, other: &Self) -> bool {
-        self.rs == other.rs
-    }
-}
-
-impl std::cmp::Eq for Ident {}
-
-impl std::hash::Hash for Ident {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.rs.hash(state);
-    }
-}
-
-impl std::cmp::PartialOrd for Ident {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl std::cmp::Ord for Ident {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare the inner Rust string so that `Ord` agrees with the derived
-        // `Eq`/`Hash` (std requires `cmp == Equal` iff `==`).
-        self.rs.cmp(&other.rs)
-    }
-}
-
 impl std::ops::Deref for Ident {
     type Target = str;
     fn deref(&self) -> &Self::Target {
@@ -270,18 +236,6 @@ impl std::ops::Deref for Ident {
 impl std::fmt::Display for Ident {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.as_py())
-    }
-}
-
-impl serde::Serialize for Ident {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        // Matches the previous derived single-field-newtype output byte-for-byte:
-        // just the Rust-side spelling. Any Python-name override is generation-time
-        // metadata that must not perturb serialized IR / fingerprint output.
-        serializer.serialize_str(&self.rs)
     }
 }
 
@@ -335,6 +289,19 @@ mod tests {
         assert_eq!(ident.to_string(), "_");
     }
 
+    #[test]
+    fn python_override_participates_in_identity() {
+        let keyword = Ident::from_py("type");
+        let literal_raw_name = Ident::from_py("r#type");
+
+        assert_eq!(keyword.as_rs(), literal_raw_name.as_rs());
+        assert_ne!(keyword.as_py(), literal_raw_name.as_py());
+        assert_ne!(
+            keyword, literal_raw_name,
+            "distinct Python names must not collapse merely because they need the same Rust raw identifier"
+        );
+    }
+
     /// The `is_plain_ascii_ident`/`is_rust_keyword` fast path in `py_to_rs` must produce
     /// exactly what the previous unconditional `syn::parse_str` implementation did, for
     /// every input shape -- otherwise the emitted Rust spelling would drift. Cross-check
@@ -355,7 +322,11 @@ mod tests {
         let keywords = "as break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await abstract become box do final macro override priv typeof unsized virtual yield try";
         // Weak keywords `syn` accepts, plus ordinary identifiers (casing/digits/underscores),
         // near-keywords, and unicode identifiers -- all whitespace-free.
-        let identifiers = "union macro_rules raw dyn2 unions _ __ _x _0 x_ value Value VALUE v1 camelCase snake_case T a z9 asx fnn retur selfish Selff boxed café naïve Ελληνικά переменная 変数 αβγ 1abc 3 r#foo";
+        let identifiers = concat!(
+            "union macro_rules raw dyn2 unions _ __ _x _0 x_ value Value VALUE v1 ",
+            "camelCase snake_case T a z9 asx fnn ret",
+            "ur selfish Selff boxed café naïve Ελληνικά переменная 変数 αβγ 1abc 3 r#foo",
+        );
         // Malformed / non-identifier inputs that cannot be whitespace-separated.
         let non_identifiers = ["foo-bar", "foo.bar", "foo bar", "a+b"];
 

@@ -51,8 +51,8 @@ pub struct ModuleIr {
     pub submodules: Vec<ModuleIr>,
     /// Optional prelude re-export identifiers. Entries must be non-empty,
     /// non-dotted, and unique. When prelude generation is enabled, each entry must
-    /// resolve to an enabled direct member of this module; explicit [`ImportIr`]
-    /// targets are not currently supported.
+    /// resolve to an enabled direct member of this module, including an emitted
+    /// [`ImportIr`] target.
     #[serde(default)]
     pub prelude: Vec<String>,
     /// Optional explicit imports (cross-module re-exports).

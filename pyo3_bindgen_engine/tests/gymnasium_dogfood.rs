@@ -38,16 +38,19 @@ fn formatted_tokens(tokens: proc_macro2::TokenStream) -> String {
 }
 
 fn write_temp_crate(root: &Path, bindings: &str) {
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     fs::write(
         root.join("Cargo.toml"),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "pyo3_bindgen_gymnasium_dogfood"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-pyo3 = { version = "0.29.0", default-features = false, features = ["auto-initialize"] }
-"#,
+pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["auto-initialize"] }}
+"#
+        ),
     )
     .unwrap();
     fs::create_dir_all(root.join("src")).unwrap();

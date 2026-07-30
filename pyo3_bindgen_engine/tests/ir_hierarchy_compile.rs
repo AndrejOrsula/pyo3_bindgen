@@ -1,12 +1,14 @@
 //! Compile-in-tests proof for external-IR class hierarchies.
 //!
-//! The correctness of the inherent-forwarder mechanism (a class-hierarchy binding
-//! must COMPILE for every caller import combination, with no `E0034`/`E0050`/`E0599`)
-//! cannot be established by string-matching generated tokens. The regression that
-//! motivated this mechanism shipped precisely because no test ever compiled a
-//! generated IR class hierarchy. This test builds a hierarchy exercising every
-//! collision shape, generates the bindings, writes them plus a consumer that imports
-//! several `*Methods` traits together and calls the methods, and runs `cargo check`.
+//! The correctness of the inherent-forwarder mechanism (a class-hierarchy binding on a
+//! concrete generated newtype must COMPILE for every caller import combination, with no
+//! `E0034`/`E0050`/`E0599`) cannot be established by string-matching generated tokens.
+//! Generic `T: *Methods` receivers do not see the concrete newtype's inherent forwarders
+//! and use explicit UFCS for diamond names. The regression that motivated this mechanism
+//! shipped precisely because no test ever compiled a generated IR class hierarchy. This
+//! test builds a hierarchy exercising every collision shape, generates the bindings,
+//! writes them plus a consumer that imports several `*Methods` traits together and calls
+//! the methods, and runs `cargo check`.
 
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
@@ -205,7 +207,7 @@ fn hierarchy_module() -> ModuleIr {
     );
     let xd = class_with("m.XD", &["m.XB", "m.XC"], vec![], vec![]);
 
-    // Enum regression: an IntEnum member above i64::MAX must compile via #[repr(i128)].
+    // Enum regression: an IntEnum member above i64::MAX must compile via #[repr(u64)].
     let flags = EnumIr {
         name: "m.Flags".to_owned(),
         kind: EnumKindIr::IntEnum,
@@ -250,31 +252,45 @@ pub mod __consumer_probes {
 
     // Same-signature override: both traits declare `foo`; the inherent method wins.
     pub fn same_sig(b: &m::B, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use m::{AMethods, BMethods};
+        #[allow(unused_imports)]
+        use m::{AMethods as _, BMethods as _};
         b.foo(py, 1)
     }
 
     // Signature-changing override: `d.foo` must be callable with D's own arity.
     pub fn changed_sig(d: &m::D, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use m::{AMethods, DMethods};
+        #[allow(unused_imports)]
+        use m::{AMethods as _, DMethods as _};
         d.foo(py, 1, 2)
     }
 
     // Linear grandchild: G owns no `foo`, inherited from D (2-arg) and A (1-arg).
     pub fn grandchild(g: &m::G, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use m::{AMethods, DMethods};
+        #[allow(unused_imports)]
+        use m::{AMethods as _, DMethods as _};
         g.foo(py, 1, 2)
     }
 
     // True diamond: J owns no `bar`, declared by both P1 and P2.
     pub fn diamond(j: &m::J, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use m::{JMethods, P1Methods, P2Methods};
+        #[allow(unused_imports)]
+        use m::{JMethods as _, P1Methods as _, P2Methods as _};
         j.bar(py, 1)
+    }
+
+    // Generic receivers cannot use J's inherent forwarder. Name the C3 winner's
+    // supertrait explicitly; a dot call on `j` would remain E0034.
+    pub fn generic_diamond<T: m::JMethods>(
+        j: &T,
+        py: ::pyo3::marker::Python,
+    ) -> ::pyo3::PyResult<i64> {
+        <T as m::P1Methods>::bar(j, py, 1)
     }
 
     // Property override: getter and setter both resolve unambiguously.
     pub fn property(c: &m::C, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<()> {
-        use m::{AMethods, CMethods};
+        #[allow(unused_imports)]
+        use m::{AMethods as _, CMethods as _};
         let _current: i64 = c.value(py)?;
         c.set_value(py, 5)
     }
@@ -306,11 +322,12 @@ pub mod __consumer_probes {
     // both ancestor method traits in scope. The call uses XC's 2-arg arity; a DFS winner
     // (X, 1 arg) would fail E0061 here, so this locks C3 in at compile time.
     pub fn nonlinear_diamond(xd: &m::XD, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use m::{XBMethods, XCMethods};
+        #[allow(unused_imports)]
+        use m::{XBMethods as _, XCMethods as _};
         xd.foo(py, 1, 2)
     }
 
-    // An IntEnum member above i64::MAX compiles (via #[repr(i128)]) and orders by value.
+    // An IntEnum member above i64::MAX compiles (via #[repr(u64)]) and orders by value.
     pub fn big_int_enum_orders() -> bool {
         m::Flags::Small < m::Flags::Big
     }
@@ -390,9 +407,11 @@ fn assert_source_compiles(source: &str, tag: &str) {
 
     // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
     // `cargo check` reuses already-cached crate sources and can run offline.
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "pyo3_bindgen_ir_hierarchy_fixture"
 version = "0.0.0"
 edition = "2021"
@@ -401,8 +420,9 @@ publish = false
 [workspace]
 
 [dependencies]
-pyo3 = { version = "=0.29.0", default-features = false, features = ["py-clone"] }
-"#,
+pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py-clone"] }}
+"#
+        ),
     )
     .unwrap();
     std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
@@ -845,7 +865,8 @@ pub mod __dict_enum_probe {
         py: ::pyo3::marker::Python,
         d: &HashMap<m::Color, i64>,
     ) -> ::pyo3::PyResult<HashMap<m::Color, i64>> {
-        use m::ClsMethods;
+        #[allow(unused_imports)]
+        use m::ClsMethods as _;
         c.roundtrip(py, d)
     }
 
@@ -855,7 +876,8 @@ pub mod __dict_enum_probe {
         py: ::pyo3::marker::Python,
         d: Option<HashMap<m::Color, i64>>,
     ) -> ::pyo3::PyResult<i64> {
-        use m::ClsMethods;
+        #[allow(unused_imports)]
+        use m::ClsMethods as _;
         c.opt_arg(py, d)
     }
 
@@ -1032,8 +1054,10 @@ pub mod __cross_module_probe {
     use super::x;
 
     pub fn cross_module_diamond(j: &x::c::J, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use x::a::AMethods;
-        use x::b::BMethods;
+        #[allow(unused_imports)]
+        use x::a::AMethods as _;
+        #[allow(unused_imports)]
+        use x::b::BMethods as _;
         j.dup(py, 1)
     }
 }
@@ -1072,6 +1096,214 @@ fn external_ir_cross_module_diamond_compiles_for_every_caller_import() {
     assert_source_compiles(
         &format!("{generated}\n{CROSS_MODULE_CONSUMER}"),
         "cross_module",
+    );
+}
+
+#[test]
+fn external_ir_omitted_direct_base_promotes_visible_grandparent_trait() {
+    let base = class_with(
+        "pkg.Base",
+        &[],
+        vec![instance_method("pkg.Base.value", &[], "int")],
+        vec![],
+    );
+    let middle = class_with("pkg.hidden.Middle", &["pkg.Base"], vec![], vec![]);
+    let derived = class_with("pkg.Derived", &["pkg.hidden.Middle"], vec![], vec![]);
+    let package = ModuleIr {
+        name: "pkg".to_owned(),
+        docstring: None,
+        is_package: true,
+        classes: vec![base, derived],
+        enums: vec![],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![ir_submodule("pkg.hidden", vec![middle])],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+    let generated = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![package],
+        })
+        .expect("valid hierarchy must build even when traversal omits its direct base")
+        .generate()
+        .expect("visible grandparent promotion must generate")
+        .to_string();
+    let consumer = r#"
+pub mod __omitted_base_probe {
+    #[allow(unused_imports)]
+    use super::pkg::{BaseMethods as _, DerivedMethods};
+
+    pub fn inherited<T: DerivedMethods>(
+        value: &T,
+        py: ::pyo3::marker::Python,
+    ) -> ::pyo3::PyResult<i64> {
+        value.value(py)
+    }
+}
+"#;
+
+    assert!(
+        !generated.contains("pub mod hidden"),
+        "disabled traversal must not emit the hidden direct base: {generated}",
+    );
+    assert_source_compiles(&format!("{generated}\n{consumer}"), "omitted_direct_base");
+}
+
+#[test]
+fn external_ir_canonical_collision_between_own_and_inherited_members_fails_soft() {
+    let nfd_name = "e\u{301}";
+    let nfc_name = "\u{e9}";
+    let a = class_with(
+        "pkg.A",
+        &[],
+        vec![instance_method(&format!("pkg.A.{nfd_name}"), &[], "int")],
+        vec![],
+    );
+    let b = class_with(
+        "pkg.B",
+        &[],
+        vec![instance_method(&format!("pkg.B.{nfd_name}"), &[], "int")],
+        vec![],
+    );
+    let d = class_with(
+        "pkg.D",
+        &["pkg.A", "pkg.B"],
+        vec![instance_method(&format!("pkg.D.{nfc_name}"), &[], "int")],
+        vec![],
+    );
+    let package = ModuleIr {
+        name: "pkg".to_owned(),
+        docstring: None,
+        is_package: true,
+        classes: vec![a, b, d],
+        enums: vec![],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![package],
+        })
+        .expect("canonically equivalent inherited identifiers must validate")
+        .generate_with_report()
+        .expect("an own inherent method can disambiguate the inherited surface");
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "class_forwarder_ident_conflict"),
+        "the shadowed inherited member must produce a diagnostic: {:?}",
+        generated.report.diagnostics,
+    );
+    assert_source_compiles(
+        &generated.tokens.to_string(),
+        "canonical_inherited_forwarder",
+    );
+}
+
+#[test]
+fn external_ir_rejects_canonical_collision_across_inherited_traits() {
+    let nfd_name = "e\u{301}";
+    let nfc_name = "\u{e9}";
+    let a = class_with(
+        "pkg.A",
+        &[],
+        vec![instance_method(&format!("pkg.A.{nfd_name}"), &[], "int")],
+        vec![],
+    );
+    let b = class_with(
+        "pkg.B",
+        &[],
+        vec![instance_method(&format!("pkg.B.{nfc_name}"), &[], "int")],
+        vec![],
+    );
+    let d = class_with("pkg.D", &["pkg.A", "pkg.B"], vec![], vec![]);
+    let package = ModuleIr {
+        name: "pkg".to_owned(),
+        docstring: None,
+        is_package: true,
+        classes: vec![a, b, d],
+        enums: vec![],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![package],
+        })
+        .expect("the Python hierarchy itself is valid")
+        .generate()
+        .expect_err("canonically colliding inherited trait methods must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("same canonical Rust method identifier")
+            && message.contains("pkg.A")
+            && message.contains("pkg.B"),
+        "unexpected collision error: {message}",
+    );
+}
+
+#[test]
+fn external_ir_rejects_inherited_method_property_setter_ident_collision() {
+    let a = class_with(
+        "pkg.A",
+        &[],
+        vec![instance_method("pkg.A.set_x", &["value"], "int")],
+        vec![],
+    );
+    let b = class_with(
+        "pkg.B",
+        &[],
+        vec![],
+        vec![PropertyIr {
+            name: "pkg.B.x".to_owned(),
+            py_type: "int".to_owned(),
+            setter_type: Some("int".to_owned()),
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    );
+    let d = class_with("pkg.D", &["pkg.A", "pkg.B"], vec![], vec![]);
+    let package = ModuleIr {
+        name: "pkg".to_owned(),
+        docstring: None,
+        is_package: true,
+        classes: vec![a, b, d],
+        enums: vec![],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![package],
+        })
+        .expect("the Python hierarchy itself is valid")
+        .generate()
+        .expect_err("distinct inherited members emitting `set_x` must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("same canonical Rust method identifier 'set_x'")
+            && message.contains("'set_x'")
+            && message.contains("'x'"),
+        "validator must compare emitted forwarder identifiers: {message}",
     );
 }
 
@@ -1132,8 +1364,10 @@ pub mod __mixed_probe {
     use super::y;
 
     pub fn mixed_diamond(j: &y::c::MJ, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<i64> {
-        use y::a::MAMethods;
-        use y::c::MBMethods;
+        #[allow(unused_imports)]
+        use y::a::MAMethods as _;
+        #[allow(unused_imports)]
+        use y::c::MBMethods as _;
         j.dup(py, 1)
     }
 }

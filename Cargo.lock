@@ -558,6 +558,7 @@ dependencies = [
  "predicates",
  "pyo3_bindgen",
  "serde_json",
+ "unicode-normalization",
  "windows-sys",
 ]
 
@@ -568,6 +569,7 @@ dependencies = [
  "criterion",
  "indoc",
  "itertools 0.13.0",
+ "libc",
  "prettyplease",
  "proc-macro2",
  "pyo3",

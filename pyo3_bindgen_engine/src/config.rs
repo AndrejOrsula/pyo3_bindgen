@@ -106,26 +106,25 @@ pub struct Config {
     /// supertrait bounds (the compact external-IR object model), while classes that cannot
     /// benefit stay on the flat model. Deduplication is therefore a strict size win -- it
     /// never enlarges the output and shrinks it dramatically for deep hierarchies. When
-    /// disabled, every inherited member is re-declared on each subclass (the historical
+    /// disabled, every inherited member is redeclared on each subclass (the historical
     /// behavior).
     ///
     /// Only applies to the live-introspection path; the external-IR path always emits the
     /// deduplicated model.
     ///
-    /// Deduplication adopts the external-IR object model and inherits its one documented
-    /// limitation: when a class multiply-inherits a same-named method that two ancestors in
-    /// *different* modules declare independently, a caller that imports both ancestor
-    /// `*Methods` traits sees an ambiguous call (module-local generation cannot synthesize
-    /// the disambiguating forwarder across modules). The non-deduplicated model re-declares
-    /// the member on the subclass, avoiding this; disable deduplication to fall back to it
-    /// if such a hierarchy is hit.
+    /// Same-named methods in multiple ancestors are resolved through the global class
+    /// registry, including cross-module diamonds, and receive an inherent forwarder to
+    /// Python's C3-nearest winner when that winner is a callable generated trait member.
     #[builder(default = true)]
     pub deduplicate_inherited_members: bool,
 
     /// When enabled (the default), each newtype on the deduplicated object model carries an
     /// inherent `pub fn` forwarder per callable own/inherited trait method, so the name resolves
     /// to a single inherent item and stays directly callable (`obj.name(py)`) without importing
-    /// the owning `*Methods` trait, and same-module diamonds bind unambiguously.
+    /// the owning `*Methods` trait, and diamonds bind unambiguously across modules for concrete
+    /// generated-newtype receivers. Generic code whose receiver is only `T: *Methods` cannot
+    /// use the concrete type's inherent forwarder; same-named supertrait methods must be selected
+    /// explicitly with UFCS (`<T as WinnerMethods>::name(...)`).
     ///
     /// When disabled, those forwarders are omitted: own and inherited members are reachable only
     /// through the `*Methods` traits (bring the trait into scope, then call `obj.name(py)` or

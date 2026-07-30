@@ -91,7 +91,7 @@ impl PythonOutputLock {
     }
 }
 
-struct PythonOutputPermit {
+pub(crate) struct PythonOutputPermit {
     owner: std::thread::ThreadId,
 }
 
@@ -99,6 +99,16 @@ impl Drop for PythonOutputPermit {
     fn drop(&mut self) {
         PYTHON_OUTPUT_LOCK.release(&self.owner);
     }
+}
+
+/// Acquire the process-wide live-Python coordination lock for stdlib snapshot access.
+///
+/// Runtime sentinel readers use the same lock as output redirection so snapshot capture,
+/// temporary stdlib restoration, and process-global stream replacement cannot overlap on
+/// different threads. The lock is reentrant on the current thread.
+pub(crate) fn acquire_python_runtime(py: pyo3::Python<'_>) -> PyResult<PythonOutputPermit> {
+    py.detach(|| PYTHON_OUTPUT_LOCK.acquire())
+        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
 }
 
 pub fn with_suppressed_python_output<T>(
@@ -208,7 +218,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
-            let _permit = PYTHON_OUTPUT_LOCK.acquire().unwrap();
+            // Keep the global ordering invariant used by production callers: never
+            // wait for the runtime lock while retaining the interpreter lock, or a
+            // current owner that detached before acquiring could be unable to reattach
+            // and release it.
+            let _permit = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let sys = py.import("sys").unwrap();
             let original_stdout = sys.getattr("stdout").unwrap();
 

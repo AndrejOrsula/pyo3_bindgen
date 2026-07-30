@@ -1,14 +1,51 @@
 use super::Type;
-use crate::{PyBindgenError, Result};
-use itertools::Itertools;
+use crate::{
+    runtime_sentinels::{self, StdlibModule},
+    PyBindgenError, Result,
+};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::PyModule;
 use std::str::FromStr;
+
+// `Type::from_str` has a large match frame; keep this below the point where Rust's
+// smaller test/worker thread stacks overflow before the guard can report an error.
+const MAX_TYPE_PARSE_DEPTH: usize = 64;
+
+std::thread_local! {
+    static TYPE_PARSE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct TypeParseDepthGuard;
+
+impl TypeParseDepthGuard {
+    fn enter() -> Result<Self> {
+        TYPE_PARSE_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_TYPE_PARSE_DEPTH {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "type annotation nesting exceeds the supported depth \
+                     ({MAX_TYPE_PARSE_DEPTH})"
+                )));
+            }
+            depth.set(current + 1);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for TypeParseDepthGuard {
+    fn drop(&mut self) {
+        TYPE_PARSE_DEPTH.with(|depth| {
+            let current = depth.get();
+            debug_assert!(current > 0, "type parse depth guard underflow");
+            depth.set(current.saturating_sub(1));
+        });
+    }
+}
 
 impl TryFrom<pyo3::Bound<'_, pyo3::types::PyAny>> for Type {
     type Error = PyBindgenError;
     fn try_from(value: pyo3::Bound<pyo3::types::PyAny>) -> Result<Self> {
+        let _depth_guard = TypeParseDepthGuard::enter()?;
         match value {
             // None -> Unknown type
             none if none.is_none() => Ok(Self::Unknown),
@@ -48,62 +85,66 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
                 .unwrap_or(Self::Unknown),
 
             // Primitives
-            t if t.is_subclass_of::<pyo3::types::PyBool>()? => Self::PyBool,
-            t if t.is_subclass_of::<pyo3::types::PyByteArray>()? => Self::PyByteArray,
-            t if t.is_subclass_of::<pyo3::types::PyBytes>()? => Self::PyBytes,
-            t if t.is_subclass_of::<pyo3::types::PyFloat>()? => Self::PyFloat,
-            t if t.is_subclass_of::<pyo3::types::PyInt>()? => Self::PyInt,
-            t if t.is_subclass_of::<pyo3::types::PyString>()? => Self::PyString,
+            t if is_exact_python_type::<pyo3::types::PyBool>(&t) => Self::PyBool,
+            t if is_exact_python_type::<pyo3::types::PyByteArray>(&t) => Self::PyByteArray,
+            t if is_exact_python_type::<pyo3::types::PyBytes>(&t) => Self::PyBytes,
+            t if is_exact_python_type::<pyo3::types::PyFloat>(&t) => Self::PyFloat,
+            t if is_exact_python_type::<pyo3::types::PyInt>(&t) => Self::PyInt,
+            t if is_exact_python_type::<pyo3::types::PyString>(&t) => Self::PyString,
 
             // Collections
-            t if t.is_subclass_of::<pyo3::types::PyDict>()? => Self::PyDict {
+            t if is_exact_python_type::<pyo3::types::PyDict>(&t) => Self::PyDict {
                 key_type: Box::new(Self::Unknown),
                 value_type: Box::new(Self::Unknown),
             },
-            t if t.is_subclass_of::<pyo3::types::PyFrozenSet>()? => {
+            t if is_exact_python_type::<pyo3::types::PyFrozenSet>(&t) => {
                 Self::PyFrozenSet(Box::new(Self::Unknown))
             }
-            t if t.is_subclass_of::<pyo3::types::PyList>()? => {
+            t if is_exact_python_type::<pyo3::types::PyList>(&t) => {
                 Self::PyList(Box::new(Self::Unknown))
             }
-            t if t.is_subclass_of::<pyo3::types::PySet>()? => Self::PySet(Box::new(Self::Unknown)),
-            t if t.is_subclass_of::<pyo3::types::PyTuple>()? => Self::PyTuple(vec![Self::Unknown]),
+            t if is_exact_python_type::<pyo3::types::PySet>(&t) => {
+                Self::PySet(Box::new(Self::Unknown))
+            }
+            t if is_exact_python_type::<pyo3::types::PyTuple>(&t) => {
+                Self::PyTuple(vec![Self::Unknown])
+            }
 
             // Additional types - std
-            t if t.is_subclass_of::<pyo3::types::PySlice>()? => Self::PySlice,
+            t if is_exact_python_type::<pyo3::types::PySlice>(&t) => Self::PySlice,
 
             // Additional types - num-complex
-            t if t.is_subclass_of::<pyo3::types::PyComplex>()? => Self::PyComplex,
+            t if is_exact_python_type::<pyo3::types::PyComplex>(&t) => Self::PyComplex,
 
             // Additional types - datetime
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyDate>()? => Self::PyDate,
+            t if is_exact_python_type::<pyo3::types::PyDateTime>(&t) => Self::PyDateTime,
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyDateTime>()? => Self::PyDateTime,
+            t if is_exact_python_type::<pyo3::types::PyDate>(&t) => Self::PyDate,
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyDelta>()? => Self::PyDelta,
+            t if is_exact_python_type::<pyo3::types::PyDelta>(&t) => Self::PyDelta,
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyTime>()? => Self::PyTime,
+            t if is_exact_python_type::<pyo3::types::PyTime>(&t) => Self::PyTime,
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyTzInfo>()? => Self::PyTzInfo,
+            t if is_exact_python_type::<pyo3::types::PyTzInfo>(&t) => Self::PyTzInfo,
 
             // Python-specific types
-            t if t.is_subclass_of::<pyo3::types::PyCapsule>()? => Self::PyCapsule,
-            t if t.is_subclass_of::<pyo3::types::PyCFunction>()? => Self::PyCFunction,
+            t if is_exact_python_type::<pyo3::types::PyCapsule>(&t) => Self::PyCapsule,
+            t if is_exact_python_type::<pyo3::types::PyCFunction>(&t) => Self::PyCFunction,
             #[cfg(not(Py_LIMITED_API))]
-            t if t.is_subclass_of::<pyo3::types::PyCode>()? => Self::PyCode,
+            t if is_exact_python_type::<pyo3::types::PyCode>(&t) => Self::PyCode,
             #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
-            t if t.is_subclass_of::<pyo3::types::PyFrame>()? => Self::PyFrame,
+            t if is_exact_python_type::<pyo3::types::PyFrame>(&t) => Self::PyFrame,
             #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
-            t if t.is_subclass_of::<pyo3::types::PyFunction>()? => Self::PyFunction {
+            t if is_exact_python_type::<pyo3::types::PyFunction>(&t) => Self::PyFunction {
                 param_types: vec![Self::PyEllipsis],
                 return_annotation: Box::new(Self::Unknown),
             },
-            t if t.is_subclass_of::<pyo3::types::PyModule>()? => Self::PyModule,
+            t if is_exact_python_type::<pyo3::types::PyModule>(&t) => Self::PyModule,
             #[cfg(not(PyPy))]
-            t if t.is_subclass_of::<pyo3::types::PySuper>()? => Self::PySuper,
-            t if t.is_subclass_of::<pyo3::types::PyTraceback>()? => Self::PyTraceback,
-            t if t.is_subclass_of::<pyo3::types::PyType>()? => Self::PyType,
+            t if is_exact_python_type::<pyo3::types::PySuper>(&t) => Self::PySuper,
+            t if is_exact_python_type::<pyo3::types::PyTraceback>(&t) => Self::PyTraceback,
+            t if is_exact_python_type::<pyo3::types::PyType>(&t) => Self::PyType,
 
             // Custom type identity comes from Python's stable metadata. Calling
             // `str(type)` invokes a user-controlled metaclass and can embed an
@@ -116,6 +157,10 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
     }
 }
 
+fn is_exact_python_type<T: pyo3::PyTypeInfo>(value: &pyo3::Bound<'_, pyo3::types::PyType>) -> bool {
+    value.is(pyo3::types::PyType::new::<T>(value.py()))
+}
+
 fn is_python_enum_type(value: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool> {
     let py = value.py();
     Ok(value.is_subclass(enum_class(py)?.as_any())?)
@@ -125,30 +170,7 @@ fn is_python_enum_type(value: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool>
 /// is the first check for *every* converted type, so re-importing `enum` per call was pure
 /// overhead on plain `int`/`str`/custom-class annotations.
 fn enum_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    static ENUM: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    Ok(ENUM
-        .get_or_try_init(py, || py.import("enum")?.getattr("Enum").map(Bound::unbind))?
-        .bind(py)
-        .clone())
-}
-
-/// The `types` module, imported once per interpreter process (used by [`has_runtime_type`]).
-fn types_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    static TYPES: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-    Ok(TYPES
-        .get_or_try_init(py, || py.import("types").map(Bound::unbind))?
-        .bind(py)
-        .clone())
-}
-
-/// The `typing` module, imported once per interpreter process (used by
-/// [`is_genuine_typing_runtime`]).
-fn typing_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    static TYPING: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-    Ok(TYPING
-        .get_or_try_init(py, || py.import("typing").map(Bound::unbind))?
-        .bind(py)
-        .clone())
+    runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")
 }
 
 fn stable_python_type_name(value: &pyo3::Bound<'_, pyo3::types::PyType>) -> Option<String> {
@@ -176,15 +198,14 @@ fn has_runtime_type(value: &pyo3::Bound<'_, pyo3::types::PyAny>, module: &str, n
     let py = value.py();
     let runtime_type = value.get_type();
     // Canonical identity remains reliable when aliases expose different metadata. Python 3.14,
-    // for example, aliases `types.UnionType` to `typing.Union`. The module is imported once per
-    // process (`types` at both call sites); only the per-annotation attribute lookup remains.
-    let runtime_module = if module == "types" {
-        types_module(py)
-    } else {
-        py.import(module)
+    // for example, aliases `types.UnionType` to `typing.Union`. Read the pre-target
+    // module snapshot so later stdlib monkeypatches cannot change type classification.
+    let runtime_module = match module {
+        "types" => StdlibModule::Types,
+        "typing" => StdlibModule::Typing,
+        _ => return false,
     };
-    runtime_module
-        .and_then(|runtime_module| runtime_module.getattr(name))
+    runtime_sentinels::attr(py, runtime_module, name)
         .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
 }
 
@@ -197,7 +218,10 @@ fn is_genuine_typing_runtime(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> boo
     else {
         return false;
     };
-    if runtime_module != "typing" {
+    // CPython 3.14 made `typing.ForwardRef` an exact alias of
+    // `annotationlib.ForwardRef`. The canonical `typing.<runtime_name>` identity check
+    // below still rejects unrelated or spoofed annotationlib classes.
+    if !matches!(runtime_module.as_str(), "typing" | "annotationlib") {
         return false;
     }
     let Ok(runtime_name) = runtime_type
@@ -206,8 +230,7 @@ fn is_genuine_typing_runtime(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> boo
     else {
         return false;
     };
-    typing_module(py)
-        .and_then(|typing| typing.getattr(runtime_name.as_str()))
+    runtime_sentinels::attr(py, StdlibModule::Typing, runtime_name.as_str())
         .is_ok_and(|canonical_type| runtime_type.is(&canonical_type))
 }
 
@@ -216,7 +239,12 @@ impl Type {
         let py = value.py();
         debug_assert!(is_genuine_typing_runtime(&value));
 
-        if value.hasattr(pyo3::intern!(py, "__origin__"))? {
+        if has_runtime_type(&value, "typing", "ForwardRef") {
+            let forward_arg = value
+                .getattr(pyo3::intern!(py, "__forward_arg__"))?
+                .extract::<String>()?;
+            Self::from_str(&forward_arg)
+        } else if value.hasattr(pyo3::intern!(py, "__origin__"))? {
             // Python 3.8 represents bare aliases such as `typing.List` as if
             // they had the synthetic argument `~T`; newer interpreters expose
             // no args. A genuine typing object's stable spelling distinguishes
@@ -251,7 +279,7 @@ impl Type {
 
         Ok(match wrapping_type {
             Self::Union(..) => Self::union_from(inner_types),
-            Self::Optional(..) => Self::Optional(Box::new(inner_types[0].clone())),
+            Self::Optional(..) => Self::union_from(vec![inner_types[0].clone(), Self::PyNone]),
             Self::PyDict { .. } if inner_types.len() == 2 => Self::PyDict {
                 key_type: Box::new(inner_types[0].clone()),
                 value_type: Box::new(inner_types[1].clone()),
@@ -296,11 +324,25 @@ impl Type {
     }
 
     fn union_from(inner_types: Vec<Self>) -> Self {
+        fn push_normalized(inner: Type, distinct: &mut Vec<Type>) {
+            match inner {
+                Type::Union(members) => {
+                    for member in members {
+                        push_normalized(member, distinct);
+                    }
+                }
+                Type::Optional(inner) => {
+                    push_normalized(*inner, distinct);
+                    push_normalized(Type::PyNone, distinct);
+                }
+                inner if !distinct.contains(&inner) => distinct.push(inner),
+                _ => {}
+            }
+        }
+
         let mut distinct = Vec::with_capacity(inner_types.len());
         for inner in inner_types {
-            if !distinct.contains(&inner) {
-                distinct.push(inner);
-            }
+            push_normalized(inner, &mut distinct);
         }
         match distinct.as_slice() {
             [] => Self::Unknown,
@@ -315,6 +357,35 @@ impl Type {
 impl std::str::FromStr for Type {
     type Err = PyBindgenError;
     fn from_str(value: &str) -> Result<Self> {
+        let _depth_guard = TypeParseDepthGuard::enter()?;
+        let value = value.trim();
+        validate_balanced_brackets(value)?;
+        if let Some(unquoted) = strip_exact_quoted_payload(value) {
+            return Self::from_str(unquoted);
+        }
+        if let Some(forward_arg) = strip_textual_forward_ref(value) {
+            return Self::from_str(forward_arg);
+        }
+
+        if let Some(annotated_args) = strip_named_generic(
+            value,
+            &[
+                "Annotated",
+                "typing.Annotated",
+                "typing_extensions.Annotated",
+            ],
+        ) {
+            let annotated_args =
+                split_nonempty_top_level(annotated_args, ',', true, "Annotated", value)?;
+            if annotated_args.len() < 2 {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "Invalid Annotated annotation '{value}' \
+                     (expected a wrapped type and at least one metadata argument)"
+                )));
+            }
+            return Self::from_str(&annotated_args[0]);
+        }
+
         Ok(match value {
             "Any" => Self::PyAny,
 
@@ -337,7 +408,7 @@ impl std::str::FromStr for Type {
             // faithful Rust type, so it falls back to the untyped `Union` (which lowers
             // to `PyAny`) rather than aborting.
             r#union if has_top_level(r#union, '|') => {
-                let parts = split_top_level(r#union, '|');
+                let parts = split_nonempty_top_level(r#union, '|', false, "union", r#union)?;
                 let inner_types = parts
                     .iter()
                     .map(|part| Self::from_str(part))
@@ -349,14 +420,12 @@ impl std::str::FromStr for Type {
             }
             "Union" => Self::Union(vec![Self::Unknown]),
             optional if optional.starts_with("Optional[") && optional.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    optional
-                        .strip_prefix("Optional[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
-                Self::Optional(Box::new(inner_type))
+                // Unlike ordinary subscriptions, `typing.Optional[int,]` passes a
+                // one-tuple to Optional and Python rejects it. Keep that distinction
+                // while still requiring exactly one ordinary argument.
+                let inner = single_generic_argument(optional, "Optional", false, "Optional")?;
+                let inner_type = Self::from_str(&inner)?;
+                Self::union_from(vec![inner_type, Self::PyNone])
             }
             // Pre-PEP-604 `typing.Union[X, Y, ...]`. This is the only textual spelling
             // for a forward-reference string (e.g. under `from __future__ import
@@ -367,15 +436,12 @@ impl std::str::FromStr for Type {
             union_generic
                 if union_generic.starts_with("Union[") && union_generic.ends_with(']') =>
             {
-                let mut inner_types = union_generic
+                let inner_types = union_generic
                     .strip_prefix("Union[")
                     .unwrap_or_else(|| unreachable!())
                     .strip_suffix(']')
-                    .unwrap_or_else(|| unreachable!())
-                    .split(',')
-                    .map(|x| x.trim().to_owned())
-                    .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',')?;
+                    .unwrap_or_else(|| unreachable!());
+                let inner_types = split_nonempty_top_level(inner_types, ',', true, "Union", value)?;
                 let inner_types = inner_types
                     .iter()
                     .map(|x| Self::from_str(x))
@@ -389,13 +455,8 @@ impl std::str::FromStr for Type {
             // IR provider emits `Collection[<elem>]` (the live path emits `list[...]`),
             // so this branch never fires on the live introspection path.
             collection if collection.starts_with("Collection[") && collection.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    collection
-                        .strip_prefix("Collection[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
+                let inner = single_generic_argument(collection, "Collection", true, "Collection")?;
+                let inner_type = Self::from_str(&inner)?;
                 Self::Collection(Box::new(inner_type))
             }
             // Fixed-shape numeric array annotation `Array[<elem>; d1, d2, ...]`.
@@ -416,12 +477,14 @@ impl std::str::FromStr for Type {
                     .unwrap_or_else(|| unreachable!())
                     .strip_suffix(']')
                     .unwrap_or_else(|| unreachable!());
-                let (elem_str, dims_str) = inner.split_once(';').ok_or_else(|| {
-                    PyBindgenError::CodegenError(format!(
+                let parts = split_nonempty_top_level(inner, ';', false, "fixed-array", value)?;
+                let [elem_str, dims_str] = parts.as_slice() else {
+                    return Err(PyBindgenError::CodegenError(format!(
                         "Invalid fixed-array annotation '{value}' \
-                         (expected 'Array[<elem>; d1, d2, ...]')"
-                    ))
-                })?;
+                         (expected exactly one top-level separator: \
+                         'Array[<elem>; d1, d2, ...]')"
+                    )));
+                };
                 let dims = dims_str
                     .split(',')
                     .map(str::trim)
@@ -433,16 +496,13 @@ impl std::str::FromStr for Type {
                         })
                     })
                     .collect::<Result<Vec<usize>>>()?;
-                let inner_type = Self::from_str(elem_str.trim())?;
+                let inner_type = Self::from_str(elem_str)?;
                 Self::FixedArray(Box::new(inner_type), dims)
             }
-            // Capitalized `typing` spellings of the PEP 585 builtin generics. A forward-ref
-            // or external-IR string such as "List[int]" (also "typing.List[int]", whose
-            // prefix is stripped above) must lower identically to the live-object path, which
-            // normalizes `typing.List` to the `list` builtin. Rewrite only the head and defer
-            // to the lowercase arm below; without this the annotation silently degrades to
-            // `PyAny` under `from __future__ import annotations`. Only the *subscripted* forms
-            // are handled -- a bare `List`/`Set`/... is far more likely to be a user class.
+            // Capitalized `typing` spellings of the PEP 585 builtin generics. A
+            // forward-ref or external-IR string such as `List[int]` must lower like
+            // `list[int]` when it does not name a generated local type. External-IR
+            // conversion qualifies local shadowing names before this parser runs.
             g if g.ends_with(']') && g.starts_with("List[") => {
                 Self::from_str(&["list", &g["List".len()..]].concat())?
             }
@@ -458,16 +518,16 @@ impl std::str::FromStr for Type {
             g if g.ends_with(']') && g.starts_with("Tuple[") => {
                 Self::from_str(&["tuple", &g["Tuple".len()..]].concat())?
             }
+            g if g.ends_with(']') && g.starts_with("Type[") => {
+                Self::from_str(&["type", &g["Type".len()..]].concat())?
+            }
             dict if dict.starts_with("dict[") && dict.ends_with(']') => {
-                let mut inner_types = dict
+                let inner_types = dict
                     .strip_prefix("dict[")
                     .unwrap_or_else(|| unreachable!())
                     .strip_suffix(']')
-                    .unwrap_or_else(|| unreachable!())
-                    .split(',')
-                    .map(|x| x.trim().to_owned())
-                    .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',')?;
+                    .unwrap_or_else(|| unreachable!());
+                let inner_types = split_nonempty_top_level(inner_types, ',', true, "dict", value)?;
                 // debug_assert_eq!(inner_types.len(), 2);
                 let inner_types = inner_types
                     .iter()
@@ -489,7 +549,7 @@ impl std::str::FromStr for Type {
                     )));
                 }
             }
-            "dict" | "Dict" => Self::PyDict {
+            "dict" | "typing.Dict" | "typing_extensions.Dict" => Self::PyDict {
                 key_type: Box::new(Self::Unknown),
                 value_type: Box::new(Self::Unknown),
             },
@@ -500,75 +560,74 @@ impl std::str::FromStr for Type {
             // stay `PyDict`: every `dict` subclass passes `PyDict_Check`.
             "Mapping" => Self::PyAny,
             frozenset if frozenset.starts_with("frozenset[") && frozenset.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    frozenset
-                        .strip_prefix("frozenset[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
+                let inner = single_generic_argument(frozenset, "frozenset", true, "frozenset")?;
+                let inner_type = Self::from_str(&inner)?;
                 Self::PyFrozenSet(Box::new(inner_type))
             }
+            "frozenset" | "typing.FrozenSet" | "typing_extensions.FrozenSet" => {
+                Self::PyFrozenSet(Box::new(Self::Unknown))
+            }
             list if list.starts_with("list[") && list.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    list.strip_prefix("list[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
+                let inner = single_generic_argument(list, "list", true, "list")?;
+                let inner_type = Self::from_str(&inner)?;
                 Self::PyList(Box::new(inner_type))
             }
-            "list" => Self::PyList(Box::new(Self::Unknown)),
+            "list" | "typing.List" | "typing_extensions.List" => {
+                Self::PyList(Box::new(Self::Unknown))
+            }
+            // `Sequence` is a protocol, not specifically a `list`: tuples, ranges, and
+            // custom sequence implementations are all valid values but fail `PyList`
+            // extraction. Keep both bare and parameterized spellings safely untyped.
+            "Sequence" => Self::PyAny,
             sequence if sequence.starts_with("Sequence[") && sequence.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    sequence
-                        .strip_prefix("Sequence[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
-                Self::PyList(Box::new(inner_type))
+                let _ = single_generic_argument(sequence, "Sequence", true, "Sequence")?;
+                Self::PyAny
             }
-            "Sequence" => Self::PyList(Box::new(Self::Unknown)),
             // `Iterable`/`Iterator` (subscripted or bare) map to `PyAny`, NOT
             // `Vec`/`PyList`: pyo3's `Vec` extraction rejects a generator (the canonical
             // iterator value), so lowering to `Vec` produced bindings that fail at
             // runtime on any real iterator. `PyAny` is the faithful, always-extractable
             // handle; the consumer can `try_iter()` it as needed.
             "Iterable" | "Iterator" => Self::PyAny,
-            iterable if iterable.starts_with("Iterable[") && iterable.ends_with(']') => Self::PyAny,
-            iterator if iterator.starts_with("Iterator[") && iterator.ends_with(']') => Self::PyAny,
+            iterable if iterable.starts_with("Iterable[") && iterable.ends_with(']') => {
+                let _ = single_generic_argument(iterable, "Iterable", true, "Iterable")?;
+                Self::PyAny
+            }
+            iterator if iterator.starts_with("Iterator[") && iterator.ends_with(']') => {
+                let _ = single_generic_argument(iterator, "Iterator", true, "Iterator")?;
+                Self::PyAny
+            }
             set if set.starts_with("set[") && set.ends_with(']') => {
-                let inner_type = Self::from_str(
-                    set.strip_prefix("set[")
-                        .unwrap_or_else(|| unreachable!())
-                        .strip_suffix(']')
-                        .unwrap_or_else(|| unreachable!()),
-                )?;
+                let inner = single_generic_argument(set, "set", true, "set")?;
+                let inner_type = Self::from_str(&inner)?;
                 Self::PySet(Box::new(inner_type))
             }
+            "set" | "typing.Set" | "typing_extensions.Set" => Self::PySet(Box::new(Self::Unknown)),
             tuple if tuple.starts_with("tuple[") && tuple.ends_with(']') => {
-                let mut inner_types = tuple
+                let inner_types = tuple
                     .strip_prefix("tuple[")
                     .unwrap_or_else(|| unreachable!())
                     .strip_suffix(']')
-                    .unwrap_or_else(|| unreachable!())
-                    .split(',')
-                    .map(|x| x.trim().to_owned())
-                    .collect_vec();
-                repair_complex_sequence(&mut inner_types, ',')?;
+                    .unwrap_or_else(|| unreachable!());
+                let inner_types = split_nonempty_top_level(inner_types, ',', true, "tuple", value)?;
                 let inner_types = inner_types
                     .iter()
                     .map(|x| Self::from_str(x))
                     .collect::<Result<_>>()?;
                 Self::PyTuple(inner_types)
             }
-            "tuple" => Self::PyTuple(vec![Self::Unknown]),
+            "tuple" | "typing.Tuple" | "typing_extensions.Tuple" => {
+                Self::PyTuple(vec![Self::Unknown])
+            }
 
             // Additional types - std
             "ipaddress.IPv4Address" => Self::IpV4Addr,
             "ipaddress.IPv6Address" => Self::IpV6Addr,
             "os.PathLike" | "pathlib.Path" => Self::Path,
+            path_like if path_like.starts_with("os.PathLike[") && path_like.ends_with(']') => {
+                let _ = single_generic_argument(path_like, "os.PathLike", true, "os.PathLike")?;
+                Self::Path
+            }
             "slice" => Self::PySlice,
 
             // Additional types - num-complex
@@ -579,7 +638,7 @@ impl std::str::FromStr for Type {
             "datetime.date" => Self::PyDate,
             #[cfg(not(Py_LIMITED_API))]
             "datetime.datetime" => Self::PyDateTime,
-            "timedelta" => Self::PyDelta,
+            "timedelta" | "datetime.timedelta" => Self::PyDelta,
             #[cfg(not(Py_LIMITED_API))]
             "datetime.time" => Self::PyTime,
             #[cfg(not(Py_LIMITED_API))]
@@ -615,7 +674,11 @@ impl std::str::FromStr for Type {
             // class object cannot be extracted as an instance) and forward-position
             // callers pass an instance where a class is expected. Map it to the Python
             // type object instead; the inner `X` carries no faithful Rust type here.
-            typ if typ.starts_with("type[") && typ.ends_with(']') => Self::PyType,
+            typ if typ.starts_with("type[") && typ.ends_with(']') => {
+                let _ = single_generic_argument(typ, "type", true, "type")?;
+                Self::PyType
+            }
+            "type" | "typing.Type" | "typing_extensions.Type" => Self::PyType,
 
             // classes
             class if class.starts_with("<class '") && class.ends_with("'>") => Self::from_str(
@@ -636,11 +699,23 @@ impl std::str::FromStr for Type {
             )?,
 
             // typing
+            builtins if builtins.starts_with("builtins.") => Self::from_str(
+                builtins
+                    .strip_prefix("builtins.")
+                    .unwrap_or_else(|| unreachable!()),
+            )?,
             typing if typing.starts_with("typing.") => Self::from_str(
                 typing
                     .strip_prefix("typing.")
                     .unwrap_or_else(|| unreachable!()),
             )?,
+            typing_extensions if typing_extensions.starts_with("typing_extensions.") => {
+                Self::from_str(
+                    typing_extensions
+                        .strip_prefix("typing_extensions.")
+                        .unwrap_or_else(|| unreachable!()),
+                )?
+            }
 
             // collections.abc
             collections_abc if collections_abc.starts_with("collections.abc.") => Self::from_str(
@@ -664,109 +739,179 @@ impl std::str::FromStr for Type {
     }
 }
 
-/// Net `[`/`]` bracket depth of `element`, as a signed count.
-///
-/// Signed so an element with more `]` than `[` (an unbalanced fragment) yields a
-/// negative value instead of underflowing an unsigned subtraction (which panicked
-/// under overflow checks — see the unbalanced-bracket regression).
-fn bracket_depth(element: &str) -> isize {
-    element.matches('[').count() as isize - element.matches(']').count() as isize
-}
-
-// TODO: Refactor `repair_complex_sequence()` into something more sensible
-/// Repairs complex wrapped sequences.
-///
-/// A subscript such as `dict[str, int]` is naively split on `,` into
-/// `["dict[str", " int]"]`; this rejoins the fragments so each element is again a
-/// self-contained (bracket-balanced) type. Returns an [`Err`] on structurally
-/// unbalanced brackets (e.g. an excess `]`) rather than panicking on a signed/unsigned
-/// mismatch.
-fn repair_complex_sequence(sequence: &mut Vec<String>, separator: char) -> Result<()> {
-    if sequence.is_empty() {
-        return Ok(());
-    }
-
-    let mut traversed_all_elements = false;
-    let mut start_index = 0;
-    'outer: while !traversed_all_elements {
-        traversed_all_elements = true;
-        'inner: for i in start_index..(sequence.len() - 1) {
-            let mut n_scopes = bracket_depth(&sequence[i]);
-            if n_scopes < 0 {
-                return Err(PyBindgenError::CodegenError(format!(
-                    "Unbalanced brackets in type annotation fragment '{}'",
-                    sequence[i]
-                )));
+fn validate_balanced_brackets(value: &str) -> Result<()> {
+    let mut delimiters = Vec::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in value.chars() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == delimiter {
+                quote = None;
             }
-            if n_scopes == 0 {
-                continue;
-            }
-            for j in (i + 1)..sequence.len() {
-                n_scopes += bracket_depth(&sequence[j]);
-                if n_scopes < 0 {
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '[' | '(' | '{' => delimiters.push(character),
+            ']' | ')' | '}' => {
+                let expected = match character {
+                    ']' => '[',
+                    ')' => '(',
+                    '}' => '{',
+                    _ => unreachable!(),
+                };
+                if delimiters.pop() != Some(expected) {
                     return Err(PyBindgenError::CodegenError(format!(
-                        "Unbalanced brackets in type annotation fragment '{}'",
-                        sequence[j]
+                        "Unbalanced brackets in type annotation '{value}'"
                     )));
                 }
-                if n_scopes == 0 {
-                    let mut new_element = sequence[i].clone();
-                    for relevant_element in sequence.iter().take(j + 1).skip(i + 1) {
-                        new_element = format!("{new_element}{separator}{relevant_element}");
-                    }
-                    sequence[i] = new_element;
-                    sequence.drain((i + 1)..=j);
-                    if j < sequence.len() - 1 {
-                        traversed_all_elements = false;
-                        start_index = i;
-                        break 'inner;
-                    } else {
-                        break 'outer;
-                    }
-                }
             }
+            _ => {}
         }
     }
-    Ok(())
+    if quote.is_some() {
+        Err(PyBindgenError::CodegenError(format!(
+            "Unbalanced quotes in type annotation '{value}'"
+        )))
+    } else if delimiters.is_empty() {
+        Ok(())
+    } else {
+        Err(PyBindgenError::CodegenError(format!(
+            "Unbalanced brackets in type annotation '{value}'"
+        )))
+    }
 }
 
-/// Whether `s` contains `sep` at bracket-nesting depth zero (i.e. outside any `[...]`).
+/// Strip one complete quoted payload.
+///
+/// Matching first/last quotes are not enough: `'pkg.A' | 'pkg.B'` is a union of two
+/// quoted forward references, not one outer-quoted annotation. Requiring no unescaped
+/// matching quote inside also prevents `ForwardRef('X', module='m')` from being partially
+/// unwrapped as the nonsensical type `X', module='m`.
+fn strip_exact_quoted_payload(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = *bytes.first()?;
+    if !matches!(quote, b'\'' | b'"') || bytes.last() != Some(&quote) {
+        return None;
+    }
+
+    let mut escaped = false;
+    for byte in &bytes[1..bytes.len() - 1] {
+        if escaped {
+            escaped = false;
+        } else if *byte == b'\\' {
+            escaped = true;
+        } else if *byte == quote {
+            return None;
+        }
+    }
+    (!escaped).then_some(&value[1..value.len() - 1])
+}
+
+/// Unwrap the textual spellings emitted for a `typing.ForwardRef` without evaluating
+/// the annotation. Exact wrapper names and a single quoted payload are required, so
+/// malformed/call-like strings safely fall through to the ordinary `Other` path.
+fn strip_textual_forward_ref(value: &str) -> Option<&str> {
+    [
+        "ForwardRef",
+        "typing.ForwardRef",
+        "typing_extensions.ForwardRef",
+    ]
+    .iter()
+    .find_map(|name| {
+        let inner = value
+            .strip_prefix(name)?
+            .strip_prefix('(')?
+            .strip_suffix(')')?
+            .trim();
+        strip_exact_quoted_payload(inner)
+    })
+}
+
+/// Return the contents of an exact named `[...]` generic spelling.
+fn strip_named_generic<'a>(value: &'a str, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| {
+        value
+            .strip_prefix(name)?
+            .strip_prefix('[')?
+            .strip_suffix(']')
+    })
+}
+
+/// Whether `s` contains `sep` outside nested delimiters and quoted strings.
 ///
 /// Used to detect a **top-level** PEP 604 union `|` so a `|` nested inside a
 /// container's type arguments (`dict[str, int | float]`) is not mistaken for a
 /// top-level union operator.
 fn has_top_level(s: &str, sep: char) -> bool {
     let mut depth: isize = 0;
+    let mut quote = None;
+    let mut escaped = false;
     for c in s.chars() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == delimiter {
+                quote = None;
+            }
+            continue;
+        }
         match c {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ if c == sep && depth <= 0 => return true,
+            '\'' | '"' => quote = Some(c),
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            _ if c == sep && depth == 0 => return true,
             _ => {}
         }
     }
     false
 }
 
-/// Split `s` on `sep` occurrences at bracket-nesting depth zero, trimming each part.
+/// Split `s` on `sep` occurrences outside nested delimiters and quoted strings.
 ///
-/// Nested separators inside `[...]` are preserved intact so the container arms can
-/// recurse into them.
+/// Nested separators are preserved intact so the container arms can recurse into
+/// them.
 fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth: isize = 0;
+    let mut quote = None;
+    let mut escaped = false;
     let mut current = String::new();
     for c in s.chars() {
+        if let Some(delimiter) = quote {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == delimiter {
+                quote = None;
+            }
+            continue;
+        }
         match c {
-            '[' => {
+            '\'' | '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            '[' | '(' | '{' => {
                 depth += 1;
                 current.push(c);
             }
-            ']' => {
+            ']' | ')' | '}' => {
                 depth -= 1;
                 current.push(c);
             }
-            _ if c == sep && depth <= 0 => {
+            _ if c == sep && depth == 0 => {
                 parts.push(current.trim().to_owned());
                 current = String::new();
             }
@@ -777,6 +922,56 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     parts
 }
 
+/// Extract exactly one top-level type argument from `Name[...]`.
+fn single_generic_argument(
+    annotation: &str,
+    name: &str,
+    allow_trailing: bool,
+    kind: &str,
+) -> Result<String> {
+    let inner = annotation
+        .strip_prefix(name)
+        .and_then(|value| value.strip_prefix('['))
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or_else(|| unreachable!("guarded by the caller's exact generic match"));
+    let mut arguments = split_top_level(inner, ',');
+    if allow_trailing && arguments.last().is_some_and(String::is_empty) {
+        arguments.pop();
+    }
+    if arguments.len() != 1 || arguments[0].is_empty() {
+        return Err(PyBindgenError::CodegenError(format!(
+            "Invalid {kind} annotation '{annotation}' \
+             (expected exactly one type argument)"
+        )));
+    }
+    Ok(arguments.pop().unwrap_or_else(|| unreachable!()))
+}
+
+/// Split a generic argument list while rejecting missing operands.
+///
+/// Python subscriptions accept one trailing comma (`tuple[int,]`,
+/// `dict[str, int,]`, `Union[int,]`), but an empty argument anywhere else is
+/// malformed. Operators such as PEP 604 `|` opt out of trailing-comma handling,
+/// so `int |` remains an error instead of being misread as `Optional[int]`.
+fn split_nonempty_top_level(
+    s: &str,
+    sep: char,
+    allow_trailing: bool,
+    kind: &str,
+    annotation: &str,
+) -> Result<Vec<String>> {
+    let mut parts = split_top_level(s, sep);
+    if allow_trailing && parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    if parts.is_empty() || parts.iter().any(String::is_empty) {
+        return Err(PyBindgenError::CodegenError(format!(
+            "Invalid {kind} annotation '{annotation}' (empty type argument)"
+        )));
+    }
+    Ok(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,7 +979,10 @@ mod tests {
     fn parsed_python_annotation(expression: &std::ffi::CStr) -> Type {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
-            Type::try_from(py.eval(expression, None, None).unwrap().to_owned()).unwrap()
+            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+                Type::try_from(py.eval(expression, None, None)?.to_owned())
+            })
+            .unwrap()
         })
     }
 
@@ -811,8 +1009,12 @@ mod tests {
     fn pep_604_union_has_canonical_union_type() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
-            let union = py.eval(pyo3::ffi::c_str!("int | str"), None, None).unwrap();
-            assert!(has_runtime_type(&union, "types", "UnionType"));
+            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+                let union = py.eval(pyo3::ffi::c_str!("int | str"), None, None)?;
+                assert!(has_runtime_type(&union, "types", "UnionType"));
+                Ok(())
+            })
+            .unwrap();
         });
     }
 
@@ -883,10 +1085,66 @@ mod tests {
     }
 
     #[test]
+    fn runtime_forward_refs_keep_their_target_across_python_versions() {
+        // Prime before constructing the value: CPython 3.14t materializes
+        // `typing.ForwardRef` lazily, so a shallow stdlib snapshot taken first must
+        // explicitly force that compatibility attribute into the captured dictionary.
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| crate::Codegen::prime_live_runtime(py).unwrap());
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').ForwardRef('User')")),
+            Type::Other("User".to_owned())
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "__import__('typing').Optional[__import__('typing').ForwardRef('User')]"
+            )),
+            Type::Optional(Box::new(Type::Other("User".to_owned())))
+        );
+    }
+
+    #[test]
+    fn spoofed_annotationlib_forward_ref_is_unknown() {
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "type('ForwardRef', (), {'__module__': 'annotationlib', '__forward_arg__': 'User'})()"
+            )),
+            Type::Unknown
+        );
+    }
+
+    #[test]
+    fn malformed_generic_brackets_are_rejected_before_fallback() {
+        for malformed in [
+            "list[int",
+            "dict[str, int]]",
+            "Optional[list[int]",
+            "ForwardRef('User']",
+            "Literal[{'key': (1, 2}]",
+        ] {
+            let error = malformed
+                .parse::<Type>()
+                .expect_err("malformed generic annotations must not degrade to Other/PyAny");
+            assert!(
+                error.to_string().contains("Unbalanced brackets"),
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn brackets_inside_annotated_string_metadata_are_ignored() {
+        assert_eq!(
+            r#"Annotated[dict[str, int], "range["]"#.parse::<Type>().unwrap(),
+            Type::PyDict {
+                key_type: Box::new(Type::PyString),
+                value_type: Box::new(Type::PyInt),
+            }
+        );
+    }
+
+    #[test]
     fn capitalized_typing_generics_lower_like_lowercase_builtins() {
-        // Under `from __future__ import annotations` a `typing.List[int]` forward ref reaches
-        // `from_str` as the string "List[int]"; it must lower identically to "list[int]"
-        // (Vec<i64>) instead of degrading to PyAny.
         for (upper, lower) in [
             ("List[int]", "list[int]"),
             ("Dict[str, int]", "dict[str, int]"),
@@ -992,27 +1250,34 @@ mod tests {
     }
 
     #[test]
-    fn test_repair_complex_sequence() {
-        // Arrange
-        let mut sequence = vec!["dict[str".to_string(), "Any]".to_string()];
-
-        // Act
-        repair_complex_sequence(&mut sequence, ',').unwrap();
-
-        // Assert
-        assert_eq!(sequence, vec!["dict[str,Any]".to_string()]);
+    fn union_normalization_recursively_flattens_union_and_optional_members() {
+        assert_eq!(
+            Type::union_from(vec![
+                Type::Union(vec![Type::PyInt, Type::PyString]),
+                Type::Optional(Box::new(Type::PyInt)),
+            ]),
+            Type::Union(vec![Type::PyInt, Type::PyString, Type::PyNone])
+        );
+        assert_eq!(
+            Type::union_from(vec![Type::Optional(Box::new(Type::Optional(Box::new(
+                Type::PyInt,
+            ))))]),
+            Type::Optional(Box::new(Type::PyInt))
+        );
     }
 
-    // An element carrying an excess `]` (net-negative bracket depth) must be
-    // reported as an error, not panic on an unsigned underflow under overflow checks.
     #[test]
-    fn repair_complex_sequence_rejects_unbalanced_brackets() {
-        // `int]` carries a net-negative bracket depth (excess `]`), the exact shape the
-        // `tuple[int], str]` annotation fragments into after the outer `tuple[...]` strip.
-        let mut sequence = vec!["int]".to_string(), "str".to_string()];
-        assert!(
-            repair_complex_sequence(&mut sequence, ',').is_err(),
-            "an excess `]` must surface as Err, not panic"
+    fn separately_quoted_forward_refs_form_a_union_without_outer_quote_mangling() {
+        assert_eq!(
+            Type::from_str("'pkg.A' | 'pkg.A'").unwrap(),
+            Type::Other("pkg.A".to_owned()),
+        );
+        assert_eq!(
+            Type::from_str("'pkg.A' | 'pkg.B'").unwrap(),
+            Type::Union(vec![
+                Type::Other("pkg.A".to_owned()),
+                Type::Other("pkg.B".to_owned()),
+            ]),
         );
     }
 
@@ -1024,6 +1289,166 @@ mod tests {
             Type::from_str("tuple[int], str]").is_err(),
             "unbalanced-bracket annotation must be Err, not panic"
         );
+    }
+
+    #[test]
+    fn unmatched_opening_bracket_annotation_returns_err() {
+        assert!(
+            Type::from_str("dict[str, list[int]").is_err(),
+            "an annotation missing its outer closing `]` must be rejected"
+        );
+    }
+
+    #[test]
+    fn top_level_split_ignores_nested_and_quoted_commas() {
+        assert_eq!(
+            split_top_level(
+                r#"Literal["a,b"], dict[str, int], ForwardRef('X', module='m')"#,
+                ',',
+            ),
+            vec![
+                r#"Literal["a,b"]"#.to_owned(),
+                "dict[str, int]".to_owned(),
+                "ForwardRef('X', module='m')".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_literal_brackets_and_commas_are_valid_nested_types() {
+        let parsed = Type::from_str(r#"tuple[Literal["["], Literal["a,b"], int]"#).unwrap();
+        assert!(
+            matches!(parsed, Type::PyTuple(ref items) if items.len() == 3 && items[2] == Type::PyInt),
+            "quoted Literal payloads must not perturb delimiter parsing: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn generic_argument_trailing_commas_match_python_subscription_syntax() {
+        assert_eq!(
+            Type::from_str("tuple[int,]").unwrap(),
+            Type::PyTuple(vec![Type::PyInt])
+        );
+        assert_eq!(
+            Type::from_str("dict[str, int,]").unwrap(),
+            Type::PyDict {
+                key_type: Box::new(Type::PyString),
+                value_type: Box::new(Type::PyInt),
+            }
+        );
+        assert_eq!(Type::from_str("Union[int,]").unwrap(), Type::PyInt);
+        assert_eq!(
+            Type::from_str(r#"Annotated[int, "metadata",]"#).unwrap(),
+            Type::PyInt
+        );
+        assert_eq!(
+            Type::from_str("typing_extensions.List[int,]").unwrap(),
+            Type::PyList(Box::new(Type::PyInt))
+        );
+        assert_eq!(
+            Type::from_str("collections.abc.Sequence[int,]").unwrap(),
+            Type::PyAny
+        );
+        assert_eq!(Type::from_str("typing.Type[int,]").unwrap(), Type::PyType);
+        assert_eq!(Type::from_str("os.PathLike[str,]").unwrap(), Type::Path);
+    }
+
+    #[test]
+    fn missing_generic_and_union_operands_are_rejected() {
+        for malformed in [
+            "int |",
+            "| int",
+            "int || str",
+            "Union[, int]",
+            "Union[int, , str]",
+            "tuple[, int]",
+            "tuple[int, , str]",
+            "dict[, int]",
+            "dict[str, ,]",
+            "Annotated[int, , metadata]",
+            "Array[; 2]",
+        ] {
+            let error = Type::from_str(malformed)
+                .expect_err("empty operands must not be interpreted as Python None");
+            assert!(
+                error.to_string().contains("empty type argument"),
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_argument_generics_reject_missing_or_multiple_arguments() {
+        for malformed in [
+            "Optional[]",
+            "typing.Optional[int,]",
+            "Optional[int, str]",
+            "Collection[]",
+            "typing.Collection[int, str]",
+            "list[]",
+            "typing_extensions.List[int, str]",
+            "set[]",
+            "Set[int, str]",
+            "frozenset[]",
+            "typing.FrozenSet[int, str]",
+            "type[]",
+            "typing.Type[int, str]",
+            "os.PathLike[]",
+            "os.PathLike[str, bytes]",
+            "Sequence[]",
+            "collections.abc.Sequence[int, str]",
+            "Iterable[]",
+            "typing.Iterator[int, str]",
+        ] {
+            let error = Type::from_str(malformed)
+                .expect_err("single-argument generic arity must be validated");
+            assert!(
+                error
+                    .to_string()
+                    .contains("expected exactly one type argument"),
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_annotations_fail_cleanly_and_reset_depth() {
+        let nested =
+            (0..MAX_TYPE_PARSE_DEPTH).fold("int".to_owned(), |inner, _| format!("list[{inner}]"));
+        let error = Type::from_str(&nested)
+            .expect_err("annotation recursion must stop before overflowing the process stack");
+        assert!(
+            error
+                .to_string()
+                .contains("type annotation nesting exceeds the supported depth"),
+            "{error}"
+        );
+
+        // Every active guard must unwind on the error path.
+        assert_eq!(Type::from_str("int").unwrap(), Type::PyInt);
+    }
+
+    #[test]
+    fn deeply_repeated_qualified_prefixes_share_the_depth_limit() {
+        let prefixed = format!("{}int", "typing.".repeat(MAX_TYPE_PARSE_DEPTH));
+        let error = Type::from_str(&prefixed)
+            .expect_err("prefix normalization recursion must share the nesting bound");
+        assert!(
+            error
+                .to_string()
+                .contains("type annotation nesting exceeds the supported depth"),
+            "{error}"
+        );
+        assert_eq!(Type::from_str("typing.int").unwrap(), Type::PyInt);
+    }
+
+    #[test]
+    fn fixed_array_separator_ignores_nested_and_quoted_semicolons() {
+        assert_eq!(
+            Type::from_str(r#"Array[Literal[";"]; 2]"#).unwrap(),
+            Type::FixedArray(Box::new(Type::Other(r#"Literal[";"]"#.to_owned())), vec![2],)
+        );
+        assert!(Type::from_str("Array[int; 2; 3]").is_err());
     }
 
     // A `|` nested inside a container's type arguments must NOT be split at the
@@ -1086,6 +1511,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_textual_unions_match_runtime_normalization() {
+        for (textual, runtime) in [
+            (
+                "Optional[Optional[int]]",
+                parsed_python_annotation(pyo3::ffi::c_str!(
+                    "__import__('typing').Optional[__import__('typing').Optional[int]]"
+                )),
+            ),
+            (
+                "Optional[Union[int, str]]",
+                parsed_python_annotation(pyo3::ffi::c_str!(
+                    "__import__('typing').Optional[__import__('typing').Union[int, str]]"
+                )),
+            ),
+            (
+                "Union[Union[int, str], None]",
+                parsed_python_annotation(pyo3::ffi::c_str!(
+                    "__import__('typing').Union[__import__('typing').Union[int, str], type(None)]"
+                )),
+            ),
+        ] {
+            assert_eq!(
+                Type::from_str(textual).unwrap(),
+                runtime,
+                "textual and live forms must normalize identically for {textual}"
+            );
+        }
+        assert_eq!(
+            Type::from_str("Optional[int | str]").unwrap(),
+            Type::Union(vec![Type::PyInt, Type::PyString, Type::PyNone])
+        );
+    }
+
     // The pre-PEP-604 `typing.Union[X, Y, ...]` spelling must split on top-level commas
     // (respecting nested brackets) and normalize via the shared `union_from` dedup logic.
     #[test]
@@ -1134,6 +1593,47 @@ mod tests {
         assert_eq!(Type::from_str("type[int]").unwrap(), Type::PyType);
     }
 
+    #[test]
+    fn bare_collections_and_qualified_aliases_are_recognized() {
+        assert_eq!(
+            Type::from_str("set").unwrap(),
+            Type::PySet(Box::new(Type::Unknown))
+        );
+        assert_eq!(
+            Type::from_str("typing.FrozenSet").unwrap(),
+            Type::PyFrozenSet(Box::new(Type::Unknown))
+        );
+        assert_eq!(Type::from_str("typing.Type[int]").unwrap(), Type::PyType);
+        assert_eq!(
+            Type::from_str("typing_extensions.Set[int]").unwrap(),
+            Type::PySet(Box::new(Type::PyInt))
+        );
+    }
+
+    #[test]
+    fn unqualified_capitalized_collection_names_remain_local_types() {
+        for name in ["Dict", "List", "Set", "FrozenSet", "Tuple", "Type"] {
+            assert_eq!(
+                Type::from_str(name).unwrap(),
+                Type::Other(name.to_owned()),
+                "{name} may name a user-defined class"
+            );
+        }
+
+        assert_eq!(
+            Type::from_str("typing.Dict").unwrap(),
+            Type::PyDict {
+                key_type: Box::new(Type::Unknown),
+                value_type: Box::new(Type::Unknown),
+            }
+        );
+        assert_eq!(
+            Type::from_str("typing_extensions.List").unwrap(),
+            Type::PyList(Box::new(Type::Unknown))
+        );
+        assert_eq!(Type::from_str("typing.Type").unwrap(), Type::PyType);
+    }
+
     // Iterator/Iterable annotations map to PyAny (a generator is not extractable
     // as a `Vec`), not to `PyList`.
     #[test]
@@ -1142,5 +1642,91 @@ mod tests {
         assert_eq!(Type::from_str("Iterable[int]").unwrap(), Type::PyAny);
         assert_eq!(Type::from_str("Iterator").unwrap(), Type::PyAny);
         assert_eq!(Type::from_str("Iterable").unwrap(), Type::PyAny);
+    }
+
+    #[test]
+    fn sequence_protocol_maps_to_py_any_not_list() {
+        for annotation in [
+            "Sequence",
+            "Sequence[int]",
+            "typing.Sequence[str]",
+            "collections.abc.Sequence[dict[str, int]]",
+        ] {
+            assert_eq!(
+                Type::from_str(annotation).unwrap(),
+                Type::PyAny,
+                "`{annotation}` accepts non-list sequence implementations"
+            );
+        }
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').Sequence[int]")),
+            Type::PyAny
+        );
+    }
+
+    #[test]
+    fn annotated_strings_keep_only_bracket_aware_wrapped_type() {
+        assert_eq!(
+            Type::from_str(r#"Annotated[int, "metadata"]"#).unwrap(),
+            Type::PyInt
+        );
+        assert_eq!(
+            Type::from_str("typing.Annotated[dict[str, tuple[int, int]], Meta[list[str]]]")
+                .unwrap(),
+            Type::PyDict {
+                key_type: Box::new(Type::PyString),
+                value_type: Box::new(Type::PyTuple(vec![Type::PyInt, Type::PyInt])),
+            }
+        );
+        assert_eq!(
+            Type::from_str(
+                r#"typing_extensions.Annotated[Optional["User"], "comma, in metadata"]"#,
+            )
+            .unwrap(),
+            Type::Optional(Box::new(Type::Other("User".to_owned())))
+        );
+    }
+
+    #[test]
+    fn textual_forward_refs_unwrap_without_evaluation() {
+        assert_eq!(
+            Type::from_str("ForwardRef('User')").unwrap(),
+            Type::Other("User".to_owned())
+        );
+        assert_eq!(
+            Type::from_str(r#"typing.ForwardRef("package.User")"#).unwrap(),
+            Type::Other("package.User".to_owned())
+        );
+        assert_eq!(
+            Type::from_str("Optional[typing_extensions.ForwardRef('User')]").unwrap(),
+            Type::Optional(Box::new(Type::Other("User".to_owned())))
+        );
+        assert_eq!(
+            Type::from_str("list[ForwardRef('User')]").unwrap(),
+            Type::PyList(Box::new(Type::Other("User".to_owned())))
+        );
+        let extended = "ForwardRef('User', module='package')";
+        assert_eq!(
+            Type::from_str(extended).unwrap(),
+            Type::Other(extended.to_owned()),
+            "call arguments outside the quoted payload must not be partially unwrapped"
+        );
+    }
+
+    #[test]
+    fn qualified_builtin_and_standard_types_have_string_parity() {
+        assert_eq!(
+            Type::from_str("builtins.list[int]").unwrap(),
+            Type::PyList(Box::new(Type::PyInt))
+        );
+        assert_eq!(
+            Type::from_str("builtins.dict[str, float]").unwrap(),
+            Type::PyDict {
+                key_type: Box::new(Type::PyString),
+                value_type: Box::new(Type::PyFloat),
+            }
+        );
+        assert_eq!(Type::from_str("datetime.timedelta").unwrap(), Type::PyDelta);
+        assert_eq!(Type::from_str("os.PathLike[str]").unwrap(), Type::Path);
     }
 }

@@ -20,5 +20,16 @@ pub(crate) fn parse_pyo3_version(manifest: &str) -> Option<&str> {
 fn parse_version_value(line: &str) -> Option<&str> {
     let version_start = line.find("version = \"")? + "version = \"".len();
     let version_end = line[version_start..].find('"')?;
-    Some(&line[version_start..version_start + version_end])
+    let requirement = &line[version_start..version_start + version_end];
+    let version = requirement.strip_prefix('=')?;
+    let mut components = version.split('.');
+    if components.clone().count() == 3
+        && components.all(|component| {
+            !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        Some(version)
+    } else {
+        None
+    }
 }

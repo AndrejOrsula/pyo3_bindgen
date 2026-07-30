@@ -34,6 +34,16 @@ fn class(name: &str, base_classes: Vec<String>) -> ClassIr {
     }
 }
 
+fn function(name: &str, return_type: &str) -> FunctionIr {
+    FunctionIr {
+        name: name.to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: return_type.to_owned(),
+        docstring: None,
+    }
+}
+
 fn generate_authored_parent_with_dotted_child(
     child_first: bool,
     parent_docstring: &str,
@@ -103,6 +113,697 @@ fn module_function_named_obj_is_generated() {
         tokens.contains("fn obj"),
         "a valid Python module function must not be silently dropped: {tokens}"
     );
+}
+
+#[test]
+fn unqualified_shadowable_ir_annotations_prefer_generated_local_types() {
+    let mut module = empty_module("pkg", false);
+    module.classes = ["Type", "List", "Annotated", "typing"]
+        .into_iter()
+        .map(|name| class(&format!("pkg.{name}"), vec![]))
+        .collect();
+    let function = |name: &str, annotation: &str| FunctionIr {
+        name: format!("pkg.{name}"),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: annotation.to_owned(),
+            has_default: false,
+        }],
+        return_type: annotation.to_owned(),
+        docstring: None,
+    };
+    module.functions = vec![
+        // These arities are invalid for the standard aliases. They remain valid here
+        // because the unqualified heads name generated local classes.
+        function("local_type", "Type[int, str]"),
+        function("local_list", "List[int, str]"),
+        function("local_annotated", "Annotated[int]"),
+        function("typing_type", "typing.Type[int]"),
+        function("typing_list", "typing.List[int]"),
+        function("typing_annotated", "typing.Annotated[int, 'metadata']"),
+    ];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("shadowable annotations must remain valid external IR")
+        .generate()
+        .expect("local-first annotation resolution must generate");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated bindings must remain valid Rust syntax"),
+    );
+    let signature = |name: &str| {
+        source
+            .split(&format!("pub fn {name}<'py>("))
+            .nth(1)
+            .and_then(|rest| rest.split('{').next())
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
+    };
+
+    for (function, local_type) in [
+        ("local_type", "Type"),
+        ("local_list", "List"),
+        ("local_annotated", "Annotated"),
+    ] {
+        let signature = signature(function);
+        assert!(
+            signature.contains(&format!("p_value: &{local_type}"))
+                && signature.contains(&format!("PyResult<{local_type}>")),
+            "`{function}` must resolve through the generated local class:\n{signature}",
+        );
+    }
+    let typing_type = signature("typing_type");
+    assert!(
+        typing_type.contains("types::PyType"),
+        "qualified typing.Type must remain a Python type object:\n{typing_type}",
+    );
+    let typing_list = signature("typing_list");
+    assert!(
+        typing_list.contains("p_value: &[i64]") && typing_list.contains("PyResult<Vec<i64>>"),
+        "qualified typing.List must remain the standard list alias:\n{typing_list}",
+    );
+    let typing_annotated = signature("typing_annotated");
+    assert!(
+        typing_annotated.contains("p_value: i64") && typing_annotated.contains("PyResult<i64>"),
+        "qualified typing.Annotated must unwrap to its standard payload:\n{typing_annotated}",
+    );
+}
+
+#[test]
+fn unqualified_standard_aliases_remain_strict_without_local_shadows() {
+    for annotation in ["Type[int, str]", "List[int, str]", "Annotated[int]"] {
+        let mut module = empty_module("pkg", false);
+        module.functions.push(FunctionIr {
+            name: "pkg.invalid".to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: annotation.to_owned(),
+            docstring: None,
+        });
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("invalid standard alias arity must remain strict");
+        assert!(
+            error.to_string().contains("Invalid"),
+            "unexpected error for `{annotation}`: {error}",
+        );
+    }
+}
+
+#[test]
+fn local_alias_hides_collection_payload_from_root_support_scan() {
+    let mut module = empty_module("PyCollection", false);
+    module.classes = vec![class("PyCollection.List", vec![])];
+    module.functions = vec![FunctionIr {
+        name: "PyCollection.echo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "List[Collection[int]]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "List[Collection[int]]".to_owned(),
+        docstring: None,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("a local List alias must hide its unused generic payload during validation")
+        .generate()
+        .expect("the same local-first annotation must lower successfully")
+        .to_string();
+
+    assert!(
+        !tokens.contains("PyCollection < T"),
+        "the hidden Collection payload must not emit the generic root wrapper: {tokens}",
+    );
+}
+
+#[test]
+fn imported_collection_alias_reserves_root_support_before_lowering() {
+    let mut module = empty_module("PyCollection", false);
+    module.imports = vec![ImportIr {
+        origin: "typing.Collection".to_owned(),
+        target: "PyCollection.C".to_owned(),
+    }];
+    module.functions = vec![FunctionIr {
+        name: "PyCollection.echo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "C[int]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "C[int]".to_owned(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("the imported Collection alias must reserve its generated root wrapper");
+
+    assert!(
+        error.to_string().contains("PyCollection")
+            && error.to_string().contains("<generated root support>"),
+        "the imported alias must surface the root symbol collision before lowering: {error}",
+    );
+}
+
+#[test]
+fn imported_typing_type_alias_lowers_to_py_type() {
+    let mut module = empty_module("pkg", false);
+    module.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "pkg.Type".to_owned(),
+    }];
+    module.functions = vec![FunctionIr {
+        name: "pkg.echo_type".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "Type[int]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "Type[int]".to_owned(),
+        docstring: None,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("typing.Type import aliases must remain valid external IR")
+        .generate()
+        .expect("typing.Type import aliases must lower")
+        .to_string();
+
+    assert!(
+        tokens.matches("pyo3 :: types :: PyType").count() >= 2
+            && !tokens.contains("p_value : impl"),
+        "an imported typing.Type alias must lower to PyType, not dynamic PyAny: {tokens}",
+    );
+}
+
+#[test]
+fn chained_typing_type_alias_lowers_to_canonical_standard_type() {
+    let mut aliases = empty_module("aliases", false);
+    aliases.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "aliases.First".to_owned(),
+    }];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "aliases.First".to_owned(),
+        target: "pkg.Second".to_owned(),
+    }];
+    consumer.functions = vec![FunctionIr {
+        name: "pkg.echo_type".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "Second[int]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "Second[int]".to_owned(),
+        docstring: None,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![aliases, consumer],
+        })
+        .expect("chained standard annotation aliases must remain valid")
+        .generate()
+        .expect("chained standard annotation aliases must lower")
+        .to_string();
+
+    assert!(
+        tokens.matches("pyo3 :: types :: PyType").count() >= 2,
+        "a chained typing.Type alias must retain its canonical standard semantics: {tokens}",
+    );
+}
+
+#[test]
+fn qualified_chained_standard_aliases_reach_their_canonical_origin() {
+    let mut aliases = empty_module("aliases", false);
+    aliases.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "aliases.First".to_owned(),
+    }];
+
+    let mut second = empty_module("second", false);
+    second.imports = vec![ImportIr {
+        origin: "aliases.First".to_owned(),
+        target: "second.Second".to_owned(),
+    }];
+
+    let function = |name: &str, annotation: &str| FunctionIr {
+        name: format!("pkg.{name}"),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: annotation.to_owned(),
+            has_default: false,
+        }],
+        return_type: annotation.to_owned(),
+        docstring: None,
+    };
+    let mut consumer = empty_module("pkg", false);
+    consumer.functions = vec![
+        function("direct_alias", "aliases.First[int]"),
+        function("chained_alias", "second.Second[int]"),
+    ];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![aliases, second, consumer],
+        })
+        .expect("qualified standard aliases must resolve through re-export chains")
+        .generate()
+        .expect("qualified standard aliases must lower")
+        .to_string();
+
+    assert!(
+        tokens.matches("pyo3 :: types :: PyType").count() >= 4,
+        "both qualified aliases must retain canonical typing.Type semantics: {tokens}",
+    );
+}
+
+#[test]
+fn standard_module_aliases_preserve_member_semantics_through_prefixes() {
+    let mut aliases = empty_module("aliases", false);
+    aliases.imports = vec![ImportIr {
+        origin: "typing".to_owned(),
+        target: "aliases.t".to_owned(),
+    }];
+    aliases.functions = vec![
+        function("aliases.local_type", "t.Type[int]"),
+        function("aliases.local_collection", "t.Collection[int]"),
+    ];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "aliases.t".to_owned(),
+        target: "pkg.u".to_owned(),
+    }];
+    consumer.functions = vec![
+        function("pkg.chained_type", "u.Type[int]"),
+        function("pkg.qualified_type", "aliases.t.Type[int]"),
+        function(
+            "pkg.nested_chained_collection",
+            "dict[str, list[u.Collection[int]]]",
+        ),
+    ];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![aliases, consumer],
+        })
+        .expect("standard module aliases must validate through local and qualified prefixes")
+        .generate()
+        .expect("standard module aliases must lower through chained prefixes")
+        .to_string();
+
+    assert!(
+        tokens.matches("pyo3 :: types :: PyType").count() >= 3,
+        "local, qualified, and chained module aliases must retain typing.Type semantics: {tokens}",
+    );
+    assert!(
+        tokens.contains("struct PyCollection < T")
+            && tokens.matches("PyCollection < i64 >").count() >= 2,
+        "Collection members behind module aliases must reserve and use root support: {tokens}",
+    );
+}
+
+#[test]
+fn repeated_ir_ingestion_rebuilds_standard_module_prefix_aliases() {
+    let mut aliases = empty_module("aliases", false);
+    aliases.imports = vec![ImportIr {
+        origin: "typing".to_owned(),
+        target: "aliases.t".to_owned(),
+    }];
+
+    let mut bridge = empty_module("bridge", false);
+    bridge.imports = vec![ImportIr {
+        origin: "aliases.t".to_owned(),
+        target: "bridge.u".to_owned(),
+    }];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "bridge.u".to_owned(),
+        target: "pkg.v".to_owned(),
+    }];
+    consumer.functions = vec![
+        function("pkg.echo_type", "v.Type[int]"),
+        function("pkg.echo_collection", "dict[str, list[v.Collection[int]]]"),
+    ];
+
+    let batched = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![consumer.clone(), bridge.clone(), aliases.clone()],
+        })
+        .expect("batched standard module-prefix aliases must validate")
+        .generate()
+        .expect("batched standard module-prefix aliases must lower")
+        .to_string();
+    let incremental = Codegen::default()
+        .module_from_ir(consumer)
+        .expect("the consumer must remain valid before its alias modules arrive")
+        .module_from_ir(bridge)
+        .expect("the intermediate alias module must trigger a valid rebuild")
+        .module_from_ir(aliases)
+        .expect("the terminal standard module must reclassify the full alias chain")
+        .generate()
+        .expect("incremental standard module-prefix aliases must lower")
+        .to_string();
+
+    assert_eq!(
+        incremental, batched,
+        "incremental ingestion must rebuild annotations and root support byte-identically",
+    );
+    assert!(
+        batched.contains("pyo3 :: types :: PyType") && batched.contains("struct PyCollection < T"),
+        "the rebuilt alias chain must retain Type and Collection semantics: {batched}",
+    );
+}
+
+#[test]
+fn authored_standard_root_children_win_through_module_aliases() {
+    let mut typing_module = empty_module("typing", false);
+    typing_module.classes = vec![
+        class("typing.Type", vec![]),
+        class("typing.Collection", vec![]),
+    ];
+
+    let mut aliases = empty_module("aliases", false);
+    aliases.imports = vec![ImportIr {
+        origin: "typing".to_owned(),
+        target: "aliases.t".to_owned(),
+    }];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "aliases.t".to_owned(),
+        target: "pkg.u".to_owned(),
+    }];
+    consumer.functions = vec![
+        function("pkg.local_authored", "u.Type[int, str]"),
+        function("pkg.qualified_authored", "aliases.t.Type[int, str]"),
+        function(
+            "pkg.nested_authored_collection",
+            "list[u.Collection[int, str] | None]",
+        ),
+    ];
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![typing_module, aliases, consumer],
+        })
+        .expect("authored standard-root children must override aliased stdlib members")
+        .generate()
+        .expect("authored children behind module aliases must lower");
+    let source = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
+    );
+
+    assert!(
+        source.contains("u::Type")
+            && source.contains("typing::Type")
+            && source.contains("u::Collection"),
+        "aliased authored children must remain generated custom types:\n{source}",
+    );
+    assert!(
+        !source.contains("pyo3::types::PyType"),
+        "authored typing.Type must not regain stdlib typing.Type semantics:\n{source}",
+    );
+    assert!(
+        !source.contains("struct PyCollection<"),
+        "authored typing.Collection must not emit generic Collection root support:\n{source}",
+    );
+}
+
+#[test]
+fn forced_custom_ir_parse_errors_never_expose_internal_markers() {
+    for (owner, annotation) in [
+        ("pkg", "typing.Type[int"),
+        ("pkg", "list[typing.Type[int]"),
+        ("typing", "list[Type[int]"),
+    ] {
+        let mut typing_module = empty_module("typing", false);
+        typing_module.classes = vec![class("typing.Type", vec![])];
+
+        let mut consumer = empty_module("pkg", false);
+        if owner == "typing" {
+            typing_module.functions = vec![function("typing.invalid", annotation)];
+        } else {
+            consumer.functions = vec![function("pkg.invalid", annotation)];
+        }
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![typing_module, consumer],
+            })
+            .expect_err("malformed authored standard-root annotations must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(annotation),
+            "the diagnostic must preserve the submitted annotation `{annotation}`: {message}",
+        );
+        assert!(
+            !message.contains('\0') && !message.contains("pyo3_bindgen.ir_custom"),
+            "internal forced-custom markers must never escape into diagnostics: {message:?}",
+        );
+    }
+}
+
+#[test]
+fn standard_identity_import_does_not_hide_canonical_alias_semantics() {
+    let mut typing_module = empty_module("typing", false);
+    typing_module.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "typing.Type".to_owned(),
+    }];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "pkg.Alias".to_owned(),
+    }];
+    consumer.functions = vec![FunctionIr {
+        name: "pkg.echo_type".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "Alias[int]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "Alias[int]".to_owned(),
+        docstring: None,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![typing_module, consumer],
+        })
+        .expect("identity imports must be inert during standard alias resolution")
+        .generate()
+        .expect("the canonical alias behind an identity import must lower")
+        .to_string();
+
+    assert!(
+        tokens.matches("pyo3 :: types :: PyType").count() >= 2,
+        "an inert identity import must not turn typing.Type into dynamic PyAny: {tokens}",
+    );
+}
+
+#[test]
+fn qualified_authored_types_under_standard_roots_remain_custom() {
+    let mut typing_module = empty_module("typing", false);
+    typing_module.classes = vec![
+        class("typing.Type", vec![]),
+        class("typing.Collection", vec![]),
+    ];
+    typing_module.functions = vec![FunctionIr {
+        name: "typing.echo_local".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "Type[int, str]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "Type[int, str]".to_owned(),
+        docstring: None,
+    }];
+
+    let mut typing_extensions = empty_module("typing_extensions", false);
+    typing_extensions.classes = vec![class("typing_extensions.List", vec![])];
+
+    let mut builtins = empty_module("builtins", false);
+    builtins.classes = vec![class("builtins.int", vec![])];
+
+    let function = |name: &str, annotation: &str| FunctionIr {
+        name: format!("pkg.{name}"),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: annotation.to_owned(),
+            has_default: false,
+        }],
+        return_type: annotation.to_owned(),
+        docstring: None,
+    };
+    let mut consumer = empty_module("pkg", false);
+    consumer.functions = vec![
+        function("qualified_type", "typing.Type[int, str]"),
+        function("qualified_list", "typing_extensions.List[int, str]"),
+        function("qualified_int", "builtins.int"),
+        function(
+            "nested_qualified_collection",
+            "list[typing.Collection[int]]",
+        ),
+    ];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![typing_module, typing_extensions, builtins, consumer],
+        })
+        .expect("authored types under every standard root must bypass standard arity rules")
+        .generate()
+        .expect("qualified authored standard-root references must lower");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated bindings must remain valid Rust syntax"),
+    );
+    let signature = |name: &str| {
+        source
+            .split(&format!("pub fn {name}<'py>("))
+            .nth(1)
+            .and_then(|rest| rest.split('{').next())
+            .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
+    };
+
+    for (name, expected_path) in [
+        ("echo_local", "Type"),
+        ("qualified_type", "typing::Type"),
+        ("qualified_list", "typing_extensions::List"),
+        ("qualified_int", "builtins::int"),
+    ] {
+        let signature = signature(name);
+        assert!(
+            signature.contains(&format!("&{expected_path}"))
+                || signature.contains(&format!("&super::{expected_path}"))
+                || signature.contains(&format!("&crate::{expected_path}")),
+            "`{name}` must use its authored generated type `{expected_path}`:\n{signature}",
+        );
+    }
+    let nested_collection = signature("nested_qualified_collection");
+    assert!(
+        nested_collection.contains("typing::Collection")
+            && !nested_collection.contains("types::PyAny"),
+        "nested authored paths must survive recursive annotation parsing:\n{nested_collection}",
+    );
+    assert!(
+        !source.contains("struct PyCollection<"),
+        "an authored typing.Collection must not emit the generic wrapper:\n{source}",
+    );
+}
+
+fn standard_root_authored_alias_schema() -> (ModuleIr, ModuleIr) {
+    let mut typing_module = empty_module("typing", false);
+    typing_module.classes = vec![class("typing.Type", vec![])];
+
+    let mut consumer = empty_module("pkg", false);
+    consumer.imports = vec![ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "pkg.Alias".to_owned(),
+    }];
+    consumer.functions = vec![FunctionIr {
+        name: "pkg.echo_alias".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "Alias[int, str]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "Alias[int, str]".to_owned(),
+        docstring: None,
+    }];
+    (consumer, typing_module)
+}
+
+fn assert_authored_standard_root_alias(generated: proc_macro2::TokenStream) {
+    let source = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
+    );
+    let signature = source
+        .split("pub fn echo_alias<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing generated alias function:\n{source}"));
+    assert!(
+        signature.contains("p_value: &Alias") && signature.contains("PyResult<Alias>"),
+        "the authored `typing.Type` must retain its generated alias type:\n{signature}",
+    );
+    assert!(
+        !signature.contains("types::PyType"),
+        "an authored type beneath the `typing` root must not acquire standard \
+         `typing.Type` semantics:\n{signature}",
+    );
+}
+
+#[test]
+fn authored_type_beneath_typing_root_is_not_a_standard_alias() {
+    let (consumer, typing_module) = standard_root_authored_alias_schema();
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![consumer, typing_module],
+        })
+        .expect("authored standard-root types must resolve across the complete schema")
+        .generate()
+        .expect("authored standard-root aliases must lower");
+
+    assert_authored_standard_root_alias(generated);
+}
+
+#[test]
+fn repeated_ir_ingestion_rebuilds_earlier_standard_root_aliases() {
+    let (mut consumer, typing_module) = standard_root_authored_alias_schema();
+    // The first call must also be independently valid while the origin still denotes
+    // the real standard alias. A single argument is valid for `typing.Type`.
+    consumer.functions[0].params[0].annotation = "Alias[int]".to_owned();
+    consumer.functions[0].return_type = "Alias[int]".to_owned();
+
+    let codegen = Codegen::default()
+        .module_from_ir(consumer)
+        .expect("the initial unresolved standard import must remain valid")
+        .module_from_ir(typing_module)
+        .expect("later authored modules must reclassify earlier aliases");
+    let generated = codegen
+        .generate()
+        .expect("incrementally supplied authored aliases must lower");
+
+    assert_authored_standard_root_alias(generated);
 }
 
 #[test]
@@ -536,7 +1237,15 @@ fn schema_ir_serde_round_trip() {
 fn malformed_root_module_paths_are_rejected_without_panicking() {
     let mut failures = Vec::new();
 
-    for malformed in ["", ".", ".pkg", "pkg.", "pkg..child"] {
+    for malformed in [
+        "",
+        ".",
+        ".pkg",
+        "pkg.",
+        "pkg..child",
+        "pkg::child",
+        "pkg\0child",
+    ] {
         let outcome = std::panic::catch_unwind(|| {
             Codegen::new(Config::default()).modules_from_ir(SchemaIr {
                 modules: vec![empty_module(malformed, false)],
@@ -968,6 +1677,596 @@ fn dotted_sibling_modules_merge_into_one_root() {
 }
 
 #[test]
+fn synthetic_module_path_cannot_collide_with_authored_definition() {
+    let mut parent = empty_module("pkg.child", true);
+    parent.functions.push(FunctionIr {
+        name: "pkg.child.foo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+    let descendant = empty_module("pkg.child.foo.deep", false);
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![parent, descendant],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("pkg.child.foo")
+            && error
+                .to_string()
+                .contains("canonical external IR module path"),
+        "canonicalization must not create a module over an authored definition: {error}"
+    );
+}
+
+#[test]
+fn synthetic_module_path_cannot_collide_with_emitted_import_alias() {
+    let other = empty_module("other", false);
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other".to_owned(),
+        target: "pkg.foo".to_owned(),
+    });
+    let descendant = empty_module("pkg.foo.deep", false);
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg, descendant],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("pkg.foo")
+            && error.to_string().contains("canonical emitted module path"),
+        "canonicalization must not create a module over an emitted alias: {error}"
+    );
+}
+
+#[test]
+fn disabled_side_of_synthetic_module_collision_is_allowed() {
+    fn schema() -> SchemaIr {
+        let mut pkg = empty_module("pkg", true);
+        pkg.functions.push(FunctionIr {
+            name: "pkg.foo".to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "int".to_owned(),
+            docstring: None,
+        });
+        SchemaIr {
+            modules: vec![pkg, empty_module("pkg.foo.deep", false)],
+        }
+    }
+
+    let no_traversal = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(schema())
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+    assert!(no_traversal.contains("fn foo"), "{no_traversal}");
+    assert!(!no_traversal.contains("mod deep"), "{no_traversal}");
+
+    let no_functions = Codegen::new(Config::builder().generate_functions(false).build())
+        .modules_from_ir(schema())
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+    assert!(!no_functions.contains("fn foo"), "{no_functions}");
+    assert!(no_functions.contains("mod foo"), "{no_functions}");
+}
+
+#[test]
+fn sibling_package_reexport_is_emitted_and_compiles() {
+    let mut a = empty_module("pkg.a", false);
+    a.classes.push(class("pkg.a.Widget", vec![]));
+    let mut b = empty_module("pkg.b", false);
+    b.imports.push(ImportIr {
+        origin: "pkg.a.Widget".to_owned(),
+        target: "pkg.b.WidgetAlias".to_owned(),
+    });
+    let mut root = empty_module("pkg", true);
+    root.submodules = vec![a, b];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![root],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        generated.contains("pub use super::a::Widget as WidgetAlias;"),
+        "sibling package reexport must not be dropped: {generated}"
+    );
+    assert_ir_source_compiles(&generated, "sibling_package_reexport");
+}
+
+#[test]
+fn cross_root_external_ir_reexport_is_emitted_and_compiles() {
+    let mut other = empty_module("other", true);
+    other.classes.push(class("other.Widget", vec![]));
+
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.WidgetAlias".to_owned(),
+    });
+    pkg.functions.push(FunctionIr {
+        name: "pkg.make".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "WidgetAlias".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        generated.contains("pub use super::other::Widget as WidgetAlias;"),
+        "cross-root reexport must resolve against every generated root: {generated}"
+    );
+    assert!(
+        generated.contains("PyResult<WidgetAlias>"),
+        "unqualified alias annotations must resolve to the reexport: {generated}"
+    );
+    assert_ir_source_compiles(&generated, "cross_root_reexport");
+}
+
+#[test]
+fn cross_root_external_ir_reexport_can_appear_in_prelude() {
+    let mut other = empty_module("other", true);
+    other.classes.push(class("other.Widget", vec![]));
+
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.WidgetAlias".to_owned(),
+    });
+    pkg.prelude.push("WidgetAlias".to_owned());
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        generated.contains("pub use super::other::Widget as WidgetAlias;"),
+        "cross-root reexport must be emitted: {generated}"
+    );
+    assert!(
+        generated.contains("pub use super::WidgetAlias;"),
+        "prelude must reexport the resolved import alias: {generated}"
+    );
+    assert_ir_source_compiles(&generated, "cross_root_reexport_prelude");
+}
+
+#[test]
+fn chained_cross_root_external_ir_reexport_is_emitted_typed_and_compiles() {
+    let mut other = empty_module("other", true);
+    other.classes.push(class("other.Widget", vec![]));
+
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+
+    let mut app = empty_module("app", true);
+    app.imports.push(ImportIr {
+        origin: "pkg.Widget".to_owned(),
+        target: "app.WidgetAlias".to_owned(),
+    });
+    app.prelude.push("WidgetAlias".to_owned());
+    app.functions.push(FunctionIr {
+        name: "app.make".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "WidgetAlias".to_owned(),
+        docstring: None,
+    });
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg, app],
+        })
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+
+    assert!(
+        source.contains("pub use super::other::Widget as WidgetAlias;"),
+        "the chained alias must resolve to its canonical emitted origin: {source}"
+    );
+    assert!(
+        source.contains("PyResult<WidgetAlias>"),
+        "the chained alias must populate local type resolution: {source}"
+    );
+    assert!(
+        source.contains("pub use super::WidgetAlias;"),
+        "the prelude must include the chained alias: {source}"
+    );
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "import_origin_unresolved"),
+        "a resolved chain must not report an unresolved import: {:?}",
+        generated.report.diagnostics
+    );
+    assert_ir_source_compiles(&source, "chained_cross_root_reexport");
+}
+
+#[test]
+fn chained_module_alias_prefix_resolves_members_and_compiles() {
+    let mut types = empty_module("other.types", false);
+    types.classes.push(class("other.types.Widget", vec![]));
+    let mut other = empty_module("other", true);
+    other.submodules.push(types);
+
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.types".to_owned(),
+        target: "pkg.types_alias".to_owned(),
+    });
+
+    let mut app = empty_module("app", true);
+    app.imports.push(ImportIr {
+        origin: "pkg.types_alias.Widget".to_owned(),
+        target: "app.Widget".to_owned(),
+    });
+    app.prelude.push("Widget".to_owned());
+    app.functions.push(FunctionIr {
+        name: "app.make".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "Widget".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg, app],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        source.contains("pub use super::other::types::Widget;"),
+        "a member reached through a module alias prefix must resolve canonically: {source}"
+    );
+    assert!(
+        source.contains("PyResult<Widget>"),
+        "the chained member alias must remain typed: {source}"
+    );
+    assert_ir_source_compiles(&source, "chained_module_alias_prefix");
+}
+
+#[test]
+fn qualified_import_alias_is_visible_to_other_modules() {
+    let mut other = empty_module("other", true);
+    other.classes.push(class("other.Widget", vec![]));
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.WidgetAlias".to_owned(),
+    });
+    let mut app = empty_module("app", true);
+    app.functions.push(FunctionIr {
+        name: "app.consume".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "widget".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "pkg.WidgetAlias".to_owned(),
+            has_default: false,
+        }],
+        return_type: "pkg.WidgetAlias".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg, app],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        source.contains("p_widget: &super::other::Widget")
+            && source.contains("PyResult<super::other::Widget>"),
+        "qualified aliases must resolve globally instead of degrading to PyAny: {source}"
+    );
+    assert_ir_source_compiles(&source, "qualified_import_alias");
+}
+
+#[test]
+fn synthetic_dotted_module_root_can_be_imported_without_traversal() {
+    let child = empty_module("pkg.child", false);
+    let mut app = empty_module("app", true);
+    app.imports.push(ImportIr {
+        origin: "pkg".to_owned(),
+        target: "app.pkg_alias".to_owned(),
+    });
+    app.prelude.push("pkg_alias".to_owned());
+
+    let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![child, app],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        source.contains("pub use super::pkg as pkg_alias;"),
+        "the canonical synthetic root must be a resolvable emitted module: {source}"
+    );
+    assert!(
+        !source.contains("pub mod child"),
+        "disabled traversal must still hide the authored child: {source}"
+    );
+    assert_ir_source_compiles(&source, "synthetic_root_import");
+}
+
+#[test]
+fn external_ir_import_cycle_is_rejected_cleanly() {
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+    let mut other = empty_module("other", true);
+    other.imports.push(ImportIr {
+        origin: "pkg.Widget".to_owned(),
+        target: "other.Widget".to_owned(),
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![pkg, other],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("import cycle"),
+        "cycles must return a codegen error rather than recurse indefinitely: {error}"
+    );
+}
+
+#[test]
+fn prefixed_external_ir_import_cycle_is_rejected_cleanly() {
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.types.Widget".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+    let mut other = empty_module("other", true);
+    other.imports.push(ImportIr {
+        origin: "pkg.Widget".to_owned(),
+        target: "other.types".to_owned(),
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![pkg, other],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("import cycle"),
+        "prefix rewrites must detect cycles without unbounded recursion: {error}"
+    );
+}
+
+#[test]
+fn import_cycle_is_inert_when_import_generation_is_disabled() {
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+    let mut other = empty_module("other", true);
+    other.imports.push(ImportIr {
+        origin: "pkg.Widget".to_owned(),
+        target: "other.Widget".to_owned(),
+    });
+
+    let tokens = Codegen::new(Config::builder().generate_imports(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![pkg, other],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(!tokens.contains("pub use"), "{tokens}");
+}
+
+#[test]
+fn external_ir_import_chain_has_a_clean_depth_limit() {
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports = (0..258)
+        .map(|index| ImportIr {
+            origin: format!("pkg.A{}", index + 1),
+            target: format!("pkg.A{index}"),
+        })
+        .collect();
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr { modules: vec![pkg] })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("exceeds the supported depth"),
+        "pathological alias chains must fail cleanly before stack exhaustion: {error}"
+    );
+}
+
+#[test]
+fn duplicate_enabled_import_target_is_rejected() {
+    let mut other = empty_module("other", true);
+    other
+        .classes
+        .extend([class("other.First", vec![]), class("other.Second", vec![])]);
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.extend([
+        ImportIr {
+            origin: "other.First".to_owned(),
+            target: "pkg.Alias".to_owned(),
+        },
+        ImportIr {
+            origin: "other.Second".to_owned(),
+            target: "pkg.Alias".to_owned(),
+        },
+    ]);
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("Alias"),
+        "duplicate emitted aliases must be rejected deterministically: {error}"
+    );
+}
+
+#[test]
+fn enabled_import_can_supply_prelude_name_of_disabled_declaration() {
+    let other = empty_module("other", true);
+    let mut pkg = empty_module("pkg", true);
+    pkg.classes.push(class("pkg.Widget", vec![]));
+    pkg.imports.push(ImportIr {
+        origin: "other".to_owned(),
+        target: "pkg.Widget".to_owned(),
+    });
+    pkg.prelude.push("Widget".to_owned());
+
+    let tokens = Codegen::new(Config::builder().generate_classes(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        source.contains("pub use super::other as Widget;"),
+        "the emitted import must occupy the name vacated by the disabled class: {source}"
+    );
+    assert!(
+        source.contains("pub use super::Widget;"),
+        "the prelude must reexport the emitted import alias: {source}"
+    );
+    assert!(
+        !source.contains("pub struct Widget"),
+        "the disabled class must remain disabled: {source}"
+    );
+    assert_ir_source_compiles(&source, "disabled_declaration_import_prelude");
+}
+
+#[test]
+fn cross_root_import_alias_cannot_collide_with_local_class() {
+    let mut other = empty_module("other", true);
+    other.classes.push(class("other.Widget", vec![]));
+
+    let mut pkg = empty_module("pkg", true);
+    pkg.classes.push(class("pkg.WidgetAlias", vec![]));
+    pkg.imports.push(ImportIr {
+        origin: "other.Widget".to_owned(),
+        target: "pkg.WidgetAlias".to_owned(),
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![other, pkg],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("WidgetAlias"),
+        "cross-root import aliases must participate in Rust type collision validation: {error}"
+    );
+}
+
+#[test]
+fn prelude_import_from_unemitted_dotted_root_is_rejected() {
+    let mut hidden = empty_module("pkg.child", false);
+    hidden.classes.push(class("pkg.child.Widget", vec![]));
+
+    let mut visible = empty_module("visible", true);
+    visible.imports.push(ImportIr {
+        origin: "pkg.child.Widget".to_owned(),
+        target: "visible.WidgetAlias".to_owned(),
+    });
+    visible.prelude.push("WidgetAlias".to_owned());
+
+    let error = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![hidden, visible],
+        })
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("unresolved or disabled origin"),
+        "a prelude cannot expose an import whose dotted root is not emitted: {error}"
+    );
+}
+
+#[test]
+fn unresolved_cross_root_external_ir_reexport_warns() {
+    let mut pkg = empty_module("pkg", true);
+    pkg.imports.push(ImportIr {
+        origin: "missing.Widget".to_owned(),
+        target: "pkg.WidgetAlias".to_owned(),
+    });
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr { modules: vec![pkg] })
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "import_origin_unresolved"),
+        "an explicit IR import must not disappear without a diagnostic"
+    );
+}
+
+#[test]
 fn authored_parent_metadata_survives_dotted_child_in_either_order() {
     let child_first =
         generate_authored_parent_with_dotted_child(true, "Authored package documentation.", "int");
@@ -1331,10 +2630,10 @@ fn member_named_downcast_is_renamed_off_the_root_trait_api() {
 }
 
 /// An `IntEnum` whose member value exceeds `i64::MAX` must compile: the mirror carries
-/// an explicit `#[repr(i128)]` so the discriminant literal does not overflow the
+/// an explicit `#[repr(u64)]` so the discriminant literal does not overflow the
 /// default `isize` discriminant type.
 #[test]
-fn int_enum_large_value_gets_repr_i128() {
+fn int_enum_large_nonnegative_value_gets_repr_u64() {
     let mut module = empty_module("pkg", true);
     module.enums = vec![EnumIr {
         name: "pkg.Flags".to_owned(),
@@ -1365,12 +2664,68 @@ fn int_enum_large_value_gets_repr_i128() {
         .to_string();
 
     assert!(
-        tokens.contains("repr (i128)"),
-        "an all-integer IntEnum must carry #[repr(i128)]: {tokens}",
+        tokens.contains("repr (u64)"),
+        "an all-nonnegative IntEnum above i64::MAX must carry #[repr(u64)]: {tokens}",
     );
     assert!(
         tokens.contains("= 18446744073709551615"),
         "the large member value must be mirrored as an explicit discriminant: {tokens}",
+    );
+}
+
+/// A negative member and a member above `i64::MAX` cannot share an MSRV-supported
+/// integer enum representation. The mirror must degrade as one unit instead of using
+/// unstable `repr(i128)` or emitting only some discriminants.
+#[test]
+fn int_enum_mixed_signed_and_large_unsigned_values_degrades() {
+    let mut module = empty_module("pkg", true);
+    module.enums = vec![EnumIr {
+        name: "pkg.MixedRange".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "NEGATIVE".to_owned(),
+                value_repr: "-1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "LARGE".to_owned(),
+                value_repr: "18446744073709551615".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: false,
+        is_open: false,
+    }];
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+    let tokens = generated.tokens.to_string();
+
+    assert!(
+        !tokens.contains("repr (i64)")
+            && !tokens.contains("repr (u64)")
+            && !tokens.contains("= - 1")
+            && !tokens.contains("= 18446744073709551615"),
+        "a range with no common stable repr must emit no repr or discriminants: {tokens}",
+    );
+    assert!(
+        !tokens.contains("PartialOrd") && !tokens.contains(" Ord"),
+        "declaration order must not impersonate Python integer ordering: {tokens}",
+    );
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "enum_intenum_ord_dropped"),
+        "the loss of exact value ordering must be observable: {:?}",
+        generated.report.diagnostics,
     );
 }
 
@@ -1409,8 +2764,8 @@ fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
         .to_string();
 
     assert!(
-        !tokens.contains("repr (i128)"),
-        "a mixed-value IntEnum must not carry #[repr(i128)]: {tokens}",
+        !tokens.contains("repr (i64)") && !tokens.contains("repr (u64)"),
+        "a mixed-value IntEnum must not carry an integer repr: {tokens}",
     );
     assert!(
         !tokens.contains("= 10"),
@@ -1423,7 +2778,7 @@ fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
 }
 
 /// Two canonical `IntEnum` members with the SAME integer value cannot emit explicit
-/// discriminants -- `#[repr(i128)] enum { A = 5, B = 5 }` is E0081. The all-or-nothing
+/// discriminants -- `enum { A = 5, B = 5 }` is E0081. The all-or-nothing
 /// gate must reject on non-uniqueness, not just non-parseability, dropping discriminants
 /// and the value-mirroring `Ord` entirely.
 #[test]
@@ -1458,8 +2813,8 @@ fn int_enum_duplicate_values_emit_no_discriminants_and_no_ord() {
         .to_string();
 
     assert!(
-        !tokens.contains("repr (i128)"),
-        "a duplicate-value IntEnum must not carry #[repr(i128)]: {tokens}",
+        !tokens.contains("repr (i64)") && !tokens.contains("repr (u64)"),
+        "a duplicate-value IntEnum must not carry an integer repr: {tokens}",
     );
     assert!(
         !tokens.contains("= 5"),
@@ -1576,6 +2931,13 @@ fn unknown_method_ir_with_metacls_receiver_is_a_classmethod() {
 fn class_only_ir_with_type_named_pycollection_is_accepted() {
     let mut module = empty_module("pkg", true);
     module.classes = vec![class("pkg.PyCollection", vec![])];
+    module.functions.push(FunctionIr {
+        name: "pkg.make".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "PyCollection".to_owned(),
+        docstring: None,
+    });
 
     let tokens = Codegen::default()
         .modules_from_ir(SchemaIr {
@@ -1589,6 +2951,79 @@ fn class_only_ir_with_type_named_pycollection_is_accepted() {
     assert!(
         !tokens.contains("PyCollection < T"),
         "no collection is used, so the generic PyCollection<T> wrapper must not be emitted: {tokens}",
+    );
+    assert!(
+        !tokens.contains("super :: PyCollection"),
+        "the absent synthetic wrapper must not overwrite the user class's local alias: {tokens}",
+    );
+    assert_ir_source_compiles(&tokens, "user_pycollection_type");
+}
+
+#[test]
+fn user_pycollection_type_and_generated_wrapper_do_not_alias() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.PyCollection", vec![])];
+    module.functions.extend([
+        FunctionIr {
+            name: "pkg.make_user".to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "PyCollection".to_owned(),
+            docstring: None,
+        },
+        FunctionIr {
+            name: "pkg.make_items".to_owned(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: "Collection[int]".to_owned(),
+            docstring: None,
+        },
+    ]);
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap();
+    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+
+    assert!(
+        source.contains("PyResult<PyCollection>"),
+        "the local user class must remain a non-generic return type: {source}"
+    );
+    assert!(
+        source.contains("PyResult<super::PyCollection<i64>>"),
+        "Collection[int] must still use the generated generic wrapper: {source}"
+    );
+    assert_ir_source_compiles(&source, "user_and_generated_pycollection");
+}
+
+#[test]
+fn collection_substring_does_not_reserve_wrapper_name() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![class("pkg.PyCollection", vec![])];
+    module.functions.push(FunctionIr {
+        name: "pkg.make".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "NotACollection[int]".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("substring-only Collection spelling must not reserve PyCollection")
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !tokens.contains("PyCollection < T"),
+        "only a parsed Collection node may emit the wrapper: {tokens}"
     );
 }
 
@@ -1800,6 +3235,130 @@ fn cyclic_external_ir_inheritance_is_rejected() {
             "unexpected error: {error}",
         );
     }
+}
+
+#[test]
+fn inconsistent_c3_external_ir_inheritance_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.X", vec![]),
+        class("pkg.Y", vec![]),
+        class("pkg.A", vec!["pkg.X".to_owned(), "pkg.Y".to_owned()]),
+        class("pkg.B", vec!["pkg.Y".to_owned(), "pkg.X".to_owned()]),
+        class("pkg.C", vec!["pkg.A".to_owned(), "pkg.B".to_owned()]),
+    ];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("CPython-inconsistent C3 hierarchy must be rejected");
+
+    assert!(
+        error.to_string().contains("consistent Python C3"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn duplicate_direct_external_ir_base_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![
+        class("pkg.Base", vec![]),
+        class(
+            "pkg.Child",
+            vec!["pkg.Base".to_owned(), "pkg.Base".to_owned()],
+        ),
+    ];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("Python rejects a class that repeats the same direct base");
+
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate direct base 'pkg.Base'"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn deep_flat_external_ir_inheritance_validation_is_stack_safe() {
+    const CLASS_COUNT: usize = 12_000;
+
+    let mut module = empty_module("pkg", true);
+    module.classes.reserve(CLASS_COUNT);
+    for index in 0..CLASS_COUNT {
+        let bases = if index > 0 {
+            vec![format!("pkg.C{}", index - 1)]
+        } else {
+            Vec::new()
+        };
+        module.classes.push(class(&format!("pkg.C{index}"), bases));
+    }
+
+    Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("deep acyclic inheritance must validate without process-stack recursion");
+}
+
+#[test]
+fn class_method_with_non_method_kind_is_rejected() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods.push(FunctionIr {
+        name: "pkg.Widget.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+    let mut module = empty_module("pkg", true);
+    module.classes.push(widget);
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("class methods must carry FunctionKindIr::Method");
+
+    assert!(
+        error
+            .to_string()
+            .contains("must use FunctionKindIr::Method"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn module_function_with_method_kind_is_rejected() {
+    let mut module = empty_module("pkg", true);
+    module.functions.push(FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Static,
+        },
+        params: vec![],
+        return_type: String::new(),
+        docstring: None,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("module functions cannot carry method kinds");
+
+    assert!(
+        error
+            .to_string()
+            .contains("cannot use FunctionKindIr::Method"),
+        "unexpected error: {error}"
+    );
 }
 
 /// A constructor declared with no parameters is malformed IR: the live path always
@@ -2640,7 +4199,7 @@ fn var_args_ir_matches_live_forced_types() {
     let live_codegen = pyo3::Python::attach(|py| {
         let module = pyo3::types::PyModule::from_code(
             py,
-            cstr("def f(*args, **kwargs):\n    return None\n").as_c_str(),
+            cstr("def f(value, *args, **kwargs):\n    return None\n").as_c_str(),
             cstr("vmod/__init__.py").as_c_str(),
             cstr("vmod").as_c_str(),
         )
@@ -2657,6 +4216,12 @@ fn var_args_ir_matches_live_forced_types() {
                 name: "vmod.f".to_owned(),
                 kind: FunctionKindIr::Function,
                 params: vec![
+                    ParameterIr {
+                        name: "value".to_owned(),
+                        kind: ParameterKindIr::PositionalOrKeyword,
+                        annotation: String::new(),
+                        has_default: false,
+                    },
                     ParameterIr {
                         name: "args".to_owned(),
                         kind: ParameterKindIr::VarPositional,
@@ -2690,10 +4255,58 @@ fn var_args_ir_matches_live_forced_types() {
         ir_tokens.contains("PyDict :: new (py)"),
         "**kwargs must still materialize to a PyDict, got: {ir_tokens}"
     );
+    assert!(
+        ir_tokens.contains("PyTupleMethods :: len (p_args)")
+            && ir_tokens.contains("PyTupleMethods :: iter (p_args)")
+            && !ir_tokens.contains("PyTupleMethods :: len (& p_args)")
+            && !ir_tokens.contains("PyTupleMethods :: iter (& p_args)"),
+        "*args assembly must use the borrowed PyTuple directly: {ir_tokens}"
+    );
 
     assert_eq!(
         live_tokens, ir_tokens,
         "variadic IR params must produce the same forced tuple/dict types as the live path"
+    );
+}
+
+#[test]
+fn explicit_keyword_collision_with_var_kwargs_is_rejected_at_runtime() {
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "mode".to_owned(),
+                kind: ParameterKindIr::KeywordOnly,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "kwargs".to_owned(),
+                kind: ParameterKindIr::VarKeyword,
+                annotation: String::new(),
+                has_default: false,
+            },
+        ],
+        return_type: String::new(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("PyDictMethods :: copy")
+            && tokens.contains("PyDictMethods :: contains")
+            && tokens.contains("got multiple values for keyword argument"),
+        "explicit keyword + **kwargs must copy kwargs and reject duplicate keys: {tokens}"
     );
 }
 
@@ -2725,6 +4338,25 @@ fn collection_without_class_emits_wrapper() {
         "the `PyCollection` wrapper must be defined when a collection type is used \
          even without any class: {tokens}"
     );
+
+    let generated = prettyplease::unparse(
+        &syn::parse_str::<syn::File>(&tokens).expect("generated collection source must parse"),
+    );
+    let consumer = format!(
+        r#"{generated}
+
+pub fn use_primitive_collection<'py>(
+    py: ::pyo3::Python<'py>,
+    collection: &PyCollection<i64>,
+) -> ::pyo3::PyResult<()> {{
+    let _: Option<i64> = collection.get(py, 0)?;
+    let _: Option<i64> = collection.get_by_key(py, "key")?;
+    let _: Vec<i64> = collection.iter(py)?;
+    Ok(())
+}}
+"#
+    );
+    assert_ir_source_compiles(&consumer, "primitive_collection");
 }
 
 /// A bare (non-dotted) module-level function name must be rejected with an error
@@ -3108,15 +4740,32 @@ fn optional_dict_param_preserves_none() {
     );
 }
 
-/// A variadic `tuple[X, ...]` parameter is forwarded to a tuple-strict Python
-/// callee, so it must be preconverted into a `PyTuple` (not passed as a list, which would
-/// raise `TypeError`).
+/// A variadic `tuple[X, ...]` parameter must stay a native `PyTuple` handle.
+/// Rebuilding that handle with `PyTuple::new` is redundant and can fail to compile
+/// because iteration yields `PyResult<Bound<PyAny>>`.
 #[test]
-fn variadic_tuple_param_is_preconverted_to_py_tuple() {
+fn variadic_tuple_param_is_native_py_tuple_without_preconversion() {
     let tokens = tokens_for_param_annotation("tuple[int, ...]");
     assert!(
-        tokens.contains("PyTuple :: new (py , p_x)"),
-        "tuple[X, ...] must be preconverted into a PyTuple: {tokens}"
+        tokens.contains("& :: pyo3 :: Bound < 'py , :: pyo3 :: types :: PyTuple >"),
+        "tuple[X, ...] must accept a native PyTuple handle: {tokens}"
+    );
+    assert!(
+        !tokens.contains("PyTuple :: new (py , p_x)"),
+        "a native PyTuple parameter must not be rebuilt: {tokens}"
+    );
+}
+
+#[test]
+fn nested_variadic_tuple_keeps_python_tuple_shape() {
+    let tokens = tokens_for_param_annotation("list[tuple[int, ...]]");
+    assert!(
+        tokens.contains("PyTuple"),
+        "nested tuple[X, ...] must remain a Python tuple handle: {tokens}"
+    );
+    assert!(
+        !tokens.contains("Vec < Vec < i64 > >") && !tokens.contains("& [Vec < i64 >]"),
+        "nested tuple[X, ...] must not lower to Vec/list and change Python shape: {tokens}"
     );
 }
 
@@ -3744,6 +5393,118 @@ fn disabled_type_import_alias_does_not_collide_with_emitted_class() {
 }
 
 #[test]
+fn disabled_import_cannot_override_authored_annotation_type() {
+    let mut module = empty_module("pkg", true);
+    module.classes.push(class("pkg.X", vec![]));
+    module.imports.push(ImportIr {
+        origin: "typing.Type".to_owned(),
+        target: "pkg.X".to_owned(),
+    });
+    module.functions.push(FunctionIr {
+        name: "pkg.echo".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "value".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: "X[int, str]".to_owned(),
+            has_default: false,
+        }],
+        return_type: "X[int, str]".to_owned(),
+        docstring: None,
+    });
+
+    let tokens = Codegen::new(Config::builder().generate_imports(false).build())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("a disabled import must not override an emitted declaration")
+        .generate()
+        .expect("the authored annotation type must lower");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated bindings must remain valid Rust syntax"),
+    );
+    let signature = source
+        .split("pub fn echo<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .unwrap_or_else(|| panic!("missing generated function:\n{source}"));
+    assert!(
+        signature.contains("p_value: &X") && signature.contains("PyResult<X>"),
+        "the authored class must retain declaration precedence:\n{signature}",
+    );
+}
+
+#[test]
+fn ambiguous_disabled_annotation_imports_are_order_independent() {
+    fn signatures(mut imports: Vec<ImportIr>) -> (String, String) {
+        let function = |name: &str, annotation: &str| FunctionIr {
+            name: format!("pkg.{name}"),
+            kind: FunctionKindIr::Function,
+            params: vec![ParameterIr {
+                name: "value".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: annotation.to_owned(),
+                has_default: false,
+            }],
+            return_type: annotation.to_owned(),
+            docstring: None,
+        };
+        let mut module = empty_module("pkg", true);
+        module.imports.append(&mut imports);
+        module.functions = vec![
+            function("unqualified", "X[int]"),
+            function("qualified", "pkg.X[int]"),
+        ];
+
+        let tokens = Codegen::new(Config::builder().generate_imports(false).build())
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect("disabled ambiguous imports must remain inert")
+            .generate()
+            .expect("ambiguous annotations must safely degrade");
+        let source = prettyplease::unparse(
+            &syn::parse2(tokens).expect("generated bindings must remain valid Rust syntax"),
+        );
+        let signature = |name: &str| {
+            source
+                .split(&format!("pub fn {name}<'py>("))
+                .nth(1)
+                .and_then(|rest| rest.split('{').next())
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
+        };
+        (signature("unqualified"), signature("qualified"))
+    }
+
+    let imports = vec![
+        ImportIr {
+            origin: "typing.Type".to_owned(),
+            target: "pkg.X".to_owned(),
+        },
+        ImportIr {
+            origin: "typing.List".to_owned(),
+            target: "pkg.X".to_owned(),
+        },
+    ];
+    let forward = signatures(imports.clone());
+    let reverse = signatures(imports.into_iter().rev().collect());
+
+    assert_eq!(
+        forward, reverse,
+        "ambiguous disabled imports must not be resolved by last-wins input order",
+    );
+    for signature in [&forward.0, &forward.1] {
+        assert!(
+            signature.contains("IntoPyObject")
+                && signature.contains("types::PyAny")
+                && !signature.contains("types::PyType"),
+            "ambiguous aliases must degrade dynamically:\n{signature}",
+        );
+    }
+}
+
+#[test]
 fn disabled_value_import_alias_does_not_collide_with_emitted_function() {
     let mut module = empty_module("pkg", true);
     module.functions.push(FunctionIr {
@@ -4327,9 +6088,11 @@ fn assert_ir_source_compiles(source: &str, tag: &str) {
 
     // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
     // `cargo check` reuses already-cached crate sources and can run offline.
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "pyo3_bindgen_enum_fallback_fixture"
 version = "0.0.0"
 edition = "2021"
@@ -4338,8 +6101,9 @@ publish = false
 [workspace]
 
 [dependencies]
-pyo3 = { version = "=0.29.0", default-features = false, features = ["py-clone"] }
-"#,
+pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py-clone"] }}
+"#
+        ),
     )
     .unwrap();
     std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();

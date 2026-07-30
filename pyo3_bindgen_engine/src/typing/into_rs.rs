@@ -38,25 +38,6 @@ impl Type {
                     let #ident = ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?;
                 }
             }
-            Self::PyTuple(inner_types) if inner_types.len() < 2 => {
-                quote! {
-                    let #ident = ::pyo3::IntoPyObjectExt::into_bound_py_any(#ident, py)?
-                        .cast_into::<::pyo3::types::PyTuple>()?;
-                }
-            }
-            // A variadic `tuple[X, ...]` lowers its Rust type to a slice (`&[X]`)
-            // via the `PyList` path, but the Python callee is tuple-strict: forwarding a
-            // list raises `TypeError`. Preconvert the slice into a `PyTuple` here so the
-            // argument reaches Python as a genuine tuple.
-            Self::PyTuple(inner_types)
-                if inner_types.len() == 2
-                    && *inner_types.last().unwrap_or_else(|| unreachable!())
-                        == Self::PyEllipsis =>
-            {
-                quote! {
-                    let #ident = ::pyo3::types::PyTuple::new(py, #ident)?;
-                }
-            }
             // Pass-through types already reach the call sink as a raw `impl IntoPyObject`,
             // which converts them exactly once. A preparatory `into_bound_py_any` here would
             // only turn `Bound<PyAny>` into itself -- a no-op at runtime but dead `let`
@@ -172,20 +153,17 @@ impl Type {
             // `PyCollection<T>` wrapper emitted once on the external-IR path. The
             // element type resolves through `local_types` exactly like any other class
             // reference. The wrapper itself is referenced via a module-relative path
-            // injected into `local_types` under the reserved `PyCollection` key (see
-            // `Module::generate`); if that key is absent (it never is on the IR path,
-            // and this variant is never produced by the live path) fall back to the
-            // bare wrapper ident.
+            // carried separately from Python-name resolution in `LocalTypes` (see
+            // `Module::generate`); if that support path is absent, fall back safely to
+            // a dynamic handle.
             Self::Collection(inner_type) => {
                 // The generic `PyCollection<T>` wrapper exists only when the external-IR
-                // path emits it (its module-relative path is injected into `local_types`
-                // under the reserved key). When that key is absent — the live path never
+                // path emits it (its module-relative path is carried separately in
+                // `local_types`). When that path is absent — the live path never
                 // emits the wrapper, and never produces `Type::Collection` either — fall
                 // back to the untyped handle instead of referencing an undefined type.
                 let wrapper: Option<syn::Path> = local_types
-                    .get(&Path::from_rs(
-                        crate::syntax::class::COLLECTION_WRAPPER_NAME,
-                    ))
+                    .collection_wrapper()
                     .map(|local_type| local_type.rust_path().clone());
                 match wrapper {
                     Some(wrapper) => {
@@ -282,15 +260,15 @@ impl Type {
                 }
             }
             Self::PyTuple(inner_types) => {
-                if inner_types.len() < 2 {
+                if inner_types.len() < 2
+                    || (inner_types.len() == 2
+                        && *inner_types.last().unwrap_or_else(|| unreachable!())
+                            == Self::PyEllipsis)
+                {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
-                        quote!(impl ::pyo3::IntoPyObject<'py>),
+                        quote!(&::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
                     )
-                } else if inner_types.len() == 2
-                    && *inner_types.last().unwrap_or_else(|| unreachable!()) == Self::PyEllipsis
-                {
-                    Self::PyList(Box::new(inner_types[0].clone())).into_rs(local_types)
                 } else {
                     let inner_types = inner_types
                         .into_iter()

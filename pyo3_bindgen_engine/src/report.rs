@@ -233,9 +233,21 @@ pub(crate) fn warn(
     path: impl Into<String>,
     message: impl Into<String>,
 ) {
-    let diagnostic = GenerationDiagnostic::warning(code, path, message);
-    eprintln!("WARN: {}", diagnostic.message);
-    diagnostics.push(diagnostic);
+    diagnostics.push(GenerationDiagnostic::warning(code, path, message));
+}
+
+/// Emit only the warnings belonging to the generation result selected for delivery.
+///
+/// Live inheritance generation can speculatively build both deduplicated and flat
+/// candidates. Printing while either candidate is built duplicates shared warnings and
+/// leaks diagnostics from a candidate that is later discarded, so collection and emission
+/// are deliberately separate.
+pub(crate) fn emit_warnings(report: &GenerationReport) {
+    for diagnostic in &report.diagnostics {
+        if diagnostic.severity == DiagnosticSeverity::Warning {
+            eprintln!("WARN: {}", diagnostic.message);
+        }
+    }
 }
 
 #[must_use]

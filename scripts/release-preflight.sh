@@ -13,10 +13,13 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly REPOSITORY_ROOT
-readonly CARGO_BIN="${CARGO_BIN:-cargo}"
-readonly PYTHON_BIN="${PYTHON_BIN:-python3}"
-readonly RUST_TOOLCHAIN="${RELEASE_RUST_TOOLCHAIN:-1.97.0}"
-readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-3.10.20}"
+CARGO_BIN="${CARGO_BIN:-cargo}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+GIT_BIN="${GIT_BIN:-git}"
+readonly PINNED_RUST_TOOLCHAIN="1.97.0"
+readonly PINNED_PYTHON_VERSION="3.10.20"
+readonly RUST_TOOLCHAIN="${RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}}"
+readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}}"
 
 CHECK_ONLY=false
 REQUESTED_TAG=""
@@ -34,7 +37,8 @@ Fail-closed release preflight for the pyo3_bindgen workspace.
                 to the exact same commit.
   -h, --help    Show this help.
 
-The checked-in release defaults require Rust 1.97.0 and CPython 3.10.20.
+Normal releases require the checked-in Rust 1.97.0 and shared CPython 3.10.20
+pins. --check accepts exact-version overrides for local structural validation.
 EOF
 }
 
@@ -47,8 +51,50 @@ note() {
     printf 'release preflight: %s\n' "$*"
 }
 
-require_command() {
-    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+resolve_executable() {
+    local requested="$1"
+    local destination="$2"
+    local candidate directory executable_name absolute_directory
+
+    if [[ "$requested" == */* ]]; then
+        candidate="$requested"
+    else
+        candidate="$(type -P -- "$requested")" || die "required executable not found in PATH: $requested"
+    fi
+    [[ -f "$candidate" && -x "$candidate" ]] || die "required command is not an executable file: $requested"
+
+    if [[ "$candidate" == */* ]]; then
+        directory="${candidate%/*}"
+        executable_name="${candidate##*/}"
+        [[ -n "$directory" ]] || directory="/"
+    else
+        directory="."
+        executable_name="$candidate"
+    fi
+    absolute_directory="$(cd -- "$directory" && pwd -P)" || die "could not resolve executable directory for: $requested"
+    candidate="${absolute_directory}/${executable_name}"
+    [[ -f "$candidate" && -x "$candidate" ]] || die "resolved command is not an executable file: $candidate"
+    printf -v "$destination" '%s' "$candidate"
+}
+
+reject_pyo3_environment_overrides() {
+    local variable
+    local -a variables=(
+        PYO3_BUILD_EXTENSION_MODULE
+        PYO3_CONFIG_FILE
+        PYO3_CROSS
+        PYO3_CROSS_LIB_DIR
+        PYO3_CROSS_PYTHON_VERSION
+        PYO3_CROSS_PYTHON_IMPLEMENTATION
+        PYO3_NO_PYTHON
+        PYO3_PRINT_CONFIG
+        PYO3_USE_ABI3_FORWARD_COMPATIBILITY
+        PYO3_USE_STABLE_ABI_FORWARD_COMPATIBILITY
+        UNSAFE_PYO3_SKIP_VERSION_CHECK
+    )
+    for variable in "${variables[@]}"; do
+        [[ ! -v "$variable" ]] || die "${variable} must be unset; release configuration is derived from PYTHON_BIN"
+    done
 }
 
 while (($# > 0)); do
@@ -72,14 +118,23 @@ while (($# > 0)); do
     esac
 done
 
-require_command "$CARGO_BIN"
-require_command "$PYTHON_BIN"
-require_command git
-require_command curl
+resolve_executable "$CARGO_BIN" CARGO_BIN
+resolve_executable "$PYTHON_BIN" PYTHON_BIN
+resolve_executable "$GIT_BIN" GIT_BIN
+readonly CARGO_BIN PYTHON_BIN GIT_BIN
+reject_pyo3_environment_overrides
 [[ "$RUST_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_RUST_TOOLCHAIN must be an exact X.Y.Z version"
 [[ "$PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_PYTHON_VERSION must be an exact X.Y.Z version"
+if [[ "$CHECK_ONLY" == false ]]; then
+    [[ "$RUST_TOOLCHAIN" == "$PINNED_RUST_TOOLCHAIN" ]] || die "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}; got ${RUST_TOOLCHAIN}"
+    [[ "$PYTHON_VERSION" == "$PINNED_PYTHON_VERSION" ]] || die "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}; got ${PYTHON_VERSION}"
+fi
+actual_python_implementation="$("$PYTHON_BIN" -c 'import sys; print(sys.implementation.name)')" || die "could not query ${PYTHON_BIN} implementation"
+[[ "$actual_python_implementation" == "cpython" ]] || die "${PYTHON_BIN} is ${actual_python_implementation}; release requires CPython"
 actual_python_version="$("$PYTHON_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" || die "could not query ${PYTHON_BIN} version"
 [[ "$actual_python_version" == "$PYTHON_VERSION" ]] || die "${PYTHON_BIN} is Python ${actual_python_version}; release requires ${PYTHON_VERSION}"
+python_shared="$("$PYTHON_BIN" -c 'import sysconfig; print(int(sysconfig.get_config_var("Py_ENABLE_SHARED") == 1))')" || die "could not query whether ${PYTHON_BIN} provides shared libpython"
+[[ "$python_shared" == "1" ]] || die "${PYTHON_BIN} is static-only; release requires a shared, linkable CPython"
 export PYO3_PYTHON="$PYTHON_BIN"
 
 cd -- "$REPOSITORY_ROOT"
@@ -140,11 +195,11 @@ if [[ "$CHECK_ONLY" == true ]]; then
     exit 0
 fi
 
-tree_status="$(git status --porcelain=v1 --untracked-files=all)" || die "could not inspect working tree"
+tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "could not inspect working tree"
 [[ -z "$tree_status" ]] || die "working tree is not clean; commit or remove every tracked and untracked change"
 
-head_commit="$(git rev-parse --verify "HEAD^{commit}")" || die "could not resolve HEAD"
-tag_commit="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "required local tag does not exist: ${expected_tag}"
+head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not resolve HEAD"
+tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "required local tag does not exist: ${expected_tag}"
 [[ "$head_commit" == "$tag_commit" ]] || die "HEAD ${head_commit} is not exactly local tag ${expected_tag} (${tag_commit})"
 
 if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
@@ -152,7 +207,7 @@ if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
 fi
 unset CARGO_REGISTRY_TOKEN
 
-remote_refs="$(git ls-remote --exit-code "$public_remote" \
+remote_refs="$("$GIT_BIN" ls-remote --exit-code "$public_remote" \
     "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}")" \
     || die "public tag ${expected_tag} is missing or unreadable at ${repository_url}"
 
@@ -168,13 +223,13 @@ note "running locked Rust ${RUST_TOOLCHAIN} package gate (default features)"
 "$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude examples --locked
 note "running locked Rust ${RUST_TOOLCHAIN} package gate (all features)"
 "$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude examples --all-features --locked
-final_head_commit="$(git rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
+final_head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
 [[ "$final_head_commit" == "$head_commit" ]] || die "HEAD changed during preflight: started at ${head_commit}, ended at ${final_head_commit}"
-final_tree_status="$(git status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"
+final_tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"
 [[ -z "$final_tree_status" ]] || die "working tree changed during package verification"
-final_tag_commit="$(git rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "local tag ${expected_tag} disappeared during package verification"
+final_tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "local tag ${expected_tag} disappeared during package verification"
 [[ "$final_tag_commit" == "$head_commit" ]] || die "local tag ${expected_tag} changed during package verification: now ${final_tag_commit}, expected ${head_commit}"
-final_remote_refs="$(git ls-remote --exit-code "$public_remote" \
+final_remote_refs="$("$GIT_BIN" ls-remote --exit-code "$public_remote" \
     "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}")" \
     || die "public tag ${expected_tag} disappeared during package verification"
 final_remote_commit="$(awk '$2 ~ /\^\{\}$/ { print $1; exit }' <<<"$final_remote_refs")"

@@ -133,8 +133,8 @@ pub(crate) fn conflicts_with_root_trait_method(name: &Ident) -> bool {
 /// Python identifiers are Unicode (PEP 3131) and so are Rust's, so the word
 /// characters kept here are the Unicode-alphanumeric ones -- the same class
 /// [`rust_ident`] sanitizes against. Restricting them to ASCII would silently drop
-/// the non-ASCII letters of a member such as `café` (yielding the wrong variant
-/// `Caf`) or erase an entirely non-ASCII member down to nothing. Anything the case
+/// the non-ASCII letters of a member such as `café` (yielding a truncated variant)
+/// or erase an entirely non-ASCII member down to nothing. Anything the case
 /// mapping still leaves invalid as a Rust identifier is rejected by the `syn` parse
 /// below, exactly as before.
 pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
@@ -288,23 +288,26 @@ impl NameAllocator {
 
     pub(crate) fn record_resolution(&mut self, python_name: &Ident, rust_ident: &syn::Ident) {
         self.resolved
-            .insert(python_name.as_rs().to_owned(), rust_ident.clone());
+            .insert(python_name.as_py().to_owned(), rust_ident.clone());
     }
 
     pub(crate) fn resolved(&self, python_name: &Ident) -> Option<syn::Ident> {
-        self.resolved.get(python_name.as_rs()).cloned()
+        self.resolved.get(python_name.as_py()).cloned()
     }
 
-    /// Every Rust identifier resolved for a Python member so far. Used to seed the
-    /// inherent-forwarder collision set with the newtype's own inherent methods
-    /// (constructors, static/class methods) whose Rust ident may differ from the
-    /// member's Python name (`__init__` -> `new`), so a synthesized diamond forwarder
-    /// cannot duplicate one of them (E0201).
-    pub(crate) fn resolved_idents(&self) -> Vec<String> {
-        self.resolved
-            .values()
-            .map(|ident| ident.to_string())
-            .collect()
+    /// Every `(Python name, emitted Rust identifier)` resolution recorded so far.
+    ///
+    /// Keeping the origin name alongside the emitted identifier lets class-hierarchy
+    /// validation distinguish an ordinary override of the SAME Python member from two
+    /// DISTINCT Python members that rustc normalizes to one method identifier.
+    pub(crate) fn resolved_members(&self) -> Vec<(String, String)> {
+        let mut resolved = self
+            .resolved
+            .iter()
+            .map(|(python_name, ident)| (python_name.clone(), ident.to_string()))
+            .collect::<Vec<_>>();
+        resolved.sort_unstable();
+        resolved
     }
 
     pub(crate) fn validate_resolutions(&self) -> Result<()> {
@@ -385,6 +388,28 @@ mod tests {
     }
 
     #[test]
+    fn resolutions_distinguish_literal_raw_prefix_from_keyword_escape() {
+        let keyword = Ident::from_py("type");
+        let literal_raw_prefix = Ident::from_py("r#type");
+        assert_eq!(keyword.as_rs(), literal_raw_prefix.as_rs());
+        assert_ne!(keyword.as_py(), literal_raw_prefix.as_py());
+
+        let mut names = NameAllocator::default();
+        names.record_resolution(&keyword, &syn::parse_str("get_type").unwrap());
+        names.record_resolution(
+            &literal_raw_prefix,
+            &syn::parse_str("get_literal_raw_type").unwrap(),
+        );
+
+        assert_eq!(names.resolved(&keyword).unwrap().to_string(), "get_type");
+        assert_eq!(
+            names.resolved(&literal_raw_prefix).unwrap().to_string(),
+            "get_literal_raw_type"
+        );
+        names.validate_resolutions().unwrap();
+    }
+
+    #[test]
     fn emitted_name_reservations_use_unicode_nfc() {
         let mut symbols = SymbolTable::new("value");
         symbols.register("é", "precomposed").unwrap();
@@ -429,7 +454,7 @@ mod tests {
     fn enum_variants_keep_unicode_letters() {
         assert_eq!(enum_variant_ident("café").unwrap().as_rs(), "Café");
         assert_eq!(
-            enum_variant_ident("caf\u{e9}_au_lait").unwrap().as_rs(),
+            enum_variant_ident("café_au_lait").unwrap().as_rs(),
             "CaféAuLait"
         );
         assert_eq!(enum_variant_ident("日本").unwrap().as_rs(), "日本");
@@ -466,7 +491,7 @@ mod tests {
     /// losing the accent and colliding with a distinct un-accented member.
     #[test]
     fn enum_variants_are_composition_independent() {
-        let composed = enum_variant_ident("caf\u{e9}").unwrap();
+        let composed = enum_variant_ident("café").unwrap();
         let decomposed = enum_variant_ident("cafe\u{301}").unwrap();
         assert_eq!(decomposed.as_rs(), composed.as_rs());
         assert_eq!(decomposed.as_rs(), "Café");

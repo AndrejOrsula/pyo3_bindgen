@@ -70,7 +70,7 @@ read from the `T_owned` column.
 | IR shape | Default (strict) | `--lenient-ir` |
 |---|---|---|
 | ordinary enum | mirror `enum` | mirror `enum` |
-| `IntEnum` with a full, unique integer value set | `#[repr(i128)]` mirror + derived `Ord` | same |
+| `IntEnum` with full, unique values fitting one `i64`/`u64` repr | explicit discriminants + derived `Ord` | same |
 | `is_flag` or `is_open` enum | **hard error** (honest refusal) | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
 | enum with unrepresentable/colliding member idents, a dangling alias target, or no members | **hard error** (honest refusal) | still a **hard error** — this is `--enum-class-fallback`'s job, not `--lenient-ir`'s (see below) |
 

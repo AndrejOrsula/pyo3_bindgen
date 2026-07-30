@@ -1,6 +1,7 @@
 use super::{Ident, ImportMode, Path};
 use crate::{
     report::{EnumAliasReport, EnumReport, EnumVariantReport, GenerationDiagnostic},
+    runtime_sentinels::{self, StdlibModule},
     Config, Result,
 };
 use pyo3::prelude::*;
@@ -13,6 +14,11 @@ pub struct PyEnum {
     variants: Vec<PyEnumVariant>,
     aliases: Vec<PyEnumAlias>,
     docstring: Option<String>,
+    /// Whether Python represents members as bare strings instead of a real enum
+    /// class. Captured only by external-IR construction; live enums are always
+    /// class-backed regardless of the IR-only config switch.
+    #[serde(skip)]
+    string_backed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
@@ -60,14 +66,14 @@ pub enum PyEnumParse {
 impl PyEnum {
     pub fn classify(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumParse> {
         let py = class.py();
-        let enum_module = py.import("enum")?;
-        let enum_type = enum_module.getattr(pyo3::intern!(py, "Enum"))?;
+        let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;
         if !class.is_subclass(enum_type.as_any())? {
             return Ok(PyEnumParse::NotEnum);
         }
 
         for unsupported_kind in ["Flag", "IntFlag"] {
-            if let Ok(flag_type) = enum_module.getattr(unsupported_kind) {
+            if let Ok(flag_type) = runtime_sentinels::attr(py, StdlibModule::Enum, unsupported_kind)
+            {
                 if class.is_subclass(flag_type.as_any())? {
                     return Ok(PyEnumParse::Unsupported);
                 }
@@ -83,15 +89,16 @@ impl PyEnum {
         name: Path,
     ) -> Result<Self> {
         let py = class.py();
-        let enum_module = py.import("enum")?;
-        let kind = if let Ok(str_enum_type) = enum_module.getattr(pyo3::intern!(py, "StrEnum")) {
+        let kind = if let Some(str_enum_type) =
+            runtime_sentinels::optional_attr(py, StdlibModule::Enum, "StrEnum")?
+        {
             if class.is_subclass(str_enum_type.as_any())? {
                 PyEnumKind::StrEnum
             } else {
-                Self::classify_int_enum(class, &enum_module)?
+                Self::classify_int_enum(class)?
             }
         } else {
-            Self::classify_int_enum(class, &enum_module)?
+            Self::classify_int_enum(class)?
         };
 
         let member_items = class
@@ -142,6 +149,7 @@ impl PyEnum {
             variants,
             aliases,
             docstring,
+            string_backed: false,
         })
     }
 
@@ -187,6 +195,7 @@ impl PyEnum {
             variants,
             aliases,
             docstring,
+            string_backed: cfg.enum_ir_string_backed,
         })
     }
 
@@ -322,11 +331,12 @@ impl PyEnum {
 
         // Explicit integer discriminants (and the derived `Ord` that relies on them)
         // are sound only when EVERY canonical member has a parseable AND UNIQUE integer
-        // value. A missing / non-numeric / beyond-`i128` value would force Rust to
+        // value. A missing / non-numeric / unsupported-range value would force Rust to
         // auto-assign a colliding discriminant, and a duplicate value is itself a
-        // repeated discriminant -- both are E0081. This always holds on the live path
-        // (integer members within `i128`; equal-valued members fold into aliases, never
-        // repeated variants); the IR path may violate it, so it is all-or-nothing.
+        // repeated discriminant -- both are E0081. Equal-valued live members fold into
+        // aliases rather than repeated variants, but Python integers may exceed Rust's
+        // supported enum reprs; external IR may additionally omit/malform values. Keep
+        // both paths all-or-nothing.
         let int_values: Option<Vec<i128>> = matches!(self.kind, PyEnumKind::IntEnum)
             .then(|| {
                 self.variants
@@ -336,9 +346,17 @@ impl PyEnum {
             })
             .flatten()
             .filter(|values| {
-                // Reject duplicates: `#[repr(i128)] enum { A = 5, B = 5 }` is E0081.
+                // Reject duplicates: equal explicit discriminants are E0081.
                 let mut seen = rustc_hash::FxHashSet::default();
                 values.iter().all(|value| seen.insert(*value))
+            })
+            .filter(|values| {
+                // Rust 1.83 does not support `repr(i128)`/`repr(u128)` on enums.
+                // Preserve explicit value ordering whenever one stable 64-bit repr can
+                // represent the complete set; mixed negative + above-i64 values degrade
+                // rather than violating the workspace MSRV.
+                values.iter().all(|value| i64::try_from(*value).is_ok())
+                    || values.iter().all(|value| u64::try_from(*value).is_ok())
             });
         // Only an `IntEnum` with a full, unique value set gets a derived `Ord`: an
         // explicit discriminant then mirrors Python's integer ordering exactly. Without
@@ -348,15 +366,19 @@ impl PyEnum {
         let derive_ord = int_values
             .is_some()
             .then(|| quote::quote! { PartialOrd, Ord, });
-        // `#[repr(i128)]` widens the discriminant type so a large Python int (e.g. a
-        // 64-bit bitmask member above `i64::MAX`) fits instead of overflowing the
-        // default `isize`.
-        let repr_attr = int_values
-            .is_some()
-            .then(|| quote::quote! { #[repr(i128)] });
+        // Pick one stable repr for the complete value set. Prefer signed when possible;
+        // an all-nonnegative set may use `u64` to preserve bitmask values above i64::MAX.
+        let repr_attr = int_values.as_ref().map(|values| {
+            if values.iter().all(|value| i64::try_from(*value).is_ok()) {
+                quote::quote! { #[repr(i64)] }
+            } else {
+                quote::quote! { #[repr(u64)] }
+            }
+        });
         // Surface the otherwise-silent Ord/repr loss: an `IntEnum` whose members are not all
-        // parseable as unique `i128` values degrades to a plain mirror (no `#[repr(i128)]`, no
-        // derived `Ord`), so callers lose value-ordered comparison. Warn so it is observable.
+        // parseable as unique values fitting one stable `i64`/`u64` repr degrades to a plain
+        // mirror (no explicit repr/discriminants and no derived `Ord`), so callers lose
+        // value-ordered comparison. Warn so it is observable.
         if matches!(self.kind, PyEnumKind::IntEnum) && int_values.is_none() {
             crate::report::warn(
                 diagnostics,
@@ -364,8 +386,8 @@ impl PyEnum {
                 self.name.to_py(),
                 format!(
                     "IntEnum '{}' has members whose integer values are missing, non-numeric, \
-                     out of i128 range, or duplicated; emitting a plain mirror without \
-                     #[repr(i128)] or a derived Ord.",
+                     duplicated, or cannot all fit one stable i64/u64 enum representation; \
+                     emitting a plain mirror without explicit discriminants or a derived Ord.",
                     self.name
                 ),
             );
@@ -386,7 +408,7 @@ impl PyEnum {
                 .then(|| quote::quote! { #[doc(alias = #py_name)] });
             // Mirror the real Python value as an explicit discriminant so the derived
             // `Ord` above matches Python's int ordering instead of declaration order.
-            // Emit the CANONICAL decimal of the parsed `i128` (not the raw `value_repr`)
+            // Emit the CANONICAL decimal of the parsed integer (not the raw `value_repr`)
             // so a `"+5"` or `"007"` repr cannot yield an invalid discriminant token.
             let discriminant = int_values.as_ref().map(|values| {
                 let value = proc_macro2::Literal::i128_unsuffixed(values[index]);
@@ -456,7 +478,7 @@ impl PyEnum {
         // member string (`as_py_name`/`from_py_name`) with no `#object_import`. The two
         // branches share everything except the `into_py_any`/`extract` bodies; the default
         // (false) branch is byte-identical to the historical output.
-        let (into_py_any_body, extract_body) = if cfg.enum_ir_string_backed {
+        let (into_py_any_body, extract_body) = if self.string_backed {
             (
                 quote::quote! {
                     // String-backed external-IR enum: the Python representation IS the member
@@ -622,11 +644,8 @@ impl PyEnum {
         }
     }
 
-    fn classify_int_enum(
-        class: &pyo3::Bound<pyo3::types::PyType>,
-        enum_module: &pyo3::Bound<pyo3::types::PyModule>,
-    ) -> Result<PyEnumKind> {
-        let int_enum_type = enum_module.getattr(pyo3::intern!(class.py(), "IntEnum"))?;
+    fn classify_int_enum(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumKind> {
+        let int_enum_type = runtime_sentinels::attr(class.py(), StdlibModule::Enum, "IntEnum")?;
         if class.is_subclass(int_enum_type.as_any())? {
             Ok(PyEnumKind::IntEnum)
         } else {

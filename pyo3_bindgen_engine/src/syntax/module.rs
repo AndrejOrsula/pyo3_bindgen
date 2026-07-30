@@ -13,10 +13,6 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
 
 const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
-// The class base lists (`direct_base_classes`/`base_classes`) are excluded from the
-// fingerprint -- on the live path they are `__mro__`-derived generation scratch whose
-// capture depends on the deduplication toggle, and a real base change already shifts the
-// hash through the members `dir()` reports.
 
 #[derive(Serialize)]
 struct ImportedModuleFingerprint<'a> {
@@ -63,7 +59,7 @@ pub(crate) struct GenerationState<'a> {
 #[derive(Clone)]
 pub(crate) struct LocalType {
     pub(crate) path: Path,
-    /// Lazily materialized `syn` form of [`Self::path`]. Emptiness is *not* a validity
+    /// Lazily materialized `syn` form of `Self::path`. Emptiness is *not* a validity
     /// signal: `resolve_local_type` leaves the cell empty precisely when
     /// [`Path::is_syn_parseable`] has already proven the deferred parse will succeed,
     /// and otherwise fills it eagerly. Read only through [`Self::rust_path`].
@@ -74,10 +70,10 @@ pub(crate) struct LocalType {
     /// newtype derives only `Debug` and cannot.
     ///
     /// Populated from `enum_types`, which is the *non-newtype base* set — enums AND
-    /// type-vars ([`Codegen::get_non_newtype_base_types`]) — so a type-var path carries
+    /// type-vars (`Codegen::get_non_newtype_base_types`) — so a type-var path carries
     /// `is_enum = true`. This over-approximation is inert: type-vars are deliberately
-    /// excluded from `all_types`/`local_types` (see [`Codegen::get_all_types`]), so the
-    /// sole reader ([`crate::typing::Type::is_local_enum`]) never resolves a type-var and
+    /// excluded from `all_types`/`local_types` (see `Codegen::get_all_types`), so the
+    /// sole reader (`Type::is_local_enum`) never resolves a type-var and
     /// the flag is only ever observed for genuine enum/class paths. A future change that
     /// registers type-vars as local types must first narrow this to an enums-only source,
     /// or a `set[TypeVar]` would mis-lower to an uncompilable `HashSet<PyAny>`.
@@ -99,13 +95,66 @@ impl LocalType {
     }
 }
 
-pub(crate) type LocalTypes = HashMap<Path, LocalType>;
+#[derive(Default)]
+pub(crate) struct LocalTypes {
+    local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
+    global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
+    lookup_scope: Option<Path>,
+    collection_wrapper: Option<std::rc::Rc<LocalType>>,
+}
+
+impl LocalTypes {
+    pub(crate) fn get(&self, path: &Path) -> Option<&LocalType> {
+        if let Some(scope) = &self.lookup_scope {
+            let scoped_path = scope.concat(path);
+            self.global_by_python_path
+                .get(&scoped_path)
+                .or_else(|| self.global_by_python_path.get(path))
+        } else {
+            self.local_by_python_path
+                .get(path)
+                .or_else(|| self.global_by_python_path.get(path))
+        }
+    }
+
+    pub(crate) fn contains_key(&self, path: &Path) -> bool {
+        self.get(path).is_some()
+    }
+
+    pub(crate) fn collection_wrapper(&self) -> Option<&LocalType> {
+        self.collection_wrapper.as_deref()
+    }
+
+    /// View this module's emitted Rust paths through another Python module's annotation
+    /// namespace.
+    ///
+    /// The map values remain relative to the current (emission) module, but short and
+    /// alias-qualified Python names are resolved under `scope`. This is required when a
+    /// descendant emits an inherited collision forwarder from an ancestor's signature:
+    /// replay must use the same owner-module lookup that emitted the winner trait, never
+    /// the descendant module's short aliases.
+    pub(crate) fn scoped_to(&self, scope: Path) -> Self {
+        Self {
+            local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
+            global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
+            lookup_scope: Some(scope),
+            collection_wrapper: self.collection_wrapper.clone(),
+        }
+    }
+}
 
 struct EmittedImport<'a> {
     import: &'a Import,
+    resolved_python_origin: Path,
     emitted_origin: Path,
     alias: syn::Ident,
     kind: SymbolKind,
+}
+
+enum IrAnnotationOrigin {
+    AuthoredType,
+    CanonicalStandard(String),
+    Other,
 }
 
 impl<'a> GenerationState<'a> {
@@ -114,6 +163,15 @@ impl<'a> GenerationState<'a> {
         stats: &'a mut GenerationStats,
     ) -> Self {
         Self { diagnostics, stats }
+    }
+}
+
+impl GenerationStats {
+    pub(crate) fn with_input_hashes(input_hashes: HashMap<Path, String>) -> Self {
+        Self {
+            input_hashes,
+            ..Self::default()
+        }
     }
 }
 
@@ -148,8 +206,9 @@ pub struct Module {
     pub diagnostics: Vec<GenerationDiagnostic>,
     /// Content-derived hash of the source IR (external-IR path only).
     ///
-    /// `Some` only when this module was built via [`Self::from_ir`]. Live imported
-    /// modules instead derive their drift hash from the complete inspected structure.
+    /// `Some` only when this module was built via [`Self::from_ir_in_schema`]. Live
+    /// imported modules instead derive their drift hash from the complete inspected
+    /// structure.
     #[serde(skip)]
     pub ir_input_hash: Option<String>,
     /// Whether canonicalization synthesized this node solely to own dotted IR modules.
@@ -220,13 +279,312 @@ impl Module {
         }
     }
 
+    /// Resolve an annotation import origin through the complete external schema.
+    ///
+    /// Authored type detection intentionally ignores generation toggles. A declaration
+    /// under a standard-looking root such as `typing.Type` must never acquire the
+    /// standard alias's parser semantics merely because it is disabled. Conversely,
+    /// chained imports of a real standard alias must retain its canonical terminal
+    /// spelling instead of degrading to an unresolved generated type.
+    fn resolve_ir_annotation_origin(
+        all_modules: &[crate::schema::ModuleIr],
+        path: &str,
+    ) -> IrAnnotationOrigin {
+        fn has_direct_type(modules: &[crate::schema::ModuleIr], path: &str) -> bool {
+            modules.iter().any(|module| {
+                module.classes.iter().any(|class| class.name == path)
+                    || module.enums.iter().any(|py_enum| py_enum.name == path)
+                    || module.type_vars.iter().any(|type_var| type_var == path)
+                    || has_direct_type(&module.submodules, path)
+            })
+        }
+
+        fn collect_matching_imports<'a>(
+            modules: &'a [crate::schema::ModuleIr],
+            path: &str,
+            imports: &mut Vec<&'a crate::schema::ImportIr>,
+        ) {
+            for module in modules {
+                imports.extend(module.imports.iter().filter(|import| {
+                    import.origin != import.target
+                        && (path == import.target
+                            || path
+                                .strip_prefix(&import.target)
+                                .is_some_and(|suffix| suffix.starts_with('.')))
+                }));
+                collect_matching_imports(&module.submodules, path, imports);
+            }
+        }
+
+        fn resolve(
+            modules: &[crate::schema::ModuleIr],
+            path: &str,
+            visiting: &mut rustc_hash::FxHashSet<String>,
+            depth: usize,
+        ) -> IrAnnotationOrigin {
+            if has_direct_type(modules, path) {
+                return IrAnnotationOrigin::AuthoredType;
+            }
+
+            const MAX_IMPORT_CHAIN: usize = 256;
+            if depth >= MAX_IMPORT_CHAIN || !visiting.insert(path.to_owned()) {
+                // Validation diagnoses emitted alias cycles separately. For annotation
+                // classification, avoid silently assigning builtin/typing semantics.
+                return IrAnnotationOrigin::Other;
+            }
+
+            let mut imports = Vec::new();
+            collect_matching_imports(modules, path, &mut imports);
+            let longest_target = imports.iter().map(|import| import.target.len()).max();
+            let resolved = if let Some(longest_target) = longest_target {
+                let mut outcomes = imports
+                    .into_iter()
+                    .filter(|import| import.target.len() == longest_target)
+                    .map(|import| {
+                        let suffix = path
+                            .strip_prefix(&import.target)
+                            .expect("collected only matching import targets");
+                        let rewritten = format!("{}{suffix}", import.origin);
+                        resolve(modules, &rewritten, visiting, depth + 1)
+                    });
+                let first = outcomes.next().unwrap_or(IrAnnotationOrigin::Other);
+                outcomes.fold(first, |combined, outcome| match (combined, outcome) {
+                    (IrAnnotationOrigin::AuthoredType, _)
+                    | (_, IrAnnotationOrigin::AuthoredType) => IrAnnotationOrigin::AuthoredType,
+                    (
+                        IrAnnotationOrigin::CanonicalStandard(left),
+                        IrAnnotationOrigin::CanonicalStandard(right),
+                    ) if left == right => IrAnnotationOrigin::CanonicalStandard(left),
+                    _ => IrAnnotationOrigin::Other,
+                })
+            } else if Module::is_standard_ir_annotation_path(path) {
+                IrAnnotationOrigin::CanonicalStandard(path.to_owned())
+            } else {
+                IrAnnotationOrigin::Other
+            };
+            visiting.remove(path);
+            resolved
+        }
+
+        resolve(all_modules, path, &mut rustc_hash::FxHashSet::default(), 0)
+    }
+
+    fn is_standard_ir_annotation_root(path: &str) -> bool {
+        matches!(path, "typing" | "typing_extensions" | "builtins")
+    }
+
+    fn is_standard_ir_annotation_path(path: &str) -> bool {
+        Self::is_standard_ir_annotation_root(path)
+            || ["typing.", "typing_extensions.", "builtins."]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+    }
+
+    /// Build the per-module name map used to disambiguate external-IR annotations.
+    ///
+    /// Direct definitions retain their emitted local path. Generated cross-module
+    /// re-exports do too, so signatures expose the authored public alias rather than
+    /// bypassing it through the canonical origin. Standard typing/builtin imports are
+    /// different: their target is not an emitted generated type, so preserve the
+    /// canonical origin spelling that [`super::Function::parse_ir_annotation`] knows
+    /// how to lower.
+    pub(crate) fn ir_annotation_types(
+        ir: &crate::schema::ModuleIr,
+        all_modules: &[crate::schema::ModuleIr],
+    ) -> rustc_hash::FxHashMap<String, String> {
+        let mut local_annotation_types = rustc_hash::FxHashMap::default();
+        let mut register_local_annotation_type = |path: &str, replacement: &str| {
+            if let Some(local_path) = path
+                .strip_prefix(&ir.name)
+                .and_then(|suffix| suffix.strip_prefix('.'))
+            {
+                local_annotation_types.insert(local_path.to_owned(), replacement.to_owned());
+            }
+        };
+        for path in ir
+            .classes
+            .iter()
+            .map(|class| class.name.as_str())
+            .chain(ir.enums.iter().map(|py_enum| py_enum.name.as_str()))
+            .chain(ir.type_vars.iter().map(String::as_str))
+        {
+            let replacement = if Self::is_standard_ir_annotation_path(path) {
+                Function::forced_custom_ir_annotation(path)
+            } else {
+                path.to_owned()
+            };
+            register_local_annotation_type(path, &replacement);
+        }
+        let mut registered_import_targets = rustc_hash::FxHashSet::default();
+        for import in &ir.imports {
+            if !registered_import_targets.insert(&import.target) {
+                continue;
+            }
+            let replacement = match Self::resolve_ir_annotation_origin(all_modules, &import.target)
+            {
+                IrAnnotationOrigin::CanonicalStandard(origin) => origin,
+                IrAnnotationOrigin::AuthoredType
+                    if Self::is_standard_ir_annotation_path(&import.target) =>
+                {
+                    Function::forced_custom_ir_annotation(&import.target)
+                }
+                IrAnnotationOrigin::AuthoredType | IrAnnotationOrigin::Other => {
+                    import.target.clone()
+                }
+            };
+            register_local_annotation_type(&import.target, &replacement);
+        }
+
+        fn register_qualified_annotation_paths(
+            modules: &[crate::schema::ModuleIr],
+            all_modules: &[crate::schema::ModuleIr],
+            annotation_types: &mut rustc_hash::FxHashMap<String, String>,
+        ) {
+            for module in modules {
+                for path in module
+                    .classes
+                    .iter()
+                    .map(|class| class.name.as_str())
+                    .chain(module.enums.iter().map(|py_enum| py_enum.name.as_str()))
+                    .chain(module.type_vars.iter().map(String::as_str))
+                    .filter(|path| Module::is_standard_ir_annotation_path(path))
+                {
+                    annotation_types
+                        .insert(path.to_owned(), Function::forced_custom_ir_annotation(path));
+                }
+                for import in &module.imports {
+                    match Module::resolve_ir_annotation_origin(all_modules, &import.target) {
+                        IrAnnotationOrigin::CanonicalStandard(origin) => {
+                            if import.target != origin {
+                                annotation_types.insert(import.target.clone(), origin.clone());
+                            }
+                            if Module::is_standard_ir_annotation_root(&origin) {
+                                annotation_types
+                                    .insert(format!("{}.", import.target), format!("{origin}."));
+                            }
+                        }
+                        IrAnnotationOrigin::AuthoredType
+                            if Module::is_standard_ir_annotation_path(&import.target) =>
+                        {
+                            annotation_types.insert(
+                                import.target.clone(),
+                                Function::forced_custom_ir_annotation(&import.target),
+                            );
+                        }
+                        IrAnnotationOrigin::AuthoredType | IrAnnotationOrigin::Other => {}
+                    }
+                }
+                register_qualified_annotation_paths(
+                    &module.submodules,
+                    all_modules,
+                    annotation_types,
+                );
+            }
+        }
+        register_qualified_annotation_paths(all_modules, all_modules, &mut local_annotation_types);
+
+        // A standard module can itself be imported under a generated alias (for
+        // example `typing -> pkg.t`). The exact module mapping handles ordinary
+        // descendants such as `t.Type`, while these more-specific entries ensure an
+        // authored child under a standard-looking root still wins longest-prefix
+        // resolution (`typing.Type` authored by the schema is not the stdlib alias).
+        fn collect_authored_type_paths<'a>(
+            modules: &'a [crate::schema::ModuleIr],
+            paths: &mut Vec<&'a str>,
+        ) {
+            for module in modules {
+                paths.extend(module.classes.iter().map(|class| class.name.as_str()));
+                paths.extend(module.enums.iter().map(|py_enum| py_enum.name.as_str()));
+                paths.extend(module.type_vars.iter().map(String::as_str));
+                collect_authored_type_paths(&module.submodules, paths);
+            }
+        }
+
+        fn register_authored_standard_module_aliases(
+            modules: &[crate::schema::ModuleIr],
+            all_modules: &[crate::schema::ModuleIr],
+            authored_paths: &[&str],
+            annotation_types: &mut rustc_hash::FxHashMap<String, String>,
+        ) {
+            for module in modules {
+                for import in &module.imports {
+                    let IrAnnotationOrigin::CanonicalStandard(origin) =
+                        Module::resolve_ir_annotation_origin(all_modules, &import.target)
+                    else {
+                        continue;
+                    };
+                    for authored_path in authored_paths {
+                        let Some(suffix) = authored_path.strip_prefix(&origin) else {
+                            continue;
+                        };
+                        if !suffix.starts_with('.') {
+                            continue;
+                        }
+                        let alias_path = format!("{}{suffix}", import.target);
+                        if matches!(
+                            Module::resolve_ir_annotation_origin(all_modules, &alias_path),
+                            IrAnnotationOrigin::AuthoredType
+                        ) {
+                            annotation_types.insert(
+                                alias_path.clone(),
+                                Function::forced_custom_ir_annotation(&alias_path),
+                            );
+                        }
+                    }
+                }
+                register_authored_standard_module_aliases(
+                    &module.submodules,
+                    all_modules,
+                    authored_paths,
+                    annotation_types,
+                );
+            }
+        }
+
+        let mut authored_paths = Vec::new();
+        collect_authored_type_paths(all_modules, &mut authored_paths);
+        register_authored_standard_module_aliases(
+            all_modules,
+            all_modules,
+            &authored_paths,
+            &mut local_annotation_types,
+        );
+
+        // Qualified mappings are global, but annotations in this module may use any
+        // descendant relative to the module root (`pkg.t.Type` -> `t.Type`).
+        let local_mappings = local_annotation_types
+            .iter()
+            .filter_map(|(path, replacement)| {
+                path.strip_prefix(&ir.name)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                    .map(|local_path| (local_path.to_owned(), replacement.clone()))
+            })
+            .collect::<Vec<_>>();
+        local_annotation_types.extend(local_mappings);
+        local_annotation_types
+    }
+
     /// Construct a [`Module`] from the generic IR with zero `pyo3` usage.
     ///
     /// Builds the same struct as [`Self::parse`] but from strings, recursing for
     /// submodules. The IR `Vec` order is preserved exactly. `ir_input_hash` is set
     /// to a content-derived hash of the source [`crate::schema::ModuleIr`], making
     /// the drift gate deterministic and independent of any Python interpreter.
+    #[cfg(test)]
     pub fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
+        Self::from_ir_in_schema(cfg, ir, std::slice::from_ref(ir))
+    }
+
+    /// Schema-aware external-IR constructor used by [`crate::Codegen`].
+    ///
+    /// The complete validated schema is required to distinguish true standard
+    /// annotation imports from generated types authored beneath standard-looking
+    /// module names.
+    pub(crate) fn from_ir_in_schema(
+        cfg: &Config,
+        ir: &crate::schema::ModuleIr,
+        all_modules: &[crate::schema::ModuleIr],
+    ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         // The module's own name is validated here too (not only its children below): an empty
         // name reaches `Path::name()` during generation and would otherwise surface far from
@@ -310,7 +668,7 @@ impl Module {
         let submodules = ir
             .submodules
             .iter()
-            .map(|submodule| Self::from_ir(cfg, submodule))
+            .map(|submodule| Self::from_ir_in_schema(cfg, submodule, all_modules))
             .collect::<Result<Vec<_>>>()?;
         let mut enums = Vec::new();
         let mut enum_fallback_classes: Vec<crate::schema::ClassIr> = Vec::new();
@@ -352,11 +710,18 @@ impl Module {
                 Err(err) => return Err(err),
             }
         }
+
+        // Direct definitions and import aliases can shadow spellings consumed specially
+        // by the annotation parser (`Type`, `Annotated`, `list`, ...). Use the same map
+        // as schema root-support validation so reservation and final lowering cannot
+        // disagree about the rewritten annotation.
+        let local_annotation_types = Self::ir_annotation_types(ir, all_modules);
+
         let classes = ir
             .classes
             .iter()
             .chain(enum_fallback_classes.iter())
-            .map(|class| Class::from_ir(cfg, class, &mut diagnostics))
+            .map(|class| Class::from_ir(cfg, class, &mut diagnostics, &local_annotation_types))
             .collect::<Result<Vec<_>>>()?;
         let type_vars = ir
             .type_vars
@@ -387,13 +752,21 @@ impl Module {
                     function,
                     FunctionType::from_ir_kind(kind, None),
                     &mut diagnostics,
+                    &local_annotation_types,
                 )),
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
             .properties
             .iter()
-            .map(|property| Property::from_ir(cfg, property, PropertyOwner::Module))
+            .map(|property| {
+                Property::from_ir(
+                    cfg,
+                    property,
+                    PropertyOwner::Module,
+                    &local_annotation_types,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
 
         // Content-derived hash of the source IR (stable across regenerations).
@@ -597,9 +970,31 @@ impl Module {
                         submodules_to_process.insert(attr_name.clone());
                     }
                     AttributeVariant::Class => {
-                        let class_type = attr.cast().unwrap_or_else(|_| unreachable!(
-                            "The attribute is known to be a class at this point"
-                        ));
+                        let class_type = attr
+                            .cast::<pyo3::types::PyType>()
+                            .unwrap_or_else(|_| {
+                                unreachable!("The attribute is known to be a class at this point")
+                            });
+                        let is_protocol = class_type
+                            .getattr(pyo3::intern!(py, "_is_protocol"))
+                            .and_then(|value| value.is_truthy())
+                            .unwrap_or(false);
+                        let is_runtime_protocol = class_type
+                            .getattr(pyo3::intern!(py, "_is_runtime_protocol"))
+                            .and_then(|value| value.is_truthy())
+                            .unwrap_or(false);
+                        if is_protocol && !is_runtime_protocol {
+                            crate::report::warn(
+                                &mut diagnostics.borrow_mut(),
+                                "protocol_non_runtime_checkable_fallback",
+                                attr_name_full.to_py(),
+                                format!(
+                                    "Protocol '{name}.{attr_name}' is not runtime-checkable. Emitting an untyped alias instead of a nominal wrapper whose isinstance check would raise TypeError.",
+                                ),
+                            );
+                            type_vars.push(TypeVar::new(attr_name_full));
+                            return Ok(());
+                        }
                         let force_raw_enum_fallback = cfg
                             .enum_raw_fallback_paths
                             .iter()
@@ -686,6 +1081,7 @@ impl Module {
                             &attr,
                             attr_name_full,
                             PropertyOwner::Module,
+                            &mut diagnostics.borrow_mut(),
                         )
                         ?;
                         properties.push(property);
@@ -839,6 +1235,7 @@ impl Module {
         all_types: &[(Path, Path)],
         all_classes: &HashMap<Path, &Class>,
         enum_types: &HashSet<Path>,
+        emit_collection_wrapper: bool,
         import_mode: &ImportMode,
         state: &mut GenerationState<'_>,
     ) -> Result<proc_macro2::TokenStream> {
@@ -850,7 +1247,7 @@ impl Module {
                 ))
             })?;
         let emitted_imports = if cfg.generate_imports {
-            self.emitted_imports(cfg, top_level_modules, state.diagnostics)?
+            self.emitted_imports(cfg, top_level_modules, import_mode, state.diagnostics)?
         } else {
             Vec::new()
         };
@@ -933,12 +1330,18 @@ impl Module {
         let mut imported_local_types = Vec::new();
         for emitted_import in &emitted_imports {
             let import = emitted_import.import;
-            for (python_path, emitted_rust_path) in all_types
-                .iter()
-                .filter(|(python_path, _)| python_path.starts_with(&import.origin))
-            {
-                let suffix_len = python_path.len() - import.origin.len();
-                let python_suffix = Path::from(&python_path[import.origin.len()..]);
+            for (python_path, emitted_rust_path) in all_types.iter().filter(|(python_path, _)| {
+                python_path.starts_with(&emitted_import.resolved_python_origin)
+                    // `all_types` also contains global qualified aliases. Expand only
+                    // canonical definitions here, or a module alias rooted under its
+                    // own origin could recursively manufacture `alias.alias.*` keys.
+                    && top_level_modules
+                        .iter()
+                        .any(|module| module.emitted_rust_path(python_path, cfg).is_some())
+            }) {
+                let suffix_len = python_path.len() - emitted_import.resolved_python_origin.len();
+                let python_suffix =
+                    Path::from(&python_path[emitted_import.resolved_python_origin.len()..]);
                 let short_python_path =
                     Path::from(import.target.name().to_owned()).concat(&python_suffix);
                 let qualified_python_path = import.target.concat(&python_suffix);
@@ -976,7 +1379,11 @@ impl Module {
                 )?);
             }
         }
-        let local_types = all_types
+        // Preserve the fully-qualified global namespace separately from the merged
+        // module-local namespace. Inherited member signatures use the former through an
+        // owner-scoped view, preventing a descendant's short alias from rebinding an
+        // annotation authored in the ancestor module.
+        let global_by_python_path = all_types
             .iter()
             .cloned()
             .map(|(python_path, rust_path)| {
@@ -984,19 +1391,39 @@ impl Module {
                 let is_enum = enum_types.contains(&python_path);
                 resolve_local_type(python_path, relative_path, is_enum)
             })
+            .collect::<Result<HashMap<_, _>>>()?;
+        let local_by_python_path = all_types
+            .iter()
+            // Deferred/quoted annotations commonly spell a class as `User` rather
+            // than `package.module.User`. Register unqualified aliases only for
+            // definitions directly owned by this module; sibling submodule types stay
+            // qualified, avoiding ambiguous short-name capture.
+            .filter(|(python_path, _)| python_path.parent().as_ref() == Some(&self.name))
+            .map(|(python_path, rust_path)| {
+                let short_python_path = Path::from(python_path.name().clone());
+                let relative_path = rust_module_path.relative_to(rust_path, false);
+                let is_enum = enum_types.contains(python_path);
+                resolve_local_type(short_python_path, relative_path, is_enum)
+            })
             .chain(imported_local_types.into_iter().map(Result::Ok))
-            // On the external-IR path, expose the generic `PyCollection<T>`
-            // wrapper (emitted once at the generated root) under a reserved key so
-            // `typing::into_rs` can lower `Type::Collection` to a module-relative
-            // path, exactly like any other cross-type reference. Gated to the IR path
-            // so the live introspection output stays byte-identical (the live path
-            // never produces `Type::Collection`, but the entry is omitted regardless).
-            .chain(import_mode.is_static().then(|| {
-                let key = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
-                let relative_path = rust_module_path.relative_to(&key, false);
-                resolve_local_type(key, relative_path, false)
-            }))
-            .collect::<Result<LocalTypes>>()?;
+            .collect::<Result<HashMap<_, _>>>()?;
+        // Keep generated support out of the Python-name map. A legitimate local class
+        // named `PyCollection` must remain resolvable even when the generic collection
+        // wrapper is also emitted at the generated root.
+        let collection_wrapper = emit_collection_wrapper
+            .then(|| {
+                let wrapper_name = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
+                let relative_path = rust_module_path.relative_to(&wrapper_name, false);
+                resolve_local_type(wrapper_name, relative_path, false)
+                    .map(|(_, local_type)| std::rc::Rc::new(local_type))
+            })
+            .transpose()?;
+        let local_types = LocalTypes {
+            local_by_python_path: std::rc::Rc::new(local_by_python_path),
+            global_by_python_path: std::rc::Rc::new(global_by_python_path),
+            lookup_scope: None,
+            collection_wrapper,
+        };
 
         // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
@@ -1106,6 +1533,7 @@ impl Module {
                     all_types,
                     all_classes,
                     enum_types,
+                    emit_collection_wrapper,
                     import_mode,
                     state,
                 )?;
@@ -1145,7 +1573,10 @@ impl Module {
         let provenance = if cfg.generate_provenance {
             let generator_version = env!("CARGO_PKG_VERSION");
             let module_name = self.name.to_py();
-            let input_hash = self.input_hash()?;
+            let input_hash = match state.stats.input_hashes.get(&self.name) {
+                Some(input_hash) => input_hash.clone(),
+                None => self.input_hash()?,
+            };
             // Memoize the (potentially whole-subtree-serializing) input hash so
             // `collect_report_entries` reuses it instead of recomputing. First writer
             // wins so a hypothetical name collision cannot diverge from the value
@@ -1231,6 +1662,7 @@ impl Module {
         &'a self,
         cfg: &Config,
         top_level_modules: &[Self],
+        import_mode: &ImportMode,
         diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<Vec<EmittedImport<'a>>> {
         let mut value_names = self.module_value_name_plan(cfg);
@@ -1238,11 +1670,28 @@ impl Module {
         for import in self
             .imports
             .iter()
-            .filter(|import| import.is_generated_reexport())
+            // Live introspection distinguishes actual external imports from
+            // generated-tree package reexports. External IR cannot make that decision
+            // from path prefixes alone: two generated roots (`other.Widget` reexported
+            // as `pkg.Widget`) are valid peers. Attempt every explicit nonidentity IR
+            // import and let the global emitted-symbol lookup below decide.
+            .filter(|import| {
+                if import_mode.is_static() {
+                    import.is_nonidentity()
+                } else {
+                    import.is_generated_reexport()
+                }
+            })
         {
-            let Some((emitted_origin, kind)) = top_level_modules
-                .iter()
-                .find_map(|module| module.emitted_rust_path(&import.origin, cfg))
+            let Some((resolved_python_origin, emitted_origin, kind)) =
+                Self::resolve_emitted_rust_path(
+                    top_level_modules,
+                    &import.origin,
+                    cfg,
+                    import_mode,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )?
             else {
                 crate::report::warn(
                     diagnostics,
@@ -1269,12 +1718,129 @@ impl Module {
             }
             emitted.push(EmittedImport {
                 import,
+                resolved_python_origin,
                 emitted_origin,
                 alias,
                 kind,
             });
         }
         Ok(emitted)
+    }
+
+    pub(crate) fn import_is_emitted(import: &Import, import_mode: &ImportMode<'_>) -> bool {
+        if import_mode.is_static() {
+            import.is_nonidentity()
+        } else {
+            import.is_generated_reexport()
+        }
+    }
+
+    fn collect_emitted_imports_matching<'a>(
+        &'a self,
+        path: &Path,
+        cfg: &Config,
+        import_mode: &ImportMode<'_>,
+        imports: &mut Vec<&'a Import>,
+    ) {
+        imports.extend(self.imports.iter().filter(|import| {
+            path.starts_with(&import.target) && Self::import_is_emitted(import, import_mode)
+        }));
+        if cfg.traverse_submodules {
+            for submodule in &self.submodules {
+                submodule.collect_emitted_imports_matching(path, cfg, import_mode, imports);
+            }
+        }
+    }
+
+    /// Resolve a generated Python path through zero or more emitted re-export aliases.
+    ///
+    /// The canonical Python origin is returned with the Rust path so local-type aliases
+    /// can be populated from `all_types` even when the immediate import origin is itself
+    /// an alias.
+    pub(crate) fn resolve_emitted_rust_path(
+        top_level_modules: &[Self],
+        path: &Path,
+        cfg: &Config,
+        import_mode: &ImportMode<'_>,
+        resolving: &mut Vec<Path>,
+        applied_targets: &mut Vec<Path>,
+    ) -> Result<Option<(Path, Path, SymbolKind)>> {
+        if let Some((rust_path, kind)) = top_level_modules
+            .iter()
+            .find_map(|module| module.emitted_rust_path(path, cfg))
+        {
+            return Ok(Some((path.clone(), rust_path, kind)));
+        }
+        if let Some(cycle_start) = resolving.iter().position(|candidate| candidate == path) {
+            let cycle = resolving[cycle_start..]
+                .iter()
+                .chain(std::iter::once(path))
+                .map(Path::to_py)
+                .join(" -> ");
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "import cycle while resolving '{path}': {cycle}"
+            )));
+        }
+        const MAX_IMPORT_CHAIN: usize = 256;
+        if resolving.len() >= MAX_IMPORT_CHAIN {
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "import chain while resolving '{path}' exceeds the supported depth \
+                 ({MAX_IMPORT_CHAIN})"
+            )));
+        }
+
+        let mut imports = Vec::new();
+        for module in top_level_modules {
+            module.collect_emitted_imports_matching(path, cfg, import_mode, &mut imports);
+        }
+        let longest_target = imports.iter().map(|import| import.target.len()).max();
+        let imports = longest_target.map_or_else(Vec::new, |longest_target| {
+            imports
+                .into_iter()
+                .filter(|import| import.target.len() == longest_target)
+                .collect::<Vec<_>>()
+        });
+        match imports.as_slice() {
+            [] => Ok(None),
+            [import] => {
+                let suffix = Path::from(&path[import.target.len()..]);
+                let rewritten = import.origin.concat(&suffix);
+                if let Some(cycle_start) = applied_targets
+                    .iter()
+                    .position(|target| target == &import.target)
+                    .filter(|_| rewritten.len() >= path.len())
+                {
+                    let cycle = resolving[cycle_start..]
+                        .iter()
+                        .chain(std::iter::once(path))
+                        .map(Path::to_py)
+                        .join(" -> ");
+                    return Err(crate::PyBindgenError::CodegenError(format!(
+                        "import cycle while resolving '{path}': {cycle}"
+                    )));
+                }
+                resolving.push(path.clone());
+                applied_targets.push(import.target.clone());
+                let resolved = Self::resolve_emitted_rust_path(
+                    top_level_modules,
+                    &rewritten,
+                    cfg,
+                    import_mode,
+                    resolving,
+                    applied_targets,
+                );
+                applied_targets.pop();
+                resolving.pop();
+                resolved
+            }
+            _ => Err(crate::PyBindgenError::CodegenError(format!(
+                "import target '{path}' is ambiguous: it aliases multiple origins ({})",
+                imports
+                    .iter()
+                    .map(|import| import.origin.to_py())
+                    .join(", ")
+            ))),
+        }
     }
 
     fn emitted_rust_path(&self, path: &Path, cfg: &Config) -> Option<(Path, SymbolKind)> {
@@ -1503,7 +2069,7 @@ impl Module {
         Ok(())
     }
 
-    fn input_hash(&self) -> Result<String> {
+    pub(crate) fn input_hash(&self) -> Result<String> {
         if let Some(ir_input_hash) = &self.ir_input_hash {
             Ok(ir_input_hash.clone())
         } else if let Some(source_code) = &self.source_code {
@@ -1533,7 +2099,6 @@ impl Module {
         module_name: &Path,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
-        let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
 
         // Extract the paths of the module
         let module_paths = module
@@ -1543,8 +2108,13 @@ impl Module {
             .collect::<Result<Vec<_>>>()?;
 
         // Extract the names of all submodules via `pkgutil.iter_modules`
-        pkgutil
-            .call_method1(pyo3::intern!(py, "iter_modules"), (module_paths,))?
+        let iter_modules = crate::runtime_sentinels::attr(
+            py,
+            crate::runtime_sentinels::StdlibModule::Pkgutil,
+            "iter_modules",
+        )?;
+        iter_modules
+            .call1((module_paths,))?
             .try_iter()?
             .map(|submodule| {
                 let submodule_name = submodule?.getattr(pyo3::intern!(py, "name"))?.to_string();
@@ -1814,6 +2384,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::PyAnyMethods;
 
     fn imported_fingerprint_fixture() -> Module {
         let ir = serde_json::from_value(serde_json::json!({
@@ -1905,7 +2476,7 @@ mod tests {
 
         assert_eq!(
             module.input_hash().unwrap(),
-            "fnv1a64:e23ef539c7644113",
+            "fnv1a64:fbbe4d94b534df57",
             "changing the imported-module fingerprint alters input hashes",
         );
     }
@@ -1962,6 +2533,16 @@ mod tests {
         assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
 
         let mut changed = module.clone();
+        changed.classes[0]
+            .direct_base_classes
+            .push(Path::from_py("fingerprint_fixture.Base"));
+        assert_ne!(
+            changed.imported_module_fingerprint().unwrap(),
+            expected,
+            "direct-base changes can alter MRO without changing dir() members",
+        );
+
+        let mut changed = module.clone();
         let mut function = changed.functions[0].clone();
         function.name = Path::from_py("fingerprint_fixture.other_widget");
         changed.functions.push(function);
@@ -1980,13 +2561,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
+        pyo3::Python::initialize();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let package_dir = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_pkgutil_guard_{}_{}",
+            std::process::id(),
+            unique,
+        ));
+        std::fs::create_dir_all(&package_dir).unwrap();
+        struct RemoveDirectory(std::path::PathBuf);
+        impl Drop for RemoveDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _package_dir_cleanup = RemoveDirectory(package_dir.clone());
+        std::fs::write(package_dir.join("child.py"), "").unwrap();
+
+        let (discovered, poison_restored) = pyo3::Python::attach(|py| {
+            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+                crate::runtime_sentinels::prime(py)?;
+                let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
+                let _restore = crate::runtime_sentinels::TestAttributeRestore::new(
+                    py,
+                    &pkgutil,
+                    "iter_modules",
+                )?;
+                let poison = py.eval(pyo3::ffi::c_str!("lambda paths: ()"), None, None)?;
+                pkgutil.setattr(pyo3::intern!(py, "iter_modules"), &poison)?;
+
+                let module = pyo3::types::PyModule::new(py, "pkgutil_guard_fixture")?;
+                module.setattr(
+                    pyo3::intern!(py, "__path__"),
+                    [package_dir.to_string_lossy().as_ref()],
+                )?;
+                let result = crate::runtime_sentinels::with_restored(py, || {
+                    Module::extract_submodules(
+                        &Config::default(),
+                        &module,
+                        &Path::from_py("pkgutil_guard_fixture"),
+                    )
+                });
+                let poison_restored = pkgutil
+                    .getattr(pyo3::intern!(py, "iter_modules"))?
+                    .is(&poison);
+                Ok((result, poison_restored))
+            })
+        })
+        .unwrap();
+
+        let discovered = discovered.unwrap();
+        assert!(
+            discovered.contains(&Ident::from_py("child")),
+            "a poisoned pkgutil.iter_modules silently dropped the real child module",
+        );
+        assert!(
+            poison_restored,
+            "the canonical-global guard did not restore the target's pkgutil mutation",
+        );
+    }
+
     /// Reproduces the common `from .sub import Foo` + `__all__ = ["Foo"]` idiom: `Foo`
     /// is only reachable through `self.imports` (classified as an `Import` by
     /// `AttributeVariant::determine`, not as a class/enum/function/etc. directly owned
     /// by this module). The prelude must still re-export it instead of silently
-    /// dropping it. (This exercises `Module::generate`/`prelude_rust_ident` directly,
-    /// bypassing `schema_validation`'s separate, intentional hard rejection of this
-    /// same shape on the public external-IR entry point.)
+    /// dropping it. This unit-level fixture exercises
+    /// `Module::generate`/`prelude_rust_ident` directly; public external IR covers the
+    /// same contract in the cross-root compile regression.
     #[test]
     fn prelude_reexports_all_listed_import_of_a_submodule_class() {
         let ir = serde_json::from_value(serde_json::json!({
@@ -2019,6 +2665,7 @@ mod tests {
                 &[],
                 &all_classes,
                 &HashSet::default(),
+                false,
                 &ImportMode::Static(&known_modules),
                 &mut state,
             )

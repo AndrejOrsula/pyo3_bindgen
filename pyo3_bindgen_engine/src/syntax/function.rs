@@ -1,9 +1,20 @@
-use super::{Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod};
+use super::{
+    AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
+};
 use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
-use pyo3::{prelude::*, types::IntoPyDict};
+use pyo3::{
+    exceptions::PyAttributeError,
+    prelude::*,
+    types::{
+        PyDict, PyDictMethods, PyFunction, PyModule, PyModuleMethods, PyString, PyTuple, PyType,
+    },
+    PyTypeInfo,
+};
 use std::str::FromStr;
+
+const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Function {
@@ -46,7 +57,7 @@ impl Function {
     /// flat model: a fixed base for the signature and body plus its docstring, which
     /// dominates the variance (a documented method is many times larger than a trivial
     /// one). The deduplication cost model sums this over the members a subclass would
-    /// otherwise re-declare, so a hierarchy of heavily-documented methods correctly reads
+    /// otherwise redeclare, so a hierarchy of heavily-documented methods correctly reads
     /// as a large saving while a handful of trivial accessors does not.
     pub(crate) fn estimated_flat_size(&self, cfg: &Config) -> i64 {
         // A method emits nothing under the flat model when class-method generation is
@@ -81,11 +92,22 @@ impl Function {
             }
         };
 
+        let inspect = crate::runtime_sentinels::inspect_module(py)?;
+        let signature_chain = Self::signature_annotation_chain(&inspect, function, false);
+
+        // Method kind is descriptor metadata, independent of whether Python can expose a
+        // call signature. Resolve it first so a signature-less C descriptor still emits
+        // the correct instance/static/class API instead of remaining `Unknown` and being
+        // dropped during generation.
+        Self::infer_live_method_type(py, &inspect, function, &name, &mut typ)?;
+
+        // Calling an async function returns a coroutine/async-generator object, not the
+        // function's annotated awaited/yield type. Keep that live object as `PyAny`; a
+        // caller can hand it to an event loop or iterate it asynchronously.
+        let returns_async_handle = Self::signature_returns_async_handle(&inspect, function)?;
+
         // Extract the signature of the function
-        if let Ok(function_signature) = py
-            .import(pyo3::intern!(py, "inspect"))?
-            .call_method1(pyo3::intern!(py, "signature"), (function,))
-        {
+        if let Ok(function_signature) = Self::inspect_signature(&inspect, function) {
             // Extract the parameters of the function
             let mut parameters = function_signature
                 .getattr(pyo3::intern!(py, "parameters"))?
@@ -103,7 +125,7 @@ impl Function {
                     // `inspect.Parameter` validates its name with `str.isidentifier()`
                     // alone, which does not normalize. The canonical-binding pass at the
                     // end of `finalize_parameters` is the backstop for that case.
-                    let name = Ident::try_from_py(
+                    let parameter_name = Ident::try_from_py(
                         &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
                         || format!("function '{name}' has a parameter with an empty name"),
                     )?;
@@ -121,7 +143,17 @@ impl Function {
                             if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
                                 Type::Unknown
                             } else {
-                                annotation.try_into()?
+                                Self::parse_signature_annotation_or_unknown(
+                                    annotation,
+                                    signature_chain.as_deref(),
+                                    diagnostics,
+                                    &name,
+                                    format!(
+                                        "Parameter '{}' annotation of function '{}'",
+                                        parameter_name.as_py(),
+                                        name
+                                    ),
+                                )
                             }
                         }
                     };
@@ -132,7 +164,7 @@ impl Function {
                     };
 
                     Result::Ok(Parameter {
-                        name,
+                        name: parameter_name,
                         kind,
                         annotation,
                         has_default,
@@ -141,77 +173,22 @@ impl Function {
                 .collect::<Result<Vec<_>>>()?;
 
             // Extract the return annotation of the function
-            let return_annotation = {
+            let return_annotation = if returns_async_handle {
+                Type::PyAny
+            } else {
                 let return_annotation =
                     function_signature.getattr(pyo3::intern!(py, "return_annotation"))?;
                 if return_annotation.is(&function_signature.getattr(pyo3::intern!(py, "empty"))?) {
                     Type::Unknown
                 } else {
-                    return_annotation.try_into()?
+                    Self::parse_signature_annotation_or_unknown(
+                        return_annotation,
+                        signature_chain.as_deref(),
+                        diagnostics,
+                        &name,
+                        format!("Return annotation of function '{name}'"),
+                    )
                 }
-            };
-
-            // If marked as an unknown method, try to infer the method type
-            match &typ {
-                FunctionType::Method {
-                    class_path,
-                    typ: method_typ,
-                } if *method_typ == MethodType::Unknown => {
-                    // Resolve the owning class, then inspect its raw descriptor without
-                    // invoking `__get__`. Importing only the path root gives the module,
-                    // not the class, and loses static/class method evidence.
-                    let static_fn_obj = class_path
-                        .parent()
-                        .and_then(|module_path| py.import(module_path.to_py().as_str()).ok())
-                        .and_then(|module| module.getattr(class_path.name().as_py()).ok())
-                        .and_then(|class| {
-                            py.import(pyo3::intern!(py, "inspect"))
-                                .ok()?
-                                .call_method1(
-                                    pyo3::intern!(py, "getattr_static"),
-                                    (class, name.name().as_py()),
-                                )
-                                .ok()
-                        });
-
-                    if let Some(static_fn_obj) = static_fn_obj {
-                        let is_builtin_classmethod_descriptor = py
-                            .import(pyo3::intern!(py, "types"))
-                            .and_then(|types| {
-                                types.getattr(pyo3::intern!(py, "ClassMethodDescriptorType"))
-                            })
-                            .and_then(|descriptor_type| static_fn_obj.is_instance(&descriptor_type))
-                            .unwrap_or(false);
-                        let locals = [("obj", static_fn_obj)].into_py_dict(py)?;
-                        let is_python_classmethod = py
-                            .eval(
-                                pyo3::ffi::c_str!("isinstance(obj, classmethod)"),
-                                None,
-                                Some(&locals),
-                            )?
-                            .is_truthy()?;
-                        let method_type =
-                            if is_python_classmethod || is_builtin_classmethod_descriptor {
-                                MethodType::ClassMethod
-                            } else if py
-                                .eval(
-                                    pyo3::ffi::c_str!("isinstance(obj, staticmethod)"),
-                                    None,
-                                    Some(&locals),
-                                )?
-                                .is_truthy()?
-                            {
-                                MethodType::StaticMethod
-                            } else {
-                                MethodType::InstanceMethod
-                            };
-                        typ = FunctionType::Method {
-                            class_path: class_path.clone(),
-                            typ: method_type,
-                        };
-                    }
-                }
-                _ => {}
             };
 
             // Run the shared post-extraction parameter finalize/validate logic
@@ -230,27 +207,895 @@ impl Function {
             Ok(Self {
                 name,
                 typ,
-                parameters: vec![
-                    Parameter {
-                        name: Ident::from_rs("args"),
-                        kind: ParameterKind::VarPositional,
-                        annotation: Type::PyTuple(vec![Type::Unknown]),
-                        has_default: false,
-                    },
-                    Parameter {
-                        name: Ident::from_rs("kwargs"),
-                        kind: ParameterKind::VarKeyword,
-                        annotation: Type::Optional(Box::new(Type::PyDict {
-                            key_type: Box::new(Type::Unknown),
-                            value_type: Box::new(Type::Unknown),
-                        })),
-                        has_default: false,
-                    },
-                ],
+                // The generated fallback invokes a receiver/class-bound dispatcher.
+                // These synthetic wildcards therefore model only caller-visible
+                // arguments, after any implicit `self`/`cls`; do not run
+                // receiver-stripping finalization over them.
+                parameters: Self::variadic_fallback_parameters(),
                 return_annotation: Type::Unknown,
                 docstring,
             })
         }
+    }
+
+    /// Inspect a callable without evaluating Python 3.14+ deferred annotations.
+    ///
+    /// PEP 649 makes `inspect.signature`'s default VALUE format execute annotation
+    /// expressions. STRING preserves the exact callable shape and lets our parser handle
+    /// annotations deterministically without running annotation-time user code.
+    pub(crate) fn inspect_signature<'py>(
+        _inspect: &pyo3::Bound<'py, pyo3::types::PyModule>,
+        callable: &pyo3::Bound<'py, pyo3::types::PyAny>,
+    ) -> PyResult<pyo3::Bound<'py, pyo3::types::PyAny>> {
+        let py = callable.py();
+        if py.version_info() >= (3, 14) {
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item(
+                pyo3::intern!(py, "annotation_format"),
+                Self::annotationlib_string_format(py)?,
+            )?;
+            crate::runtime_sentinels::inspect_signature(py)?.call((callable,), Some(&kwargs))
+        } else {
+            crate::runtime_sentinels::inspect_signature(py)?.call1((callable,))
+        }
+    }
+
+    pub(crate) fn annotationlib_string_format(
+        py: Python<'_>,
+    ) -> PyResult<pyo3::Bound<'_, pyo3::types::PyAny>> {
+        crate::runtime_sentinels::attr(
+            py,
+            crate::runtime_sentinels::StdlibModule::Annotationlib,
+            "Format",
+        )?
+        .getattr(pyo3::intern!(py, "STRING"))
+    }
+
+    /// Infer an unresolved live method from its raw class descriptor.
+    ///
+    /// This deliberately runs before `inspect.signature`: many portable C descriptors
+    /// (`dict.update`, `str.maketrans`, ...) have no inspectable signature, but their
+    /// descriptor kind remains authoritative.
+    fn infer_live_method_type(
+        py: Python<'_>,
+        _inspect: &Bound<'_, pyo3::types::PyModule>,
+        function: &Bound<'_, PyAny>,
+        name: &Path,
+        typ: &mut FunctionType,
+    ) -> Result<()> {
+        let class_path = match &*typ {
+            FunctionType::Method {
+                class_path,
+                typ: MethodType::Unknown,
+            } => class_path.clone(),
+            _ => return Ok(()),
+        };
+
+        // Resolve the owning class, then inspect its raw descriptor without invoking
+        // `__get__`. Importing only the path root gives the module, not the class, and
+        // loses static/class method evidence.
+        let owner_and_raw = class_path
+            .parent()
+            .and_then(|module_path| py.import(module_path.to_py().as_str()).ok())
+            .and_then(|module| module.getattr(class_path.name().as_py()).ok())
+            .and_then(|class| {
+                crate::runtime_sentinels::inspect_getattr_static(py)
+                    .ok()?
+                    .call1((&class, name.name().as_py()))
+                    .ok()
+                    .map(|raw| (class, raw))
+            });
+
+        if let Some((owner, raw)) = owner_and_raw {
+            // Infer from actual class-access binding rather than mutable
+            // `builtins.classmethod`/`staticmethod` spellings or subclass checks.
+            // Ordinary instance descriptors are returned unchanged. Class-bound
+            // descriptors expose the exact owner as `__self__`; remaining changed
+            // values are static results.
+            let method_type = if raw.is(function) {
+                MethodType::InstanceMethod
+            } else if function
+                .getattr(pyo3::intern!(py, "__self__"))
+                .is_ok_and(|bound_self| bound_self.is(&owner))
+            {
+                MethodType::ClassMethod
+            } else {
+                MethodType::StaticMethod
+            };
+            *typ = FunctionType::Method {
+                class_path,
+                typ: method_type,
+            };
+        }
+
+        Ok(())
+    }
+
+    fn variadic_fallback_parameters() -> Vec<Parameter> {
+        vec![
+            Parameter {
+                name: Ident::from_rs("args"),
+                kind: ParameterKind::VarPositional,
+                annotation: Type::PyTuple(vec![Type::Unknown]),
+                has_default: false,
+            },
+            Parameter {
+                name: Ident::from_rs("kwargs"),
+                kind: ParameterKind::VarKeyword,
+                annotation: Type::Optional(Box::new(Type::PyDict {
+                    key_type: Box::new(Type::Unknown),
+                    value_type: Box::new(Type::Unknown),
+                })),
+                has_default: false,
+            },
+        ]
+    }
+
+    pub(crate) fn exact_bound_method_function<'py>(
+        callable: &Bound<'py, pyo3::types::PyAny>,
+    ) -> Option<Bound<'py, PyFunction>> {
+        let py = callable.py();
+        let function = callable
+            .getattr(pyo3::intern!(py, "__func__"))
+            .ok()?
+            .cast_into::<PyFunction>()
+            .ok()?;
+        let bound_self = callable.getattr(pyo3::intern!(py, "__self__")).ok()?;
+        let owner = bound_self
+            .clone()
+            .cast_into::<PyType>()
+            .unwrap_or_else(|_| bound_self.get_type());
+        let canonical_method = function
+            .call_method1(pyo3::intern!(py, "__get__"), (&bound_self, &owner))
+            .ok()?;
+        callable
+            .get_type()
+            .as_any()
+            .is(canonical_method.get_type().as_any())
+            .then_some(function)
+    }
+
+    /// Obtain the exact globals dictionary for a Python function or bound method.
+    ///
+    /// Both `__globals__` and `__func__` are writable names on arbitrary callable
+    /// objects. Only an exact Python function, or the exact Python function owned by
+    /// a genuine bound method, may authorize a globals dictionary for postponed
+    /// annotation resolution.
+    pub(crate) fn callable_globals<'py>(
+        function: &Bound<'py, pyo3::types::PyAny>,
+    ) -> Option<Bound<'py, PyDict>> {
+        let py = function.py();
+        let function = function
+            .clone()
+            .cast_into::<PyFunction>()
+            .ok()
+            .or_else(|| Self::exact_bound_method_function(function))?;
+        function
+            .getattr(pyo3::intern!(py, "__globals__"))
+            .ok()
+            .and_then(|globals| globals.cast_into::<PyDict>().ok())
+    }
+
+    /// Resolve the function wrapped by CPython's unbound `partialmethod` helper.
+    ///
+    /// Python 3.14 exposes the descriptor as `__partialmethod__`; older supported
+    /// versions use the private `_partialmethod` spelling. Both objects expose the
+    /// annotation and async source through their `func` attribute.
+    fn partialmethod_source<'py>(
+        callable: &Bound<'py, pyo3::types::PyAny>,
+    ) -> Option<Bound<'py, pyo3::types::PyAny>> {
+        let py = callable.py();
+        let exact_source = |metadata_name: &str| {
+            let metadata = callable.getattr(metadata_name).ok()?;
+            if !AttributeVariant::is_exact_functools_partialmethod(py, &metadata).ok()? {
+                return None;
+            }
+            metadata.getattr(pyo3::intern!(py, "func")).ok()
+        };
+        exact_source("__partialmethod__").or_else(|| exact_source("_partialmethod"))
+    }
+
+    /// Source callable of an exact `functools.partial`.
+    ///
+    /// Keep the type-identity check shared between signature-global and async-kind
+    /// traversal. In particular, Python 3.8 recognizes a partial of a plain coroutine
+    /// function but not a partial of a bound coroutine classmethod; following `.func`
+    /// supplies the portable classification without treating arbitrary callable objects
+    /// with a user-defined `func` attribute as transparent wrappers.
+    fn functools_partial_source<'py>(
+        callable: &Bound<'py, pyo3::types::PyAny>,
+    ) -> Option<Bound<'py, pyo3::types::PyAny>> {
+        let py = callable.py();
+        AttributeVariant::is_exact_functools_partial(py, callable)
+            .ok()?
+            .then(|| callable.getattr(pyo3::intern!(py, "func")).ok())
+            .flatten()
+    }
+
+    fn is_exact_python_function(callable: &Bound<'_, PyAny>) -> bool {
+        callable
+            .get_type()
+            .as_any()
+            .is(PyFunction::type_object(callable.py()).as_any())
+    }
+
+    /// Invoke immutable builtin `type.__getattribute__`, bypassing a custom
+    /// metaclass hook and any mutable spelling of `builtins.type`.
+    fn canonical_type_getattribute<'py>(
+        class: &Bound<'py, PyType>,
+        name: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        static TYPE_GETATTRIBUTE: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+
+        let py = class.py();
+        let type_getattribute = TYPE_GETATTRIBUTE
+            .get_or_try_init(py, || {
+                PyType::new::<PyType>(py)
+                    .getattr(pyo3::intern!(py, "__getattribute__"))
+                    .map(Bound::unbind)
+            })?
+            .bind(py);
+        type_getattribute.call1((class, name))
+    }
+
+    /// Find an unbound attribute exactly where Python special-method lookup does:
+    /// the first raw class dictionary in the real type MRO.
+    fn raw_type_mro_attribute<'py>(
+        class: &Bound<'py, PyType>,
+        name: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let mro = Self::canonical_type_getattribute(class, "__mro__")?.cast_into::<PyTuple>()?;
+        for base in mro.iter() {
+            let base = base.cast_into::<PyType>()?;
+            let dictionary = Self::canonical_type_getattribute(&base, "__dict__")?;
+            if dictionary.contains(name)? {
+                return dictionary.get_item(name).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether ordinary instance metadata reads are stable under the held GIL.
+    ///
+    /// A custom `__getattribute__` or `__getattr__` can return a different
+    /// `__wrapped__`/`__signature__` object on each access, producing a signature
+    /// and globals source from different callables.
+    fn has_default_instance_attribute_lookup(callable: &Bound<'_, PyAny>) -> bool {
+        let py = callable.py();
+        let owner = callable.get_type();
+        let object_type = PyType::new::<PyAny>(py);
+        let actual = Self::raw_type_mro_attribute(&owner, "__getattribute__")
+            .ok()
+            .flatten();
+        let canonical = Self::raw_type_mro_attribute(&object_type, "__getattribute__")
+            .ok()
+            .flatten();
+        actual
+            .zip(canonical)
+            .is_some_and(|(actual, canonical)| actual.is(&canonical))
+            && Self::raw_type_mro_attribute(&owner, "__getattr__")
+                .is_ok_and(|value| value.is_none())
+    }
+
+    /// Callable-object target whose signature provenance is stable enough to
+    /// authorize postponed-annotation globals.
+    fn trusted_signature_call_target<'py>(
+        callable: &Bound<'py, PyAny>,
+    ) -> Option<Bound<'py, PyAny>> {
+        let py = callable.py();
+        let owner = callable.get_type();
+        let raw_call = Self::raw_type_mro_attribute(&owner, "__call__")
+            .ok()
+            .flatten()?;
+        if !Self::is_exact_python_function(&raw_call) {
+            return None;
+        }
+
+        if py.version_info() >= (3, 11) {
+            Self::type_owned_call(callable).ok().flatten()
+        } else if owner
+            .get_type()
+            .as_any()
+            .is(PyType::new::<PyType>(py).as_any())
+        {
+            owner.getattr(pyo3::intern!(py, "__call__")).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Canonical instance-bound `__call__` used by Python special-method dispatch.
+    ///
+    /// Class access binds a custom descriptor with `instance=None`, which can return
+    /// a different callable from the one used at runtime. Find the raw descriptor in
+    /// the real MRO, then invoke the descriptor type's exact `__get__` with the
+    /// callable instance. Looking up `__get__` through builtin `type` also bypasses a
+    /// descriptor object's custom `__getattribute__`.
+    fn type_owned_call<'py>(
+        callable: &Bound<'py, pyo3::types::PyAny>,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyAny>>> {
+        let py = callable.py();
+        let owner = callable.get_type();
+        let Some(raw_call) = Self::raw_type_mro_attribute(&owner, "__call__")? else {
+            return Ok(None);
+        };
+        let descriptor_get =
+            match Self::canonical_type_getattribute(&raw_call.get_type(), "__get__") {
+                Ok(descriptor_get) => descriptor_get,
+                Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
+                    return Ok(Some(raw_call));
+                }
+                Err(error) => return Err(error),
+            };
+        descriptor_get
+            .call1((&raw_call, callable, &owner))
+            .map(Some)
+    }
+
+    /// Follow the ordinary `__wrapped__` chain used by `inspect.signature`, stopping
+    /// at a callable with an explicit `__signature__`.
+    ///
+    /// `functools.wraps` can place a wrapper and its copied string annotations in a
+    /// different module from the wrapped function. `inspect.signature` reports the
+    /// wrapped signature, so postponed annotations must use that same function's
+    /// globals rather than the outer wrapper's globals.
+    pub(crate) fn signature_annotation_chain<'py>(
+        _inspect: &Bound<'py, PyModule>,
+        function: &Bound<'py, pyo3::types::PyAny>,
+        project_callable_object: bool,
+    ) -> Option<Vec<Bound<'py, pyo3::types::PyAny>>> {
+        let py = function.py();
+        let mut current = Self::exact_bound_method_function(function)
+            .map(Bound::into_any)
+            .unwrap_or_else(|| function.clone());
+        let mut may_project_call = project_callable_object;
+        let mut seen = std::collections::HashSet::new();
+        let mut chain = Vec::new();
+        const MAX_WRAPPER_DEPTH: usize = 256;
+        for _ in 0..MAX_WRAPPER_DEPTH {
+            if let Some(function) = Self::exact_bound_method_function(&current) {
+                current = function.into_any();
+            }
+            if !seen.insert((current.as_ptr(), may_project_call)) {
+                return None;
+            }
+            chain.push(current.clone());
+
+            let stable_wrapper_metadata = Self::is_exact_python_function(&current)
+                || AttributeVariant::is_exact_functools_partial(py, &current).unwrap_or(false);
+            if !stable_wrapper_metadata && !Self::has_default_instance_attribute_lookup(&current) {
+                return None;
+            }
+
+            // A non-None explicit Signature has annotation objects but no
+            // trustworthy globals provenance. Even a non-string ForwardRef (or
+            // nested generic containing one) can resolve against the wrong module,
+            // so all such annotations degrade. Explicit None disables only
+            // `__wrapped__`; inspect then continues natural partial/callable
+            // dispatch.
+            let allow_wrapped = match current.getattr(pyo3::intern!(py, "__signature__")) {
+                Ok(signature) if !signature.is_none() => return None,
+                Ok(_) => false,
+                Err(error) if error.is_instance_of::<PyAttributeError>(py) => true,
+                Err(_) => return None,
+            };
+            if allow_wrapped {
+                if let Ok(wrapped) = current.getattr(pyo3::intern!(py, "__wrapped__")) {
+                    if !stable_wrapper_metadata {
+                        return None;
+                    }
+                    current = wrapped;
+                    may_project_call = true;
+                    continue;
+                }
+            }
+
+            // `inspect.signature` exposes the wrapped callable's annotations for an
+            // unbound `functools.partialmethod` helper, but CPython stores that source
+            // on partialmethod metadata rather than `__wrapped__`.
+            if let Some(func) = Self::partialmethod_source(&current) {
+                if !stable_wrapper_metadata {
+                    return None;
+                }
+                current = func;
+                may_project_call = true;
+                continue;
+            }
+
+            // Exact `functools.partial` objects likewise expose their `.func`
+            // signature. Match the same exact runtime metadata used by attribute
+            // classification rather than following an arbitrary callable's `func`
+            // attribute.
+            if let Some(func) = Self::functools_partial_source(&current) {
+                current = func;
+                may_project_call = true;
+                continue;
+            }
+
+            if may_project_call
+                && !crate::runtime_sentinels::inspect_isroutine(py)
+                    .and_then(|isroutine| isroutine.call1((&current,)))
+                    .and_then(|result| result.is_truthy())
+                    .unwrap_or(true)
+            {
+                if let Some(type_call) = Self::trusted_signature_call_target(&current) {
+                    current = type_call;
+                    may_project_call = true;
+                    continue;
+                }
+                return None;
+            }
+
+            return Some(chain);
+        }
+
+        // A dynamic `__wrapped__` can manufacture a fresh object forever. With
+        // no trustworthy terminal callable, expose no globals rather than resolve
+        // annotations in an arbitrary intermediate namespace.
+        None
+    }
+
+    /// Globals used by the terminal callable whose signature `inspect.signature` exposes.
+    pub(crate) fn signature_annotation_globals<'py>(
+        signature_chain: &[Bound<'py, pyo3::types::PyAny>],
+    ) -> Option<Bound<'py, PyDict>> {
+        signature_chain.last().and_then(Self::callable_globals)
+    }
+
+    /// Whether calling the callable, or an ordinary wrapper in its `__wrapped__`
+    /// chain, returns an async handle instead of the annotated awaited/yield value.
+    ///
+    /// This traversal is deliberately separate from
+    /// [`Self::signature_annotation_chain`]. An explicit `__signature__` stops
+    /// `inspect.signature` from unwrapping annotation metadata, but it does not change
+    /// what a transparent wrapper returns. Continue through `__wrapped__` here so a
+    /// synchronous `functools.wraps(async_fn)` proxy cannot advertise the async
+    /// function's awaited annotation as its immediate Rust return type.
+    pub(crate) fn signature_returns_async_handle(
+        inspect: &Bound<'_, PyModule>,
+        function: &Bound<'_, pyo3::types::PyAny>,
+    ) -> PyResult<bool> {
+        Self::callable_graph_returns_async_handle(inspect, function, false)
+    }
+
+    /// Property-accessor async classification, including callable objects.
+    ///
+    /// `inspect.iscoroutinefunction(instance)` is false even when the special method
+    /// which calling that instance dispatches (`type(instance).__call__`) is async.
+    /// Project that type-owned method only for non-routine nodes in the accessor's
+    /// ordinary wrapper/partial graph. Type-owned call targets can themselves be
+    /// callable objects, so projection remains enabled; pointer/mode cycle detection
+    /// and the shared depth cap bound recursive callable-object chains.
+    pub(crate) fn property_accessor_returns_async_handle(
+        inspect: &Bound<'_, PyModule>,
+        accessor: &Bound<'_, pyo3::types::PyAny>,
+    ) -> PyResult<bool> {
+        Self::callable_graph_returns_async_handle(inspect, accessor, true)
+    }
+
+    fn callable_graph_returns_async_handle(
+        _inspect: &Bound<'_, PyModule>,
+        function: &Bound<'_, pyo3::types::PyAny>,
+        project_callable_object: bool,
+    ) -> PyResult<bool> {
+        let py = function.py();
+        let is_async_callable = |callable: &Bound<'_, PyAny>| -> PyResult<bool> {
+            Ok(crate::runtime_sentinels::inspect_iscoroutinefunction(py)?
+                .call1((callable,))?
+                .is_truthy()?
+                || crate::runtime_sentinels::inspect_isasyncgenfunction(py)?
+                    .call1((callable,))?
+                    .is_truthy()?)
+        };
+
+        let current = Self::exact_bound_method_function(function)
+            .map(Bound::into_any)
+            .unwrap_or_else(|| function.clone());
+        let mut seen = std::collections::HashSet::new();
+        // Retain visited nodes while pointer identity is used as the cycle key.
+        // Dynamic wrapper properties may otherwise free a node and let CPython
+        // recycle its address for a distinct later node.
+        let mut retained = Vec::new();
+        let mut pending = vec![(current, project_callable_object)];
+        const MAX_WRAPPER_DEPTH: usize = 256;
+        for _ in 0..MAX_WRAPPER_DEPTH {
+            let Some((current, may_project_call)) = pending.pop() else {
+                return Ok(false);
+            };
+            if !seen.insert((current.as_ptr(), may_project_call)) {
+                continue;
+            }
+            retained.push(current.clone());
+            if is_async_callable(&current)? {
+                return Ok(true);
+            }
+
+            if let Ok(wrapped) = current.getattr(pyo3::intern!(py, "__wrapped__")) {
+                pending.push((wrapped, true));
+            }
+
+            // Looking up a `functools.partialmethod` on its class can produce a
+            // synchronous helper function. Its version-specific partialmethod
+            // metadata retains the actual async callable.
+            if let Some(func) = Self::partialmethod_source(&current) {
+                pending.push((func, true));
+            }
+
+            // Python 3.8's `inspect.iscoroutinefunction` recognizes partials of plain
+            // coroutine functions, but not a partial whose source is a bound coroutine
+            // classmethod. Exact `functools.partial` traversal closes that version gap.
+            if let Some(func) = Self::functools_partial_source(&current) {
+                pending.push((func, true));
+            }
+
+            if may_project_call
+                && !crate::runtime_sentinels::inspect_isroutine(py)?
+                    .call1((&current,))?
+                    .is_truthy()?
+            {
+                // Python special-method dispatch is type-owned and ignores both an
+                // instance's ordinary `__call__` attribute and custom metaclass
+                // `__getattribute__` reports. Function/method targets are routines and
+                // therefore stop projection naturally; nested callable objects remain
+                // bounded by the shared cycle/depth guards.
+                match Self::type_owned_call(&current) {
+                    Ok(Some(type_call)) => pending.push((type_call, true)),
+                    Ok(None) => {}
+                    Err(_) => {
+                        // A hostile descriptor can raise while binding `__call__`.
+                        // Preserve the live Python result instead of aborting the
+                        // entire module or trusting an awaited annotation.
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // A dynamically-produced or pathologically deep wrapper graph cannot be
+        // classified soundly. Preserve the live Python object rather than risk
+        // extracting it as an annotated awaited value.
+        Ok(true)
+    }
+
+    /// Parse a live annotation, honoring module-local classes that shadow textual
+    /// builtin/typing spellings under `from __future__ import annotations`.
+    pub(crate) fn parse_signature_annotation_or_unknown(
+        annotation: Bound<'_, pyo3::types::PyAny>,
+        signature_chain: Option<&[Bound<'_, pyo3::types::PyAny>]>,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostic_path: &Path,
+        subject: String,
+    ) -> Type {
+        let Some(signature_chain) = signature_chain else {
+            crate::report::warn(
+                diagnostics,
+                "signature_annotation_source_untrusted",
+                diagnostic_path.to_py(),
+                format!(
+                    "{subject} has no trustworthy terminal callable after dynamic, cyclic, or \
+                     excessive wrapper traversal. Falling back to an untyped Python object."
+                ),
+            );
+            return Type::Unknown;
+        };
+        let globals = Self::signature_annotation_globals(signature_chain);
+        if annotation.is_instance_of::<PyString>() && globals.is_none() {
+            crate::report::warn(
+                diagnostics,
+                "signature_annotation_source_untrusted",
+                diagnostic_path.to_py(),
+                format!(
+                    "{subject} is a string annotation without exact Python-function globals. \
+                     Falling back to an untyped Python object."
+                ),
+            );
+            return Type::Unknown;
+        }
+        Self::parse_live_annotation_or_unknown(
+            annotation,
+            globals.as_ref(),
+            diagnostics,
+            diagnostic_path,
+            subject,
+        )
+    }
+
+    /// Parse a live annotation, honoring module-local classes that shadow textual
+    /// builtin/typing spellings under `from __future__ import annotations`.
+    pub(crate) fn parse_live_annotation_or_unknown(
+        annotation: Bound<'_, pyo3::types::PyAny>,
+        globals: Option<&Bound<'_, PyDict>>,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostic_path: &Path,
+        subject: String,
+    ) -> Type {
+        match Self::parse_live_annotation(annotation, globals) {
+            Ok(annotation) => annotation,
+            Err(error) => {
+                crate::report::warn(
+                    diagnostics,
+                    "live_annotation_parse_fallback",
+                    diagnostic_path.to_py(),
+                    format!(
+                        "{subject} could not be parsed: {error}. Falling back to an untyped \
+                         Python object."
+                    ),
+                );
+                Type::Unknown
+            }
+        }
+    }
+
+    /// Strict annotation parser shared with external-IR lowering. Live callers should
+    /// normally use [`Self::parse_live_annotation_or_unknown`] so hostile runtime
+    /// metadata cannot abort an otherwise inspectable module.
+    pub(crate) fn parse_live_annotation(
+        annotation: Bound<'_, pyo3::types::PyAny>,
+        globals: Option<&Bound<'_, PyDict>>,
+    ) -> Result<Type> {
+        if let Some(globals) = globals {
+            if let Ok(annotation_string) = annotation.cast::<PyString>() {
+                if let Some(rewritten) = Self::rewrite_shadowed_builtin_annotation(
+                    annotation.py(),
+                    annotation_string.to_str()?,
+                    globals,
+                )? {
+                    return Type::from_str(&rewritten);
+                }
+            }
+        }
+        annotation.try_into()
+    }
+
+    /// Resolve parser-reserved identifier tokens whose globals-dict binding is a class.
+    ///
+    /// This is deliberately a lexical rewrite over the already-produced annotation
+    /// string. Resolution performs exact `dict` lookups and type-identity checks; typing
+    /// classes additionally use their stable module/name metadata. No `eval` or
+    /// `get_type_hints` is involved. A token following `.` is qualified
+    /// (`builtins.int`, `pkg.int`) and is left intact. Rewriting tokens recursively also
+    /// covers simple generic forms such as `list[int]`, `Optional[int]`, and
+    /// `dict[str, int]`.
+    fn rewrite_shadowed_builtin_annotation(
+        py: Python<'_>,
+        annotation: &str,
+        globals: &Bound<'_, PyDict>,
+    ) -> Result<Option<String>> {
+        let Some(module_name) = globals
+            .get_item(pyo3::intern!(py, "__name__"))?
+            .and_then(|name| name.extract::<String>().ok())
+        else {
+            return Ok(None);
+        };
+
+        let bytes = annotation.as_bytes();
+        let mut rewritten = String::with_capacity(annotation.len() + module_name.len());
+        let mut index = 0;
+        let mut previous_character = None;
+        let mut previous_non_whitespace = None;
+        let mut changed = false;
+        let continues_identifier = |character: char| {
+            character == '_' || character.is_alphanumeric() || !character.is_ascii()
+        };
+        while index < bytes.len() {
+            if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let token = &annotation[start..index];
+                let joined_to_left_identifier =
+                    previous_character.is_some_and(continues_identifier);
+                let joined_to_right_identifier = annotation[index..]
+                    .chars()
+                    .next()
+                    .is_some_and(continues_identifier);
+                let followed_by_qualification = annotation[index..]
+                    .chars()
+                    .find(|character| !character.is_whitespace())
+                    == Some('.');
+                let is_unqualified_token = previous_non_whitespace != Some('.')
+                    && !followed_by_qualification
+                    && !joined_to_left_identifier
+                    && !joined_to_right_identifier;
+                // Rewrite only spellings which the string parser would otherwise consume
+                // as builtins or typing forms. An ordinary class name such as `User`
+                // already parses as a custom type and must stay untouched; importantly,
+                // this also preserves wrapper syntax such as `ForwardRef("User")` when
+                // `ForwardRef` is the imported typing class.
+                let replacement = if is_unqualified_token
+                    && Self::is_shadowable_annotation_name(token)
+                {
+                    globals.get_item(token)?.and_then(|binding| {
+                        if let Some(path) = Self::exact_typing_annotation_path(token, &binding) {
+                            return Some(path);
+                        }
+                        if !binding.is_instance_of::<PyType>() {
+                            return None;
+                        }
+                        Some(
+                            Self::exact_builtin_annotation_name(&binding)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{module_name}.{token}")),
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(replacement) = replacement.filter(|replacement| replacement != token) {
+                    rewritten.push_str(&replacement);
+                    changed = true;
+                } else {
+                    rewritten.push_str(token);
+                }
+                previous_character = token.chars().last();
+                previous_non_whitespace = token.chars().last();
+            } else {
+                let character = annotation[index..]
+                    .chars()
+                    .next()
+                    .unwrap_or_else(|| unreachable!());
+                rewritten.push(character);
+                index += character.len_utf8();
+                previous_character = Some(character);
+                if !character.is_whitespace() {
+                    previous_non_whitespace = Some(character);
+                }
+            }
+        }
+
+        Ok(changed.then_some(rewritten))
+    }
+
+    /// Names with special meaning to [`Type::from_str`] when unqualified.
+    ///
+    /// Capitalized builtin aliases are included only in their subscripted form by that
+    /// parser, but rewriting the bare token here is harmless and lets the same lexical
+    /// pass handle both `List` and `List[T]`.
+    fn is_shadowable_annotation_name(name: &str) -> bool {
+        matches!(
+            name,
+            "Any"
+                | "Annotated"
+                | "Array"
+                | "Callable"
+                | "Collection"
+                | "Dict"
+                | "Ellipsis"
+                | "FrozenSet"
+                | "Iterable"
+                | "Iterator"
+                | "List"
+                | "Mapping"
+                | "NoneType"
+                | "Optional"
+                | "Sequence"
+                | "Set"
+                | "Tuple"
+                | "Type"
+                | "Union"
+                | "bool"
+                | "bytearray"
+                | "bytes"
+                | "callable"
+                | "capsule"
+                | "cfunction"
+                | "code"
+                | "complex"
+                | "dict"
+                | "float"
+                | "frame"
+                | "frozenset"
+                | "function"
+                | "int"
+                | "list"
+                | "module"
+                | "set"
+                | "slice"
+                | "str"
+                | "super"
+                | "timedelta"
+                | "traceback"
+                | "tuple"
+                | "type"
+        ) || crate::config::FORBIDDEN_TYPE_NAMES.contains(&name)
+    }
+
+    /// Return the parser's canonical spelling for a known exact Python type.
+    ///
+    /// The spelling is derived from object identity rather than the global's name, so
+    /// aliases such as `List = list` and `Sequence = list` retain the actual `list[T]`
+    /// semantics instead of being mistaken for either a typing alias or a local class.
+    fn exact_builtin_annotation_name(
+        value: &Bound<'_, pyo3::types::PyAny>,
+    ) -> Option<&'static str> {
+        let value = value.cast::<PyType>().ok()?;
+        let py = value.py();
+        macro_rules! exact {
+            ($typ:ty, $name:literal) => {
+                if value.is(PyType::new::<$typ>(py)) {
+                    return Some($name);
+                }
+            };
+        }
+        exact!(pyo3::types::PyBool, "bool");
+        exact!(pyo3::types::PyByteArray, "bytearray");
+        exact!(pyo3::types::PyBytes, "bytes");
+        exact!(pyo3::types::PyComplex, "complex");
+        exact!(pyo3::types::PyDict, "dict");
+        exact!(pyo3::types::PyEllipsis, "Ellipsis");
+        exact!(pyo3::types::PyFloat, "float");
+        exact!(pyo3::types::PyFrozenSet, "frozenset");
+        exact!(pyo3::types::PyInt, "int");
+        exact!(pyo3::types::PyList, "list");
+        exact!(pyo3::types::PyNone, "NoneType");
+        exact!(pyo3::types::PySet, "set");
+        exact!(pyo3::types::PySlice, "slice");
+        exact!(pyo3::types::PyString, "str");
+        exact!(pyo3::types::PyTuple, "tuple");
+        exact!(pyo3::types::PyType, "type");
+        exact!(pyo3::types::PyCapsule, "capsule");
+        exact!(pyo3::types::PyCFunction, "cfunction");
+        #[cfg(not(Py_LIMITED_API))]
+        exact!(pyo3::types::PyCode, "code");
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
+        exact!(pyo3::types::PyFrame, "frame");
+        #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+        exact!(pyo3::types::PyFunction, "function");
+        exact!(pyo3::types::PyModule, "module");
+        #[cfg(not(PyPy))]
+        exact!(pyo3::types::PySuper, "super");
+        exact!(pyo3::types::PyTraceback, "traceback");
+        #[cfg(not(Py_LIMITED_API))]
+        exact!(pyo3::types::PyDelta, "timedelta");
+        None
+    }
+
+    /// Return the stable qualified spelling for a genuine same-named typing export.
+    fn exact_typing_annotation_path(
+        name: &str,
+        value: &Bound<'_, pyo3::types::PyAny>,
+    ) -> Option<String> {
+        let module = value
+            .getattr(pyo3::intern!(value.py(), "__module__"))
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        let qualname = value
+            .getattr(pyo3::intern!(value.py(), "__qualname__"))
+            .ok()
+            .and_then(|qualname| qualname.extract::<String>().ok());
+        // Python 3.8's canonical typing aliases expose `__module__` but not
+        // `__qualname__`. When a qualified name is present, it must still agree with
+        // the globals-dict spelling before the identity check below can succeed.
+        if !matches!(module.as_str(), "typing" | "typing_extensions")
+            || qualname.as_deref().is_some_and(|qualname| qualname != name)
+        {
+            return None;
+        }
+
+        // Metadata alone is writable on arbitrary Python objects. Require identity with
+        // the same-named export in the already-loaded canonical module too. Combining
+        // both checks rejects a local object merely installed into `typing` as well as a
+        // local object that only spoofs `__module__`/`__qualname__`.
+        let py = value.py();
+        // SAFETY: `PyImport_GetModuleDict` returns the interpreter-owned, non-null
+        // borrowed modules dictionary while `py` is attached. `Bound` acquires its own
+        // reference, and the checked casts protect both concrete wrappers.
+        let modules = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
+        let modules = modules.cast_into::<PyDict>().ok()?;
+        let canonical_module = modules.get_item(&module).ok().flatten()?;
+        let canonical_module = canonical_module.cast_into::<PyModule>().ok()?;
+        canonical_module
+            .dict()
+            .get_item(name)
+            .ok()
+            .flatten()
+            .filter(|canonical| value.is(canonical))
+            .map(|_| format!("{module}.{name}"))
     }
 
     /// Construct a [`Function`] from the generic IR with zero `pyo3` usage.
@@ -264,6 +1109,7 @@ impl Function {
         ir: &crate::schema::FunctionIr,
         mut typ: FunctionType,
         diagnostics: &mut Vec<GenerationDiagnostic>,
+        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let docstring = ir.docstring.clone();
@@ -323,7 +1169,7 @@ impl Function {
                         key_type: Box::new(Type::Unknown),
                         value_type: Box::new(Type::Unknown),
                     })),
-                    _ => Type::from_str(&param.annotation)?,
+                    _ => Self::parse_ir_annotation(&param.annotation, local_annotation_types)?,
                 };
                 Result::Ok(Parameter {
                     name: Ident::from_py(&param.name),
@@ -334,7 +1180,7 @@ impl Function {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let return_annotation = Type::from_str(&ir.return_type)?;
+        let return_annotation = Self::parse_ir_annotation(&ir.return_type, local_annotation_types)?;
 
         // Run the SAME post-extraction parameter finalize/validate logic as `parse` and
         // retain its diagnostics in the owning module's generation report.
@@ -347,6 +1193,191 @@ impl Function {
             return_annotation,
             docstring,
         })
+    }
+
+    /// Parse an external-IR annotation after qualifying direct local types that collide
+    /// with parser-reserved builtin/typing spellings.
+    ///
+    /// A schema module can define `pkg.Type` and annotate `Type[int, str]`; that is a
+    /// parameterized local class, not malformed `typing.Type`. The live path resolves
+    /// the same ambiguity from the function's globals. External IR instead provides a
+    /// deterministic name map assembled by [`super::Module::from_ir_in_schema`].
+    pub(crate) fn forced_custom_ir_annotation(path: &str) -> String {
+        format!("{IR_FORCED_CUSTOM_PREFIX}{path}")
+    }
+
+    fn restore_forced_custom_ir_annotations(annotation: Type) -> Type {
+        match annotation {
+            Type::Other(name) => Type::Other(
+                name.strip_prefix(IR_FORCED_CUSTOM_PREFIX)
+                    .unwrap_or(&name)
+                    .to_owned(),
+            ),
+            Type::Optional(inner) => {
+                Type::Optional(Box::new(Self::restore_forced_custom_ir_annotations(*inner)))
+            }
+            Type::Union(types) => Type::Union(
+                types
+                    .into_iter()
+                    .map(Self::restore_forced_custom_ir_annotations)
+                    .collect(),
+            ),
+            Type::Collection(inner) => {
+                Type::Collection(Box::new(Self::restore_forced_custom_ir_annotations(*inner)))
+            }
+            Type::FixedArray(inner, dimensions) => Type::FixedArray(
+                Box::new(Self::restore_forced_custom_ir_annotations(*inner)),
+                dimensions,
+            ),
+            Type::PyDict {
+                key_type,
+                value_type,
+            } => Type::PyDict {
+                key_type: Box::new(Self::restore_forced_custom_ir_annotations(*key_type)),
+                value_type: Box::new(Self::restore_forced_custom_ir_annotations(*value_type)),
+            },
+            Type::PyFrozenSet(inner) => {
+                Type::PyFrozenSet(Box::new(Self::restore_forced_custom_ir_annotations(*inner)))
+            }
+            Type::PyList(inner) => {
+                Type::PyList(Box::new(Self::restore_forced_custom_ir_annotations(*inner)))
+            }
+            Type::PySet(inner) => {
+                Type::PySet(Box::new(Self::restore_forced_custom_ir_annotations(*inner)))
+            }
+            Type::PyTuple(types) => Type::PyTuple(
+                types
+                    .into_iter()
+                    .map(Self::restore_forced_custom_ir_annotations)
+                    .collect(),
+            ),
+            Type::PyFunction {
+                param_types,
+                return_annotation,
+            } => Type::PyFunction {
+                param_types: param_types
+                    .into_iter()
+                    .map(Self::restore_forced_custom_ir_annotations)
+                    .collect(),
+                return_annotation: Box::new(Self::restore_forced_custom_ir_annotations(
+                    *return_annotation,
+                )),
+            },
+            annotation => annotation,
+        }
+    }
+
+    pub(crate) fn parse_ir_annotation(
+        annotation: &str,
+        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    ) -> Result<Type> {
+        let bytes = annotation.as_bytes();
+        let mut rewritten = String::with_capacity(annotation.len());
+        let mut index = 0;
+        let mut previous_character = None;
+        let mut previous_non_whitespace = None;
+        let mut changed = false;
+        let continues_identifier = |character: char| {
+            character == '_' || character.is_alphanumeric() || !character.is_ascii()
+        };
+        let continues_qualified_path =
+            |character: char| character == '.' || continues_identifier(character);
+        let mut mapped_paths = local_annotation_types
+            .iter()
+            .filter(|(path, replacement)| path.as_str() != replacement.as_str())
+            .collect::<Vec<_>>();
+        mapped_paths.sort_unstable_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+
+        while index < bytes.len() {
+            let mapped = mapped_paths.iter().find(|(path, _)| {
+                if !annotation[index..].starts_with(path.as_str())
+                    || previous_character.is_some_and(continues_qualified_path)
+                {
+                    return false;
+                }
+                let remaining = &annotation[index + path.len()..];
+                if path.ends_with('.') {
+                    remaining.chars().next().is_some_and(continues_identifier)
+                } else {
+                    !remaining
+                        .chars()
+                        .next()
+                        .is_some_and(continues_qualified_path)
+                }
+            });
+            if let Some((path, replacement)) = mapped {
+                rewritten.push_str(replacement);
+                changed = true;
+                index += path.len();
+                previous_character = path.chars().last();
+                previous_non_whitespace = path.chars().last();
+                continue;
+            }
+
+            if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let token = &annotation[start..index];
+                let joined_to_left_identifier =
+                    previous_character.is_some_and(continues_identifier);
+                let joined_to_right_identifier = annotation[index..]
+                    .chars()
+                    .next()
+                    .is_some_and(continues_identifier);
+                let followed_by_qualification = annotation[index..]
+                    .chars()
+                    .find(|character| !character.is_whitespace())
+                    == Some('.');
+                let is_unqualified_token = previous_non_whitespace != Some('.')
+                    && !followed_by_qualification
+                    && !joined_to_left_identifier
+                    && !joined_to_right_identifier;
+                let replacement = is_unqualified_token
+                    .then(|| local_annotation_types.get(token))
+                    .flatten();
+                if let Some(replacement) = replacement {
+                    rewritten.push_str(replacement);
+                    changed = true;
+                } else {
+                    rewritten.push_str(token);
+                }
+                previous_character = token.chars().last();
+                previous_non_whitespace = token.chars().last();
+            } else {
+                let character = annotation[index..]
+                    .chars()
+                    .next()
+                    .unwrap_or_else(|| unreachable!());
+                rewritten.push(character);
+                index += character.len_utf8();
+                previous_character = Some(character);
+                if !character.is_whitespace() {
+                    previous_non_whitespace = Some(character);
+                }
+            }
+        }
+
+        Type::from_str(if changed { &rewritten } else { annotation })
+            .map(Self::restore_forced_custom_ir_annotations)
+            .map_err(|error| {
+                if !changed {
+                    return error;
+                }
+                let detail = match error {
+                    crate::PyBindgenError::CodegenError(detail) => detail,
+                    other => other.to_string(),
+                }
+                .replace(IR_FORCED_CUSTOM_PREFIX, "")
+                .replace('\0', "\\0");
+                crate::PyBindgenError::CodegenError(format!(
+                    "Invalid external-IR annotation {annotation:?}: {detail}"
+                ))
+            })
     }
 
     /// Shared post-extraction parameter finalize/validate logic used by both
@@ -505,11 +1536,12 @@ impl Function {
         // Hack: Reassign InstanceMethod with no parameter to StaticMethod
         // This should not be necessary as every InstanceMethod should have at least one parameter (self), but it does for certain complex Python modules
         if let FunctionType::Method {
+            class_path,
             typ: MethodType::InstanceMethod,
-            ..
         } = &*typ
         {
             if parameters.is_empty() {
+                let class_path = class_path.clone();
                 crate::report::warn(
                     diagnostics,
                     "method_static_fallback",
@@ -519,7 +1551,7 @@ impl Function {
                     ),
                 );
                 *typ = FunctionType::Method {
-                    class_path: name.clone(),
+                    class_path,
                     typ: MethodType::StaticMethod,
                 };
             }
@@ -932,9 +1964,9 @@ impl Function {
                 let n_args_fixed = positional_args_idents.len();
                 quote::quote! {
                     {
-                        let mut __internal__args = Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(&#var_positional_args_ident));
+                        let mut __internal__args = Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
                         __internal__args.extend([#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*]);
-                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(&#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
+                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
                         ::pyo3::types::PyTuple::new(
                             py,
                             __internal__args,
@@ -991,8 +2023,22 @@ impl Function {
             } else {
                 quote::quote! {
                     {
-                        let __internal__kwargs = #var_keyword_args_ident;
+                        let __internal__kwargs =
+                            ::pyo3::types::PyDictMethods::copy(&#var_keyword_args_ident)?;
                         #(
+                            if ::pyo3::types::PyDictMethods::contains(
+                                &__internal__kwargs,
+                                ::pyo3::intern!(py, #keyword_args_names),
+                            )? {
+                                return ::std::result::Result::Err(
+                                    ::pyo3::exceptions::PyTypeError::new_err(
+                                        ::std::format!(
+                                            "got multiple values for keyword argument '{}'",
+                                            #keyword_args_names,
+                                        ),
+                                    ),
+                                );
+                            }
                             ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
                         )*
                         __internal__kwargs
@@ -1205,6 +2251,349 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partialmethod_source_supports_legacy_and_dunder_metadata() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                pyo3::ffi::c_str!(
+                    "import functools\n\
+                     exec('async def target():\\n    pass')\n\
+                     legacy_helper = lambda: None\n\
+                     legacy_helper._partialmethod = functools.partialmethod(target)\n\
+                     dunder_helper = lambda: None\n\
+                     dunder_helper.__partialmethod__ = functools.partialmethod(target)\n\
+                     partialmethod = type(\n\
+                         'partialmethod', (), {'__module__': 'functools'}\n\
+                     )\n\
+                     spoof_metadata = partialmethod()\n\
+                     spoof_metadata.func = target\n\
+                     fallback_helper = lambda: None\n\
+                     fallback_helper.__partialmethod__ = spoof_metadata\n\
+                     fallback_helper._partialmethod = functools.partialmethod(target)\n\
+                     spoof_helper = lambda: None\n\
+                     spoof_helper.__partialmethod__ = spoof_metadata\n"
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            let target = globals.get_item("target").unwrap().unwrap();
+            let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
+            for helper_name in ["legacy_helper", "dunder_helper", "fallback_helper"] {
+                let helper = globals.get_item(helper_name).unwrap().unwrap();
+                let source = Function::partialmethod_source(&helper)
+                    .unwrap_or_else(|| panic!("{helper_name} source was not found"));
+                assert!(source.is(&target), "{helper_name} chose the wrong source");
+
+                let chain = Function::signature_annotation_chain(&inspect, &helper, false);
+                assert!(
+                    chain
+                        .as_deref()
+                        .and_then(|chain| chain.last())
+                        .is_some_and(|source| source.is(&target)),
+                    "{helper_name} annotation chain did not reach its source"
+                );
+                assert!(
+                    Function::signature_returns_async_handle(&inspect, &helper).unwrap(),
+                    "{helper_name} async traversal did not reach its source"
+                );
+            }
+
+            let spoof_helper = globals.get_item("spoof_helper").unwrap().unwrap();
+            assert!(
+                Function::partialmethod_source(&spoof_helper).is_none(),
+                "writable type name/module metadata must not impersonate functools.partialmethod",
+            );
+            assert!(
+                !Function::signature_returns_async_handle(&inspect, &spoof_helper).unwrap(),
+                "spoofed partialmethod metadata must not affect async classification",
+            );
+        });
+    }
+
+    #[test]
+    fn functools_partial_source_requires_exact_type_identity() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                pyo3::ffi::c_str!(
+                    "import functools\n\
+                     target = lambda: None\n\
+                     exact = functools.partial(target)\n\
+                     partial = type('partial', (), {'__module__': 'functools'})\n\
+                     spoof = partial()\n\
+                     spoof.func = target\n"
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            let target = globals.get_item("target").unwrap().unwrap();
+            let exact = globals.get_item("exact").unwrap().unwrap();
+            let spoof = globals.get_item("spoof").unwrap().unwrap();
+            assert!(
+                Function::functools_partial_source(&exact).is_some_and(|source| source.is(&target)),
+                "an exact functools.partial must expose its callable source",
+            );
+            assert!(
+                Function::functools_partial_source(&spoof).is_none(),
+                "writable type name/module metadata must not impersonate functools.partial",
+            );
+        });
+    }
+
+    #[test]
+    fn bound_method_and_globals_metadata_require_exact_runtime_objects() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let source = std::ffi::CString::new(indoc::indoc! {r#"
+                async def async_target(*args):
+                    return 1
+
+                def sync_target(self=None):
+                    return 1
+
+                class Owner:
+                    method = sync_target
+
+                bound = Owner().method
+                sync_target.__func__ = async_target
+                sync_target.__self__ = Owner()
+
+                class SpoofCallable:
+                    __func__ = async_target
+                    __self__ = Owner()
+                    __globals__ = {"int": object()}
+
+                    def __call__(self):
+                        return 1
+
+                spoof_callable = SpoofCallable()
+            "#})
+            .unwrap();
+            py.run(&source, Some(&globals), None).unwrap();
+            let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
+            let sync_target = globals.get_item("sync_target").unwrap().unwrap();
+            let bound = globals.get_item("bound").unwrap().unwrap();
+            let spoof_callable = globals.get_item("spoof_callable").unwrap().unwrap();
+
+            assert!(
+                Function::exact_bound_method_function(&bound)
+                    .is_some_and(|function| function.as_any().is(&sync_target)),
+                "a genuine Python bound method must expose its exact function",
+            );
+            assert!(
+                Function::exact_bound_method_function(&sync_target).is_none(),
+                "writable __func__/__self__ attributes must not turn a plain function into a method",
+            );
+            assert!(
+                !Function::signature_returns_async_handle(&inspect, &sync_target).unwrap(),
+                "a spoofed async __func__ must not suppress a synchronous callable",
+            );
+            assert!(
+                Function::callable_globals(&bound).is_some(),
+                "a genuine bound method must retain its defining globals",
+            );
+            assert!(
+                Function::callable_globals(&spoof_callable).is_none(),
+                "writable __globals__/__func__ attributes on a callable object are untrusted",
+            );
+        });
+    }
+
+    #[test]
+    fn callable_projection_binds_descriptors_like_runtime_special_lookup() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let source = std::ffi::CString::new(indoc::indoc! {r#"
+                import inspect
+
+                async def async_target(self, *args):
+                    return 1
+
+                def sync_target(self, *args):
+                    return 1
+
+                class SwitchingDescriptor:
+                    def __init__(self, class_target, instance_target, reported_get):
+                        object.__setattr__(self, "class_target", class_target)
+                        object.__setattr__(self, "instance_target", instance_target)
+                        object.__setattr__(self, "reported_get", reported_get)
+
+                    def __getattribute__(self, name):
+                        if name == "__get__":
+                            return object.__getattribute__(self, "reported_get")
+                        return object.__getattribute__(self, name)
+
+                    def __get__(self, instance, owner):
+                        target = object.__getattribute__(
+                            self,
+                            "class_target" if instance is None else "instance_target",
+                        )
+                        if instance is None:
+                            return target
+                        return target.__get__(instance, owner)
+
+                class RuntimeAsync:
+                    __call__ = SwitchingDescriptor(sync_target, async_target, sync_target)
+
+                class RuntimeSync:
+                    __call__ = SwitchingDescriptor(async_target, sync_target, async_target)
+
+                class RaisingDescriptor:
+                    def __get__(self, instance, owner):
+                        raise RuntimeError("hostile binding")
+
+                class Broken:
+                    __call__ = RaisingDescriptor()
+
+                runtime_async = RuntimeAsync()
+                runtime_sync = RuntimeSync()
+                broken = Broken()
+                async_result = runtime_async()
+                runtime_async_is_coroutine = inspect.iscoroutine(async_result)
+                async_result.close()
+                runtime_sync_result = runtime_sync()
+            "#})
+            .unwrap();
+            py.run(&source, Some(&globals), None).unwrap();
+            let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
+            let runtime_async = globals.get_item("runtime_async").unwrap().unwrap();
+            let runtime_sync = globals.get_item("runtime_sync").unwrap().unwrap();
+            let broken = globals.get_item("broken").unwrap().unwrap();
+
+            assert!(
+                Function::property_accessor_returns_async_handle(&inspect, &runtime_async).unwrap(),
+                "instance-bound async descriptor target must classify async",
+            );
+            assert!(
+                !Function::property_accessor_returns_async_handle(&inspect, &runtime_sync).unwrap(),
+                "class-view async descriptor target must not override the runtime sync target",
+            );
+            assert!(
+                Function::property_accessor_returns_async_handle(&inspect, &broken).unwrap(),
+                "raising descriptor binding must fail conservative instead of aborting generation",
+            );
+            assert!(
+                globals
+                    .get_item("runtime_async_is_coroutine")
+                    .unwrap()
+                    .unwrap()
+                    .is_truthy()
+                    .unwrap(),
+                "runtime descriptor control must actually return a coroutine",
+            );
+            assert_eq!(
+                globals
+                    .get_item("runtime_sync_result")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                1,
+            );
+        });
+    }
+
+    #[test]
+    fn transparent_wrappers_project_async_callable_objects_and_cap_fresh_chains() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let source = std::ffi::CString::new(indoc::indoc! {r#"
+                import functools
+
+                class AsyncCallable:
+                    async def __call__(self, value: int = 1) -> int:
+                        return value
+
+                async_callable = AsyncCallable()
+                exact_partial = functools.partial(async_callable, 2)
+
+                def proxy(*args, **kwargs):
+                    return async_callable(*args, **kwargs)
+
+                proxy.__wrapped__ = async_callable
+
+                class Holder:
+                    method = functools.partialmethod(async_callable, 3)
+
+                unbound_partialmethod = Holder.method
+                bound_partialmethod = Holder().method
+
+                class Endless:
+                    @property
+                    def __wrapped__(self):
+                        return Endless()
+
+                endless = Endless()
+            "#})
+            .unwrap();
+            py.run(&source, Some(&globals), None).unwrap();
+            let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
+
+            for name in [
+                "exact_partial",
+                "proxy",
+                "unbound_partialmethod",
+                "bound_partialmethod",
+            ] {
+                let callable = globals.get_item(name).unwrap().unwrap();
+                assert!(
+                    Function::signature_returns_async_handle(&inspect, &callable).unwrap(),
+                    "{name} did not project its transparent async callable-object source",
+                );
+            }
+            let async_callable = globals.get_item("async_callable").unwrap().unwrap();
+            assert!(
+                !Function::signature_returns_async_handle(&inspect, &async_callable).unwrap(),
+                "an arbitrary module-level callable object is not a transparent wrapper root",
+            );
+
+            let exact_partial = globals.get_item("exact_partial").unwrap().unwrap();
+            let chain =
+                Function::signature_annotation_chain(&inspect, &exact_partial, false).unwrap();
+            assert!(
+                Function::signature_annotation_globals(&chain).is_some(),
+                "partial callable-object annotations must reach the type-owned call globals",
+            );
+
+            let endless = globals.get_item("endless").unwrap().unwrap();
+            assert!(
+                Function::signature_annotation_chain(&inspect, &endless, false).is_none(),
+                "fresh dynamic wrapper chains must stop at the shared traversal cap",
+            );
+            let mut diagnostics = Vec::new();
+            let annotation = PyString::new(py, "int").into_any();
+            assert_eq!(
+                Function::parse_signature_annotation_or_unknown(
+                    annotation,
+                    None,
+                    &mut diagnostics,
+                    &Path::from_py("mod.endless"),
+                    "Endless return annotation".to_owned(),
+                ),
+                Type::Unknown,
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| {
+                        diagnostic.code == "signature_annotation_source_untrusted"
+                    })
+                    .count(),
+                1,
+            );
+        });
+    }
+
     /// Two parameters that differ only by Unicode normalization bind the same `p_`
     /// identifier to rustc (which canonicalizes to NFC), so the later one must be
     /// renamed -- while keeping its real Python keyword reachable via `as_py()`.
@@ -1275,5 +2664,160 @@ mod tests {
             ["value", "self", "type", "_", "_arg0"]
         );
         assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
+    }
+
+    #[test]
+    fn postponed_builtin_shadow_rewrite_uses_exact_globals_bindings() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("__name__", "fixture").unwrap();
+
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "int", &globals).unwrap(),
+                None,
+                "an absent local binding must preserve the builtin annotation"
+            );
+
+            globals
+                .set_item("int", pyo3::types::PyType::new::<pyo3::types::PyInt>(py))
+                .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "int", &globals).unwrap(),
+                None,
+                "an exact builtin binding must remain builtin"
+            );
+
+            // Any other class object bound under `int` shadows the builtin. The live
+            // integration test below supplies a real module-defined `class int`.
+            globals
+                .set_item("int", pyo3::types::PyType::new::<pyo3::types::PyString>(py))
+                .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(
+                    py,
+                    "dict[str, list[int]] | None",
+                    &globals,
+                )
+                .unwrap()
+                .as_deref(),
+                Some("dict[str, list[str]] | None"),
+                "an alias to an exact builtin type must use that type's canonical spelling"
+            );
+            globals
+                .set_item("List", pyo3::types::PyType::new::<pyo3::types::PyList>(py))
+                .unwrap();
+            globals
+                .set_item("int", pyo3::types::PyType::new::<pyo3::types::PyInt>(py))
+                .unwrap();
+            globals
+                .set_item(
+                    "Sequence",
+                    pyo3::types::PyType::new::<pyo3::types::PyList>(py),
+                )
+                .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(
+                    py,
+                    "List[int] | Sequence[str]",
+                    &globals,
+                )
+                .unwrap()
+                .as_deref(),
+                Some("list[int] | list[str]"),
+                "capitalized and protocol aliases to a builtin must retain builtin semantics"
+            );
+
+            py.run(
+                pyo3::ffi::c_str!("class int:\n    pass"),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "list[int]", &globals)
+                    .unwrap()
+                    .as_deref(),
+                Some("list[fixture.int]"),
+                "a genuine local class must use the module-qualified binding"
+            );
+            py.run(
+                pyo3::ffi::c_str!("class Annotated:\n    pass\nAnnotated.__module__ = 'typing'"),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(
+                    py,
+                    "Annotated[int, 'metadata']",
+                    &globals,
+                )
+                .unwrap()
+                .as_deref(),
+                Some("fixture.Annotated[fixture.int, 'metadata']"),
+                "writable type metadata must not impersonate the genuine typing export"
+            );
+            if let Ok(typing) = py.import(pyo3::intern!(py, "typing")) {
+                if let Ok(list) = typing.getattr(pyo3::intern!(py, "List")) {
+                    globals.set_item("List", list).unwrap();
+                    assert_eq!(
+                        Function::rewrite_shadowed_builtin_annotation(py, "List[int]", &globals,)
+                            .unwrap()
+                            .as_deref(),
+                        Some("typing.List[fixture.int]"),
+                        "a genuine non-type typing export must retain typing semantics"
+                    );
+                }
+                if let Ok(annotated) = typing.getattr(pyo3::intern!(py, "Annotated")) {
+                    globals.set_item("Annotated", annotated).unwrap();
+                    assert_eq!(
+                        Function::rewrite_shadowed_builtin_annotation(
+                            py,
+                            "Annotated[int, 'metadata']",
+                            &globals,
+                        )
+                        .unwrap()
+                        .as_deref(),
+                        Some("typing.Annotated[fixture.int, 'metadata']"),
+                        "the genuine typing export must retain Annotated metadata semantics"
+                    );
+                }
+            }
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "builtins.int", &globals)
+                    .unwrap(),
+                None,
+                "an explicitly qualified builtin must not resolve through globals"
+            );
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "'int'", &globals)
+                    .unwrap()
+                    .as_deref(),
+                Some("'fixture.int'"),
+                "an explicitly quoted forward reference must resolve too"
+            );
+            globals
+                .set_item(
+                    "ForwardRef",
+                    pyo3::types::PyType::new::<pyo3::types::PyString>(py),
+                )
+                .unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(
+                    py,
+                    "ForwardRef(\"User\")",
+                    &globals,
+                )
+                .unwrap(),
+                None,
+                "typing wrapper syntax must not be mistaken for a shadowable type name"
+            );
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "πint", &globals).unwrap(),
+                None,
+                "an ASCII builtin suffix inside a Unicode identifier is not a separate token"
+            );
+        });
     }
 }

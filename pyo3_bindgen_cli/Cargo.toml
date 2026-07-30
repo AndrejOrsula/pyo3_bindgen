@@ -15,6 +15,7 @@ version.workspace = true
 clap = { workspace = true }
 pyo3_bindgen = { workspace = true }
 serde_json = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -24,6 +25,8 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]

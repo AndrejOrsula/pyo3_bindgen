@@ -89,8 +89,8 @@ impl Path {
     /// "undecided, parse eagerly to be sure", never "invalid". `leading_colon` is
     /// deliberately not consulted -- `to_rs()` renders it as a leading empty
     /// segment and `syn` accepts an absolute `::a::b` path whenever `a::b` parses,
-    /// so it can never turn an otherwise-parseable path unparseable. The empty path
-    /// (no segments) is reported unparseable, so it reaches the eager parser and
+    /// so it can never turn an otherwise-parseable path unparsable. The empty path
+    /// (no segments) is reported unparsable, so it reaches the eager parser and
     /// surfaces `syn`'s own end-of-input error unchanged.
     pub(crate) fn is_syn_parseable(&self) -> bool {
         !self.segments.is_empty() && self.segments.iter().all(Ident::is_syn_parseable_segment)
@@ -310,7 +310,7 @@ impl Path {
 /// avoids interpreter execution by resolving the module/attribute seam purely from
 /// the set of modules known to the IR.
 pub enum ImportMode<'a> {
-    /// Resolve imports by probing the live Python interpreter, re-declaring every
+    /// Resolve imports by probing the live Python interpreter, redeclaring every
     /// inherited member on each subclass (no supertrait dedup). Retained as the
     /// opt-out of [`ImportMode::LiveDeduped`].
     Live,
@@ -587,7 +587,7 @@ mod tests {
         assert!(Path::from_rs("::a::b").is_syn_parseable());
     }
 
-    /// The empty path is reported unparseable, so it reaches the eager parser rather
+    /// The empty path is reported unparsable, so it reaches the eager parser rather
     /// than the lazy cell -- there `syn::parse_str` yields its own end-of-input
     /// error instead of the lazy `unreachable!()` ever being considered.
     #[test]

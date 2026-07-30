@@ -57,6 +57,162 @@ fn emitted_definition_kind(
     })?
 }
 
+fn emitted_definition_kind_in_schema(
+    modules: &[crate::schema::ModuleIr],
+    path: &str,
+    cfg: &crate::Config,
+) -> Option<DefinitionKind> {
+    fn contains_module_path_or_descendant(modules: &[crate::schema::ModuleIr], path: &str) -> bool {
+        modules.iter().any(|module| {
+            dotted_path_suffix(&module.name, path).is_some()
+                || contains_module_path_or_descendant(&module.submodules, path)
+        })
+    }
+
+    // Canonicalization synthesizes every missing parent of a dotted module. The root
+    // is always emitted; deeper synthetic parents are emitted when traversal is on.
+    if (!path.contains('.') || cfg.traverse_submodules)
+        && contains_module_path_or_descendant(modules, path)
+    {
+        return Some(DefinitionKind::Module);
+    }
+    modules
+        .iter()
+        // Flat dotted top-level modules are canonicalized below a synthetic root.
+        // With traversal disabled that child namespace is structural input only,
+        // matching `validate_modules`/generation rather than pretending its members
+        // are available import origins.
+        .filter(|module| !module.name.contains('.') || cfg.traverse_submodules)
+        .find_map(|module| emitted_definition_kind(module, path, cfg))
+}
+
+fn dotted_path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path == prefix {
+        Some("")
+    } else {
+        path.strip_prefix(prefix)?.strip_prefix('.')
+    }
+}
+
+fn collect_emitted_imports_matching<'a>(
+    modules: &'a [crate::schema::ModuleIr],
+    path: &str,
+    cfg: &crate::Config,
+    parent_emitted: bool,
+    top_level: bool,
+    imports: &mut Vec<&'a crate::schema::ImportIr>,
+) {
+    for module in modules {
+        let emitted =
+            parent_emitted && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
+        if !emitted {
+            continue;
+        }
+        imports.extend(module.imports.iter().filter(|import| {
+            import.origin != import.target && dotted_path_suffix(path, &import.target).is_some()
+        }));
+        if cfg.traverse_submodules {
+            collect_emitted_imports_matching(
+                &module.submodules,
+                path,
+                cfg,
+                emitted,
+                false,
+                imports,
+            );
+        }
+    }
+}
+
+/// Resolve an emitted schema path through zero or more explicit import aliases.
+///
+/// Returning the final definition kind (rather than merely inspecting the immediate
+/// origin) keeps schema validation aligned with generation for chained re-exports.
+/// Ambiguous aliases and cycles are rejected before lowering can silently drop them.
+fn resolve_emitted_definition_kind_in_schema(
+    modules: &[crate::schema::ModuleIr],
+    path: &str,
+    cfg: &crate::Config,
+    resolving: &mut Vec<String>,
+    applied_targets: &mut Vec<String>,
+) -> Result<Option<DefinitionKind>> {
+    if let Some(kind) = emitted_definition_kind_in_schema(modules, path, cfg) {
+        return Ok(Some(kind));
+    }
+    if !cfg.generate_imports {
+        return Ok(None);
+    }
+    const MAX_IMPORT_CHAIN: usize = 256;
+    if resolving.len() >= MAX_IMPORT_CHAIN {
+        return Err(PyBindgenError::CodegenError(format!(
+            "external IR import chain while resolving '{path}' exceeds the supported depth \
+             ({MAX_IMPORT_CHAIN})"
+        )));
+    }
+    if let Some(cycle_start) = resolving.iter().position(|candidate| candidate == path) {
+        let mut cycle = resolving[cycle_start..].to_vec();
+        cycle.push(path.to_owned());
+        return Err(PyBindgenError::CodegenError(format!(
+            "external IR import cycle while resolving '{path}': {}",
+            cycle.join(" -> ")
+        )));
+    }
+
+    let mut imports = Vec::new();
+    collect_emitted_imports_matching(modules, path, cfg, true, true, &mut imports);
+    let longest_target = imports.iter().map(|import| import.target.len()).max();
+    let imports = longest_target.map_or_else(Vec::new, |longest_target| {
+        imports
+            .into_iter()
+            .filter(|import| import.target.len() == longest_target)
+            .collect::<Vec<_>>()
+    });
+    match imports.as_slice() {
+        [] => Ok(None),
+        [import] => {
+            let suffix = dotted_path_suffix(path, &import.target)
+                .unwrap_or_else(|| unreachable!("collected only matching import prefixes"));
+            let rewritten = if suffix.is_empty() {
+                import.origin.clone()
+            } else {
+                format!("{}.{suffix}", import.origin)
+            };
+            if let Some(cycle_start) = applied_targets
+                .iter()
+                .position(|target| target == &import.target)
+                .filter(|_| rewritten.split('.').count() >= path.split('.').count())
+            {
+                let mut cycle = resolving[cycle_start..].to_vec();
+                cycle.push(path.to_owned());
+                return Err(PyBindgenError::CodegenError(format!(
+                    "external IR import cycle while resolving '{path}': {}",
+                    cycle.join(" -> ")
+                )));
+            }
+            resolving.push(path.to_owned());
+            applied_targets.push(import.target.clone());
+            let resolved = resolve_emitted_definition_kind_in_schema(
+                modules,
+                &rewritten,
+                cfg,
+                resolving,
+                applied_targets,
+            );
+            applied_targets.pop();
+            resolving.pop();
+            resolved
+        }
+        _ => Err(PyBindgenError::CodegenError(format!(
+            "external IR import target '{path}' is ambiguous: it aliases multiple origins ({})",
+            imports
+                .iter()
+                .map(|import| import.origin.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
 /// External schema proven safe to lower into syntax modules.
 ///
 /// Validation is centralized here so every IR entry point observes the same
@@ -75,6 +231,7 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
     let mut class_paths = rustc_hash::FxHashSet::default();
     validate_modules(
         &schema.modules,
+        &schema.modules,
         None,
         cfg,
         true,
@@ -83,15 +240,60 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
         &mut class_paths,
         0,
     )?;
+    let canonical_module_paths = module_paths
+        .iter()
+        .flat_map(|path| {
+            let segments = path.split('.').collect::<Vec<_>>();
+            (1..=segments.len()).map(move |length| segments[..length].join("."))
+        })
+        .collect::<rustc_hash::FxHashSet<_>>();
+    let emitted_canonical_module_paths = canonical_module_paths
+        .iter()
+        .filter(|path| !path.contains('.') || cfg.traverse_submodules)
+        .cloned()
+        .collect::<rustc_hash::FxHashSet<_>>();
+    let definition_is_emitted = |path: &str, kind: &str| match kind {
+        "module" => true,
+        "class" => cfg.generate_classes,
+        "enum" => cfg.generate_enums,
+        "function" => cfg.generate_functions,
+        "method" => cfg.generate_classes && cfg.generate_functions,
+        "property" => {
+            let owner = path.rsplit_once('.').map(|(owner, _)| owner);
+            cfg.generate_properties
+                && owner.is_none_or(|owner| !class_paths.contains(owner) || cfg.generate_classes)
+        }
+        "type variable" => cfg.generate_type_vars,
+        _ => true,
+    };
+    for canonical_module_path in &emitted_canonical_module_paths {
+        if let Some(kind) = definition_paths
+            .get(canonical_module_path)
+            .filter(|kind| **kind != "module")
+            .filter(|kind| definition_is_emitted(canonical_module_path, kind))
+        {
+            return Err(PyBindgenError::CodegenError(format!(
+                "canonical external IR module path '{canonical_module_path}' collides with an authored {kind} at the same Python path"
+            )));
+        }
+    }
+    validate_canonical_module_import_collisions(
+        &schema.modules,
+        &schema.modules,
+        cfg,
+        &emitted_canonical_module_paths,
+        true,
+        true,
+    )?;
     if cfg.generate_preludes {
-        let canonical_module_paths = module_paths
-            .iter()
-            .flat_map(|path| {
-                let segments = path.split('.').collect::<Vec<_>>();
-                (1..=segments.len()).map(move |length| segments[..length].join("."))
-            })
-            .collect::<rustc_hash::FxHashSet<_>>();
-        validate_prelude_targets(&schema.modules, cfg, &canonical_module_paths, true, true)?;
+        validate_prelude_targets(
+            &schema.modules,
+            &schema.modules,
+            cfg,
+            &canonical_module_paths,
+            true,
+            true,
+        )?;
     }
 
     let mut root_type_symbols = crate::syntax::naming::SymbolTable::new("type");
@@ -142,24 +344,82 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
         register_rust_type_symbol(&mut root_type_symbols, &rust_ident.to_string(), root)?;
     }
     validate_class_bases(&schema.modules, &class_paths)?;
-    validate_acyclic_inheritance(&schema.modules)?;
+    validate_inheritance(&schema.modules)?;
     Ok(ValidatedSchema(schema))
 }
 
-fn function_mentions_collection(function: &crate::schema::FunctionIr) -> bool {
-    function.return_type.contains("Collection[")
-        || function
-            .params
-            .iter()
-            .any(|parameter| parameter.annotation.contains("Collection["))
+fn validate_canonical_module_import_collisions(
+    modules: &[crate::schema::ModuleIr],
+    all_modules: &[crate::schema::ModuleIr],
+    cfg: &crate::Config,
+    canonical_module_paths: &rustc_hash::FxHashSet<String>,
+    parent_emitted: bool,
+    top_level: bool,
+) -> Result<()> {
+    for module in modules {
+        let emitted =
+            parent_emitted && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
+        if !emitted {
+            continue;
+        }
+        if cfg.generate_imports {
+            for import in module.imports.iter().filter(|import| {
+                import.origin != import.target && canonical_module_paths.contains(&import.target)
+            }) {
+                if resolve_emitted_definition_kind_in_schema(
+                    all_modules,
+                    &import.origin,
+                    cfg,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )?
+                .is_some()
+                {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "external IR import target '{}' collides with a canonical emitted module path",
+                        import.target
+                    )));
+                }
+            }
+        }
+        validate_canonical_module_import_collisions(
+            &module.submodules,
+            all_modules,
+            cfg,
+            canonical_module_paths,
+            emitted && cfg.traverse_submodules,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
-fn property_mentions_collection(property: &crate::schema::PropertyIr) -> bool {
-    property.py_type.contains("Collection[")
-        || property
-            .setter_type
-            .as_deref()
-            .is_some_and(|annotation| annotation.contains("Collection["))
+fn function_mentions_collection(
+    function: &crate::schema::FunctionIr,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> bool {
+    annotation_mentions_collection(&function.return_type, local_annotation_types)
+        || function.params.iter().any(|parameter| {
+            annotation_mentions_collection(&parameter.annotation, local_annotation_types)
+        })
+}
+
+fn property_mentions_collection(
+    property: &crate::schema::PropertyIr,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> bool {
+    annotation_mentions_collection(&property.py_type, local_annotation_types)
+        || property.setter_type.as_deref().is_some_and(|annotation| {
+            annotation_mentions_collection(annotation, local_annotation_types)
+        })
+}
+
+fn annotation_mentions_collection(
+    annotation: &str,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> bool {
+    crate::syntax::Function::parse_ir_annotation(annotation, local_annotation_types)
+        .is_ok_and(|annotation| annotation.mentions_collection())
 }
 
 /// Walk the emitted module tree looking for what needs generated root-type support.
@@ -169,6 +429,7 @@ fn property_mentions_collection(property: &crate::schema::PropertyIr) -> bool {
 /// inside a class's own methods/properties always counts regardless.
 fn scan_root_support(
     modules: &[crate::schema::ModuleIr],
+    all_modules: &[crate::schema::ModuleIr],
     cfg: &crate::Config,
     parent_emitted: bool,
     top_level: bool,
@@ -177,21 +438,32 @@ fn scan_root_support(
     modules.iter().any(|module| {
         let emits_namespace = !top_level || !module.name.contains('.') || cfg.traverse_submodules;
         let emitted = parent_emitted && emits_namespace;
+        let local_annotation_types =
+            crate::syntax::Module::ir_annotation_types(module, all_modules);
         (emitted
             && ((count_classes && cfg.generate_classes && !module.classes.is_empty())
                 || (cfg.generate_functions
-                    && module.functions.iter().any(function_mentions_collection))
+                    && module.functions.iter().any(|function| {
+                        function_mentions_collection(function, &local_annotation_types)
+                    }))
                 || (cfg.generate_properties
-                    && module.properties.iter().any(property_mentions_collection))
+                    && module.properties.iter().any(|property| {
+                        property_mentions_collection(property, &local_annotation_types)
+                    }))
                 || (cfg.generate_classes
                     && module.classes.iter().any(|class| {
                         (cfg.generate_functions
-                            && class.methods.iter().any(function_mentions_collection))
+                            && class.methods.iter().any(|function| {
+                                function_mentions_collection(function, &local_annotation_types)
+                            }))
                             || (cfg.generate_properties
-                                && class.properties.iter().any(property_mentions_collection))
+                                && class.properties.iter().any(|property| {
+                                    property_mentions_collection(property, &local_annotation_types)
+                                }))
                     }))))
             || scan_root_support(
                 &module.submodules,
+                all_modules,
                 cfg,
                 emitted && cfg.traverse_submodules,
                 false,
@@ -203,18 +475,19 @@ fn scan_root_support(
 /// Whether the crate needs the root trait + type marker: any emitted class or any used
 /// collection. Matches `Codegen`'s `has_any_class() || has_any_collection()` gate.
 fn schema_requires_root_support(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
-    scan_root_support(modules, cfg, true, true, true)
+    scan_root_support(modules, modules, cfg, true, true, true)
 }
 
 /// Whether the crate actually uses a collection type (so the `PyCollection` wrapper is
 /// emitted). Matches `Codegen::has_any_collection`.
 fn schema_mentions_collection(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
-    scan_root_support(modules, cfg, true, true, false)
+    scan_root_support(modules, modules, cfg, true, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_modules(
     modules: &[crate::schema::ModuleIr],
+    all_modules: &[crate::schema::ModuleIr],
     parent_module: Option<&str>,
     cfg: &crate::Config,
     namespace_emitted: bool,
@@ -287,6 +560,12 @@ fn validate_modules(
                 )?;
             }
             for method in &class.methods {
+                if !matches!(method.kind, crate::schema::FunctionKindIr::Method { .. }) {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "external IR class member '{}' must use FunctionKindIr::Method",
+                        method.name
+                    )));
+                }
                 let method_path = owned_member_path("method", &method.name, &class.name)?;
                 validate_function_parameters(
                     &method_path,
@@ -382,6 +661,12 @@ fn validate_modules(
             }
         }
         for function in &module.functions {
+            if matches!(function.kind, crate::schema::FunctionKindIr::Method { .. }) {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "external IR module function '{}' cannot use FunctionKindIr::Method",
+                    function.name
+                )));
+            }
             validate_dotted_path("function", &function.name)?;
             validate_owner("function", &function.name, "module", &module.name)?;
             validate_function_parameters(
@@ -467,12 +752,14 @@ fn validate_modules(
                 crate::syntax::Path::from_py(&import.origin),
                 crate::syntax::Path::from_py(&import.target),
             );
-            if namespace_emitted
-                && cfg.generate_imports
-                && parsed.import_type == crate::syntax::import::ImportType::SubmoduleReexport
-                && parsed.origin != parsed.target
-            {
-                if let Some(kind) = emitted_definition_kind(module, &import.origin, cfg) {
+            if namespace_emitted && cfg.generate_imports && parsed.is_nonidentity() {
+                if let Some(kind) = resolve_emitted_definition_kind_in_schema(
+                    all_modules,
+                    &import.origin,
+                    cfg,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )? {
                     let alias =
                         crate::syntax::naming::rust_ident(parsed.target.name(), kind.symbol_kind())
                             .ok_or_else(|| {
@@ -532,6 +819,7 @@ fn validate_modules(
         }
         validate_modules(
             &module.submodules,
+            all_modules,
             Some(&module.name),
             cfg,
             namespace_emitted && cfg.traverse_submodules,
@@ -563,6 +851,7 @@ fn validate_prelude(module: &str, prelude: &[String]) -> Result<()> {
 
 fn validate_prelude_targets(
     modules: &[crate::schema::ModuleIr],
+    all_modules: &[crate::schema::ModuleIr],
     cfg: &crate::Config,
     canonical_module_paths: &rustc_hash::FxHashSet<String>,
     parent_emitted: bool,
@@ -578,54 +867,102 @@ fn validate_prelude_targets(
         }
         for name in &module.prelude {
             let direct_child = format!("{}.{name}", module.name);
-            let target = if canonical_module_paths.contains(&direct_child) {
-                Some(("module", cfg.traverse_submodules))
-            } else if module.classes.iter().any(|item| {
+            let has_module = canonical_module_paths.contains(&direct_child);
+            let has_class = module.classes.iter().any(|item| {
                 item.name
                     .rsplit_once('.')
                     .map_or(item.name.as_str(), |(_, name)| name)
                     == name
-            }) {
-                Some(("class", cfg.generate_classes))
-            } else if module.enums.iter().any(|item| {
+            });
+            let has_enum = module.enums.iter().any(|item| {
                 item.name
                     .rsplit_once('.')
                     .map_or(item.name.as_str(), |(_, name)| name)
                     == name
-            }) {
-                Some(("enum", cfg.generate_enums))
-            } else if module.functions.iter().any(|item| {
+            });
+            let has_function = module.functions.iter().any(|item| {
                 !matches!(item.kind, FunctionKindIr::Method { .. })
                     && item
                         .name
                         .rsplit_once('.')
                         .map_or(item.name.as_str(), |(_, name)| name)
                         == name
-            }) {
-                Some(("function", cfg.generate_functions))
-            } else if module.properties.iter().any(|item| {
+            });
+            let has_property = module.properties.iter().any(|item| {
                 item.name
                     .rsplit_once('.')
                     .map_or(item.name.as_str(), |(_, name)| name)
                     == name
-            }) {
-                Some(("property", cfg.generate_properties))
-            } else if module.type_vars.iter().any(|item| {
+            });
+            let has_type_var = module.type_vars.iter().any(|item| {
                 item.rsplit_once('.')
                     .map_or(item.as_str(), |(_, name)| name)
                     == name
-            }) {
-                Some(("type variable", cfg.generate_type_vars))
-            } else if module.imports.iter().any(|item| {
-                item.target
-                    .rsplit_once('.')
-                    .map_or(item.target.as_str(), |(_, name)| name)
-                    == name
-            }) {
-                return Err(PyBindgenError::CodegenError(format!(
-                    "external IR prelude target '{}.{name}' is an import, which prelude generation does not support",
-                    module.name
-                )));
+            });
+            let matching_imports = module
+                .imports
+                .iter()
+                .filter(|import| import.target == direct_child)
+                .collect::<Vec<_>>();
+
+            // Prefer enabled declarations. A disabled declaration does not occupy the
+            // emitted namespace, so an enabled import alias with the same Python target
+            // may legitimately supply the prelude item instead.
+            let target = if has_module && cfg.traverse_submodules {
+                Some(("module", true))
+            } else if has_class && cfg.generate_classes {
+                Some(("class", true))
+            } else if has_enum && cfg.generate_enums {
+                Some(("enum", true))
+            } else if has_function && cfg.generate_functions {
+                Some(("function", true))
+            } else if has_property && cfg.generate_properties {
+                Some(("property", true))
+            } else if has_type_var && cfg.generate_type_vars {
+                Some(("type variable", true))
+            } else if !matching_imports.is_empty() {
+                if !cfg.generate_imports {
+                    Some(("import", false))
+                } else if matching_imports
+                    .iter()
+                    .all(|import| import.origin == import.target)
+                {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "external IR prelude target '{}.{name}' is an identity import and emits no Rust item",
+                        module.name
+                    )));
+                } else if resolve_emitted_definition_kind_in_schema(
+                    all_modules,
+                    &direct_child,
+                    cfg,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )?
+                .is_none()
+                {
+                    let origin = matching_imports
+                        .iter()
+                        .find(|import| import.origin != import.target)
+                        .map_or("<identity import>", |import| import.origin.as_str());
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "external IR prelude target '{}.{name}' imports unresolved or disabled origin '{}'",
+                        module.name, origin
+                    )));
+                } else {
+                    Some(("import", true))
+                }
+            } else if has_module {
+                Some(("module", false))
+            } else if has_class {
+                Some(("class", false))
+            } else if has_enum {
+                Some(("enum", false))
+            } else if has_function {
+                Some(("function", false))
+            } else if has_property {
+                Some(("property", false))
+            } else if has_type_var {
+                Some(("type variable", false))
             } else {
                 None
             };
@@ -645,6 +982,7 @@ fn validate_prelude_targets(
         }
         validate_prelude_targets(
             &module.submodules,
+            all_modules,
             cfg,
             canonical_module_paths,
             emitted && cfg.traverse_submodules,
@@ -792,11 +1130,18 @@ fn validate_class_bases(
 ) -> Result<()> {
     for module in modules {
         for class in &module.classes {
+            let mut direct_bases = rustc_hash::FxHashSet::default();
             for base in &class.base_classes {
                 validate_dotted_path("class base", base)?;
                 if !class_paths.contains(base) {
                     return Err(PyBindgenError::CodegenError(format!(
                         "base '{base}' of class '{}' does not resolve to a class in external IR",
+                        class.name
+                    )));
+                }
+                if !direct_bases.insert(base) {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "class '{}' lists duplicate direct base '{base}'; Python rejects duplicate base classes",
                         class.name
                     )));
                 }
@@ -813,7 +1158,7 @@ enum VisitState {
     Complete,
 }
 
-fn validate_acyclic_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
+fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
     fn collect(
         modules: &[crate::schema::ModuleIr],
         graph: &mut rustc_hash::FxHashMap<String, Vec<String>>,
@@ -826,44 +1171,106 @@ fn validate_acyclic_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<(
         }
     }
 
-    fn visit(
-        node: &str,
-        graph: &rustc_hash::FxHashMap<String, Vec<String>>,
-        states: &mut rustc_hash::FxHashMap<String, VisitState>,
-        stack: &mut Vec<String>,
-    ) -> Result<()> {
-        match states.get(node) {
-            Some(VisitState::Complete) => return Ok(()),
-            Some(VisitState::Visiting) => {
-                let cycle_start = stack.iter().position(|item| item == node).unwrap_or(0);
-                let mut cycle = stack[cycle_start..].to_vec();
-                cycle.push(node.to_owned());
-                return Err(PyBindgenError::CodegenError(format!(
-                    "external IR inheritance cycle: {}",
-                    cycle.join(" -> ")
-                )));
-            }
-            None => {}
-        }
-
-        states.insert(node.to_owned(), VisitState::Visiting);
-        stack.push(node.to_owned());
-        if let Some(bases) = graph.get(node) {
-            for base in bases {
-                visit(base, graph, states, stack)?;
-            }
-        }
-        stack.pop();
-        states.insert(node.to_owned(), VisitState::Complete);
-        Ok(())
-    }
-
     let mut graph = rustc_hash::FxHashMap::default();
     collect(modules, &mut graph);
     let mut states = rustc_hash::FxHashMap::default();
-    let mut stack = Vec::new();
+    let mut postorder = Vec::with_capacity(graph.len());
+
+    // Explicit DFS avoids overflowing the process stack on valid, deeply chained
+    // schemas. Each frame stores the next base edge to inspect.
     for class in graph.keys() {
-        visit(class, &graph, &mut states, &mut stack)?;
+        if states.get(class) == Some(&VisitState::Complete) {
+            continue;
+        }
+        states.insert(class.clone(), VisitState::Visiting);
+        let mut stack = vec![(class.clone(), 0_usize)];
+        while let Some((node, next_base)) = stack.last_mut() {
+            let bases = graph.get(node).map(Vec::as_slice).unwrap_or_default();
+            if let Some(base) = bases.get(*next_base) {
+                *next_base += 1;
+                match states.get(base) {
+                    Some(VisitState::Complete) => {}
+                    Some(VisitState::Visiting) => {
+                        let cycle_start =
+                            stack.iter().position(|(item, _)| item == base).unwrap_or(0);
+                        let mut cycle = stack[cycle_start..]
+                            .iter()
+                            .map(|(item, _)| item.clone())
+                            .collect::<Vec<_>>();
+                        cycle.push(base.clone());
+                        return Err(PyBindgenError::CodegenError(format!(
+                            "external IR inheritance cycle: {}",
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    None => {
+                        states.insert(base.clone(), VisitState::Visiting);
+                        stack.push((base.clone(), 0));
+                    }
+                }
+            } else {
+                let (node, _) = stack.pop().expect("stack is non-empty");
+                states.insert(node.clone(), VisitState::Complete);
+                postorder.push(node);
+            }
+        }
+    }
+
+    // Pure single inheritance is always C3-consistent. Avoid materializing every
+    // ancestor closure here: a deep chain would otherwise turn linear-time validation
+    // into quadratic memory before generation has even been requested.
+    if graph.values().all(|bases| bases.len() <= 1) {
+        return Ok(());
+    }
+
+    // Validate Python's C3 merge while base linearizations are available in
+    // dependency-first postorder. Acyclic multiple inheritance can still be invalid
+    // (for example A(X,Y), B(Y,X), C(A,B)); CPython rejects such a class definition.
+    let mut linearizations: rustc_hash::FxHashMap<String, Vec<String>> =
+        rustc_hash::FxHashMap::default();
+    for class in postorder {
+        let bases = graph.get(&class).cloned().unwrap_or_default();
+        let mut sequences = bases
+            .iter()
+            .map(|base| {
+                linearizations
+                    .get(base)
+                    .cloned()
+                    .expect("postorder places bases before derived classes")
+            })
+            .collect::<Vec<_>>();
+        if !bases.is_empty() {
+            sequences.push(bases);
+        }
+
+        let mut linearization = vec![class.clone()];
+        loop {
+            sequences.retain(|sequence| !sequence.is_empty());
+            if sequences.is_empty() {
+                break;
+            }
+            let candidate = sequences
+                .iter()
+                .map(|sequence| &sequence[0])
+                .find(|candidate| {
+                    !sequences
+                        .iter()
+                        .any(|sequence| sequence[1..].contains(candidate))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    PyBindgenError::CodegenError(format!(
+                        "external IR class hierarchy for '{class}' has no consistent Python C3 method resolution order"
+                    ))
+                })?;
+            for sequence in &mut sequences {
+                if sequence.first() == Some(&candidate) {
+                    sequence.remove(0);
+                }
+            }
+            linearization.push(candidate);
+        }
+        linearizations.insert(class, linearization);
     }
     Ok(())
 }
@@ -892,9 +1299,13 @@ fn register_definition(
 }
 
 fn validate_dotted_path(kind: &str, path: &str) -> Result<()> {
-    if path.is_empty() || path.split('.').any(str::is_empty) {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.contains("::")
+        || path.split('.').any(str::is_empty)
+    {
         return Err(PyBindgenError::CodegenError(format!(
-            "external IR {kind} path '{path}' must be a non-empty dotted path with no empty segments"
+            "external IR {kind} path {path:?} must be a non-empty dotted Python path with no empty segments, NUL bytes, or Rust `::` separators"
         )));
     }
     Ok(())

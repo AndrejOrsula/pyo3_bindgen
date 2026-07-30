@@ -4,6 +4,7 @@ mod artifact;
 mod codegen;
 mod config;
 mod report;
+mod runtime_sentinels;
 mod schema;
 mod schema_validation;
 mod syntax;
