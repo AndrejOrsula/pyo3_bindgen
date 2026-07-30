@@ -26,6 +26,13 @@ enum PyEnumKind {
     Enum,
     IntEnum,
     StrEnum,
+    /// A closed `enum.Flag` class whose members are all non-negative integers fitting
+    /// `u64`. Mirrored as a value-newtype struct instead of a Rust `enum`, because flag
+    /// combinations are values rather than a fixed set of names.
+    Flag,
+    /// A closed `enum.IntFlag` class under the same value constraints as
+    /// [`PyEnumKind::Flag`].
+    IntFlag,
 }
 
 impl PyEnumKind {
@@ -71,16 +78,57 @@ impl PyEnum {
             return Ok(PyEnumParse::NotEnum);
         }
 
-        for unsupported_kind in ["Flag", "IntFlag"] {
-            if let Ok(flag_type) = runtime_sentinels::attr(py, StdlibModule::Enum, unsupported_kind)
-            {
+        // A flag class is mirrored as a value newtype only when every member value is a
+        // plain non-negative Python `int` that fits `u64` (the newtype's bit storage).
+        // Anything else -- negative bits, values above `u64::MAX`, non-`int` values, or a
+        // class whose members cannot be read at all -- fails toward the owning wrapper.
+        for flag_kind in ["Flag", "IntFlag"] {
+            if let Ok(flag_type) = runtime_sentinels::attr(py, StdlibModule::Enum, flag_kind) {
                 if class.is_subclass(flag_type.as_any())? {
-                    return Ok(PyEnumParse::Unsupported);
+                    return Ok(if Self::flag_member_bits_fit_u64(class) {
+                        PyEnumParse::Supported
+                    } else {
+                        PyEnumParse::Unsupported
+                    });
                 }
             }
         }
 
         Ok(PyEnumParse::Supported)
+    }
+
+    /// Whether every member of a live flag class carries a plain non-negative `int` value
+    /// that fits `u64`. Any introspection failure (an open/dynamic class whose
+    /// `__members__` cannot be read or iterated) counts as "does not fit", so the caller
+    /// keeps the owning-wrapper fallback rather than emitting a lossy mirror.
+    fn flag_member_bits_fit_u64(class: &pyo3::Bound<pyo3::types::PyType>) -> bool {
+        let py = class.py();
+        let Ok(members) = class
+            .getattr(pyo3::intern!(py, "__members__"))
+            .and_then(|members| members.call_method0(pyo3::intern!(py, "values")))
+        else {
+            return false;
+        };
+        let Ok(members) = members.try_iter() else {
+            return false;
+        };
+        let mut any_member = false;
+        for member in members {
+            any_member = true;
+            let Ok(value) = member.and_then(|member| member.getattr(pyo3::intern!(py, "value")))
+            else {
+                return false;
+            };
+            // Exactly `int`: a `bool` (an `int` subclass) or any other custom value type
+            // would not round-trip through the newtype's decimal value repr.
+            if !value.is_exact_instance_of::<pyo3::types::PyInt>() {
+                return false;
+            }
+            if value.extract::<u64>().is_err() {
+                return false;
+            }
+        }
+        any_member
     }
 
     pub fn parse(
@@ -89,7 +137,11 @@ impl PyEnum {
         name: Path,
     ) -> Result<Self> {
         let py = class.py();
-        let kind = if let Some(str_enum_type) =
+        // Flag classes are checked first: `IntFlag` is neither a `StrEnum` nor an
+        // `IntEnum` subclass, but it must never fall through to the plain-mirror kinds.
+        let kind = if let Some(flag_kind) = Self::classify_flag_enum(class)? {
+            flag_kind
+        } else if let Some(str_enum_type) =
             runtime_sentinels::optional_attr(py, StdlibModule::Enum, "StrEnum")?
         {
             if class.is_subclass(str_enum_type.as_any())? {
@@ -131,6 +183,16 @@ impl PyEnum {
             items.push((py_name, canonical_py_name, value_repr));
         }
         let (variants, aliases) = Self::classify_variants(&name, items)?;
+
+        // Second gate on the flag bits (the first is `classify`, on the live values): the
+        // newtype mirror stores `u64`, so a value repr that does not parse as one must
+        // fall back to the owning wrapper instead of reaching emission.
+        if matches!(kind, PyEnumKind::Flag | PyEnumKind::IntFlag) && flag_bits(&variants).is_none()
+        {
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "Cannot generate a Rust flag mirror for '{name}' because its member values are not all non-negative integers fitting u64"
+            )));
+        }
 
         let docstring = if cfg.generate_docs {
             let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
@@ -327,6 +389,15 @@ impl PyEnum {
                     #[doc = #docstring]
                 });
             }
+        }
+
+        // A closed flag class is a VALUE type, not a fixed set of names: any combination of
+        // member bits is a legal Python member-or-composite. It therefore mirrors as a
+        // newtype over the bits with member constants and set operators, not as a Rust
+        // `enum`.
+        if matches!(self.kind, PyEnumKind::Flag | PyEnumKind::IntFlag) {
+            output.extend(self.generate_flag(&enum_ident, &object_name, &object_import)?);
+            return Ok(output);
         }
 
         // Explicit integer discriminants (and the derived `Ord` that relies on them)
@@ -612,6 +683,206 @@ impl PyEnum {
         Ok(output)
     }
 
+    /// Emit the value-newtype mirror of a closed `Flag`/`IntFlag` class.
+    ///
+    /// Unlike the plain mirror this type has no `as_py_name`/`from_py_name`: a flag VALUE
+    /// (`R|W`) need not correspond to any single named Python member, so there is no
+    /// canonical name to expose. `core::ops::Not` is likewise not emitted: the complement
+    /// of a flag set depends on the Python class's boundary policy (`STRICT`, `KEEP`,
+    /// `CONFORM`), which only Python can apply. Conversions therefore delegate to the real
+    /// class -- `into_py_any` CALLS it with the value and lets Python enforce the boundary
+    /// -- instead of fabricating members on the Rust side.
+    fn generate_flag(
+        &self,
+        enum_ident: &syn::Ident,
+        object_name: &str,
+        object_import: &proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream> {
+        let bits = flag_bits(&self.variants).ok_or_else(|| {
+            crate::PyBindgenError::CodegenError(format!(
+                "Cannot generate a Rust flag mirror for '{}' because its member values are not all non-negative integers fitting u64",
+                self.name
+            ))
+        })?;
+
+        let variant_consts = self
+            .variants
+            .iter()
+            .zip(bits.iter())
+            .map(|(variant, value)| {
+                let variant_ident: syn::Ident = (&variant.rust_ident).try_into()?;
+                let py_name = &variant.py_name;
+                let doc = format!(
+                    " Python flag member `{object_name}.{}` with value `{}`.",
+                    doc_span(&variant.py_name),
+                    doc_span(&variant.value_repr)
+                );
+                let doc_alias = (py_name != &variant_ident.to_string()
+                    && is_valid_doc_alias(py_name))
+                .then(|| quote::quote! { #[doc(alias = #py_name)] });
+                let value = proc_macro2::Literal::u64_suffixed(*value);
+                Result::Ok(quote::quote! {
+                    #[doc = #doc]
+                    #doc_alias
+                    pub const #variant_ident: #enum_ident = #enum_ident(#value);
+                })
+            })
+            .collect::<Result<proc_macro2::TokenStream>>()?;
+
+        let alias_consts = self
+            .aliases
+            .iter()
+            .map(|alias| {
+                let alias_ident: syn::Ident = (&alias.rust_ident).try_into()?;
+                let target_ident: syn::Ident = (&alias.target_rust_ident).try_into()?;
+                let py_name = &alias.py_name;
+                let doc = format!(
+                    " Python flag alias `{object_name}.{}` for `{object_name}.{}` with value `{}`.",
+                    doc_span(&alias.py_name),
+                    doc_span(&alias.target_py_name),
+                    doc_span(&alias.value_repr)
+                );
+                let doc_alias = (py_name != &alias_ident.to_string()
+                    && is_valid_doc_alias(py_name))
+                .then(|| quote::quote! { #[doc(alias = #py_name)] });
+                Result::Ok(quote::quote! {
+                    #[doc = #doc]
+                    #doc_alias
+                    pub const #alias_ident: #enum_ident = #enum_ident::#target_ident;
+                })
+            })
+            .collect::<Result<proc_macro2::TokenStream>>()?;
+
+        let value_doc = " The raw Python `value` bits of this flag set.";
+        let contains_doc =
+            " Whether every bit of `other` is set (the empty set is always contained).";
+        let is_empty_doc = " Whether no bit is set (Python's falsy flag value).";
+        let into_py_any_doc = concat!(
+            " Convert into the Python member for these bits by CALLING the mirrored class.\n",
+            "\n",
+            " Python applies the class's own boundary policy, so out-of-boundary bits raise",
+            " instead of fabricating a member that the class does not define.",
+        );
+
+        Ok(quote::quote! {
+            #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+            pub struct #enum_ident(u64);
+
+            #[automatically_derived]
+            impl #enum_ident {
+                #variant_consts
+                #alias_consts
+
+                #[doc = #value_doc]
+                pub const fn value(self) -> u64 {
+                    self.0
+                }
+
+                #[doc = #contains_doc]
+                pub const fn contains(self, other: #enum_ident) -> bool {
+                    self.0 & other.0 == other.0
+                }
+
+                #[doc = #is_empty_doc]
+                pub const fn is_empty(self) -> bool {
+                    self.0 == 0
+                }
+
+                #[doc = #into_py_any_doc]
+                pub fn into_py_any<'py>(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
+                    let enum_type = #object_import;
+                    ::pyo3::types::PyAnyMethods::call1(enum_type.as_any(), (self.0,))
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::BitOr for #enum_ident {
+                type Output = Self;
+
+                fn bitor(self, rhs: Self) -> Self {
+                    Self(self.0 | rhs.0)
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::BitAnd for #enum_ident {
+                type Output = Self;
+
+                fn bitand(self, rhs: Self) -> Self {
+                    Self(self.0 & rhs.0)
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::BitXor for #enum_ident {
+                type Output = Self;
+
+                fn bitxor(self, rhs: Self) -> Self {
+                    Self(self.0 ^ rhs.0)
+                }
+            }
+
+            #[automatically_derived]
+            impl<'py> ::pyo3::FromPyObject<'_, 'py> for #enum_ident {
+                type Error = ::pyo3::PyErr;
+
+                fn extract(
+                    obj: ::pyo3::Borrowed<'_, 'py, ::pyo3::types::PyAny>,
+                ) -> ::std::result::Result<Self, ::pyo3::PyErr> {
+                    let py = obj.py();
+                    let expected_type = #object_import;
+                    if !::pyo3::types::PyAnyMethods::is_instance(
+                        obj.as_any(),
+                        expected_type.as_any(),
+                    )? {
+                        return ::std::result::Result::Err(
+                            ::pyo3::exceptions::PyTypeError::new_err(
+                                ::std::format!("expected Python flag member of '{}'", #object_name),
+                            ),
+                        );
+                    }
+                    let value_attr = ::pyo3::types::PyAnyMethods::getattr(
+                        obj.as_any(),
+                        ::pyo3::intern!(py, "value"),
+                    )?;
+                    let value = ::pyo3::types::PyAnyMethods::extract::<u64>(&value_attr)?;
+                    ::std::result::Result::Ok(Self(value))
+                }
+            }
+
+            #[automatically_derived]
+            impl<'py> ::pyo3::IntoPyObject<'py> for #enum_ident {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Bound<'py, ::pyo3::types::PyAny>;
+                type Error = ::pyo3::PyErr;
+
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<::pyo3::Bound<'py, ::pyo3::types::PyAny>, ::pyo3::PyErr> {
+                    self.into_py_any(py)
+                }
+            }
+
+            #[automatically_derived]
+            impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a #enum_ident {
+                type Target = ::pyo3::types::PyAny;
+                type Output = ::pyo3::Bound<'py, ::pyo3::types::PyAny>;
+                type Error = ::pyo3::PyErr;
+
+                fn into_pyobject(
+                    self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> ::std::result::Result<::pyo3::Bound<'py, ::pyo3::types::PyAny>, ::pyo3::PyErr> {
+                    (*self).into_py_any(py)
+                }
+            }
+        })
+    }
+
     pub(crate) fn report(&self) -> EnumReport {
         EnumReport {
             name: self.name.to_py(),
@@ -619,6 +890,11 @@ impl PyEnum {
                 PyEnumKind::Enum => "Enum",
                 PyEnumKind::IntEnum => "IntEnum",
                 PyEnumKind::StrEnum => "StrEnum",
+                // Additive backing kinds: a consumer that
+                // only knows the three plain kinds still parses the report; it simply sees
+                // a `kind` string it does not recognize.
+                PyEnumKind::Flag => "Flag",
+                PyEnumKind::IntFlag => "IntFlag",
             }
             .to_owned(),
             variants: self
@@ -644,6 +920,21 @@ impl PyEnum {
         }
     }
 
+    /// The flag kind of `class`, or [`None`] when it is not a flag class at all.
+    /// `IntFlag` is checked before `Flag` because it is a `Flag` subclass.
+    fn classify_flag_enum(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<Option<PyEnumKind>> {
+        let py = class.py();
+        for (attr, kind) in [("IntFlag", PyEnumKind::IntFlag), ("Flag", PyEnumKind::Flag)] {
+            if let Some(flag_type) = runtime_sentinels::optional_attr(py, StdlibModule::Enum, attr)?
+            {
+                if class.is_subclass(flag_type.as_any())? {
+                    return Ok(Some(kind));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn classify_int_enum(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumKind> {
         let int_enum_type = runtime_sentinels::attr(class.py(), StdlibModule::Enum, "IntEnum")?;
         if class.is_subclass(int_enum_type.as_any())? {
@@ -652,6 +943,16 @@ impl PyEnum {
             Ok(PyEnumKind::Enum)
         }
     }
+}
+
+/// The `u64` bits of every canonical flag member, or [`None`] when any value repr is not a
+/// plain non-negative integer fitting `u64`. Aliases are omitted deliberately: an alias
+/// reuses its canonical member's value repr, so gating the canonical members covers both.
+fn flag_bits(variants: &[PyEnumVariant]) -> Option<Vec<u64>> {
+    variants
+        .iter()
+        .map(|variant| variant.value_repr.parse::<u64>().ok())
+        .collect()
 }
 
 fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<String> {

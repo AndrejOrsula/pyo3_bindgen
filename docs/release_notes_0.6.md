@@ -91,23 +91,35 @@ Python members become variants; Python aliases become associated constants that
 point at the canonical variant. `as_py_name` and `from_py_name` preserve the
 Python spelling, including aliases, and PyO3 conversions import the actual enum
 class and validate its runtime type. Conversion never silently substitutes a
-string.
+string. A consumer whose Python representation has no importable backing enum
+class (external IR only, e.g. Blender RNA enum properties) opts an enum into
+round-tripping through its member name string instead, via the document-wide
+`--enum-string-backed` flag or the equivalent per-enum `EnumIr::string_backed`
+field; either source enables it (logical OR) for a given enum, and the field
+lets one document mix string-backed and class-backed enums.
 
-`Flag` and `IntFlag` are not closed enums. Live introspection emits the
-`enum_flag_fallback` warning and generates the owning Python-object wrapper.
-`Config::enum_raw_fallback_paths` forces the same wrapper for named supported
-enums and emits `enum_configured_raw_fallback`. External IR with `is_flag` or
-`is_open` is rejected unless the enum sets `plain_mirror: true` (an explicit
-producer opt-in to a plain mirror enum with the flag/open semantics dropped) or
-lenient external IR is enabled; otherwise it must describe the value as a class
-wrapper instead. If an otherwise supported live enum cannot be mirrored safely, generation emits
-`enum_mirror_fallback` and keeps the raw wrapper.
+A live `Flag`/`IntFlag` class is a value type rather than a fixed set of names, so
+it mirrors as a **value newtype struct** over `u64` instead of a Rust `enum`.
+Every canonical member becomes a bit-valued associated constant (composite members
+such as `RW = 3` included) and every alias becomes a constant pointing at its
+canonical target; constants keep the same identifier convention as plain-mirror
+variants. The struct exposes `value`, `contains` and `is_empty` (all `const fn`)
+plus `core::ops::BitOr`, `BitAnd` and `BitXor` for union, intersection and
+symmetric difference. Two omissions are deliberate:
 
-Enum reports include canonical Python/Rust names, aliases and their canonical
-targets, the backing kind, and deterministic value descriptions. Live values
-retain exact stable scalars, recursively normalized tuples, and sorted frozen
-sets. Other objects use `<module.qualified_type instance>`; aliases reuse their
-canonical value. External-IR `value_repr` remains caller-controlled.
+- **No `core::ops::Not`.** The complement of a flag set depends on the Python
+  class's boundary policy (`STRICT`, `KEEP`, `CONFORM`), which only Python can
+  apply; a Rust-side `!` would invent bits the class may reject.
+- **No `as_py_name`/`from_py_name`** — the asymmetry with plain mirrors. A flag
+  *value* such as `R|W` need not correspond to any single named Python member, so
+  there is no canonical name to expose.
+
+Enum reports add names, aliases, backing kind, and value descriptions to the
+`kind` field. Live values use stable scalars, normalized tuples, or sorted frozen
+sets. Other values use a qualified type placeholder. External-IR `value_repr` remains
+caller-controlled. See the
+[enum and IR contract](EXTERNAL_IR_LOWERING_CONTRACT.md#enum-semantics) and
+[option matrix](CONFIG_CLI_POLICY_MATRIX.md#indexed-policy-rows).
 
 ## Names and type lowering
 

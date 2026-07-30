@@ -417,3 +417,180 @@ fn embedded_python_module_key_uses_python_not_rust_spelling() {
     assert!(source.contains("\"struct\""));
     assert!(!source.contains("\"r#struct\""));
 }
+
+/// Embedded fixture covering every closed-`Flag` shape the mirror must handle: a plain
+/// `Flag` with a composite member (`RW = 3`), an `IntFlag` with a true alias
+/// (`ALIAS_A = 1`), and an unsupported flag class (a negative member) that must keep the
+/// owning-wrapper fallback.
+const FLAG_FIXTURE: &str = indoc::indoc! { r#"
+    import enum
+
+    class Perm(enum.Flag):
+        R = 1
+        W = 2
+        X = 4
+        RW = 3
+
+    class Mode(enum.IntFlag):
+        A = 1
+        B = 2
+        ALIAS_A = 1
+
+    class Weird(enum.Flag):
+        NEG = -1
+"# };
+
+/// Generate the flag fixture under `module_name`, returning the pretty-printed Rust source
+/// and the generation report.
+fn generate_flag_fixture(module_name: &str) -> (String, pyo3_bindgen_engine::GenerationReport) {
+    let generated = Codegen::new(Config {
+        generate_provenance: false,
+        ..Default::default()
+    })
+    .module_from_str(FLAG_FIXTURE, module_name)
+    .expect("flag fixture must parse")
+    .generate_with_report()
+    .expect("flag fixture must generate");
+    let source = prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    (source, generated.report)
+}
+
+#[test]
+fn closed_flag_enum_mirrors_as_value_newtype_struct() {
+    let (source, _report) = generate_flag_fixture("mod_flag_mirror_struct");
+
+    assert!(
+        source.contains("pub struct Perm(u64);"),
+        "a closed Flag class must mirror as a value newtype:\n{source}"
+    );
+    assert!(
+        source.contains("pub const R: Perm = Perm(1u64);")
+            && source.contains("pub const W: Perm = Perm(2u64);")
+            && source.contains("pub const X: Perm = Perm(4u64);"),
+        "every canonical member must become a bit-valued const:\n{source}"
+    );
+    assert!(
+        source.contains("pub const Rw: Perm = Perm(3u64);"),
+        "a composite member must become a const with its composite bits:\n{source}"
+    );
+    assert!(
+        source.contains("pub const fn value(self) -> u64")
+            && source.contains("pub const fn contains(self, other: Perm) -> bool")
+            && source.contains("pub const fn is_empty(self) -> bool"),
+        "the flag mirror must expose value/contains/is_empty:\n{source}"
+    );
+    assert!(
+        source.contains("::core::ops::BitOr for Perm")
+            && source.contains("::core::ops::BitAnd for Perm")
+            && source.contains("::core::ops::BitXor for Perm"),
+        "the flag mirror must implement the three set operators:\n{source}"
+    );
+    assert!(
+        !source.contains("::core::ops::Not for Perm"),
+        "`Not` is deliberately omitted (Python boundary semantics):\n{source}"
+    );
+    assert!(
+        !source.contains("impl Perm {\n    pub fn as_py_name")
+            && !source.contains("fn as_py_name(self) -> &'static str"),
+        "flag mirrors must not claim a canonical member name:\n{source}"
+    );
+    // No owning Python-object wrapper for the supported flag classes.
+    assert!(
+        !source.contains("pub struct Perm {") && !source.contains("pub trait PermMethods"),
+        "a mirrored flag must not also emit the owning wrapper:\n{source}"
+    );
+    // The conversions import the real class and call it with the bits.
+    assert!(
+        source.contains("PyAnyMethods::call1(enum_type.as_any(), (self.0,))"),
+        "IntoPyObject must call the real Python flag class with the value:\n{source}"
+    );
+}
+
+#[test]
+fn flag_enum_alias_member_becomes_a_const_with_its_target_bits() {
+    let (source, _report) = generate_flag_fixture("mod_flag_mirror_alias");
+
+    assert!(
+        source.contains("pub struct Mode(u64);"),
+        "a closed IntFlag class must mirror as a value newtype:\n{source}"
+    );
+    assert!(
+        source.contains("pub const A: Mode = Mode(1u64);"),
+        "canonical IntFlag members must become consts:\n{source}"
+    );
+    assert!(
+        source.contains("pub const AliasA: Mode = Mode::A;"),
+        "an alias member must become a const pointing at its canonical target:\n{source}"
+    );
+}
+
+#[test]
+fn unsupported_flag_enum_keeps_the_wrapper_fallback_and_warns() {
+    let (source, report) = generate_flag_fixture("mod_flag_mirror_unsupported");
+
+    assert!(
+        !source.contains("pub struct Weird(u64);"),
+        "a flag class with a negative member must not mirror:\n{source}"
+    );
+    assert!(
+        source.contains("pub struct Weird {\n        obj: ::pyo3::Py<::pyo3::types::PyAny>,"),
+        "an unsupported flag class must keep the owning wrapper:\n{source}"
+    );
+
+    let flag_fallbacks = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "enum_flag_fallback")
+        .map(|diagnostic| diagnostic.path.clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        flag_fallbacks,
+        vec!["mod_flag_mirror_unsupported.Weird".to_owned()],
+        "only the unsupported flag class may warn: {flag_fallbacks:?}"
+    );
+}
+
+#[test]
+fn flag_enum_report_records_the_flag_backing_kind() {
+    let (_source, report) = generate_flag_fixture("mod_flag_mirror_report");
+
+    let module = report
+        .modules
+        .iter()
+        .find(|module| module.name == "mod_flag_mirror_report")
+        .expect("the fixture module must be reported");
+    let kind_of = |name: &str| {
+        module
+            .enums
+            .iter()
+            .find(|enumeration| enumeration.name == format!("mod_flag_mirror_report.{name}"))
+            .unwrap_or_else(|| panic!("enum {name} must be reported: {:?}", module.enums))
+            .kind
+            .clone()
+    };
+
+    assert_eq!(kind_of("Perm"), "Flag");
+    assert_eq!(kind_of("Mode"), "IntFlag");
+    assert!(
+        !module
+            .enums
+            .iter()
+            .any(|enumeration| enumeration.name.ends_with(".Weird")),
+        "an unsupported flag class is not a mirrored enum: {:?}",
+        module.enums
+    );
+
+    let perm = module
+        .enums
+        .iter()
+        .find(|enumeration| enumeration.name == "mod_flag_mirror_report.Perm")
+        .unwrap();
+    assert_eq!(
+        perm.variants
+            .iter()
+            .map(|variant| (variant.python_name.as_str(), variant.value_repr.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("R", "1"), ("W", "2"), ("X", "4"), ("RW", "3")],
+        "flag members are reported in deterministic Python declaration order"
+    );
+}

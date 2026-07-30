@@ -500,6 +500,9 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
                 class Permission(Flag):
                     READ = auto()
                     WRITE = auto()
+
+                class LegacyPermission(Flag):
+                    ALL = -1
             "# },
             "mod_bindgen_report",
         )
@@ -519,21 +522,38 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
     assert_eq!(report.modules[0].name, "mod_bindgen_report");
     assert_eq!(report.modules[0].input_kind, "embedded_source");
     assert!(report.modules[0].source_hash.is_some());
-    assert_eq!(report.modules[0].enums.len(), 1);
+    // The closed `Flag` class mirrors (backing kind `Flag`); only the negative-valued one
+    // keeps the wrapper fallback and is therefore absent from the enum details.
+    assert_eq!(report.modules[0].enums.len(), 2);
     assert_eq!(report.modules[0].enums[0].name, "mod_bindgen_report.Color");
+    assert_eq!(report.modules[0].enums[0].kind, "Enum");
     assert_eq!(report.modules[0].enums[0].variants[0].python_name, "RED");
     assert_eq!(report.modules[0].enums[0].aliases[0].python_name, "SCARLET");
     assert_eq!(
         report.modules[0].enums[0].aliases[0].target_python_name,
         "RED"
     );
+    assert_eq!(
+        report.modules[0].enums[1].name,
+        "mod_bindgen_report.Permission"
+    );
+    assert_eq!(report.modules[0].enums[1].kind, "Flag");
     assert_eq!(report.outputs.len(), 1);
     assert_eq!(report.outputs[0].kind, "token_stream");
     assert!(report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == "enum_flag_fallback"
-            && diagnostic.path.as_deref() == Some("mod_bindgen_report.Permission")));
+            && diagnostic.path.as_deref() == Some("mod_bindgen_report.LegacyPermission")));
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "enum_flag_fallback"
+                && diagnostic.path.as_deref() == Some("mod_bindgen_report.Permission")),
+        "a closed int-valued Flag class must no longer warn: {:?}",
+        report.diagnostics
+    );
 }
 
 #[test]
@@ -1147,23 +1167,25 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
 }
 
 #[test]
-fn bindgen_flag_enum_falls_back_to_class_wrapper() {
+fn bindgen_unsupported_flag_enum_falls_back_to_class_wrapper() {
+    // A negative member cannot be stored in the `u64` flag newtype, so this class keeps the
+    // owning Python-object wrapper (a named-field struct, not the newtype mirror).
     let generated_code = generate_bindings(
         indoc::indoc! { r#"
-            from enum import Flag, auto
+            from enum import Flag
 
             class Permission(Flag):
-                READ = auto()
-                WRITE = auto()
+                ALL = -1
 
             def default_permission() -> Permission:
-                return Permission.READ
+                return Permission.ALL
         "# },
         "mod_bindgen_flag",
     );
 
     assert!(!generated_code.contains("pub enum Permission"));
-    assert!(generated_code.contains("pub struct Permission"));
+    assert!(!generated_code.contains("pub struct Permission(u64);"));
+    assert!(generated_code.contains("pub struct Permission {"));
     assert!(generated_code.contains(") -> ::pyo3::PyResult<Permission>"));
 }
 
@@ -1450,7 +1472,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 
 #[cfg(test)]
 mod tests {{
-    use super::mod_bindgen_enum_runtime::{{self, Color, Mode}};
+    use super::mod_bindgen_enum_runtime::{{self, Color, Mode, Permission}};
     use pyo3::{{IntoPyObject, types::PyAnyMethods}};
 
     #[test]
@@ -1485,13 +1507,8 @@ mod tests {{
             assert_eq!(mod_bindgen_enum_runtime::mode_value(py, &Mode::Fast)?, 1);
 
             let permission = mod_bindgen_enum_runtime::default_permission(py)?;
-            assert_eq!(
-                permission
-                    .as_any(py)
-                    .getattr(pyo3::intern!(py, "name"))?
-                    .extract::<String>()?,
-                "READ",
-            );
+            assert_eq!(permission, Permission::Read);
+            assert_eq!(permission.value(), 1);
 
             py.import("mod_bindgen_enum_runtime")?.delattr("Color")?;
             assert!(
@@ -1518,6 +1535,156 @@ mod tests {{
     assert!(
         output.status.success(),
         "generated enum runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&crate_dir);
+}
+
+/// Runtime oracle for the closed-`Flag`/`IntFlag` value-newtype mirror: the generated
+/// structs must compile AND round-trip through the real Python classes -- Rust set
+/// operations produce the Python member with the same `.value`, extraction recovers the
+/// same bits, and a value that is not an instance of the mirrored class surfaces as a
+/// `PyResult` error rather than a panic or a fabricated member.
+#[test]
+fn generated_flag_enum_fixture_compiles_and_runs() {
+    let code_py = indoc::indoc! { r#"
+        import enum
+
+        class Perm(enum.Flag):
+            R = 1
+            W = 2
+            X = 4
+            RW = 3
+
+        class Mode(enum.IntFlag):
+            A = 1
+            B = 2
+            ALIAS_A = 1
+
+        def echo_perm(perm: Perm) -> Perm:
+            return perm
+
+        def perm_value(perm: Perm) -> int:
+            return perm.value
+    "# };
+    let generated_code = generate_bindings(code_py, "mod_flag_runtime");
+
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_flag_runtime_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_flag_runtime_smoke"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_flag_runtime::{{self, Mode, Perm}};
+    use pyo3::{{IntoPyObject, types::PyAnyMethods}};
+
+    #[test]
+    fn generated_flag_bindings_run() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_flag_runtime::pyo3_embed_python_source_code(py)?;
+
+            // Set operations are pure Rust bit math over the member consts.
+            let rw = Perm::R | Perm::W;
+            assert_eq!(rw, Perm::Rw);
+            assert_eq!(rw.value(), 3);
+            assert!(rw.contains(Perm::R) && rw.contains(Perm::W));
+            assert!(!rw.contains(Perm::X));
+            assert!(!rw.is_empty());
+            assert!((Perm::R & Perm::W).is_empty());
+            assert_eq!(Perm::R & Perm::Rw, Perm::R);
+            assert_eq!(Perm::R ^ Perm::Rw, Perm::W);
+
+            // Into Python: the real class is CALLED with the bits, so Python decides which
+            // member (or composite) the value denotes.
+            let py_rw = rw.into_pyobject(py)?;
+            assert_eq!(py_rw.getattr(pyo3::intern!(py, "value"))?.extract::<u64>()?, 3);
+            let class_name: String = py_rw
+                .getattr(pyo3::intern!(py, "__class__"))?
+                .getattr(pyo3::intern!(py, "__name__"))?
+                .extract()?;
+            assert_eq!(class_name, "Perm");
+
+            // Back-conversion recovers the same bits.
+            assert_eq!(py_rw.extract::<Perm>()?, Perm::Rw);
+            assert_eq!(mod_flag_runtime::echo_perm(py, &rw)?, Perm::Rw);
+            assert_eq!(mod_flag_runtime::perm_value(py, &rw)?, 3);
+
+            // The empty set survives the round trip without fabricating a member.
+            let empty = Perm::R ^ Perm::R;
+            assert!(empty.is_empty());
+            assert_eq!(empty.into_pyobject(py)?.getattr(pyo3::intern!(py, "value"))?.extract::<u64>()?, 0);
+
+            // IntFlag mirrors the same way, and an alias shares its target's bits.
+            assert_eq!(Mode::AliasA, Mode::A);
+            assert_eq!((Mode::A | Mode::B).into_pyobject(py)?.extract::<Mode>()?.value(), 3);
+
+            // An out-of-class value is a `PyResult` error, never a panic.
+            let three = 3_i64.into_pyobject(py)?.into_any();
+            let err = three.extract::<Perm>().unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            let other_member = py
+                .import("mod_flag_runtime")?
+                .getattr("Mode")?
+                .getattr("A")?;
+            assert!(
+                other_member.extract::<Perm>().is_err(),
+                "a member of a different Python flag class must not extract as Perm",
+            );
+
+            // Losing the mirrored Python class stays an error too.
+            py.import("mod_flag_runtime")?.delattr("Perm")?;
+            assert!(
+                rw.into_pyobject(py).is_err(),
+                "failure to resolve the mirrored Python flag class must remain an error",
+            );
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "generated flag runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

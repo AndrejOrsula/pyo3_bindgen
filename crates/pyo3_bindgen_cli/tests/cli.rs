@@ -1407,11 +1407,12 @@ def ready():
         fs::write(
             python_dir.join("warnmod.py"),
             r#"
-from enum import Flag, auto
+from enum import Flag
 
 class Permission(Flag):
-    READ = auto()
-    WRITE = auto()
+    # A negative member cannot be mirrored as the u64 flag newtype, so this class keeps
+    # the owning wrapper and emits the `enum_flag_fallback` warning.
+    ALL = -1
 "#,
         )
         .unwrap();
@@ -1525,18 +1526,19 @@ def child_visible():
     #[test]
     fn test_cli_warning_budget() {
         // Arrange: a Python module that triggers at least one codegen warning
-        // (Flag enums fall back to a generic binding, emitting enum_flag_fallback)
+        // (an unsupported Flag enum falls back to a generic binding, emitting enum_flag_fallback)
         let temp_dir = temp_dir("warning_budget");
         let python_dir = temp_dir.join("python");
         fs::create_dir_all(&python_dir).unwrap();
         fs::write(
             python_dir.join("budgetmod.py"),
             r#"
-from enum import Flag, auto
+from enum import Flag
 
 class Permission(Flag):
-    READ = auto()
-    WRITE = auto()
+    # A negative member cannot be mirrored as the u64 flag newtype, so this class keeps
+    # the owning wrapper and emits the `enum_flag_fallback` warning.
+    ALL = -1
 "#,
         )
         .unwrap();

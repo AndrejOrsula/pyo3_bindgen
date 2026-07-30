@@ -233,11 +233,10 @@ macro before generation begins.
 
 This project is in early development, and as such, the API of the generated bindings is not yet stable.
 
-- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some preliminary results for version `0.3` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer):
-  - `sys`: 1.24 ms (0.66k total LoC)
-  - `os`: 8.38 ms (3.88k total LoC)
-  - `numpy`: 1.02 s (294k total LoC)
-  - `torch`: 7.05 s (1.08M total LoC)
+- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some measured results for version `0.6` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer). `sys` and `os` are criterion medians from the linked benchmark; `numpy` is not part of the criterion suite and is instead a single CLI wall-clock run (`pyo3_bindgen -m numpy -o ...`), so it is not directly comparable to the criterion numbers. `torch` did not finish generating within a reasonable time on the machine used for this measurement and was dropped rather than guessed:
+  - `sys`: 6.81 ms (1.50k total LoC)
+  - `os`: 46.60 ms (9.72k total LoC)
+  - `numpy`: 8.53 s, CLI wall-clock (289k total LoC)
 - The generation of bindings should never panic as long as the target Python module can be successfully imported. If it does, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
 - The generated bindings should always be compilable and usable in Rust. If you encounter any issues, consider manually fixing the problematic parts of the bindings and please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
 - However, the generated bindings are based on the introspection of the target Python module. Therefore, the completeness and correctness of the generated bindings are directly dependent on the quality of the module structure, type annotations and docstrings in the target Python module. Ideally, the generated bindings should be considered unsafe and serve as a starting point for safe and idiomatic Rust APIs. If you find that something in the generated bindings is incorrect or missing, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as well.
