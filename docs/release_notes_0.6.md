@@ -69,8 +69,10 @@ string.
 `enum_flag_fallback` warning and generates the owning Python-object wrapper.
 `Config::enum_raw_fallback_paths` forces the same wrapper for named supported
 enums and emits `enum_configured_raw_fallback`. External IR with `is_flag` or
-`is_open` is rejected and must describe the value as a class wrapper instead.
-If an otherwise supported live enum cannot be mirrored safely, generation emits
+`is_open` is rejected unless the enum sets `plain_mirror: true` (an explicit
+producer opt-in to a plain mirror enum with the flag/open semantics dropped) or
+lenient external IR is enabled; otherwise it must describe the value as a class
+wrapper instead. If an otherwise supported live enum cannot be mirrored safely, generation emits
 `enum_mirror_fallback` and keeps the raw wrapper.
 
 Enum reports include canonical Python/Rust names, aliases and their canonical
@@ -153,8 +155,13 @@ Warnings identify deliberate degradation: invalid names that were renamed or
 skipped, dynamic or ambiguous annotations lowered to `PyAny`, incomplete
 signatures, unsupported live enum semantics, and best-effort dependency imports.
 External IR is stricter: malformed ownership, duplicate or colliding symbols,
-malformed parameter signatures or preludes, unsupported enum semantics, and
-invalid ancestry are errors rather than inferred behavior.
+malformed parameter signatures or preludes, unsupported enum semantics (unless
+the enum opts in via `plain_mirror` or lenient external IR is enabled), and
+invalid ancestry are errors rather than inferred behavior. A required
+positional parameter following a defaulted one is accepted unconditionally
+(`has_default` is emission-metadata only, so parameter order never reaches the
+emitted Rust signature) and is no longer one of these malformed-signature
+errors.
 
 ## Live-source boundaries
 

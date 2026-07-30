@@ -195,7 +195,7 @@ impl PyEnum {
             variants,
             aliases,
             docstring,
-            string_backed: cfg.enum_ir_string_backed,
+            string_backed: cfg.enum_ir_string_backed || ir.string_backed,
         })
     }
 

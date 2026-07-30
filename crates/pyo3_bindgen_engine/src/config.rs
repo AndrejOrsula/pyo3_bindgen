@@ -65,6 +65,11 @@ pub struct Config {
     /// `.name`, so the generated runtime conversion does not fail with an `AttributeError`
     /// for a class that does not exist.
     ///
+    /// This is the coarse, whole-run override: it flips every mirror enum in the document at
+    /// once. The first-class mechanism is the per-enum [`crate::schema::EnumIr::string_backed`]
+    /// field on the IR document itself, which lets a producer declare it enum-by-enum; the two
+    /// are combined with a logical OR (either source enables string-backing for a given enum).
+    ///
     /// Off by default: every other consumer's enums are real Python enum classes, so the
     /// class-import mirror is correct there and the default preserves it byte-for-byte. Has
     /// no effect on the live-introspection path.

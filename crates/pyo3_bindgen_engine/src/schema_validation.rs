@@ -567,11 +567,7 @@ fn validate_modules(
                     )));
                 }
                 let method_path = owned_member_path("method", &method.name, &class.name)?;
-                validate_function_parameters(
-                    &method_path,
-                    &method.params,
-                    cfg.lenient_external_ir,
-                )?;
+                validate_function_parameters(&method_path, &method.params)?;
                 register_definition(definition_paths, &method_path, "method")?;
                 let method_name = method_path
                     .rsplit_once('.')
@@ -629,9 +625,12 @@ fn validate_modules(
         for py_enum in &module.enums {
             validate_dotted_path("enum", &py_enum.name)?;
             validate_owner("enum", &py_enum.name, "module", &module.name)?;
-            if !cfg.lenient_external_ir && (py_enum.is_flag || py_enum.is_open) {
+            if !cfg.lenient_external_ir
+                && !py_enum.plain_mirror
+                && (py_enum.is_flag || py_enum.is_open)
+            {
                 return Err(PyBindgenError::CodegenError(format!(
-                    "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented, or enable lenient external IR to emit a plain mirror enum with the flag/open semantics dropped",
+                    "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented, or set \"plain_mirror\": true on the enum to explicitly accept a plain mirror enum with the flag/open semantics dropped, or enable lenient external IR",
                     py_enum.name, py_enum.is_flag, py_enum.is_open
                 )));
             }
@@ -669,11 +668,7 @@ fn validate_modules(
             }
             validate_dotted_path("function", &function.name)?;
             validate_owner("function", &function.name, "module", &module.name)?;
-            validate_function_parameters(
-                &function.name,
-                &function.params,
-                cfg.lenient_external_ir,
-            )?;
+            validate_function_parameters(&function.name, &function.params)?;
             register_definition(definition_paths, &function.name, "function")?;
             if namespace_emitted && cfg.generate_functions {
                 let python_ident = crate::syntax::Ident::from_py(
@@ -996,7 +991,6 @@ fn validate_prelude_targets(
 fn validate_function_parameters(
     function: &str,
     parameters: &[crate::schema::ParameterIr],
-    lenient: bool,
 ) -> Result<()> {
     use crate::schema::ParameterKindIr;
 
@@ -1005,7 +999,6 @@ fn validate_function_parameters(
     let mut previous_rank = None;
     let mut saw_var_positional = false;
     let mut saw_var_keyword = false;
-    let mut saw_positional_default = false;
 
     for parameter in parameters {
         if parameter.name.is_empty() {
@@ -1077,20 +1070,11 @@ fn validate_function_parameters(
                     )));
                 }
             }
-            ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword => {
-                if parameter.has_default {
-                    saw_positional_default = true;
-                } else if saw_positional_default && !lenient {
-                    // A required positional after a defaulted one is Python-invalid, but a
-                    // default never reaches the emitted Rust signature (`has_default` is
-                    // metadata only), so the lowering is order-independent -- lenient IR
-                    // accepts it and emits the same code the pinned generator did.
-                    return Err(PyBindgenError::CodegenError(format!(
-                        "external IR function '{function}' required positional parameter '{}' follows a defaulted parameter",
-                        parameter.name
-                    )));
-                }
-            }
+            // A required positional after a defaulted one is Python-invalid, but a
+            // default never reaches the emitted Rust signature (`has_default` is
+            // metadata only), so the lowering is order-independent -- both strict and
+            // lenient IR accept it and emit the same code the pinned generator did.
+            ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword => {}
             ParameterKindIr::KeywordOnly => {}
         }
     }

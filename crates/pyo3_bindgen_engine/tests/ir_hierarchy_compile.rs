@@ -225,6 +225,8 @@ fn hierarchy_module() -> ModuleIr {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     };
 
     ModuleIr {
@@ -523,6 +525,8 @@ fn contract_module() -> ModuleIr {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     };
     let base = class_with(
         "m.Base",
@@ -685,6 +689,8 @@ fn lenient_ir_flag_enum_set_property_lowers_to_typed_hashset() {
         docstring: None,
         is_flag: true,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     };
     let holder = ClassIr {
         name: "m.Holder".to_owned(),
@@ -774,6 +780,8 @@ fn color_enum() -> EnumIr {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }
 }
 

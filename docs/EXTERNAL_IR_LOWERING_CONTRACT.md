@@ -71,12 +71,49 @@ read from the `T_owned` column.
 |---|---|---|
 | ordinary enum | mirror `enum` | mirror `enum` |
 | `IntEnum` with full, unique values fitting one `i64`/`u64` repr | explicit discriminants + derived `Ord` | same |
-| `is_flag` or `is_open` enum | **hard error** (honest refusal) | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
+| `is_flag` or `is_open` enum, no `plain_mirror` | **hard error** (honest refusal) | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
+| `is_flag` or `is_open` enum with `plain_mirror: true` | plain mirror `enum` (identical to the lenient lowering); its `set[...]` properties lower to `HashSet<MirrorEnum>` | same |
 | enum with unrepresentable/colliding member idents, a dangling alias target, or no members | **hard error** (honest refusal) | still a **hard error** — this is `--enum-class-fallback`'s job, not `--lenient-ir`'s (see below) |
 
 A flag enum's mirror represents **individual members**; a bitwise **combination** outside the member set
 is not representable through `HashSet<MirrorEnum>`. If you need the lossy
 combined value, see "Raw-fallback" below.
+
+### Per-enum string-backing (`EnumIr.string_backed`)
+
+Each enum object in the IR carries its own optional `string_backed` field (`bool`, JSON default
+`false`, `#[serde(default)]`) alongside `is_flag`/`is_open`. When `true`, that enum's mirror
+round-trips through its member **name string** (`as_py_name`/`from_py_name`) instead of importing
+a backing Python `enum` class and reading `.name` off an instance — the same runtime conversion the
+global `--enum-string-backed` flag (`Config::enum_ir_string_backed`) selects, but scoped to a single
+enum rather than the whole document. This is the first-class mechanism for producers such as
+Blender's RNA, where individual enum-shaped properties are plain strings with no importable class,
+while other enums in the same document are real Python enum classes.
+
+Effective string-backing for a given enum is the **logical OR** of the global flag and this field:
+`cfg.enum_ir_string_backed || enum_ir.string_backed`. Either source alone is sufficient; setting both
+is redundant, not conflicting. Absence of the field (or an explicit `false`) with the global flag also
+off preserves the historical class-import mirror byte-for-byte — this field's addition is byte-neutral
+for every pre-existing IR document.
+
+### Per-enum flag/open opt-in (`EnumIr.plain_mirror`)
+
+Each enum object also carries its own optional `plain_mirror` field (`bool`, JSON default `false`,
+`#[serde(default)]`), alongside `is_flag`/`is_open`/`string_backed`. Setting it to `true` on an enum
+that also sets `is_flag` and/or `is_open` is an explicit, per-enum producer sign-off: "I know this
+enum's flag/open semantics are dropped by this generator, emit the plain mirror anyway." With it,
+**strict** external IR (the default, non-lenient config) accepts that one enum and lowers it exactly
+like `--lenient-ir` lowers the same flag/open enum today — same plain `enum`, same `HashSet<MirrorEnum>`
+for its `set[...]` properties. Without it, strict validation keeps rejecting `is_flag`/`is_open`
+unchanged; `--lenient-ir` is unaffected either way (a document already accepted under `--lenient-ir`
+keeps working with or without `plain_mirror` set). Absence of the field (or an explicit `false`)
+preserves the historical strict-rejection behavior byte-for-byte — this field's addition is
+byte-neutral for every pre-existing IR document.
+
+Use `plain_mirror` instead of `--lenient-ir` when only some enums in a document are flag/open and you
+want strict validation to keep catching everything else `--lenient-ir` would silently relax (see
+"Parameter grammar" below — as of this contract, that other `--lenient-ir` relaxation is now
+unconditional and no longer needs opting into at all).
 
 ### Non-representable enum fallback (`--enum-class-fallback`)
 
@@ -93,15 +130,16 @@ under the `enum_ir_mirror_fallback` diagnostic code. Consequences:
 
 This is a **public-API change** (signatures that named the enum now name an opaque newtype), which is why
 it is opt-in and carries a warning per fallen-back enum. It is deliberately **not** folded into
-`--lenient-ir`. It does not touch the two other IR enum aborts: `is_flag`/`is_open` (that is `--lenient-ir`)
-and an unrepresentable *enum name* (a class symbol fails identically, so a fallback cannot help).
+`--lenient-ir`. It does not touch the two other IR enum aborts: `is_flag`/`is_open` (that is
+`--lenient-ir` or the per-enum `plain_mirror` field above) and an unrepresentable *enum name* (a class
+symbol fails identically, so a fallback cannot help).
 
 ## Parameter grammar
 
-| IR shape | Default (strict) | `--lenient-ir` |
-|---|---|---|
-| required positional after a defaulted one | **hard error** | lowered unchanged (a Python default never reaches the Rust signature, so order is irrelevant) |
-| multiple `*args` / `**kwargs`; a variadic with a default; duplicate/colliding names | **hard error** | **still a hard error** (leniency is surgical — only the order rule relaxes) |
+| IR shape | Lowering |
+|---|---|
+| required positional after a defaulted one | lowered unchanged, unconditionally (strict **and** `--lenient-ir`) — a Python default never reaches the Rust signature (`has_default` is emission-metadata only), so order is irrelevant |
+| multiple `*args` / `**kwargs`; a variadic with a default; duplicate/colliding names | **hard error**, unconditionally (strict **and** `--lenient-ir` — leniency never covered the structural parameter grammar, only the order rule above, which is now unconditional) |
 
 ## Determinism
 
@@ -118,7 +156,7 @@ output (name sets are sorted before emission). Guarded by
 | `--lenient-ir` | `lenient_external_ir` | accept the RNA-shaped IR in the tables above | off (strict) |
 | `--no-inherent-forwarders` | `generate_inherent_forwarders` (inverted) | drop the inherent per-method forwarders; members reached via `*Methods` traits | forwarders on |
 | `--enum-class-fallback` | `enum_ir_class_fallback` | degrade a non-representable enum to an owning class newtype instead of aborting (see "Non-representable enum fallback") | off (abort) |
-| `--enum-string-backed` | `enum_ir_string_backed` | round-trip a mirror enum's values as the member **name string** rather than importing a backing Python `enum` class — required when the IR's enums have no importable class (e.g. Blender RNA enums, whose names are synthetic) | off (import backing class) |
+| `--enum-string-backed` | `enum_ir_string_backed` | whole-document override: round-trip **every** mirror enum's values as the member **name string** rather than importing a backing Python `enum` class — for documents where no enum has an importable class. Prefer the per-enum `EnumIr.string_backed` field (see "Per-enum string-backing" above) when only some enums need it; the two combine with a logical OR | off (import backing class) |
 
 These flags, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are
 not renamed, removed, or repurposed without a major version bump and a CHANGELOG note.

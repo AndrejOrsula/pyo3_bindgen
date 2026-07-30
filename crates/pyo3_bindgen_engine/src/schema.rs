@@ -223,6 +223,17 @@ pub struct EnumIr {
     /// unsupported semantic instead of discarding unknown runtime values.
     #[serde(default)]
     pub is_open: bool,
+    /// Mirror this enum's Python representation as its member STRING (e.g. Blender
+    /// RNA enum properties) instead of importing a Python enum class. Per-enum
+    /// equivalent of [`crate::Config::enum_ir_string_backed`]; either source enables it.
+    #[serde(default)]
+    pub string_backed: bool,
+    /// Explicit producer opt-in to accept `is_flag`/`is_open` under strict external-IR
+    /// validation and lower the enum as a plain mirror enum with the flag/open semantics
+    /// deliberately dropped. Without it, strict validation rejects `is_flag`/`is_open`;
+    /// lenient external IR is unaffected either way.
+    #[serde(default)]
+    pub plain_mirror: bool,
 }
 
 /// Mirrors the engine's internal enum backing kinds.

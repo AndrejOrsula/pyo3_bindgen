@@ -930,6 +930,8 @@ fn sample_schema() -> SchemaIr {
                     docstring: None,
                     is_flag: false,
                     is_open: false,
+                    string_backed: false,
+                    plain_mirror: false,
                 }],
                 classes: vec![
                     ClassIr {
@@ -1033,6 +1035,8 @@ fn external_ir_enum_value_repr_remains_caller_controlled() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
 
     let generated = Codegen::default()
@@ -1072,6 +1076,8 @@ fn external_ir_enum_alias_requires_exact_python_target() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let error = Codegen::default()
@@ -1110,6 +1116,8 @@ fn rna_enum_schema() -> SchemaIr {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
     module.classes.push(ClassIr {
         name: "pkg.Object".to_owned(),
@@ -1181,6 +1189,98 @@ fn external_ir_string_backed_enum_round_trips_via_member_string() {
 /// resolves the member off the imported Python enum class.
 #[test]
 fn external_ir_class_import_enum_is_retained_by_default() {
+    let tokens = generate_rna_enum(false);
+
+    assert!(
+        tokens.contains("expected Python enum member of"),
+        "default enum must keep the class-import is_instance guard: {tokens}"
+    );
+    assert!(
+        tokens.contains(":: std :: string :: String , > (& name_attr)"),
+        "default extract must read `.name` off the enum member: {tokens}"
+    );
+    assert!(
+        !tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
+        "default into_py_any must not build a PyString from as_py_name: {tokens}"
+    );
+}
+
+/// Same RNA-flavoured fixture as [`rna_enum_schema`], except the enum object itself carries
+/// `string_backed` instead of (or in addition to) the global `Config::enum_ir_string_backed`
+/// flag.
+fn rna_enum_schema_with_field(string_backed_field: bool) -> SchemaIr {
+    let mut schema = rna_enum_schema();
+    schema.modules[0].enums[0].string_backed = string_backed_field;
+    schema
+}
+
+fn generate_rna_enum_with(cfg_string_backed: bool, enum_string_backed_field: bool) -> String {
+    // Provenance embeds a content hash of the *IR document itself*, which legitimately
+    // differs between the global-flag and per-enum-field fixtures (the field's boolean
+    // value is part of the hashed schema even when it has no effect on emitted code).
+    // Disable it here so the comparison targets emitted code, not IR-document hashing.
+    let cfg = Config::builder()
+        .enum_ir_string_backed(cfg_string_backed)
+        .generate_provenance(false)
+        .build();
+    Codegen::new(cfg)
+        .modules_from_ir(rna_enum_schema_with_field(enum_string_backed_field))
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string()
+}
+
+/// The per-enum `string_backed` field, with no global `Config::enum_ir_string_backed`, drives
+/// the exact same string round-trip as the global flag: `into_py_any` builds a `PyString` from
+/// `as_py_name`, `extract` reads a `String` straight off the object and maps it back via
+/// `from_py_name`, and no Python enum class is imported.
+#[test]
+fn enum_ir_per_enum_string_backed_field_parses_and_emits_string_round_trip() {
+    let tokens = generate_rna_enum_with(false, true);
+
+    assert!(
+        tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
+        "per-enum string-backed into_py_any must build a PyString from as_py_name: {tokens}"
+    );
+    assert!(
+        tokens.contains(":: std :: string :: String , > (obj . as_any ())"),
+        "per-enum string-backed extract must read a String straight off obj: {tokens}"
+    );
+    assert!(
+        tokens.contains("Self :: from_py_name (& member_name)"),
+        "per-enum string-backed extract must map the member string via from_py_name: {tokens}"
+    );
+    assert!(
+        !tokens.contains("expected Python enum member of"),
+        "per-enum string-backed enum must not emit the class-import is_instance guard: {tokens}"
+    );
+    assert!(
+        !tokens.contains(":: std :: string :: String , > (& name_attr)"),
+        "per-enum string-backed extract must not read `.name` off an enum member: {tokens}"
+    );
+}
+
+/// The per-enum field and the global flag are combined with a logical OR and must produce
+/// byte-for-byte identical output: (a) global ON, field absent (defaults `false`), versus
+/// (b) global OFF, field `true` on the enum.
+#[test]
+fn enum_ir_per_enum_string_backed_matches_global_flag_byte_for_byte() {
+    let via_global = generate_rna_enum_with(true, false);
+    let via_per_enum = generate_rna_enum_with(false, true);
+
+    assert_eq!(
+        via_global, via_per_enum,
+        "global-flag and per-enum-field string-backing must generate identical output"
+    );
+}
+
+/// With the per-enum `string_backed` field absent (serde-defaulted `false`) and the global
+/// flag also off, output is unchanged from the historical class-import mirror: `extract`
+/// guards with `is_instance` and reads `.name`, and `into_py_any` resolves the member off the
+/// imported Python enum class. Guards serde-default correctness for the new field.
+#[test]
+fn enum_ir_string_backed_field_absent_is_byte_neutral() {
     let tokens = generate_rna_enum(false);
 
     assert!(
@@ -1332,6 +1432,8 @@ fn external_ir_enum_must_belong_to_its_owning_module() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
 
     let error = Codegen::default()
@@ -2652,6 +2754,8 @@ fn int_enum_large_nonnegative_value_gets_repr_u64() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let tokens = Codegen::default()
@@ -2696,6 +2800,8 @@ fn int_enum_mixed_signed_and_large_unsigned_values_degrades() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let generated = Codegen::default()
@@ -2752,6 +2858,8 @@ fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let tokens = Codegen::default()
@@ -2801,6 +2909,8 @@ fn int_enum_duplicate_values_emit_no_discriminants_and_no_ord() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let tokens = Codegen::default()
@@ -2848,6 +2958,8 @@ fn int_enum_plus_prefixed_value_emits_canonical_discriminant() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
 
     let tokens = Codegen::default()
@@ -3044,6 +3156,8 @@ fn enum_base_is_rejected_at_ir_validation() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
     module.classes = vec![class("pkg.Widget", vec!["pkg.Color".to_owned()])];
     let ir = SchemaIr {
@@ -3077,6 +3191,8 @@ fn unsupported_flag_and_open_enums_are_rejected_in_external_ir() {
             docstring: None,
             is_flag,
             is_open,
+            string_backed: false,
+            plain_mirror: false,
         });
 
         let error = Codegen::default()
@@ -3112,6 +3228,8 @@ fn lenient_external_ir_emits_flag_and_open_enums_as_plain_mirrors() {
             docstring: None,
             is_flag,
             is_open,
+            string_backed: false,
+            plain_mirror: false,
         });
 
         let tokens = Codegen::new(Config {
@@ -3204,6 +3322,143 @@ fn lenient_external_ir_accepts_required_positional_after_default() {
             .to_string()
             .contains("variadic parameter 'args' cannot have a default"),
         "unexpected error: {error}"
+    );
+}
+
+/// A `plain_mirror: true` enum is an explicit producer sign-off to drop flag/open
+/// semantics; strict external IR (the default, non-lenient config) must accept it and
+/// lower it exactly like lenient mode lowers the same flag/open enum today.
+#[test]
+fn enum_ir_plain_mirror_accepts_flag_semantics_in_strict_mode() {
+    let mut module = empty_module("pkg", true);
+    module.enums.push(EnumIr {
+        name: "pkg.Permission".to_owned(),
+        kind: EnumKindIr::IntEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "READ".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "WRITE".to_owned(),
+                value_repr: "2".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: true,
+        is_open: false,
+        string_backed: false,
+        plain_mirror: true,
+    });
+
+    let tokens = Codegen::new(Config::default())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("plain_mirror must accept flag enum semantics under strict external IR")
+        .generate()
+        .expect("plain_mirror flag enum must generate")
+        .to_string();
+
+    assert!(
+        tokens.contains("enum Permission") && tokens.contains("Read") && tokens.contains("Write"),
+        "a plain_mirror flag enum must lower to a plain mirror enum under strict IR: {tokens}"
+    );
+}
+
+/// Without `plain_mirror`, strict external IR keeps rejecting `is_flag`/`is_open`; the
+/// error must still name the enum and now also mention `plain_mirror` as an escape hatch.
+#[test]
+fn enum_ir_flag_without_plain_mirror_still_rejected_in_strict_mode() {
+    let mut module = empty_module("pkg", true);
+    module.enums.push(EnumIr {
+        name: "pkg.Permission".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![EnumVariantIr {
+            py_name: "READ".to_owned(),
+            value_repr: "1".to_owned(),
+        }],
+        aliases: vec![],
+        docstring: None,
+        is_flag: true,
+        is_open: false,
+        string_backed: false,
+        plain_mirror: false,
+    });
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("is_flag without plain_mirror must still be rejected under strict IR");
+    let message = error.to_string();
+    assert!(
+        message.contains("pkg.Permission"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("plain_mirror"),
+        "unexpected error: {message}"
+    );
+}
+
+/// `has_default` is emission-metadata-only and lowering is order-independent, so a
+/// required positional parameter after a defaulted one is now accepted unconditionally --
+/// strict external IR produces byte-identical output to the lenient run of the same
+/// document.
+#[test]
+fn required_after_defaulted_param_accepted_in_strict_mode() {
+    let mut module = empty_module("pkg", false);
+    module.functions.push(FunctionIr {
+        name: "pkg.run".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "first".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: true,
+            },
+            ParameterIr {
+                name: "second".to_owned(),
+                kind: ParameterKindIr::PositionalOrKeyword,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "int".to_owned(),
+        docstring: None,
+    });
+
+    let strict_tokens = Codegen::new(Config {
+        generate_provenance: false,
+        ..Config::default()
+    })
+    .modules_from_ir(SchemaIr {
+        modules: vec![module.clone()],
+    })
+    .expect("strict IR must accept a required positional after a defaulted one")
+    .generate()
+    .expect("strict required-after-default must generate")
+    .to_string();
+
+    let lenient_tokens = Codegen::new(Config {
+        lenient_external_ir: true,
+        generate_provenance: false,
+        ..Config::default()
+    })
+    .modules_from_ir(SchemaIr {
+        modules: vec![module],
+    })
+    .expect("lenient IR must accept a required positional after a defaulted one")
+    .generate()
+    .expect("lenient required-after-default must generate")
+    .to_string();
+
+    assert_eq!(
+        strict_tokens, lenient_tokens,
+        "strict and lenient must lower this document identically"
     );
 }
 
@@ -3924,13 +4179,6 @@ fn remaining_external_ir_parameter_grammar_errors_are_rejected() {
             "variadic parameter 'kwargs' cannot have a default",
         ),
         (
-            vec![
-                parameter("first", ParameterKindIr::PositionalOrKeyword, true),
-                parameter("second", ParameterKindIr::PositionalOrKeyword, false),
-            ],
-            "required positional parameter 'second' follows a defaulted parameter",
-        ),
-        (
             vec![parameter(
                 "not-valid",
                 ParameterKindIr::PositionalOrKeyword,
@@ -3939,6 +4187,9 @@ fn remaining_external_ir_parameter_grammar_errors_are_rejected() {
             "parameter 'not-valid' cannot be represented as a Rust identifier",
         ),
     ];
+    // A required positional parameter after a defaulted one is no longer a grammar error:
+    // `has_default` is emission-metadata-only, so strict external IR now accepts it
+    // unconditionally (see `required_after_defaulted_param_accepted_in_strict_mode`).
 
     for (params, expected) in cases {
         let mut module = empty_module("pkg", false);
@@ -4100,6 +4351,8 @@ fn empty_enum_name_is_rejected() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
     let ir = SchemaIr {
         modules: vec![module],
@@ -4448,6 +4701,8 @@ fn external_ir_codegen_contract_is_frozen() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }];
     module.functions = vec![FunctionIr {
         name: "pkg.helper".to_owned(),
@@ -5842,6 +6097,8 @@ fn external_ir_int_enum_gets_value_discriminants_for_correct_ord() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
 
     let tokens = Codegen::default()
@@ -5894,6 +6151,8 @@ fn external_ir_str_enum_does_not_derive_ord() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
 
     let tokens = Codegen::default()
@@ -6058,6 +6317,8 @@ fn colliding_color_enum(name: &str) -> EnumIr {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     }
 }
 
@@ -6280,6 +6541,8 @@ fn ir_enum_fallback_covers_classify_variants_error_sites() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
     // Alias pointing at a canonical member that does not exist.
     build(EnumIr {
@@ -6297,6 +6560,8 @@ fn ir_enum_fallback_covers_classify_variants_error_sites() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
     // A member whose only character is alphanumeric-but-non-XID (`\u{b2}`, superscript two),
     // so `enum_variant_ident` returns `None`.
@@ -6311,6 +6576,8 @@ fn ir_enum_fallback_covers_classify_variants_error_sites() {
         docstring: None,
         is_flag: false,
         is_open: false,
+        string_backed: false,
+        plain_mirror: false,
     });
 }
 

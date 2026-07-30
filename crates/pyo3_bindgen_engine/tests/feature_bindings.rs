@@ -322,6 +322,8 @@ fn disabled_enum_import_origin_is_not_reexported_or_mapped() {
             docstring: None,
             is_flag: false,
             is_open: false,
+            string_backed: false,
+            plain_mirror: false,
         }],
         functions: vec![FunctionIr {
             name: "disabled_enum_import.make".to_owned(),
@@ -395,6 +397,8 @@ fn disabled_enum_does_not_collide_with_enabled_class_import() {
             docstring: None,
             is_flag: false,
             is_open: false,
+            string_backed: false,
+            plain_mirror: false,
         }],
         functions: vec![],
         properties: vec![],
@@ -887,6 +891,8 @@ fn prelude_name_reservations_only_include_emitted_items() {
                 docstring: None,
                 is_flag: false,
                 is_open: false,
+                string_backed: false,
+                plain_mirror: false,
             }),
             "submodule" => module.submodules.push(ModuleIr {
                 name: "prelude_flags.prelude".to_owned(),
@@ -1256,6 +1262,8 @@ fn sanitized_local_type_references_compile_for_consumers() {
             docstring: None,
             is_flag: false,
             is_open: false,
+            string_backed: false,
+            plain_mirror: false,
         }],
         functions: vec![
             echo("echo_class", "sanitized_types.Self"),
@@ -1356,6 +1364,8 @@ fn disabled_enum_references_fall_back_dynamic_for_consumers() {
             docstring: None,
             is_flag: false,
             is_open: false,
+            string_backed: false,
+            plain_mirror: false,
         }],
         functions: vec![FunctionIr {
             name: "disabled_enum.echo".to_owned(),
