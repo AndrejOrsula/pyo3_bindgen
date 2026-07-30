@@ -56,6 +56,7 @@ read from the `T_owned` column.
 | constructor (`__init__`) | inherent `pub fn new(…)` on the newtype |
 | static / class method | inherent `pub fn` on the newtype |
 | class with in-IR bases | `#[repr(transparent)]` newtype + `<Base>Methods` supertraits + zero-cost upcasts |
+| wrapper boilerplate | inherent `from_py_any` and `into_py_any`; `bind`/`as_any` are `PyObjectBase` default methods and `clone_ref` is a `PyTypeMarker` default method (both traits `pub` at the generated root, implemented by every newtype) — bring them into scope to call them. `into_py_any` stays inherent on purpose: PyO3's `IntoPyObjectExt` blanket impl supplies the same name, so a trait-level copy would be ambiguous (E0034) for consumers importing it |
 | **base class not in the IR** | **hard error** — the one non-degradable rule (fix your IR: include the base, or drop the `base_classes` entry) |
 
 > **Emission-scope caveat.** "Not in the IR" means absent from the *schema*. A base that *is* in the IR

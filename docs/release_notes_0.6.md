@@ -34,7 +34,11 @@ The output now follows PyO3 0.29's `Bound`, `Borrowed`, `FromPyObject`, and
 `IntoPyObject` APIs. Regeneration can therefore change imports, conversion impls,
 method signatures, helper names, enum types, and formatted bytes. Treat a
 regenerated diff as an API migration and compile downstream crates before
-accepting it.
+accepting it. In particular, `bind`, `as_any`, and `clone_ref` moved off each
+deduplicated wrapper's inherent `impl` onto the shared `PyObjectBase` /
+`PyTypeMarker` traits, so call sites must bring those traits into scope.
+`from_py_any` and `into_py_any` stay inherent under every model (see "Wrapper
+semantics").
 
 ## Wrapper semantics
 
@@ -49,6 +53,30 @@ Descriptor inspection preserves instance, static, and class-method semantics,
 including built-in class-method descriptors. External IR uses Python's bound
 class-method signature and requires explicit positional receivers only for
 instance methods, constructors, and callable objects.
+
+Where the wrapper boilerplate lives depends on the object model. A **flat**
+wrapper (the non-deduplicated live path, or a live class with no in-scope
+ancestor or descendant) carries all five helpers as inherent methods, unchanged.
+A **deduplicated** wrapper (external IR, and live classes in a deduplicated
+hierarchy) already implements the generated root trait `PyObjectBase` and the
+type marker `PyTypeMarker`, so three class-independent helpers are emitted
+once as `#[inline]` default methods there instead of once per class:
+`PyObjectBase::bind`, `PyObjectBase::as_any` and `PyTypeMarker::clone_ref`
+(`PyTypeMarker` therefore now requires `PyObjectBase`). Both traits are `pub` at
+the generated root (the same place the `*Methods` traits are reachable from), so
+a consumer writes `use bindings::{PyObjectBase as _, PyTypeMarker as _};` to
+call them. The behavior of all three is unchanged.
+
+`from_py_any` and `into_py_any` stay **inherent** on every wrapper under both
+models. `from_py_any` names the concrete class and its runtime import.
+`into_py_any` is held back deliberately: PyO3's `IntoPyObjectExt` has a blanket
+`impl<T: IntoPyObject> IntoPyObjectExt for T`, so a same-named method on
+`PyTypeMarker` would make `wrapper.into_py_any()` ambiguous
+(`error[E0034]: multiple applicable items in scope`) for any consumer that
+imports `IntoPyObjectExt`. Keeping it inherent preserves this crate's ambiguity
+rule — an inherent method always wins resolution against a same-named trait
+method — and it is unchanged from earlier releases. Generic code over the marker
+trait uses `PyTypeMarker::__into_obj`, which is the same operation.
 
 The external-IR class wrapper is `#[repr(transparent)]`, which supports its
 generated zero-cost ancestor upcasts. External IR provides each class's direct

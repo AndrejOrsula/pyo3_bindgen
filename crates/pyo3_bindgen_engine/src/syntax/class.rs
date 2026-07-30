@@ -47,10 +47,30 @@ pub(crate) const COLLECTION_WRAPPER_NAME: &str = "PyCollection";
 /// * The root trait exposes the wrapped Python handle via `__pyo3_obj()` so that the
 ///   per-class `*Methods` traits can carry their members as **default-bodied**
 ///   methods reaching the handle generically (`self.__pyo3_obj().bind(py)`); it also
-///   carries the generic checked-downcast default methods.
+///   carries the generic checked-downcast default methods and the shared
+///   handle accessors `bind`/`as_any`.
 /// * The marker trait records each newtype's registered Python class name and the
 ///   unchecked wrap/unwrap used by the zero-cost upcast impls and the
-///   downcast rewrapping.
+///   downcast rewrapping, plus the shared `clone_ref` wrapper
+///   boilerplate, whose default body needs both `Self: Sized` and the handle
+///   accessor -- hence the [`ROOT_TRAIT_NAME`] supertrait bound.
+///
+/// `bind`, `as_any` and `clone_ref` are emitted ONCE here as `#[inline]` default
+/// methods instead of once per generated newtype's inherent `impl` block. Consumers
+/// must therefore have the root/marker trait in scope to call them; both are `pub`
+/// at the generated root.
+///
+/// `into_py_any` is deliberately NOT hoisted: pyo3's
+/// `IntoPyObjectExt` has a blanket `impl<T: IntoPyObject> IntoPyObjectExt for T`
+/// that supplies a same-named method, so a trait-level `into_py_any` would make
+/// `wrapper.into_py_any()` ambiguous (E0034) for any consumer that imports
+/// `IntoPyObjectExt`. Per this crate's doctrine (see the E0034 note in
+/// `Class::generate`), name ambiguity is resolved by INHERENT methods, never at the
+/// trait layer -- an inherent method takes resolution precedence over every
+/// same-named trait method -- so `into_py_any` stays a per-class inherent method
+/// under both models. Generic code over the marker trait uses `__into_obj`, which
+/// is exactly what the old default body forwarded to. `from_py_any` likewise stays
+/// per-class: it names the concrete class and its runtime import.
 ///
 /// All three live at the generated root, so the default-method bodies reference the
 /// marker trait and the helper by their (root-scoped) bare names.
@@ -67,6 +87,24 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
         pub trait #trait_ident {
             #[doc = "Borrow the wrapped Python object handle."]
             fn __pyo3_obj(&self) -> &::pyo3::Py<::pyo3::types::PyAny>;
+
+            #[doc = "Borrow the wrapped Python object, bound to `py`."]
+            #[inline]
+            fn bind<'py>(
+                &self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                self.__pyo3_obj().bind(py)
+            }
+
+            #[doc = "Borrow the wrapped Python object as an untyped `PyAny`."]
+            #[inline]
+            fn as_any<'py>(
+                &self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                self.bind(py)
+            }
 
             #[doc = "Checked downcast to a concrete newtype `U` via `isinstance`."]
             #[doc = ""]
@@ -111,13 +149,19 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
         #[doc = "Records the registered Python class name and the unchecked"]
         #[doc = "wrap/unwrap of the underlying handle, powering the zero-cost upcast"]
         #[doc = "impls and the checked downcasts. Emitted once per generation."]
-        pub trait #marker_ident: ::core::marker::Sized {
+        pub trait #marker_ident: ::core::marker::Sized + #trait_ident {
             #[doc = "Fully-qualified, dotted Python class name of this newtype."]
             const PY_CLASS: &'static str;
             #[doc = "Wrap a Python handle as this newtype without any type check."]
             fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self;
             #[doc = "Unwrap this newtype back into its underlying Python handle."]
             fn __into_obj(self) -> ::pyo3::Py<::pyo3::types::PyAny>;
+
+            #[doc = "Clone this newtype, sharing the underlying Python object."]
+            #[inline]
+            fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
+                Self::__from_obj(self.__pyo3_obj().clone_ref(py))
+            }
         }
 
         #[doc = "Resolve a dotted Python class path to its runtime type object."]
@@ -164,6 +208,9 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             _marker: ::core::marker::PhantomData<T>,
         }
 
+        // `PyCollection<T>` deliberately keeps its OWN inherent `bind`/`clone_ref`: it
+        // implements neither the root nor the marker trait (it is generic over `T` and is
+        // itself emitted once per generation), so the shared-method hoist does not apply to it.
         impl<T> #collection_ident<T> {
             #[doc = "Wrap a Python collection handle as this typed collection."]
             pub fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
@@ -2286,6 +2333,48 @@ impl Class {
         } else {
             proc_macro2::TokenStream::new()
         };
+        // `bind`/`as_any`/`clone_ref` have bodies identical modulo `Self`, so on the
+        // deduplicated model -- where every newtype already implements the root and marker
+        // traits -- they are carried ONCE as `#[inline]` default methods on those traits
+        // instead of being re-emitted on each newtype's inherent `impl`. A flat class
+        // implements neither trait (that is precisely what keeps the flat model
+        // byte-identical to the non-deduplicated build), so it keeps the inherent copies.
+        //
+        // `into_py_any` and `from_py_any` stay per-class INHERENT under both models:
+        // `from_py_any` names the concrete class and its runtime import expression, and
+        // `into_py_any` must stay inherent because pyo3's `IntoPyObjectExt` blanket impl
+        // supplies a same-named method -- hoisting it to the marker trait made
+        // `wrapper.into_py_any()` ambiguous (E0034) as soon as a consumer imported
+        // `pyo3::conversion::IntoPyObjectExt`. An inherent method wins resolution against
+        // every same-named trait method, which is exactly this crate's ambiguity doctrine.
+        let shared_wrapper_boilerplate = if uses_dedup_model {
+            proc_macro2::TokenStream::new()
+        } else {
+            quote::quote! {
+                #[inline]
+                pub fn bind<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.obj.bind(py)
+                }
+
+                #[inline]
+                pub fn as_any<'py>(
+                    &self,
+                    py: ::pyo3::marker::Python<'py>,
+                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
+                    self.bind(py)
+                }
+
+                #[inline]
+                pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
+                    Self {
+                        obj: self.obj.clone_ref(py),
+                    }
+                }
+            }
+        };
         output.extend(quote::quote! {
             #[derive(Debug)]
             #struct_repr_attr
@@ -2313,28 +2402,7 @@ impl Class {
                     ::std::result::Result::Ok(Self { obj: obj.unbind() })
                 }
 
-                #[inline]
-                pub fn bind<'py>(
-                    &self,
-                    py: ::pyo3::marker::Python<'py>,
-                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
-                    self.obj.bind(py)
-                }
-
-                #[inline]
-                pub fn as_any<'py>(
-                    &self,
-                    py: ::pyo3::marker::Python<'py>,
-                ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {
-                    self.bind(py)
-                }
-
-                #[inline]
-                pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {
-                    Self {
-                        obj: self.obj.clone_ref(py),
-                    }
-                }
+                #shared_wrapper_boilerplate
 
                 #[inline]
                 pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny> {

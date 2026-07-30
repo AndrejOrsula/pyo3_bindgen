@@ -1391,20 +1391,44 @@ impl Codegen {
         // estimated saving (the flat re-emissions it removes, already byte-estimated per
         // member incl. docstrings) and the one-time root-support block. The costs are the
         // extra inherent forwarder per surviving own member, the per-ancestor empty impl +
-        // two upcast impls, and the per-participant root/marker/repr tax. Coarse
+        // two upcast impls, and the per-participant root/marker/repr term. Coarse
         // approximations -- a misestimate only costs some size, never correctness.
         const COST_PER_OWN: i64 = 140;
         const COST_PER_ANCESTOR: i64 = 415;
-        const COST_PER_CLASS: i64 = 320;
+        // Per participant, the deduplicated model ADDS `#[repr(transparent)]`, the root-trait
+        // impl and the marker impl, and REMOVES the three inherent
+        // wrapper-boilerplate methods `bind`/`as_any`/`clone_ref` that only the flat model
+        // still emits per class (`from_py_any` and `into_py_any` stay inherent under both
+        // models, so they never enter this term). Measured on real formatted CLI output by
+        // averaging, per module, the byte length of every `impl PyObjectBase for _` block,
+        // every `impl PyTypeMarker for _` block and every `#[repr(transparent)]` line
+        // (additions) against every inherent `#[inline] pub fn bind/as_any/clone_ref` block
+        // on that module's flat classes (removals, same nesting depth):
+        //   logging  623.8 added - 614.7 removed =  +9.1 B/participant (23 participants)
+        //   email    694.7 added - 668.0 removed = +26.7 B/participant (14 participants)
+        //   pathlib  547.0 added - 588.0 removed = -41.0 B/participant  (6 participants,
+        //            removals taken from argparse's flat classes at the same depth --
+        //            pathlib has no flat class of its own)
+        // Participant-weighted mean +7.8 B. The additions grow with the `PY_CLASS` dotted
+        // path while the removals do not, so the constant is set at the conservative (high)
+        // end of the measured range rather than at the mean.
+        const COST_PER_CLASS: i64 = 30;
         // The synthetic root trait + type marker + dotted-path resolver is emitted ONCE per
         // generation as soon as ANY component deduplicates (see `emit_root_support`), and
         // the non-deduplicated build never emits it. It is a generation-global fixed cost
         // the per-component sums omit, so charge it globally: only deduplicate when the
         // summed saving across every beneficial component clears it. Otherwise a generation
         // with only marginal hierarchies would grow by this fixed block rather than shrink
-        // -- the exact "strict size win" violation this guards against. Measured at ~3626
-        // bytes; rounded up here for a small conservative margin.
-        const ROOT_SUPPORT_COST: i64 = 3640;
+        // -- the exact "strict size win" violation this guards against.
+        //
+        // Measured on the real formatted CLI output of the `logging` module
+        // (`pyo3_bindgen --module-name logging`): the contiguous prefix from the first line
+        // of the root trait's doc comment (`///Synthetic universal base trait ...`) through
+        // the closing brace of `__pyo3_bindgen_resolve_py_type` -- i.e. the root trait, the
+        // marker trait and the resolver, which is exactly what `emit_root_support` emits --
+        // spans lines 1-106 and 4322 bytes. The block is module-independent (no per-module
+        // text), so this is an exact figure, not an estimate.
+        const ROOT_SUPPORT_COST: i64 = 4322;
 
         let component_net: HashMap<usize, i64> = totals
             .iter()

@@ -93,7 +93,15 @@ pub(crate) fn rust_path(path: &Path, final_kind: SymbolKind) -> Option<Path> {
     Some(Path::from(segments.as_slice()))
 }
 
-/// Inherent methods emitted on every generated class wrapper.
+/// Wrapper-boilerplate method names carried by every generated class wrapper.
+///
+/// On the flat model all five are inherent methods on the newtype. On the
+/// deduplicated model only `from_py_any` and `into_py_any` stay inherent (the
+/// latter because pyo3's `IntoPyObjectExt` blanket impl supplies the same name, so a
+/// trait-level copy would be ambiguous); the other three are `#[inline]` default
+/// methods on the shared root/marker traits the newtype implements. Either way the
+/// name is taken, so the reservation is unconditional --
+/// a Python member with one of these names is renamed under both models.
 pub(crate) const INHERENT_CLASS_METHODS: [&str; 5] =
     ["as_any", "bind", "clone_ref", "from_py_any", "into_py_any"];
 

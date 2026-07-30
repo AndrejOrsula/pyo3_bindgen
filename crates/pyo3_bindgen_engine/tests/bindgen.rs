@@ -2197,6 +2197,240 @@ fn live_dedup_declines_a_marginal_hierarchy_and_stays_flat() {
 }
 
 #[test]
+fn dedup_model_hoists_wrapper_boilerplate_to_root_trait_defaults() {
+    // `bind`/`as_any`/`clone_ref` have bodies identical modulo `Self`. On the
+    // deduplicated model every newtype already implements the root/marker traits, so those
+    // three are emitted ONCE as `#[inline]` default methods there instead of on each
+    // newtype's inherent `impl`. `from_py_any` names the concrete class and its runtime
+    // import, and `into_py_any` collides with pyo3's `IntoPyObjectExt` blanket impl unless
+    // it stays inherent (E0034), so both stay per class. A flat class implements neither
+    // trait and therefore keeps all its inherent copies.
+    let methods = documented_methods(20);
+    let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
+    let dedup = generate_bindings(&code, "mod_dedup_hoist");
+    let flat = generate_bindings_with_config(&code, "mod_dedup_hoist", config_without_dedup());
+
+    assert!(
+        dedup.contains("pub trait PyObjectBase"),
+        "the hierarchy must deduplicate and emit root support:\n{dedup}"
+    );
+    // The shared declaration-plus-body lives on the traits, exactly once each.
+    for declaration in [
+        "fn bind<'py>(\n        &self,\n        py: ::pyo3::marker::Python<'py>,\n    ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {\n        self.__pyo3_obj().bind(py)\n    }",
+        "fn as_any<'py>(\n        &self,\n        py: ::pyo3::marker::Python<'py>,\n    ) -> &::pyo3::Bound<'py, ::pyo3::types::PyAny> {\n        self.bind(py)\n    }",
+        "fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self {\n        Self::__from_obj(self.__pyo3_obj().clone_ref(py))\n    }",
+    ] {
+        assert_eq!(
+            dedup.matches(declaration).count(),
+            1,
+            "the hoisted default method must be emitted exactly once:\n{declaration}\n\nGenerated:\n{dedup}"
+        );
+    }
+    // `PyTypeMarker` gained the root supertrait so `clone_ref` can reach the handle while
+    // staying `Sized`.
+    assert!(
+        dedup.contains("pub trait PyTypeMarker: ::core::marker::Sized + PyObjectBase {"),
+        "the marker trait must require the root trait:\n{dedup}"
+    );
+    // Nothing per class anymore, except `from_py_any` and `into_py_any`.
+    for hoisted in [
+        "pub fn bind<'py>(",
+        "pub fn as_any<'py>(",
+        "pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self",
+    ] {
+        assert!(
+            !dedup.contains(hoisted),
+            "the deduplicated model must not re-emit '{hoisted}' on a newtype:\n{dedup}"
+        );
+    }
+    // `into_py_any` must NOT be hoisted: pyo3's `IntoPyObjectExt` blanket impl supplies the
+    // same name, and an inherent method is what wins resolution against it (E0034 guard).
+    assert!(
+        !dedup.contains("fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny> {\n        self.__into_obj()\n    }"),
+        "`into_py_any` must not be a trait default method (E0034 vs pyo3's IntoPyObjectExt):\n{dedup}"
+    );
+    assert_eq!(
+        dedup
+            .matches("pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny>")
+            .count(),
+        2,
+        "`into_py_any` stays a per-class inherent method (Base + Sub):\n{dedup}"
+    );
+    assert_eq!(
+        dedup.matches("pub fn from_py_any<'py>(").count(),
+        2,
+        "`from_py_any` stays per class (Base + Sub):\n{dedup}"
+    );
+
+    // The flat model is untouched: it has no root trait to carry the defaults.
+    assert!(
+        !flat.contains("trait PyObjectBase"),
+        "the flat model must not emit root support:\n{flat}"
+    );
+    assert_eq!(
+        flat.matches("pub fn bind<'py>(").count(),
+        2,
+        "a flat class keeps its inherent `bind`:\n{flat}"
+    );
+    assert_eq!(
+        flat.matches("pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny>")
+            .count(),
+        2,
+        "a flat class keeps its inherent `into_py_any`:\n{flat}"
+    );
+}
+
+#[test]
+fn dedup_wrapper_api_compiles_and_runs_with_into_py_object_ext_in_scope() {
+    // Run oracle for the shared-method hoist on a DEDUPLICATED hierarchy: a consumer brings the shared
+    // root/marker traits into scope AND `pyo3::conversion::IntoPyObjectExt` (whose blanket
+    // `impl<T: IntoPyObject> IntoPyObjectExt for T` supplies a same-named `into_py_any`),
+    // then calls all four wrapper-boilerplate methods. This locks the fix for the E0034
+    // ambiguity: `into_py_any` must stay INHERENT on the newtype, because an inherent method
+    // is what takes resolution precedence over the blanket-impl trait method. If it were
+    // hoisted back onto `PyTypeMarker` this test fails to compile with
+    // `error[E0034]: multiple applicable items in scope`.
+    let methods = documented_methods(20);
+    let code = format!(
+        "class Base:\n\
+        \x20   def __init__(self, value: int):\n\
+        \x20       self._value = value\n\
+        {methods}\
+        class Sub(Base):\n\
+        \x20   def __init__(self, value: int):\n\
+        \x20       super().__init__(value)\n\
+        \x20   def sub_only(self) -> int:\n\
+        \x20       return self._value\n"
+    );
+    let generated_code = generate_bindings(&code, "mod_dedup_oracle");
+    assert!(
+        generated_code.contains("pub trait PyObjectBase"),
+        "the oracle hierarchy must actually deduplicate:\n{generated_code}"
+    );
+
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_dedup_oracle_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_dedup_oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_dedup_oracle::{{self, Base, Sub}};
+    // The shared root/marker traits live at the generated root, not inside the module.
+    use super::{{PyObjectBase as _, PyTypeMarker as _}};
+    // The blanket-impl trait that made the hoisted `into_py_any` ambiguous.
+    use pyo3::conversion::IntoPyObjectExt;
+    use pyo3::types::PyAnyMethods;
+
+    #[test]
+    fn hoisted_wrapper_boilerplate_is_callable() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_dedup_oracle::pyo3_embed_python_source_code(py)?;
+
+            let sub = Sub::new(py, 7)?;
+            // `PyObjectBase::bind` / `PyObjectBase::as_any` (hoisted trait defaults).
+            assert_eq!(
+                sub.bind(py)
+                    .getattr(pyo3::intern!(py, "_value"))?
+                    .extract::<i64>()?,
+                7
+            );
+            let class_name: String = sub
+                .as_any(py)
+                .getattr(pyo3::intern!(py, "__class__"))?
+                .getattr(pyo3::intern!(py, "__name__"))?
+                .extract()?;
+            assert_eq!(class_name, "Sub");
+
+            // `PyTypeMarker::clone_ref` (hoisted trait default): shares the handle.
+            let shared = sub.clone_ref(py);
+            sub.bind(py).setattr(pyo3::intern!(py, "_value"), 11)?;
+            assert_eq!(
+                shared
+                    .bind(py)
+                    .getattr(pyo3::intern!(py, "_value"))?
+                    .extract::<i64>()?,
+                11
+            );
+
+            // Inherent `into_py_any`: unambiguous even with `IntoPyObjectExt` imported.
+            let raw = shared.into_py_any();
+            assert_eq!(
+                raw.bind(py)
+                    .getattr(pyo3::intern!(py, "_value"))?
+                    .extract::<i64>()?,
+                11
+            );
+
+            // Same four calls on the base newtype of the deduplicated hierarchy.
+            let base = Base::new(py, 3)?;
+            assert!(base.as_any(py).hasattr(pyo3::intern!(py, "m0"))?);
+            let base_raw = base.clone_ref(py).into_py_any();
+            assert_eq!(
+                base_raw
+                    .bind(py)
+                    .getattr(pyo3::intern!(py, "_value"))?
+                    .extract::<i64>()?,
+                3
+            );
+
+            // `IntoPyObjectExt`'s own `into_py_any` still resolves for non-wrapper types,
+            // proving the import is live (and not silently unused).
+            let boxed = 5_i64.into_py_any(py)?;
+            assert_eq!(boxed.bind(py).extract::<i64>()?, 5);
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "dedup wrapper-API oracle failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&crate_dir);
+}
+
+#[test]
 fn live_dedup_emits_no_root_support_when_classes_disabled() {
     // With class generation disabled the deduplication pass must not run: it would mark
     // participants and emit the (now dead) root-support block, growing the output over the
