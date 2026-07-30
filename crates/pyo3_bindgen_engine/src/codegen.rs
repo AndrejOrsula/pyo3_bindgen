@@ -9,6 +9,26 @@ use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+/// The synthetic root trait + type marker + dotted-path resolver is emitted ONCE per
+/// generation as soon as ANY component deduplicates (see `emit_root_support`), and the
+/// non-deduplicated build never emits it. It is a generation-global fixed cost the
+/// per-component sums omit, so the dedup decision charges it globally: only deduplicate when
+/// the summed saving across every beneficial component clears it. Otherwise a generation with
+/// only marginal hierarchies would grow by this fixed block rather than shrink -- the exact
+/// "strict size win" violation this guards against.
+///
+/// Measured on the real formatted CLI output of the `logging` module
+/// (`pyo3_bindgen --module-name logging`): the contiguous prefix from the first line of the
+/// root trait's doc comment (`///Synthetic universal base trait ...`) through the closing
+/// brace of `__pyo3_bindgen_resolve_py_type` -- i.e. the root trait, the marker trait and the
+/// resolver, which is exactly what `emit_root_support` emits -- spans lines 1-106 and 4322
+/// bytes. The block is module-independent (no per-module text), so this is an exact figure,
+/// not an estimate.
+///
+/// It has gone stale twice; `tests::root_support_cost_matches_the_emitted_root_block` re-measures
+/// the real emission and fails when the two drift apart.
+const ROOT_SUPPORT_COST: i64 = 4322;
+
 const MERGED_EXTERNAL_IR_FINGERPRINT_KIND: &str = "pyo3_bindgen.merged_external_ir";
 
 #[derive(serde::Serialize)]
@@ -1413,22 +1433,8 @@ impl Codegen {
         // path while the removals do not, so the constant is set at the conservative (high)
         // end of the measured range rather than at the mean.
         const COST_PER_CLASS: i64 = 30;
-        // The synthetic root trait + type marker + dotted-path resolver is emitted ONCE per
-        // generation as soon as ANY component deduplicates (see `emit_root_support`), and
-        // the non-deduplicated build never emits it. It is a generation-global fixed cost
-        // the per-component sums omit, so charge it globally: only deduplicate when the
-        // summed saving across every beneficial component clears it. Otherwise a generation
-        // with only marginal hierarchies would grow by this fixed block rather than shrink
-        // -- the exact "strict size win" violation this guards against.
-        //
-        // Measured on the real formatted CLI output of the `logging` module
-        // (`pyo3_bindgen --module-name logging`): the contiguous prefix from the first line
-        // of the root trait's doc comment (`///Synthetic universal base trait ...`) through
-        // the closing brace of `__pyo3_bindgen_resolve_py_type` -- i.e. the root trait, the
-        // marker trait and the resolver, which is exactly what `emit_root_support` emits --
-        // spans lines 1-106 and 4322 bytes. The block is module-independent (no per-module
-        // text), so this is an exact figure, not an estimate.
-        const ROOT_SUPPORT_COST: i64 = 4322;
+        // `ROOT_SUPPORT_COST` (module scope, guarded by a drift test) is the generation-global
+        // fixed cost of the root-support block; see its documentation.
 
         let component_net: HashMap<usize, i64> = totals
             .iter()
@@ -1714,6 +1720,30 @@ mod tests {
 
     fn selection_error(message: &str) -> PyBindgenError {
         PyBindgenError::CodegenError(message.to_owned())
+    }
+
+    /// `ROOT_SUPPORT_COST` is a hand-measured byte count of the root-support block that the
+    /// adaptive dedup decision charges globally. The block itself is ordinary generated code
+    /// and has silently drifted away from the constant twice. Re-measure the real emission
+    /// here and fail when the two diverge by more than a tolerance -- the model only needs the
+    /// right order of magnitude, but a 4322-byte constant guarding a block that has grown to
+    /// (say) 6 KB flips the "strict size win" decision for marginal generations.
+    #[test]
+    fn root_support_cost_matches_the_emitted_root_block() {
+        let tokens = crate::syntax::class::generate_root_trait();
+        let file: syn::File =
+            syn::parse2(tokens).expect("the root-support block must parse as a Rust file");
+        let measured = prettyplease::unparse(&file).len() as i64;
+
+        // +-10% of the recorded constant.
+        let tolerance = ROOT_SUPPORT_COST / 10;
+        assert!(
+            (measured - ROOT_SUPPORT_COST).abs() <= tolerance,
+            "the emitted root-support block is {measured} bytes but ROOT_SUPPORT_COST is \
+             {ROOT_SUPPORT_COST} (tolerance +-{tolerance}). The block changed: re-measure the \
+             formatted emission of `syntax::class::generate_root_trait` and update \
+             ROOT_SUPPORT_COST (and its documentation) in codegen.rs.",
+        );
     }
 
     #[test]

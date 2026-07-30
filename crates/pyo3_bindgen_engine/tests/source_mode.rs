@@ -438,6 +438,9 @@ const FLAG_FIXTURE: &str = indoc::indoc! { r#"
 
     class Weird(enum.Flag):
         NEG = -1
+
+    class Huge(enum.Flag):
+        BIG = 1 << 64
 "# };
 
 /// Generate the flag fixture under `module_name`, returning the pretty-printed Rust source
@@ -524,6 +527,9 @@ fn flag_enum_alias_member_becomes_a_const_with_its_target_bits() {
     );
 }
 
+/// Both rejection arms of the `u64` bit model are covered here: `Weird` holds a NEGATIVE
+/// member and `Huge` a member ABOVE `u64::MAX` (`1 << 64`). Each must keep the owning
+/// Python-object wrapper and warn; the supported classes in the same fixture must not.
 #[test]
 fn unsupported_flag_enum_keeps_the_wrapper_fallback_and_warns() {
     let (source, report) = generate_flag_fixture("mod_flag_mirror_unsupported");
@@ -533,20 +539,32 @@ fn unsupported_flag_enum_keeps_the_wrapper_fallback_and_warns() {
         "a flag class with a negative member must not mirror:\n{source}"
     );
     assert!(
+        !source.contains("pub struct Huge(u64);"),
+        "a flag class with a member above u64::MAX must not mirror:\n{source}"
+    );
+    assert!(
         source.contains("pub struct Weird {\n        obj: ::pyo3::Py<::pyo3::types::PyAny>,"),
         "an unsupported flag class must keep the owning wrapper:\n{source}"
     );
+    assert!(
+        source.contains("pub struct Huge {\n        obj: ::pyo3::Py<::pyo3::types::PyAny>,"),
+        "an above-u64 flag class must keep the owning wrapper:\n{source}"
+    );
 
-    let flag_fallbacks = report
+    let mut flag_fallbacks = report
         .diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.code == "enum_flag_fallback")
         .map(|diagnostic| diagnostic.path.clone().unwrap_or_default())
         .collect::<Vec<_>>();
+    flag_fallbacks.sort();
     assert_eq!(
         flag_fallbacks,
-        vec!["mod_flag_mirror_unsupported.Weird".to_owned()],
-        "only the unsupported flag class may warn: {flag_fallbacks:?}"
+        vec![
+            "mod_flag_mirror_unsupported.Huge".to_owned(),
+            "mod_flag_mirror_unsupported.Weird".to_owned(),
+        ],
+        "only the unsupported flag classes may warn: {flag_fallbacks:?}"
     );
 }
 

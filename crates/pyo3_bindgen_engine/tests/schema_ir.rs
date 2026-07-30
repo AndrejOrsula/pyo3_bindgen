@@ -1205,6 +1205,116 @@ fn external_ir_class_import_enum_is_retained_by_default() {
     );
 }
 
+/// The same RNA-flavoured document as [`rna_enum_schema`], expressed as the JSON an
+/// external producer actually writes: the per-enum `string_backed`/`plain_mirror` fields are
+/// ABSENT, exactly as in every IR document authored before they existed.
+const RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS: &str = r#"{
+  "modules": [
+    {
+      "name": "pkg",
+      "is_package": false,
+      "classes": [
+        {
+          "name": "pkg.Object",
+          "properties": [
+            {
+              "name": "rotation_mode",
+              "py_type": "pkg.RotationMode",
+              "readonly": false
+            }
+          ]
+        }
+      ],
+      "enums": [
+        {
+          "name": "pkg.RotationMode",
+          "kind": "StrEnum",
+          "variants": [
+            { "py_name": "XYZ", "value_repr": "'XYZ'" },
+            { "py_name": "XZY", "value_repr": "'XZY'" }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+
+/// The `PYO3_BINDGEN_INPUT_HASH` this document produced BEFORE the per-enum
+/// `string_backed`/`plain_mirror` fields existed, measured on the base commit that predates them
+/// `953344f` with the identical JSON text and `Config::default()`.
+///
+/// `Module::from_ir` hashes the *re-serialized* deserialized IR, so any new field that
+/// serializes unconditionally silently rewrites this provenance constant for every
+/// pre-existing enum-bearing document. The new fields therefore skip serialization when
+/// `false`, which is what keeps this golden stable. A `true` value still perturbs the hash
+/// -- correctly, since it changes lowering.
+const RNA_ENUM_IR_LEGACY_INPUT_HASH: &str = "fnv1a64:7b9699f4208270c6";
+
+/// Generate with provenance ENABLED and return `(tokens, module input hash)`.
+fn generate_rna_enum_json_with_provenance(schema: SchemaIr) -> (String, String) {
+    let generated = Codegen::new(Config::default())
+        .modules_from_ir(schema)
+        .expect("RNA enum document must build")
+        .generate_with_report()
+        .expect("RNA enum document must generate");
+    let input_hash = generated.report.modules[0].input_hash.clone();
+    (generated.tokens.to_string(), input_hash)
+}
+
+/// Adding the per-enum `string_backed`/`plain_mirror` fields must be byte-neutral for every
+/// pre-existing IR document -- INCLUDING the provenance constants. Absent fields must hash
+/// exactly as they did before the fields existed, and an explicit `false` must be
+/// indistinguishable from absence.
+#[test]
+fn external_ir_input_hash_is_byte_neutral_for_absent_per_enum_fields() {
+    let absent: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS)
+        .expect("the IR document without the per-enum fields must deserialize");
+    let (absent_tokens, absent_hash) = generate_rna_enum_json_with_provenance(absent);
+
+    assert_eq!(
+        absent_hash, RNA_ENUM_IR_LEGACY_INPUT_HASH,
+        "an IR document without the new per-enum fields must keep its legacy input hash"
+    );
+    assert!(
+        absent_tokens.contains(RNA_ENUM_IR_LEGACY_INPUT_HASH),
+        "the emitted PYO3_BINDGEN_INPUT_HASH constant must carry the legacy hash: {absent_tokens}"
+    );
+
+    // Explicitly writing `false` is the same document: same tokens, same provenance.
+    let mut explicit_false: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS)
+        .expect("the IR document without the per-enum fields must deserialize");
+    explicit_false.modules[0].enums[0].string_backed = false;
+    explicit_false.modules[0].enums[0].plain_mirror = false;
+    let (explicit_tokens, explicit_hash) = generate_rna_enum_json_with_provenance(explicit_false);
+
+    assert_eq!(
+        explicit_hash, absent_hash,
+        "an explicit `false` per-enum field must hash identically to an absent one"
+    );
+    assert_eq!(
+        explicit_tokens, absent_tokens,
+        "an explicit `false` per-enum field must generate byte-identical output"
+    );
+}
+
+/// The converse guard: a `true` per-enum field DOES change lowering, so it must also change
+/// the provenance hash. Byte-neutrality is a claim about absent/false fields only.
+#[test]
+fn external_ir_input_hash_changes_when_a_per_enum_field_is_enabled() {
+    let absent: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS).unwrap();
+    let (_, absent_hash) = generate_rna_enum_json_with_provenance(absent);
+
+    let mut string_backed: SchemaIr =
+        serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS).unwrap();
+    string_backed.modules[0].enums[0].string_backed = true;
+    let (_, string_backed_hash) = generate_rna_enum_json_with_provenance(string_backed);
+
+    assert_ne!(
+        string_backed_hash, absent_hash,
+        "`string_backed: true` changes lowering and must change the input hash"
+    );
+}
+
 /// Same RNA-flavoured fixture as [`rna_enum_schema`], except the enum object itself carries
 /// `string_backed` instead of (or in addition to) the global `Config::enum_ir_string_backed`
 /// flag.
@@ -1215,10 +1325,15 @@ fn rna_enum_schema_with_field(string_backed_field: bool) -> SchemaIr {
 }
 
 fn generate_rna_enum_with(cfg_string_backed: bool, enum_string_backed_field: bool) -> String {
-    // Provenance embeds a content hash of the *IR document itself*, which legitimately
-    // differs between the global-flag and per-enum-field fixtures (the field's boolean
-    // value is part of the hashed schema even when it has no effect on emitted code).
-    // Disable it here so the comparison targets emitted code, not IR-document hashing.
+    // Provenance embeds a content hash of the *IR document itself*. Since the per-enum
+    // fields are skipped when `false` (see `EnumIr::string_backed`), an ABSENT/`false` field
+    // no longer perturbs that hash -- see
+    // `external_ir_input_hash_is_byte_neutral_for_absent_per_enum_fields`. But the two
+    // fixtures compared through this helper are genuinely DIFFERENT documents: one sets the
+    // per-enum field to `true` (which is serialized, and must be) while the other leaves it
+    // `false` and drives the behaviour from `Config` instead, which is not part of the IR at
+    // all. Disable provenance here so the comparison targets emitted code, not the hash of
+    // two documents that are legitimately distinct.
     let cfg = Config::builder()
         .enum_ir_string_backed(cfg_string_backed)
         .generate_provenance(false)
@@ -3364,6 +3479,106 @@ fn enum_ir_plain_mirror_accepts_flag_semantics_in_strict_mode() {
     assert!(
         tokens.contains("enum Permission") && tokens.contains("Read") && tokens.contains("Write"),
         "a plain_mirror flag enum must lower to a plain mirror enum under strict IR: {tokens}"
+    );
+}
+
+/// The target scenario, with all three per-enum fields composed at once: a flag enum
+/// that a producer signs off as a plain mirror (`plain_mirror`) AND declares string-backed
+/// (`string_backed`). Strict external IR must accept it, emit the string round-trip (the same
+/// shape [`external_ir_string_backed_enum_round_trips_via_member_string`] asserts), and lower
+/// it byte-identically to the lenient run of the very same document.
+#[test]
+fn enum_ir_string_backed_plain_mirror_flag_lowers_in_strict_mode() {
+    let mut module = empty_module("pkg", false);
+    module.enums.push(EnumIr {
+        name: "pkg.Permission".to_owned(),
+        kind: EnumKindIr::StrEnum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "READ".to_owned(),
+                value_repr: "'READ'".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "WRITE".to_owned(),
+                value_repr: "'WRITE'".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: true,
+        is_open: false,
+        string_backed: true,
+        plain_mirror: true,
+    });
+    module.classes.push(ClassIr {
+        name: "pkg.Object".to_owned(),
+        base_classes: vec![],
+        docstring: None,
+        methods: vec![],
+        properties: vec![PropertyIr {
+            name: "permission".to_owned(),
+            py_type: "pkg.Permission".to_owned(),
+            setter_type: None,
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    });
+    let schema = SchemaIr {
+        modules: vec![module],
+    };
+
+    let generate = |lenient: bool| {
+        Codegen::new(Config {
+            lenient_external_ir: lenient,
+            generate_provenance: false,
+            ..Config::default()
+        })
+        .modules_from_ir(schema.clone())
+        .expect("a string-backed plain_mirror flag enum must build")
+        .generate()
+        .expect("a string-backed plain_mirror flag enum must generate")
+        .to_string()
+    };
+    let strict_tokens = generate(false);
+
+    // It is a plain mirror enum, not a flag newtype.
+    assert!(
+        strict_tokens.contains("enum Permission")
+            && strict_tokens.contains("Read")
+            && strict_tokens.contains("Write"),
+        "plain_mirror must lower the flag enum as a plain mirror enum: {strict_tokens}"
+    );
+    assert!(
+        !strict_tokens.contains("pub struct Permission (u64)"),
+        "plain_mirror must not emit the flag value newtype: {strict_tokens}"
+    );
+    // ...and it is string-backed: the same round-trip shape the global flag produces.
+    assert!(
+        strict_tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
+        "string-backed into_py_any must build a PyString from as_py_name: {strict_tokens}"
+    );
+    assert!(
+        strict_tokens.contains(":: std :: string :: String , > (obj . as_any ())"),
+        "string-backed extract must read a String straight off obj: {strict_tokens}"
+    );
+    assert!(
+        strict_tokens.contains("Self :: from_py_name (& member_name)"),
+        "string-backed extract must map the member string via from_py_name: {strict_tokens}"
+    );
+    assert!(
+        !strict_tokens.contains("expected Python enum member of"),
+        "string-backed enum must not emit the class-import is_instance guard: {strict_tokens}"
+    );
+    assert!(
+        !strict_tokens.contains(":: std :: string :: String , > (& name_attr)"),
+        "string-backed extract must not read `.name` off an enum member: {strict_tokens}"
+    );
+
+    assert_eq!(
+        strict_tokens,
+        generate(true),
+        "strict and lenient must lower this document identically"
     );
 }
 

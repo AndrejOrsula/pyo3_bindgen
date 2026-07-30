@@ -1025,7 +1025,7 @@ impl Module {
                                         "enum_flag_fallback",
                                         attr_name_full.to_py(),
                                         format!(
-                                            "Flag-style enum '{name}.{attr_name}' cannot be mirrored as a Rust flag newtype because its member values are not all non-negative integers fitting u64. Falling back to a Python object wrapper.",
+                                            "Flag-style enum '{name}.{attr_name}' cannot be mirrored as a Rust flag newtype because its member values are not all plain non-negative integers fitting u64, or its members could not be introspected. Falling back to a Python object wrapper.",
                                         ),
                                     );
                                 }

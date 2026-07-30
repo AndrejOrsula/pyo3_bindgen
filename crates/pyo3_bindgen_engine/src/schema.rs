@@ -226,13 +226,23 @@ pub struct EnumIr {
     /// Mirror this enum's Python representation as its member STRING (e.g. Blender
     /// RNA enum properties) instead of importing a Python enum class. Per-enum
     /// equivalent of [`crate::Config::enum_ir_string_backed`]; either source enables it.
-    #[serde(default)]
+    ///
+    /// Skipped when `false` so that a document authored before this field existed
+    /// re-serializes byte-for-byte as it did then. `Module::from_ir` derives the
+    /// `PYO3_BINDGEN_INPUT_HASH` provenance constant from the re-serialized IR, so an
+    /// unconditionally emitted `"string_backed": false` would silently rewrite that hash for
+    /// every pre-existing enum-bearing document. A `true` value still perturbs the hash --
+    /// correctly, since it changes lowering.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub string_backed: bool,
     /// Explicit producer opt-in to accept `is_flag`/`is_open` under strict external-IR
     /// validation and lower the enum as a plain mirror enum with the flag/open semantics
     /// deliberately dropped. Without it, strict validation rejects `is_flag`/`is_open`;
     /// lenient external IR is unaffected either way.
-    #[serde(default)]
+    ///
+    /// Skipped when `false` for the same input-hash byte-neutrality reason as
+    /// [`EnumIr::string_backed`].
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub plain_mirror: bool,
 }
 

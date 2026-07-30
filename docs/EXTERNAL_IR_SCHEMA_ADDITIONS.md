@@ -16,6 +16,12 @@ existed: absence (or an explicit `false`) preserves prior behavior byte-for-byte
 flag (`--lenient-ir`, `--enum-string-backed`, `--no-inherent-forwarders`, `--enum-class-fallback`)
 keeps working unchanged; nothing here removes, renames, or repurposes a flag.
 
+"Byte-for-byte" includes the emitted provenance constants. The generator derives
+`PYO3_BINDGEN_INPUT_HASH` from the *re-serialized* IR document, so both fields are skipped on
+serialization when `false`: an absent (or explicitly `false`) field produces the exact input hash the
+same document produced before these fields existed. Setting either field to `true` does change that
+hash — correctly, since it changes the lowering.
+
 ## The two per-enum fields
 
 Both fields live on `EnumIr`, alongside `is_flag`/`is_open`:

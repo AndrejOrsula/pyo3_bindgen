@@ -761,6 +761,98 @@ pub mod __flagset_probe {
     );
 }
 
+/// The same `set[Flags]` lowering promised by `docs/EXTERNAL_IR_LOWERING_CONTRACT.md`, but
+/// reached through STRICT external IR via the per-enum `plain_mirror` opt-in instead of the
+/// blanket `--lenient-ir` escape hatch. A producer that signs off on dropping flag semantics
+/// must get the identical `HashSet<Flags>` property, not a raw `Bound<PySet>`.
+#[test]
+fn strict_plain_mirror_flag_enum_set_property_lowers_to_typed_hashset() {
+    let flags = EnumIr {
+        name: "m.Flags".to_owned(),
+        kind: EnumKindIr::Enum,
+        variants: vec![
+            EnumVariantIr {
+                py_name: "A".to_owned(),
+                value_repr: "1".to_owned(),
+            },
+            EnumVariantIr {
+                py_name: "B".to_owned(),
+                value_repr: "2".to_owned(),
+            },
+        ],
+        aliases: vec![],
+        docstring: None,
+        is_flag: true,
+        is_open: false,
+        string_backed: false,
+        plain_mirror: true,
+    };
+    let holder = ClassIr {
+        name: "m.Holder".to_owned(),
+        base_classes: vec![],
+        docstring: None,
+        methods: vec![],
+        properties: vec![PropertyIr {
+            name: "m.Holder.opts".to_owned(),
+            py_type: "set[m.Flags]".to_owned(),
+            setter_type: None,
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    };
+    let module = ModuleIr {
+        name: "m".to_owned(),
+        docstring: None,
+        is_package: true,
+        classes: vec![holder],
+        enums: vec![flags],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+
+    let generated = Codegen::new(Config::default())
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("plain_mirror flag-enum IR must build under strict validation")
+        .generate()
+        .expect("plain_mirror flag-enum IR must generate")
+        .to_string();
+
+    assert!(
+        generated.contains("HashSet < Flags >") && !generated.contains("PySet"),
+        "a plain_mirror flag-enum set property must lower to HashSet<Flags> under strict IR:\n{generated}"
+    );
+
+    const FLAGSET_CONSUMER: &str = r#"
+pub mod __strict_flagset_probe {
+    use super::m;
+    use std::collections::HashSet;
+
+    pub fn roundtrip(h: &m::Holder, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<()> {
+        let current: HashSet<m::Flags> = h.opts(py)?;
+        h.set_opts(py, &current)
+    }
+
+    pub fn build() -> HashSet<m::Flags> {
+        let mut set = HashSet::new();
+        set.insert(m::Flags::A);
+        set.insert(m::Flags::B);
+        set
+    }
+}
+"#;
+    assert_source_compiles(
+        &format!("{generated}\n{FLAGSET_CONSUMER}"),
+        "strict_plain_mirror_flagset",
+    );
+}
+
 /// A two-variant mirror enum used as a `dict`/`set` key. Vocabulary-free.
 fn color_enum() -> EnumIr {
     EnumIr {
