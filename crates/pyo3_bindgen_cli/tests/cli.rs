@@ -80,6 +80,7 @@ def ready():
                 .and(predicate::str::contains("--check"))
                 .and(predicate::str::contains("--include-private"))
                 .and(predicate::str::contains("--no-traverse-submodules"))
+                .and(predicate::str::contains("--strict-completeness"))
                 .and(predicate::str::contains(
                     "--blocklist-name <BLOCKLIST_NAMES>",
                 )),
@@ -95,11 +96,33 @@ def ready():
         let assert = cmd.assert();
 
         // Assert
-        assert.failure().stderr(
-            predicate::str::contains("error: the following required arguments")
+        assert.code(2).stderr(
+            predicate::str::contains("ERROR[invalid_arguments]")
+                .and(predicate::str::contains(
+                    "error: the following required arguments",
+                ))
                 .and(predicate::str::contains("--module-name <MODULE_NAMES>"))
                 .and(predicate::str::contains(format!("Usage: {BIN_NAME}"))),
         );
+    }
+
+    #[test]
+    fn test_cli_invalid_check_delivers_safe_failure_report() {
+        let temp_dir = temp_dir("invalid_check_safe_report");
+        let report_path = temp_dir.join("failure.json");
+
+        let mut cmd = cli_command();
+        cmd.args(["--module-name", "math", "--check", "--report"])
+            .arg(&report_path)
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("ERROR[invalid_arguments]"));
+
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(report["outputs"], serde_json::json!([]));
+        assert_eq!(report["diagnostics"][0]["code"], "invalid_arguments");
     }
 
     #[test]
@@ -128,6 +151,34 @@ def ready():
         assert
             .success()
             .stdout(predicate::str::contains("pub mod sys"));
+    }
+
+    #[test]
+    fn rust_log_exposes_structured_generation_lifecycle() {
+        let directory = temp_dir("structured_observability");
+        let output = directory.join("bindings.rs");
+        let report = directory.join("report.json");
+        let ir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+
+        cli_command()
+            .env("RUST_LOG", "pyo3_bindgen_cli=info,pyo3_bindgen_engine=info")
+            .arg("--ir")
+            .arg(ir)
+            .arg("--output")
+            .arg(output)
+            .arg("--report")
+            .arg(report)
+            .assert()
+            .success()
+            .stderr(
+                predicate::str::contains("pyo3_bindgen.cli.run")
+                    .and(predicate::str::contains("source=\"external_ir\""))
+                    .and(predicate::str::contains("pyo3_bindgen.source.acquire"))
+                    .and(predicate::str::contains("generation completed"))
+                    .and(predicate::str::contains("artifact published"))
+                    .and(predicate::str::contains("time.busy=")),
+            );
     }
 
     #[test]
@@ -536,7 +587,7 @@ class Choice(Enum):
         symlink(&real_dir, &alias_dir).unwrap();
 
         let result = child.wait_with_output().unwrap();
-        assert!(!result.status.success());
+        assert_eq!(result.status.code(), Some(1));
         assert!(
             String::from_utf8_lossy(&result.stderr).contains("changed identity during generation"),
             "unexpected stderr: {}",
@@ -546,6 +597,65 @@ class Choice(Enum):
             !output.exists(),
             "the whole write set must be revalidated before output delivery"
         );
+        assert!(
+            !report.exists(),
+            "an unsafe retargeted report must fail closed during recovery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_revalidation_failure_recovers_distinct_report() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("revalidation_recovers_distinct_report");
+        let python_dir = temp_dir.join("python");
+        let marker = temp_dir.join("import-started");
+        let first_dir = temp_dir.join("first");
+        let second_dir = temp_dir.join("second");
+        let alias_dir = temp_dir.join("alias");
+        let output = alias_dir.join("bindings.rs");
+        let report = temp_dir.join("failure-report.json");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        symlink(&first_dir, &alias_dir).unwrap();
+        write_slow_python_module(&python_dir);
+
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let child = child
+            .env("PYTHONPATH", &python_dir)
+            .env("PYO3_BINDGEN_TEST_MARKER", &marker)
+            .env("PYO3_BINDGEN_TEST_DELAY", "1.5")
+            .args(["-m", "slow_bindgen_module", "--output"])
+            .arg(&output)
+            .arg("--report")
+            .arg(&report)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path(&marker);
+
+        fs::remove_file(&alias_dir).unwrap();
+        symlink(&second_dir, &alias_dir).unwrap();
+
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("changed identity during generation"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!first_dir.join("bindings.rs").exists());
+        assert!(!second_dir.join("bindings.rs").exists());
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(report["outputs"], serde_json::json!([]));
+        assert!(report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed"));
     }
 
     #[cfg(unix)]
@@ -1524,6 +1634,94 @@ def child_visible():
     }
 
     #[test]
+    fn test_cli_strict_completeness_blocks_incomplete_submodule_output() {
+        let temp_dir = temp_dir("strict_completeness_submodule");
+        let python_dir = temp_dir.join("python");
+        let package_dir = python_dir.join("incompletepkg");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(package_dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            package_dir.join("good.py"),
+            "def ready():\n    return True\n",
+        )
+        .unwrap();
+        fs::write(
+            package_dir.join("broken.py"),
+            "raise RuntimeError('intentional discovery failure')\n",
+        )
+        .unwrap();
+
+        let best_effort_output = temp_dir.join("best_effort.rs");
+        let best_effort_report = temp_dir.join("best_effort.report.json");
+        cli_command()
+            .env("PYTHONPATH", &python_dir)
+            .args(["--module-name", "incompletepkg", "--output"])
+            .arg(&best_effort_output)
+            .arg("--report")
+            .arg(&best_effort_report)
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(best_effort_report).unwrap()).unwrap();
+        for code in [
+            "discovery_submodule_attempted",
+            "discovery_submodule_emitted",
+            "discovery_submodule_failed",
+            "discovery_submodule_summary",
+        ] {
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| diagnostic["code"] == code),
+                "missing {code}: {}",
+                report["diagnostics"]
+            );
+        }
+
+        let strict_output = temp_dir.join("strict.rs");
+        let strict_report = temp_dir.join("strict.report.json");
+        fs::write(&strict_output, "sentinel: preserve on strict failure\n").unwrap();
+        cli_command()
+            .env("PYTHONPATH", &python_dir)
+            .args([
+                "--module-name",
+                "incompletepkg",
+                "--strict-completeness",
+                "--output",
+            ])
+            .arg(&strict_output)
+            .arg("--report")
+            .arg(&strict_report)
+            .assert()
+            .failure();
+        assert_eq!(
+            fs::read_to_string(strict_output).unwrap(),
+            "sentinel: preserve on strict failure\n"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(strict_report).unwrap()).unwrap();
+        assert_eq!(report["outputs"], serde_json::json!([]));
+        for code in [
+            "discovery_submodule_attempted",
+            "discovery_submodule_failed",
+            "discovery_submodule_summary",
+            "strict_completeness_failed",
+        ] {
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| diagnostic["code"] == code),
+                "strict failure report lost {code}: {}",
+                report["diagnostics"]
+            );
+        }
+    }
+
+    #[test]
     fn test_cli_warning_budget() {
         // Arrange: a Python module that triggers at least one codegen warning
         // (an unsupported Flag enum falls back to a generic binding, emitting enum_flag_fallback)
@@ -1622,7 +1820,10 @@ class Permission(Flag):
             .assert()
             .failure()
             .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::contains("Failed to read IR file"));
+            .stderr(
+                predicate::str::contains("ERROR[artifact_revalidation_failed]")
+                    .and(predicate::str::contains("Failed to read IR file")),
+            );
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
@@ -1630,7 +1831,7 @@ class Permission(Flag):
             .as_array()
             .unwrap()
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "ir_read_failed"));
+            .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed"));
     }
 
     #[cfg(unix)]
@@ -1703,6 +1904,290 @@ class Permission(Flag):
     }
 
     #[test]
+    fn test_cli_envelope_ir_preserves_bare_generated_bytes() {
+        let temp_dir = temp_dir("envelope_ir_preserves_bare_bytes");
+        let bare_path = temp_dir.join("bare.json");
+        let envelope_path = temp_dir.join("envelope.json");
+        let bare_output = temp_dir.join("bare.rs");
+        let envelope_output = temp_dir.join("envelope.rs");
+        let bare: serde_json::Value = serde_json::from_str(&minimal_ir_json()).unwrap();
+        fs::write(&bare_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+        fs::write(
+            &envelope_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": bare,
+                "extensions": {"producer": {"name": "test"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        cli_command()
+            .arg("--ir")
+            .arg(&bare_path)
+            .arg("--output")
+            .arg(&bare_output)
+            .assert()
+            .success();
+        cli_command()
+            .arg("--ir")
+            .arg(&envelope_path)
+            .arg("--output")
+            .arg(&envelope_output)
+            .assert()
+            .success();
+
+        assert_eq!(
+            fs::read(bare_output).unwrap(),
+            fs::read(envelope_output).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_cli_bare_unknown_field_warns_and_obeys_warning_policy() {
+        let temp_dir = temp_dir("bare_unknown_field_warning_policy");
+        let ir_path = temp_dir.join("bare.json");
+        let output_path = temp_dir.join("bindings.rs");
+        let report_path = temp_dir.join("report.json");
+        let mut bare: serde_json::Value = serde_json::from_str(&minimal_ir_json()).unwrap();
+        bare["modules"][0]["classes"][0]["bare_typo"] = serde_json::json!(true);
+        fs::write(&ir_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--output")
+            .arg(&output_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        let warning = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "ir_bare_unknown_field")
+            .expect("bare unknown field must be reported");
+        assert_eq!(warning["path"], "modules.0.classes.0.bare_typo");
+
+        let denied_output = temp_dir.join("denied.rs");
+        let denied_report = temp_dir.join("denied-report.json");
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--deny-warnings")
+            .arg("--output")
+            .arg(&denied_output)
+            .arg("--report")
+            .arg(&denied_report)
+            .assert()
+            .failure();
+        assert!(!denied_output.exists());
+        let denied: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(denied_report).unwrap()).unwrap();
+        assert!(denied["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "warning_policy"));
+    }
+
+    #[test]
+    fn test_cli_envelope_ir_rejects_unknown_field_before_output() {
+        let temp_dir = temp_dir("envelope_ir_rejects_unknown_field");
+        let ir_path = temp_dir.join("envelope.json");
+        let output_path = temp_dir.join("bindings.rs");
+        let report_path = temp_dir.join("report.json");
+        let mut schema: serde_json::Value = serde_json::from_str(&minimal_ir_json()).unwrap();
+        schema["modules"][0]["envelope_typo"] = serde_json::json!(true);
+        fs::write(
+            &ir_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": schema,
+                "extensions": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--output")
+            .arg(&output_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .failure();
+        assert!(!output_path.exists());
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
+        let error = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "ir_unknown_field")
+            .expect("strict envelope error must be structured");
+        assert_eq!(error["path"], "schema.modules.0.envelope_typo");
+    }
+
+    #[test]
+    fn test_checked_in_current_ir_schema_is_strict_and_complete() {
+        let schema_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/schema_ir.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
+
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]["extensions"]["additionalProperties"],
+            true
+        );
+        assert_eq!(schema["required"], serde_json::json!(["schema"]));
+
+        let definitions = schema["$defs"].as_object().unwrap();
+        let expected = [
+            "ClassIr",
+            "EnumAliasIr",
+            "EnumIr",
+            "EnumKindIr",
+            "EnumVariantIr",
+            "FunctionIr",
+            "FunctionKindIr",
+            "ImportIr",
+            "MethodKindIr",
+            "ModuleIr",
+            "ParameterIr",
+            "ParameterKindIr",
+            "PropertyIr",
+            "SchemaIr",
+        ];
+        assert_eq!(definitions.len(), expected.len());
+        for name in expected {
+            assert!(
+                definitions.contains_key(name),
+                "missing schema definition {name}"
+            );
+        }
+        for name in [
+            "SchemaIr",
+            "ModuleIr",
+            "ClassIr",
+            "FunctionIr",
+            "ParameterIr",
+            "PropertyIr",
+            "EnumIr",
+            "EnumVariantIr",
+            "EnumAliasIr",
+            "ImportIr",
+        ] {
+            assert_eq!(
+                definitions[name]["additionalProperties"], false,
+                "{name} must reject unknown fields in envelope input"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cli_ir_enforces_raw_byte_limit_before_parsing() {
+        let temp_dir = temp_dir("ir_enforces_raw_byte_limit");
+        let ir_path = temp_dir.join("schema.json");
+        let output_path = temp_dir.join("bindings.rs");
+        let report_path = temp_dir.join("report.json");
+        let json = minimal_ir_json();
+        fs::write(&ir_path, &json).unwrap();
+
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_path)
+            .arg("--max-ir-bytes")
+            .arg(json.len().saturating_sub(1).to_string())
+            .arg("--output")
+            .arg(&output_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("exceeds the configured limit"));
+
+        assert!(
+            !output_path.exists(),
+            "oversized input must not publish output"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
+        assert!(report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "ir_input_too_large"));
+    }
+
+    #[test]
+    fn test_cli_ir_report_records_exact_source_sha256() {
+        let temp_dir = temp_dir("ir_report_records_exact_source_sha256");
+        let ir_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let report_path = temp_dir.join("report.json");
+
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .success();
+
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
+        assert_eq!(
+            report["modules"][0]["source_hash"],
+            "sha256:615c9eba3bf76cba6ab6d411413a9e32d131386ebbf5d45e8364e17146c2d710"
+        );
+        assert_eq!(
+            report["modules"][0]["input_hash"],
+            "fnv1a64:6ec329dfa8ae92a6"
+        );
+    }
+
+    #[test]
+    fn test_cli_empty_ir_failure_report_keeps_document_provenance() {
+        let temp_dir = temp_dir("empty_ir_failure_report_keeps_document_provenance");
+        let ir_path = temp_dir.join("empty.json");
+        let report_path = temp_dir.join("report.json");
+        fs::write(&ir_path, br#"{"modules":[]}"#).unwrap();
+
+        let mut cmd = cli_command();
+        cmd.arg("--ir")
+            .arg(&ir_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .failure();
+
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
+        let provenance = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "external_ir_input")
+            .expect("failure report must retain document provenance");
+        assert_eq!(provenance["severity"], "info");
+        assert_eq!(
+            provenance["path"],
+            "sha256:ce82d1c4a7e037dbe9609e03c3a605dd9f5d5e726048fa51185b27e5fdf6eb55"
+        );
+        assert!(provenance["message"].as_str().unwrap().contains("14 bytes"));
+    }
+
+    #[test]
     fn test_cli_ir_missing_file_exits_nonzero() {
         // Arrange: path that does not exist
         let temp_dir = temp_dir("ir_missing_file");
@@ -1713,9 +2198,10 @@ class Permission(Flag):
         let assert = cmd.arg("--ir").arg(&ir_path).assert();
 
         // Assert: non-zero exit with a helpful error message
-        assert
-            .failure()
-            .stderr(predicate::str::contains("Failed to read IR file"));
+        assert.code(1).stderr(
+            predicate::str::contains("ERROR[input_read_failed]")
+                .and(predicate::str::contains("Failed to read IR file")),
+        );
     }
 
     #[test]
@@ -1731,8 +2217,47 @@ class Permission(Flag):
 
         // Assert: non-zero exit with a parse-error message
         assert
-            .failure()
+            .code(1)
             .stderr(predicate::str::contains("Failed to parse IR file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_broken_stdout_uses_partial_publication_exit_class() {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream};
+
+        let temp_dir = temp_dir("broken_stdout_partial_exit");
+        let report = temp_dir.join("report.json");
+        let ir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let (stdout, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let stdout: OwnedFd = stdout.into();
+
+        let result = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
+            .arg("--ir")
+            .arg(ir)
+            .arg("--report")
+            .arg(&report)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            result.status.code(),
+            Some(3),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+        assert_eq!(report["outputs"], serde_json::json!([]));
+        assert!(report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "output_publication_uncertain"));
     }
 
     #[test]

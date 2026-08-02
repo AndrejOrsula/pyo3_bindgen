@@ -61,8 +61,43 @@ struct RuntimeStdlib {
 static RUNTIME_STDLIB: PyOnceLock<RuntimeStdlib> = PyOnceLock::new();
 
 thread_local! {
+    static STDLIB_INIT_DEPTH: Cell<usize> = const { Cell::new(0) };
     static RESTORE_DEPTH: Cell<usize> = const { Cell::new(0) };
     static INTEGRITY_FAILURE: RefCell<Option<PyErr>> = const { RefCell::new(None) };
+}
+
+struct StdlibInitGuard;
+
+impl StdlibInitGuard {
+    fn enter() -> PyResult<Self> {
+        let reentrant = STDLIB_INIT_DEPTH.with(|depth| {
+            if depth.get() > 0 {
+                true
+            } else {
+                depth.set(1);
+                false
+            }
+        });
+        if reentrant {
+            tracing::error!(
+                "reentrant runtime sentinel initialization rejected before PyOnceLock entry"
+            );
+            Err(PyRuntimeError::new_err(
+                "reentrant runtime sentinel initialization is unsupported; prime the live runtime before installing import hooks that invoke pyo3_bindgen",
+            ))
+        } else {
+            Ok(Self)
+        }
+    }
+}
+
+impl Drop for StdlibInitGuard {
+    fn drop(&mut self) {
+        STDLIB_INIT_DEPTH.with(|depth| {
+            debug_assert_eq!(depth.get(), 1);
+            depth.set(0);
+        });
+    }
 }
 
 struct RestoreDepthGuard {
@@ -170,12 +205,18 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
     // and runtimes with deferred finalization may run target callbacks later. Live
     // introspection executes trusted in-process code and is not a transactional sandbox.
     const MAX_RESTORE_PASSES: usize = 16;
-    for _ in 0..MAX_RESTORE_PASSES {
+    for pass in 1..=MAX_RESTORE_PASSES {
         let mut displaced = Vec::new();
         reassert_states(py, states, &mut displaced, &mut first_error);
         drop(displaced);
 
         if states_match(py, states) {
+            if pass > 1 {
+                tracing::debug!(
+                    restore_passes = pass,
+                    "stdlib snapshot restoration stabilized"
+                );
+            }
             if let Some(error) = first_error {
                 latch_integrity_failure(py, &error);
                 return Err(error);
@@ -191,6 +232,11 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
         )),
     );
     let error = first_error.expect("restoration instability always records an error");
+    tracing::error!(
+        restore_passes = MAX_RESTORE_PASSES,
+        error = %error,
+        "stdlib snapshot restoration failed to stabilize"
+    );
     latch_integrity_failure(py, &error);
     Err(error)
 }
@@ -351,6 +397,14 @@ impl Drop for TestAttributeRestore {
 }
 
 fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
+    if let Some(stdlib) = RUNTIME_STDLIB.get(py) {
+        return Ok(stdlib);
+    }
+    // `PyOnceLock` deliberately has undefined reentrant-initialization behavior and may
+    // deadlock. Python imports execute arbitrary meta-path hooks synchronously, so reject
+    // same-thread recursion before entering the cell. Ordinary concurrent callers retain
+    // PyOnceLock's detach-and-wait behavior; calls after initialization take the fast path.
+    let _init_guard = StdlibInitGuard::enter()?;
     RUNTIME_STDLIB.get_or_try_init(py, || {
         Ok(RuntimeStdlib {
             inspect: ModuleSnapshot::capture(

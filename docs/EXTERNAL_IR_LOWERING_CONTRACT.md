@@ -8,6 +8,36 @@ guarded by the fixture in `crates/pyo3_bindgen_engine/tests/ir_hierarchy_compile
 that changes must change that fixture too. Treat a mapping change as an **emission-changing** release
 (see "Versioning").
 
+## Wire document, limits, and identity
+
+`--ir` accepts a bare `{"modules": []}` root and the envelope. New producers should emit:
+
+```json
+{
+  "schema": {"modules": []},
+  "extensions": {}
+}
+```
+
+The presence of a root `schema` key selects the envelope. Put unknown
+envelope fields under `extensions`. Unknown DTO fields are ignored,
+but unknown envelope fields are rejected. A bare root reports up to
+256 paths as `ir_bare_unknown_field` and the exact count as `ir_bare_unknown_field_summary`.
+`--warning-budget` checks that count. `--deny-warnings` rejects the first unknown field before
+normalization.
+
+The CLI reads at most 64 MiB by default; `--max-ir-bytes <BYTES>` selects another raw-byte limit.
+The limit applies before UTF-8/JSON decoding. One owned byte snapshot is parsed and remains
+authoritative even if the path is rewritten afterward. Reports retain both identities:
+
+- `external_ir_input` diagnostic path and external module `source_hash`: SHA-256 of the exact raw
+  snapshot, formatted `sha256:<64 lowercase hex>`;
+- module `input_hash` and generated provenance constants: the existing deterministic FNV-1a
+  fingerprint of normalized per-module IR.
+
+SHA-256 proves wire-content identity; FNV preserves existing deterministic generation and drift
+compatibility. Neither path identity nor a later reread substitutes for captured bytes.
+
 ## Type lowering
 
 `T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are
@@ -28,7 +58,7 @@ produced from one Python annotation string.
 | `dict[K, V]`, `K` hashable or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
 | `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `&Bound<'py, PyDict>` |
 | `tuple[...]` (≥2 non-`...`) | `(T0, T1, …)` | ditto |
-| `Collection[T]` (IR-only) | `PyCollection<T>` | `&PyCollection<T>` |
+| `Collection[T]` (IR-only) | lazy opaque `PyCollection<T>` view | `&PyCollection<T>` |
 | `Array[T; d1, d2, …]` (IR-only) | `[T; d1]` / nested `[[T; d2]; d1]` | ditto |
 | a **mirror-enum** reference | the mirror `enum` type | the mirror `enum` type |
 | a **class** reference (in the IR) | that class newtype | that class newtype |
@@ -46,6 +76,13 @@ container's element type stays the owned `T_owned`. So an `Optional[str]` parame
 parameter is `&HashMap<String, i64>`. The `T_param` column is the *top-level* borrow; nested elements
 read from the `T_owned` column.
 
+`Collection[T]` lowers to a lazy, opaque typed view. `PyCollection<T>` extraction only retains the
+Python object handle; it performs no collection-protocol or element validation. `len`, `get`,
+`get_by_key`, and `iter` invoke their corresponding Python operations when called. `get(index)`
+converts only Python `IndexError` to `None`; `KeyError`, `TypeError`, and every other Python error
+propagate. `get_by_key(key)` converts only Python `KeyError` to `None`; `IndexError`, `TypeError`,
+and every other Python error propagate.
+
 ## Structural lowering
 
 | IR shape | Lowering |
@@ -56,7 +93,7 @@ read from the `T_owned` column.
 | constructor (`__init__`) | inherent `pub fn new(…)` on the newtype |
 | static / class method | inherent `pub fn` on the newtype |
 | class with in-IR bases | `#[repr(transparent)]` newtype + `<Base>Methods` supertraits + zero-cost upcasts |
-| wrapper boilerplate | inherent `from_py_any` and `into_py_any`; `bind`/`as_any` are `PyObjectBase` default methods and `clone_ref` is a `PyTypeMarker` default method (both traits `pub` at the generated root, implemented by every newtype) — bring them into scope to call them. `into_py_any` stays inherent on purpose: PyO3's `IntoPyObjectExt` blanket impl supplies the same name, so a trait-level copy would be ambiguous (E0034) for consumers importing it |
+| wrapper boilerplate | inherent `from_py_any` and `into_py_any`; `bind`/`as_any` are `PyObjectBase` default methods and `clone_ref` is a `PyTypeMarker` default method (both traits `pub` at the generated root, implemented by every generated Python class newtype, not auxiliary wrappers such as `PyCollection`) — bring them into scope to call them. `into_py_any` stays inherent on purpose: PyO3's `IntoPyObjectExt` blanket impl supplies the same name, so a trait-level copy would be ambiguous (E0034) for consumers importing it |
 | **base class not in the IR** | **hard error** — the one non-degradable rule (fix your IR: include the base, or drop the `base_classes` entry) |
 
 > **Emission-scope caveat.** "Not in the IR" means absent from the *schema*. A base that *is* in the IR
@@ -67,6 +104,11 @@ read from the `T_owned` column.
 > `traverse_submodules = true` does this) to retain the supertrait wiring.
 
 ## Enum semantics
+
+`Config::generate_enums = false` is an owning gate: every `EnumIr` is omitted, including any
+`enum_ir_class_fallback` wrapper that would otherwise replace a non-representable mirror. Authored
+`ClassIr` entries remain governed independently by `generate_classes`. The same no-enum/no-fallback
+rule applies to live introspection.
 
 | IR shape | Default (strict) | `--lenient-ir` |
 |---|---|---|
@@ -116,6 +158,12 @@ want strict validation to keep catching everything else `--lenient-ir` would sil
 "Parameter grammar" below — as of this contract, that other `--lenient-ir` relaxation is now
 unconditional and no longer needs opting into at all).
 
+For producers migrating from document-wide policy, the legacy invocation
+`pyo3_bindgen --ir schema.json --lenient-ir --enum-string-backed` is equivalent to
+`pyo3_bindgen --ir schema.json` after the producer stamps `plain_mirror: true` on each accepted
+flag/open enum and `string_backed: true` on each enum represented by member-name strings. The flags
+remain supported for incremental migration or genuinely document-wide policy.
+
 ### Non-representable enum fallback (`--enum-class-fallback`)
 
 Off by default, an enum that cannot be lowered to a Rust mirror `enum` — because a member (or alias) ident
@@ -154,13 +202,13 @@ output (name sets are sorted before emission). Guarded by
 
 | Flag | Config field | Effect | Default |
 |---|---|---|---|
-| `--lenient-ir` | `lenient_external_ir` | accept the RNA-shaped IR in the tables above | off (strict) |
+| `--lenient-ir` | `lenient_external_ir` | accept flag/open enums without a per-enum `plain_mirror` opt-in; required-after-default ordering is accepted in either mode | off (strict) |
 | `--no-inherent-forwarders` | `generate_inherent_forwarders` (inverted) | drop the inherent per-method forwarders; members reached via `*Methods` traits | forwarders on |
 | `--enum-class-fallback` | `enum_ir_class_fallback` | degrade a non-representable enum to an owning class newtype instead of aborting (see "Non-representable enum fallback") | off (abort) |
 | `--enum-string-backed` | `enum_ir_string_backed` | whole-document override: round-trip **every** mirror enum's values as the member **name string** rather than importing a backing Python `enum` class — for documents where no enum has an importable class. Prefer the per-enum `EnumIr.string_backed` field (see "Per-enum string-backing" above) when only some enums need it; the two combine with a logical OR | off (import backing class) |
 
 These flags, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are
-not renamed, removed, or repurposed without a major version bump and a CHANGELOG note.
+not renamed, removed, or repurposed without a major version bump and a release-notes entry.
 
 ## Raw-fallback escape hatch (IR path)
 
@@ -171,11 +219,11 @@ an enum — either omit it (a reference to it then degrades to `Bound<'py, PyAny
 rule) or model it as a class. No engine patch is required. (First-class `--ir` support for
 `enum_raw_fallback_paths` is a possible future additive feature; the IR-authoring workaround exists now.)
 
-## Versioning
+## Consumer revalidation
 
 - **Byte-identical refactor** of `--ir` output → a consumer's drift check alone re-validates (cheap).
 - **Emission-changing** release (any row above changes, or output bytes move) → a consumer must re-run
   its behavioral suite, since method/enum *bodies* — not just types — may have changed.
 
 Each release states which it is. The flags and the `SchemaIr` schema follow semver: a breaking change to
-either is a major bump.
+either is a major bump, recorded in the corresponding release notes.

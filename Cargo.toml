@@ -46,9 +46,13 @@ pyo3-build-config = { version = "=0.29.0", features = ["resolve-config"] }
 quote = { version = "1" }
 rustc-hash = { version = "2" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+serde_ignored = { version = "0.1" }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.10" }
 syn = { version = "2" }
 thiserror = { version = "2" }
+tracing = { version = "0.1", features = ["attributes"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 typed-builder = { version = "0.20" }
 unicode-normalization = { version = "0.1" }
 windows-sys = { version = "0.61" }

@@ -157,6 +157,13 @@ enum IrAnnotationOrigin {
     Other,
 }
 
+#[derive(Default)]
+struct PreludeExtraction<'py> {
+    names: Vec<Ident>,
+    resolved_attrs: HashMap<Ident, pyo3::Bound<'py, pyo3::types::PyAny>>,
+    failed_names: HashSet<Ident>,
+}
+
 impl<'a> GenerationState<'a> {
     pub(crate) fn new(
         diagnostics: &'a mut Vec<GenerationDiagnostic>,
@@ -672,42 +679,44 @@ impl Module {
             .collect::<Result<Vec<_>>>()?;
         let mut enums = Vec::new();
         let mut enum_fallback_classes: Vec<crate::schema::ClassIr> = Vec::new();
-        for py_enum in &ir.enums {
-            match PyEnum::from_ir(cfg, py_enum) {
-                Ok(parsed) => enums.push(parsed),
-                // Opt-in fallback: an enum that cannot be mirrored as a Rust enum
-                // (unrepresentable/colliding member idents, a dangling alias target, or no
-                // members) degrades to an owning Python object wrapper instead of aborting
-                // the whole generation. This mirrors the live path's enum fallback
-                // (`Module::parse`), but carries the distinct `enum_ir_mirror_fallback` code
-                // so report consumers can tell the live and IR fallbacks apart. The schema
-                // validator has already rejected an `EnumIr` sharing a dotted path with a
-                // `ClassIr` (`register_definition`), so this synthesized class cannot
-                // duplicate a real one.
-                Err(err) if cfg.enum_ir_class_fallback => {
-                    crate::report::warn(
-                        &mut diagnostics,
-                        "enum_ir_mirror_fallback",
-                        py_enum.name.clone(),
-                        format!(
-                            "External-IR enum '{name}' could not be generated as a Rust enum \
-                             ({err}). Falling back to a Python object wrapper; references to it \
-                             lower to the owning newtype and `set[{name}]` lowers to \
-                             `Bound<PySet>` instead of `HashSet<_>`.",
-                            name = py_enum.name,
-                        ),
-                    );
-                    enum_fallback_classes.push(crate::schema::ClassIr {
-                        name: py_enum.name.clone(),
-                        base_classes: Vec::new(),
-                        docstring: py_enum.docstring.clone(),
-                        methods: Vec::new(),
-                        properties: Vec::new(),
-                    });
+        if cfg.generate_enums {
+            for py_enum in &ir.enums {
+                match PyEnum::from_ir(cfg, py_enum) {
+                    Ok(parsed) => enums.push(parsed),
+                    // Opt-in fallback: an enum that cannot be mirrored as a Rust enum
+                    // (unrepresentable/colliding member idents, a dangling alias target, or no
+                    // members) degrades to an owning Python object wrapper instead of aborting
+                    // the whole generation. This mirrors the live path's enum fallback
+                    // (`Module::parse`), but carries the distinct `enum_ir_mirror_fallback` code
+                    // so report consumers can tell the live and IR fallbacks apart. The schema
+                    // validator has already rejected an `EnumIr` sharing a dotted path with a
+                    // `ClassIr` (`register_definition`), so this synthesized class cannot
+                    // duplicate a real one.
+                    Err(err) if cfg.enum_ir_class_fallback => {
+                        crate::report::warn(
+                            &mut diagnostics,
+                            "enum_ir_mirror_fallback",
+                            py_enum.name.clone(),
+                            format!(
+                                "External-IR enum '{name}' could not be generated as a Rust enum \
+                                 ({err}). Falling back to a Python object wrapper; references to it \
+                                 lower to the owning newtype and `set[{name}]` lowers to \
+                                 `Bound<PySet>` instead of `HashSet<_>`.",
+                                name = py_enum.name,
+                            ),
+                        );
+                        enum_fallback_classes.push(crate::schema::ClassIr {
+                            name: py_enum.name.clone(),
+                            base_classes: Vec::new(),
+                            docstring: py_enum.docstring.clone(),
+                            methods: Vec::new(),
+                            properties: Vec::new(),
+                        });
+                    }
+                    // Flag off (the default): the loud abort is
+                    // preserved exactly -- identical to the previous `collect::<Result<_>>()?`.
+                    Err(err) => return Err(err),
                 }
-                // Flag off (the default): the loud abort is
-                // preserved exactly -- identical to the previous `collect::<Result<_>>()?`.
-                Err(err) => return Err(err),
             }
         }
 
@@ -815,6 +824,21 @@ impl Module {
                     .any(|module| module.mentions_enabled_collection(cfg)))
     }
 
+    /// Read an exact module-dictionary entry before invoking Python's dynamic attribute
+    /// machinery. Module members must pass name-only policy before calling this helper;
+    /// metadata such as `__all__` is acquired directly. An absent dictionary key retains
+    /// normal `getattr` semantics without creating it.
+    fn lookup_module_attr<'py>(
+        module: &pyo3::Bound<'py, pyo3::types::PyModule>,
+        attr_name: &str,
+    ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyAny>> {
+        if let Some(attr) = pyo3::types::PyDictMethods::get_item(&module.dict(), attr_name)? {
+            Ok(attr)
+        } else {
+            module.getattr(attr_name)
+        }
+    }
+
     pub fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
         let name = Path::from_live_module(&module.name()?.to_string())?;
         Self::parse_named(cfg, module, name)
@@ -844,11 +868,19 @@ impl Module {
             .unique()
             .collect_vec();
 
+        let diagnostics = std::cell::RefCell::new(Vec::new());
+
         // Extract the index of the module as prelude (if enabled)
         let prelude = if cfg.generate_preludes {
-            Self::extract_prelude(cfg, module, &name, &attr_names)?
+            Self::extract_prelude(
+                cfg,
+                module,
+                &name,
+                &attr_names,
+                &mut diagnostics.borrow_mut(),
+            )?
         } else {
-            Vec::new()
+            PreludeExtraction::default()
         };
 
         // Determine if the module is a package that contains submodules
@@ -856,7 +888,7 @@ impl Module {
 
         // Extract the list of all submodules for packages
         let mut submodules_to_process = if is_package {
-            Self::extract_submodules(cfg, module, &name)?
+            Self::extract_submodules(cfg, module, &name, &mut diagnostics.borrow_mut())?
         } else {
             HashSet::default()
         };
@@ -869,44 +901,48 @@ impl Module {
         let mut type_vars = Vec::new();
         let mut functions = Vec::new();
         let mut properties = Vec::new();
-        let diagnostics = std::cell::RefCell::new(Vec::new());
-
         // Extract the list of all attribute names in the module
         attr_names
             .into_iter()
-            // TODO: Try to first access the attribute via __dict__ because Python's descriptor protocol might change the attributes obtained via getattr()
-            //       - For example, classmethod and staticmethod are converted to method/function
-            //       - However, this might also change some of the parsing and it would need to be fixed
             // Expand each attribute to a tuple of (attr, attr_name, attr_module, attr_type)
             .filter_map(|attr_name| {
-                if let Ok(attr) = module.getattr(attr_name.as_py()) {
-                    // Reject on the name alone before the `__module__`/type introspection:
-                    // an attribute discarded by name never needs its defining module or
-                    // type object fetched.
-                    if !cfg.is_name_allowed(&attr_name) {
-                        return None;
+                // Reject on the name alone before dynamic access. An excluded attribute can be
+                // supplied by a hostile module-level __getattr__/descriptor, so even attempting
+                // to fetch it would violate the live-introspection policy.
+                if !cfg.is_name_allowed(&attr_name) {
+                    return None;
+                }
+                let attr = if let Some(attr) = prelude.resolved_attrs.get(&attr_name) {
+                    attr.clone()
+                } else if prelude.failed_names.contains(&attr_name) {
+                    // Prelude resolution already emitted the one access diagnostic. Never
+                    // execute or report the same failed name again during the `__dir__` walk.
+                    return None;
+                } else {
+                    match Self::lookup_module_attr(module, attr_name.as_py()) {
+                        Ok(attr) => attr,
+                        Err(_) => {
+                            crate::report::warn(
+                                &mut diagnostics.borrow_mut(),
+                                "attribute_access_failed",
+                                name.to_py(),
+                                format!(
+                                    "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                                ),
+                            );
+                            return None;
+                        }
                     }
-
-                    let attr_module = Path::from_py(
-                        &attr
+                };
+                let attr_module = Path::from_py(
+                    &attr
                         .getattr(pyo3::intern!(py, "__module__"))
                         .map(|a| a.to_string())
                         .unwrap_or_default(),
-                    );
-                    let attr_type = attr.get_type();
+                );
+                let attr_type = attr.get_type();
 
-                    Some((attr, attr_name, attr_module, attr_type))
-                } else {
-                    crate::report::warn(
-                        &mut diagnostics.borrow_mut(),
-                        "attribute_access_failed",
-                        name.to_py(),
-                        format!(
-                            "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
-                        ),
-                    );
-                    None
-                }
+                Some((attr, attr_name, attr_module, attr_type))
             })
             // Filter attributes based on the remaining (module-path) conditions.
             .filter(|(_attr, _attr_name, attr_module, _attr_type)| {
@@ -999,6 +1035,14 @@ impl Module {
                             .enum_raw_fallback_paths
                             .iter()
                             .any(|path| path == &attr_name_full.to_py());
+                        // `generate_enums` owns every enum-derived output. Classify while the
+                        // gate is disabled so an enum cannot fall through to the owning class
+                        // fallback; ordinary classes continue through `Class::parse` below.
+                        if !cfg.generate_enums
+                            && !matches!(PyEnum::classify(class_type)?, PyEnumParse::NotEnum)
+                        {
+                            return Ok(());
+                        }
                         if cfg.generate_enums && !force_raw_enum_fallback {
                             match PyEnum::classify(class_type)? {
                                 PyEnumParse::Supported => {
@@ -1094,106 +1138,206 @@ impl Module {
         let submodules = if cfg.traverse_submodules {
             let mut submodules_to_process = submodules_to_process.into_iter().collect_vec();
             submodules_to_process.sort_unstable();
-            submodules_to_process
-                .into_iter()
-                .filter_map(|submodule_name| {
-                    let full_submodule_name = name.join(&submodule_name.clone().into());
+            let mut parsed_submodules = Vec::with_capacity(submodules_to_process.len());
+            for submodule_name in submodules_to_process {
+                let full_submodule_name = name.join(&submodule_name.clone().into());
+                let full_submodule_name_py = full_submodule_name.to_py();
+                diagnostics.borrow_mut().push(GenerationDiagnostic::info(
+                    "discovery_submodule_attempted",
+                    full_submodule_name_py.clone(),
+                    format!("Attempting to discover submodule '{full_submodule_name}'."),
+                ));
 
-                    // Handle submodules that are overwritten by imports separately
-                    if let Some(conflicting_import) = conflicting_imports
-                        .iter()
-                        .find(|import| import.target == full_submodule_name)
-                    {
-                        // A same-named attribute (e.g. `from .foo import Foo as foo`)
-                        // shadows the `foo` submodule. Rust cannot bind both a module
-                        // and another item under one name, so the attribute wins and
-                        // the submodule is not emitted. Only the shadowing member is
-                        // recovered below; any OTHER members of the submodule are
-                        // unreachable through this name and are dropped. Surface that,
-                        // rather than dropping the whole submodule silently.
-                        crate::report::warn(
-                            &mut diagnostics.borrow_mut(),
-                            "submodule_shadowed_by_import",
-                            full_submodule_name.to_py(),
+                // Handle submodules that are overwritten by imports separately
+                if let Some(conflicting_import) = conflicting_imports
+                    .iter()
+                    .find(|import| import.target == full_submodule_name)
+                {
+                    // A same-named attribute (e.g. `from .foo import Foo as foo`)
+                    // shadows the `foo` submodule. Rust cannot bind both a module
+                    // and another item under one name, so the attribute wins and
+                    // the submodule is not emitted. Only the shadowing member is
+                    // recovered below; any OTHER members of the submodule are
+                    // unreachable through this name and are dropped. Surface that,
+                    // rather than dropping the whole submodule silently.
+                    crate::report::warn(
+                        &mut diagnostics.borrow_mut(),
+                        "submodule_shadowed_by_import",
+                        full_submodule_name_py.clone(),
+                        format!(
+                            "Submodule '{full_submodule_name}' is shadowed by a same-named imported attribute; the attribute is generated instead. Members of the submodule other than that attribute will not be generated."
+                        ),
+                    );
+
+                    let conflicting_origin = conflicting_import.origin.clone();
+                    let conflicting_target = conflicting_import.target.clone();
+                    // Recovery needs only the direct shadowing member. Disabling recursive
+                    // traversal prevents recording descendant discovery facts for a module
+                    // that is intentionally not emitted as a module at all.
+                    let mut recovery_cfg = cfg.clone();
+                    recovery_cfg.traverse_submodules = false;
+                    let recovery = py
+                        .import(full_submodule_name_py.as_str())
+                        .map_err(|error| {
                             format!(
-                                "Submodule '{full_submodule_name}' is shadowed by a same-named imported attribute; the attribute is generated instead. Members of the submodule other than that attribute will not be generated."
-                            ),
-                        );
-                        if let Ok(submodule) = py
-                            .import(full_submodule_name.to_py().as_str())
-                            .map_err(crate::PyBindgenError::from)
-                            .and_then(|module| Self::parse(cfg, &module))
-                        {
-                            // It could be any attribute, so all of them need to be checked
+                                "could not import shadowed submodule '{full_submodule_name}': {error}"
+                            )
+                        })
+                        .and_then(|module| {
+                            Self::parse(&recovery_cfg, &module).map_err(|error| {
+                                format!(
+                                    "could not parse shadowed submodule '{full_submodule_name}': {error}"
+                                )
+                            })
+                        });
+
+                    match recovery {
+                        Ok(submodule) => {
+                            let mut recovered_items = 0;
+                            // It could be any attribute, so all of them need to be checked.
                             if let Some(import) = submodule
                                 .imports
                                 .into_iter()
-                                .find(|import| import.target == conflicting_import.origin)
+                                .find(|import| import.target == conflicting_origin)
                             {
                                 // Rebuild through `Import::new` rather than reassigning
                                 // `target` in place: `import_type` is a cached function
                                 // of (origin, target), so mutating `target` alone would
                                 // leave it stale. Reconstructing keeps the invariant.
-                                imports.push(Import::new(
-                                    import.origin,
-                                    conflicting_import.target.clone(),
-                                ));
+                                imports
+                                    .push(Import::new(import.origin, conflicting_target.clone()));
+                                recovered_items += 1;
                             }
                             if let Some(mut class) = submodule
                                 .classes
                                 .into_iter()
-                                .find(|class| class.name == conflicting_import.origin)
+                                .find(|class| class.name == conflicting_origin)
                             {
-                                class.name = conflicting_import.target.clone();
+                                class.name = conflicting_target.clone();
                                 classes.push(class);
+                                recovered_items += 1;
                             }
                             if let Some(mut py_enum) = submodule
                                 .enums
                                 .into_iter()
-                                .find(|py_enum| py_enum.name == conflicting_import.origin)
+                                .find(|py_enum| py_enum.name == conflicting_origin)
                             {
-                                py_enum.name = conflicting_import.target.clone();
+                                py_enum.name = conflicting_target.clone();
                                 enums.push(py_enum);
+                                recovered_items += 1;
                             }
                             if let Some(mut type_var) = submodule
                                 .type_vars
                                 .into_iter()
-                                .find(|type_var| type_var.name == conflicting_import.origin)
+                                .find(|type_var| type_var.name == conflicting_origin)
                             {
-                                type_var.name = conflicting_import.target.clone();
+                                type_var.name = conflicting_target.clone();
                                 type_vars.push(type_var);
+                                recovered_items += 1;
                             }
                             if let Some(mut function) = submodule
                                 .functions
                                 .into_iter()
-                                .find(|function| function.name == conflicting_import.origin)
+                                .find(|function| function.name == conflicting_origin)
                             {
-                                function.name = conflicting_import.target.clone();
+                                function.name = conflicting_target.clone();
                                 functions.push(function);
+                                recovered_items += 1;
                             }
                             if let Some(mut property) = submodule
                                 .properties
                                 .into_iter()
-                                .find(|property| property.name == conflicting_import.origin)
+                                .find(|property| property.name == conflicting_origin)
                             {
-                                property.name = conflicting_import.target.clone();
+                                property.name = conflicting_target;
                                 properties.push(property);
+                                recovered_items += 1;
                             }
-                        }
-                        return None;
-                    }
 
-                    // Try to import both as a package and as a attribute of the current module
-                    py.import(full_submodule_name.to_py().as_str())
-                        .or_else(|_| {
-                            module
-                                .getattr(submodule_name.as_py())
-                                .and_then(|attr| Ok(attr.cast_into::<pyo3::types::PyModule>()?))
-                        })
-                        .ok()
-                })
-                .map(|submodule| Self::parse(cfg, &submodule))
-                .collect::<Result<_>>()?
+                            let (code, message) = if recovered_items == 0 {
+                                (
+                                    "discovery_submodule_skipped",
+                                    format!(
+                                        "Submodule '{full_submodule_name}' was shadowed by an import and had no recoverable matching member; the child was skipped."
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "discovery_submodule_truncated",
+                                    format!(
+                                        "Submodule '{full_submodule_name}' was shadowed by an import; recovered {recovered_items} matching member(s), but the child module was not emitted."
+                                    ),
+                                )
+                            };
+                            diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                                code,
+                                full_submodule_name_py,
+                                message,
+                            ));
+                        }
+                        Err(error) => {
+                            diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                                "discovery_submodule_failed",
+                                full_submodule_name_py,
+                                error,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Try to import both as a package and as an attribute of the current module.
+                // Keep both failures so best-effort omission remains path-qualified and
+                // actionable instead of ending in the previous `.ok()`-based silence.
+                let submodule = match py.import(full_submodule_name_py.as_str()) {
+                    Ok(submodule) => Ok(submodule),
+                    Err(import_error) => {
+                        let import_error = import_error.to_string();
+                        match module.getattr(submodule_name.as_py()) {
+                            Ok(attr) => attr.cast_into::<pyo3::types::PyModule>().map_err(|error| {
+                                format!(
+                                    "could not import submodule '{full_submodule_name}': {import_error}; fallback attribute lookup succeeded but the value was not a module: {error}"
+                                )
+                            }),
+                            Err(getattr_error) => Err(format!(
+                                "could not import submodule '{full_submodule_name}': {import_error}; fallback attribute lookup failed: {getattr_error}"
+                            )),
+                        }
+                    }
+                };
+                let submodule = match submodule {
+                    Ok(submodule) => submodule,
+                    Err(error) => {
+                        diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                            "discovery_submodule_failed",
+                            full_submodule_name_py,
+                            error,
+                        ));
+                        continue;
+                    }
+                };
+
+                match Self::parse(cfg, &submodule) {
+                    Ok(submodule) => {
+                        parsed_submodules.push(submodule);
+                        diagnostics.borrow_mut().push(GenerationDiagnostic::info(
+                            "discovery_submodule_emitted",
+                            full_submodule_name_py,
+                            format!("Discovered submodule '{full_submodule_name}' was emitted."),
+                        ));
+                    }
+                    Err(error) => {
+                        diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                            "discovery_submodule_failed",
+                            full_submodule_name_py,
+                            format!(
+                                "Could not parse discovered submodule '{full_submodule_name}': {error}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            parsed_submodules
         } else {
             Vec::default()
         };
@@ -1210,7 +1354,7 @@ impl Module {
 
         Ok(Self {
             name,
-            prelude,
+            prelude: prelude.names,
             imports,
             submodules,
             enums,
@@ -2097,6 +2241,7 @@ impl Module {
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         module_name: &Path,
+        diagnostics: &mut Vec<GenerationDiagnostic>,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
 
@@ -2133,35 +2278,104 @@ impl Module {
                 {
                     Some(Ok(submodule_name))
                 }
-                Ok(_) => None,
+                Ok(submodule_name) => {
+                    let full_submodule_name = module_name.join(&submodule_name.clone().into());
+                    diagnostics.push(GenerationDiagnostic::info(
+                        "discovery_submodule_attempted",
+                        full_submodule_name.to_py(),
+                        format!(
+                            "Attempting to discover submodule '{full_submodule_name}'."
+                        ),
+                    ));
+                    diagnostics.push(GenerationDiagnostic::warning(
+                        "discovery_submodule_skipped",
+                        full_submodule_name.to_py(),
+                        format!(
+                            "Discovered submodule '{full_submodule_name}' was excluded by configuration policy."
+                        ),
+                    ));
+                    None
+                }
                 Err(error) => Some(Err(error)),
             })
             .collect()
     }
 
-    fn extract_prelude(
+    fn extract_prelude<'py>(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &pyo3::Bound<'py, pyo3::types::PyModule>,
         module_name: &Path,
         attr_names: &[Ident],
-    ) -> Result<Vec<Ident>> {
-        // Extract the index (__all__) of the module if it exists
-        let mut index_attr_names = if let Ok(index) = module.index() {
-            index
-                .iter()
-                .map(|x| {
-                    let attr_name = x.to_string();
-                    Ident::try_from_py(&attr_name, || {
-                        format!("module '{module_name}' __all__ contains an empty attribute name")
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .unique()
-                .collect()
-        } else {
-            Vec::default()
+        diagnostics: &mut Vec<GenerationDiagnostic>,
+    ) -> Result<PreludeExtraction<'py>> {
+        // Read `__all__` without invoking a custom module accessor when the exact value is
+        // present in the module dictionary. A genuinely absent `__all__` is ordinary and
+        // remains absent; unlike `PyModuleMethods::index`, this never creates an empty list.
+        let index = match Self::lookup_module_attr(module, "__all__") {
+            Ok(index) => Some(index),
+            Err(error)
+                if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(module.py()) =>
+            {
+                None
+            }
+            Err(error) => {
+                crate::report::warn(
+                    diagnostics,
+                    "attribute_access_failed",
+                    module_name.to_py(),
+                    format!(
+                        "Cannot access attribute '__all__' of '{module_name}': {error}. Prelude bindings will not be generated."
+                    ),
+                );
+                None
+            }
         };
+
+        let mut index_attr_names = Vec::new();
+        if let Some(index) = index {
+            match index.try_iter() {
+                Ok(iter) => {
+                    let mut iteration_failed = false;
+                    for item in iter {
+                        let item = match item {
+                            Ok(item) => item,
+                            Err(error) => {
+                                crate::report::warn(
+                                    diagnostics,
+                                    "attribute_access_failed",
+                                    module_name.to_py(),
+                                    format!(
+                                        "Cannot iterate attribute '__all__' of '{module_name}': {error}. Prelude bindings will not be generated."
+                                    ),
+                                );
+                                iteration_failed = true;
+                                break;
+                            }
+                        };
+                        let attr_name = item.to_string();
+                        index_attr_names.push(Ident::try_from_py(&attr_name, || {
+                            format!(
+                                "module '{module_name}' __all__ contains an empty attribute name"
+                            )
+                        })?);
+                    }
+                    if iteration_failed {
+                        index_attr_names.clear();
+                    }
+                }
+                Err(error) => {
+                    crate::report::warn(
+                        diagnostics,
+                        "attribute_access_failed",
+                        module_name.to_py(),
+                        format!(
+                            "Cannot iterate attribute '__all__' of '{module_name}': {error}. Prelude bindings will not be generated."
+                        ),
+                    );
+                }
+            }
+        }
+        index_attr_names = index_attr_names.into_iter().unique().collect();
 
         // Compare the index with public attrs of the module
         // Return an empty vector if they are identical (no need to generate a prelude)
@@ -2174,38 +2388,64 @@ impl Module {
             let index_attr_names_set: HashSet<_> = index_attr_names.iter().cloned().collect();
 
             if index_attr_names_set == public_attr_names_set {
-                return Ok(Vec::new());
+                return Ok(PreludeExtraction::default());
             }
         }
 
-        // If the generation of dependencies is disabled, retain only reexports
-        if !cfg.generate_dependencies {
-            index_attr_names.retain(|attr_name| {
-                if let Ok(attr) = module.getattr(attr_name.as_py()) {
-                    let is_reexport = module_name.root().is_some_and(|root_module| {
-                        let attr_module = Path::from_py(
-                            &attr
-                                .getattr(pyo3::intern!(module.py(), "__module__"))
-                                .map(|a| a.to_string())
-                                .unwrap_or_default(),
-                        );
-                        attr_module.starts_with(&root_module)
-                    });
-                    is_reexport
-                } else {
-                    false
+        // Resolve every allowed `__all__` member exactly once. The cached object then
+        // feeds re-export/type filtering and the later `__dir__` traversal. Keep every
+        // successful allowed resolution, including names filtered out of the prelude.
+        let mut resolved_names = Vec::with_capacity(index_attr_names.len());
+        let mut resolved_attrs = HashMap::default();
+        let mut failed_names = HashSet::default();
+        for attr_name in index_attr_names {
+            if !cfg.is_name_allowed(&attr_name) {
+                continue;
+            }
+            match Self::lookup_module_attr(module, attr_name.as_py()) {
+                Ok(attr) => {
+                    resolved_names.push(attr_name.clone());
+                    resolved_attrs.insert(attr_name, attr);
                 }
+                Err(error) => {
+                    crate::report::warn(
+                        diagnostics,
+                        "attribute_access_failed",
+                        module_name.to_py(),
+                        format!(
+                            "Cannot get attribute '{attr_name}' of '{module_name}' even though it is listed in its `__all__`: {error}. Prelude binding will not be generated."
+                        ),
+                    );
+                    failed_names.insert(attr_name);
+                }
+            }
+        }
+
+        // If the generation of dependencies is disabled, retain only reexports.
+        if !cfg.generate_dependencies {
+            resolved_names.retain(|attr_name| {
+                let attr = resolved_attrs
+                    .get(attr_name)
+                    .expect("resolved names and attributes are populated together");
+                module_name.root().is_some_and(|root_module| {
+                    let attr_module = Path::from_py(
+                        &attr
+                            .getattr(pyo3::intern!(module.py(), "__module__"))
+                            .map(|a| a.to_string())
+                            .unwrap_or_default(),
+                    );
+                    attr_module.starts_with(&root_module)
+                })
             });
         }
 
         // Retain only allowed attributes
-        index_attr_names.retain(|attr_name| {
-            if let Ok(attr) = module.getattr(attr_name.as_py()) {
-                let attr_type = attr.get_type();
-                cfg.is_attr_allowed(attr_name, module_name, &attr_type)
-            } else {
-                false
-            }
+        resolved_names.retain(|attr_name| {
+            let attr = resolved_attrs
+                .get(attr_name)
+                .expect("resolved names and attributes are populated together");
+            let attr_type = attr.get_type();
+            cfg.is_attr_allowed(attr_name, module_name, &attr_type)
         });
 
         // The prelude re-exports carry no inherent order -- they lower to a single
@@ -2216,9 +2456,13 @@ impl Module {
         // to run -- non-reproducible output that also defeats `--check` drift detection.
         // Sort by the Python-facing name for a stable, reproducible order independent of
         // how upstream happened to construct `__all__`.
-        index_attr_names.sort_unstable_by(|a, b| a.as_py().cmp(b.as_py()));
+        resolved_names.sort_unstable_by(|a, b| a.as_py().cmp(b.as_py()));
 
-        Ok(index_attr_names)
+        Ok(PreludeExtraction {
+            names: resolved_names,
+            resolved_attrs,
+            failed_names,
+        })
     }
 
     fn generate_prelude(
@@ -2600,11 +2844,13 @@ mod tests {
                     pyo3::intern!(py, "__path__"),
                     [package_dir.to_string_lossy().as_ref()],
                 )?;
+                let mut diagnostics = Vec::new();
                 let result = crate::runtime_sentinels::with_restored(py, || {
                     Module::extract_submodules(
                         &Config::default(),
                         &module,
                         &Path::from_py("pkgutil_guard_fixture"),
+                        &mut diagnostics,
                     )
                 });
                 let poison_restored = pkgutil

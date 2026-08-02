@@ -194,13 +194,12 @@ pub(crate) fn generate_root_trait() -> proc_macro2::TokenStream {
 pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
     let collection_ident = quote::format_ident!("{}", COLLECTION_WRAPPER_NAME);
     quote::quote! {
-        #[doc = "Generic, typed wrapper over a homogeneous Python collection."]
+        #[doc = "Lazy, typed view over an opaque Python object."]
         #[doc = ""]
-        #[doc = "Models any Python container implementing the collection protocol"]
-        #[doc = "(`__len__` + `__iter__` + `__getitem__`) whose elements can be"]
-        #[doc = "extracted as `T`. Provides length, integer indexing, string-keyed"]
-        #[doc = "lookup, and iteration. Emitted once per generation; a collection"]
-        #[doc = "property binds to `PyCollection<Element>`."]
+        #[doc = "Extraction performs no protocol or element validation; each operation"]
+        #[doc = "checks the corresponding Python behavior when called. Provides length,"]
+        #[doc = "integer indexing, string-keyed lookup, and iteration. Emitted once per"]
+        #[doc = "generation; a collection property binds to `PyCollection<Element>`."]
         #[derive(Debug)]
         #[repr(transparent)]
         pub struct #collection_ident<T> {
@@ -212,7 +211,7 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
         // implements neither the root nor the marker trait (it is generic over `T` and is
         // itself emitted once per generation), so the shared-method hoist does not apply to it.
         impl<T> #collection_ident<T> {
-            #[doc = "Wrap a Python collection handle as this typed collection."]
+            #[doc = "Wrap a Python object as this typed collection without validation."]
             pub fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
                 Self { obj, _marker: ::core::marker::PhantomData }
             }
@@ -242,10 +241,10 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
         }
 
         impl<T> #collection_ident<T> {
-            #[doc = "Element at integer `index`, or `None` if out of range."]
+            #[doc = "Element at integer `index`, or `None` only for Python `IndexError`."]
             #[doc = ""]
-            #[doc = "Swallows Python `IndexError`/`KeyError` into `None`; any other"]
-            #[doc = "Python error propagates."]
+            #[doc = "Python `IndexError` becomes `None`; `KeyError`, `TypeError`, and"]
+            #[doc = "all other Python errors propagate."]
             pub fn get<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,
@@ -262,8 +261,7 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
                         ),
                     ),
                     ::std::result::Result::Err(err)
-                        if err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py)
-                            || err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py) =>
+                        if err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py) =>
                     {
                         ::std::result::Result::Ok(::std::option::Option::None)
                     }
@@ -271,12 +269,10 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
                 }
             }
 
-            #[doc = "Element keyed by `key` (`obj[key]`), or `None` if absent."]
+            #[doc = "Element keyed by `key` (`obj[key]`), or `None` only for Python `KeyError`."]
             #[doc = ""]
-            #[doc = "Works for keyed (mapping-like) collections; swallows Python"]
-            #[doc = "`KeyError`/`IndexError`/`TypeError` into `None`, so calling it on a"]
-            #[doc = "non-keyed collection simply yields `None`. Any other Python error"]
-            #[doc = "propagates."]
+            #[doc = "Python `KeyError` becomes `None`; `IndexError`, `TypeError`, and all"]
+            #[doc = "other Python errors propagate."]
             pub fn get_by_key<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,
@@ -293,9 +289,7 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
                         ),
                     ),
                     ::std::result::Result::Err(err)
-                        if err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py)
-                            || err.is_instance_of::<::pyo3::exceptions::PyIndexError>(py)
-                            || err.is_instance_of::<::pyo3::exceptions::PyTypeError>(py) =>
+                        if err.is_instance_of::<::pyo3::exceptions::PyKeyError>(py) =>
                     {
                         ::std::result::Result::Ok(::std::option::Option::None)
                     }
@@ -564,12 +558,36 @@ impl Class {
             .iter()
             .map(|name| name.as_py().to_owned())
             .collect::<rustc_hash::FxHashSet<_>>();
+        let getattr_static = crate::runtime_sentinels::inspect_getattr_static(py).ok();
 
         for attr_name in attr_names {
-            // TODO: Try to first access the attribute via __dict__ because Python's descriptor protocol might change the attributes obtained via getattr()
-            //       - For example, classmethod and staticmethod are converted to method/function
-            //       - However, this might also change some of the parsing and it would need to be fixed
-            let Ok(attr) = class.getattr(attr_name.as_py()) else {
+            // `__init__`/`__call__` are always kept (they seed the constructor and the
+            // callable protocol) even though their leading underscore fails the name check;
+            // every other attribute rejected by name alone is dropped before dynamic access.
+            let is_constructor_or_callable = ["__init__", "__call__"].contains(&attr_name.as_py());
+            if !is_constructor_or_callable && !cfg.is_name_allowed(&attr_name) {
+                continue;
+            }
+
+            // Resolve the raw member without invoking the target metaclass first. A value
+            // whose type has no `__get__` cannot change under class descriptor binding and
+            // is safe to parse directly. Descriptors (and any uncertain/static-miss case)
+            // retain real class access so staticmethod/classmethod/partialmethod and custom
+            // descriptor semantics remain unchanged.
+            let static_attr = getattr_static
+                .as_ref()
+                .and_then(|getattr_static| getattr_static.call1((class, attr_name.as_py())).ok());
+            let attr = match static_attr {
+                Some(static_attr)
+                    if getattr_static.as_ref().is_some_and(|getattr_static| {
+                        !Self::raw_class_member_requires_binding(py, getattr_static, &static_attr)
+                    }) =>
+                {
+                    Ok(static_attr)
+                }
+                _ => class.getattr(attr_name.as_py()),
+            };
+            let Ok(attr) = attr else {
                 let attr_name_full = name.join(&attr_name.clone().into());
                 crate::report::warn(
                     diagnostics,
@@ -581,15 +599,6 @@ impl Class {
                 );
                 continue;
             };
-
-            // `__init__`/`__call__` are always kept (they seed the constructor and the
-            // callable protocol) even though their leading underscore fails the name check;
-            // every other attribute rejected by name alone is dropped here, before the
-            // `__module__`/type introspection the module-path check would need.
-            let is_constructor_or_callable = ["__init__", "__call__"].contains(&attr_name.as_py());
-            if !is_constructor_or_callable && !cfg.is_name_allowed(&attr_name) {
-                continue;
-            }
             let declared_annotation = annotation_indices
                 .get(attr_name.as_py())
                 .map(|index| &annotations[*index]);
@@ -859,6 +868,25 @@ impl Class {
             // Set by `Codegen::deduplicate_live_inheritance` once the full class set is known.
             is_dedup_participant: false,
         })
+    }
+
+    /// Whether class access may transform a raw member through the descriptor protocol.
+    ///
+    /// Inspect the raw value's type statically as well: a user-defined metaclass for that
+    /// type must not turn this safety check into another dynamic callback. Any lookup error
+    /// other than an ordinary missing `__get__` is treated conservatively as requiring real
+    /// class access.
+    fn raw_class_member_requires_binding(
+        py: Python<'_>,
+        getattr_static: &Bound<'_, PyAny>,
+        raw_attr: &Bound<'_, PyAny>,
+    ) -> bool {
+        let raw_type = raw_attr.get_type();
+        match getattr_static.call1((&raw_type, pyo3::intern!(py, "__get__"))) {
+            Ok(_) => true,
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => false,
+            Err(_) => true,
+        }
     }
 
     /// Method binding declared by an exact raw `functools.partialmethod` descriptor.

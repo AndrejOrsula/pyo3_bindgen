@@ -30,16 +30,20 @@ pub struct Config {
     /// Flag that determines whether to generate code for classes.
     #[builder(default = true)]
     pub generate_classes: bool,
-    /// Flag that determines whether to generate Rust mirror enums for supported Python enum classes.
+    /// Flag that determines whether to generate enum-derived bindings.
+    ///
+    /// When disabled, neither Rust mirror enums nor owning-class fallbacks are emitted in
+    /// live-introspection or external-IR mode. Ordinary classes remain enabled according to
+    /// [`Config::generate_classes`].
     #[builder(default = true)]
     pub generate_enums: bool,
     /// Exact Python enum paths that should keep using owning Python object wrappers instead of Rust mirror enums.
     ///
-    /// Only applies to the live-introspection path. On the external-IR path every enum in
-    /// the supplied schema is emitted as a Rust mirror enum; to keep an owning wrapper
-    /// there, model the type as a `ClassIr` rather than an `EnumIr` (`Module::from_ir`
-    /// does not consult this list). To keep a *non-representable* external-IR enum from
-    /// aborting generation, see `enum_ir_class_fallback`.
+    /// Only applies to the live-introspection path. On the external-IR path each enabled enum
+    /// in the supplied schema is emitted as a Rust mirror enum; to keep an owning wrapper there,
+    /// model the type as a `ClassIr` rather than an `EnumIr` (`Module::from_ir` does not consult
+    /// this list). To keep a *non-representable* external-IR enum from aborting generation, see
+    /// `enum_ir_class_fallback`.
     #[builder(default)]
     pub enum_raw_fallback_paths: Vec<String>,
     /// External-IR path only: when an `EnumIr` cannot be represented as a Rust mirror enum
@@ -143,18 +147,14 @@ pub struct Config {
     #[builder(default = true)]
     pub generate_inherent_forwarders: bool,
 
-    /// External-IR path only. When enabled, the schema validator accepts two RNA-style shapes it
-    /// otherwise rejects, emitting the historical (pinned-generator) lowering instead of halting:
+    /// External-IR path only. When enabled, the schema validator accepts a flag (`is_flag`) or open
+    /// (`is_open`) enum without a per-enum `plain_mirror` opt-in. Such an enum is emitted as a plain
+    /// Rust mirror enum with the flag/open semantics dropped: a single member is representable,
+    /// while bitwise combinations and unknown future values are not.
     ///
-    /// - a required positional parameter that follows a defaulted one (a Python-invalid signature
-    ///   that RNA routinely encodes as metadata) -- lowered exactly as any other parameter, since
-    ///   a Python default never affects the emitted Rust signature; and
-    /// - a flag (`is_flag`) or open (`is_open`) enum -- emitted as a plain Rust mirror enum with
-    ///   the flag/open semantics dropped (a single member is representable; bitwise combinations
-    ///   are not).
-    ///
-    /// Disabled by default: the strict path refuses both rather than emit a Python-divergent or
-    /// lossy binding. Has no effect on the live-introspection path.
+    /// Disabled by default: the strict path refuses that lossy shape. A required positional
+    /// parameter after a defaulted one is accepted in both modes because defaults do not affect the
+    /// emitted Rust signature. Has no effect on the live-introspection path.
     #[builder(default = false)]
     pub lenient_external_ir: bool,
 
@@ -166,6 +166,12 @@ pub struct Config {
     /// bindings as a convenience, not a guarantee. Only applies to the live-introspection path.
     #[builder(default = false)]
     pub generate_dependencies: bool,
+
+    /// Flag that makes live generation fail when submodule or dependency discovery is
+    /// incomplete. Best-effort discovery remains the default; this option has no effect on
+    /// the external-IR path.
+    #[builder(default = false)]
+    pub strict_completeness: bool,
 
     /// Flag that suppresses the generation of Python STDOUT while parsing the Python code.
     #[builder(default = true)]

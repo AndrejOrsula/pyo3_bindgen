@@ -22,13 +22,16 @@ pub enum Type {
     PyNone,
 
     // Collections
-    /// Generic Python collection-protocol container: a homogeneous sequence
-    /// /mapping implementing `__len__` + `__iter__` + `__getitem__`, with element
-    /// type `T`. Lowers to the generic `PyCollection<T>` ergonomic wrapper emitted
-    /// once on the external-IR path. **Never produced by the live introspection
-    /// path** (which keeps emitting `PyList`/`Vec` for sequences), so the live
-    /// output stays byte-identical — only an IR provider that emits the
-    /// `Collection[...]` annotation reaches this variant.
+    /// Lazy opaque typed view over a Python object, with element type `T`.
+    /// `FromPyObject` retains only the object handle and performs no protocol or
+    /// element validation; `len`, `get`, `get_by_key`, and `iter` invoke their
+    /// corresponding Python operations when called. `get` suppresses only
+    /// `PyIndexError`, while `get_by_key` suppresses only `PyKeyError`; all other
+    /// Python errors propagate. Lowers to the generic `PyCollection<T>` wrapper
+    /// emitted once on the external-IR path. **Never produced by the live
+    /// introspection path** (which keeps emitting `PyList`/`Vec` for sequences),
+    /// so the live output stays byte-identical — only an IR provider that emits
+    /// the `Collection[...]` annotation reaches this variant.
     Collection(Box<Type>),
     /// Fixed-shape homogeneous numeric array: lowers to a Rust fixed-size
     /// array `[T; N]` for `dims == [N]`, or a nested `[[T; N]; M]` for

@@ -1,0 +1,828 @@
+//! External wire-input acquisition.
+//!
+//! Path identity and revalidation remain in `artifacts`; this module owns the JSON
+//! transport edge and returns the engine's transport-neutral `SchemaIr` value.
+
+use crate::{
+    artifacts::{open_ir_artifact_file, ArtifactPath, ArtifactPaths, IrArtifactOpenError},
+    outcome::{OperationCode, OperationFailure},
+    reports::{write_report_recovery_detailed, ReportWriteAttempt},
+};
+use pyo3_bindgen::GenerationReport;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    io::{self, Read},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalIrSnapshot {
+    pub(crate) schema: pyo3_bindgen::SchemaIr,
+    pub(crate) raw_bytes: Vec<u8>,
+    pub(crate) sha256: String,
+    pub(crate) compatibility_warnings: Vec<String>,
+}
+
+impl ExternalIrSnapshot {
+    pub(crate) fn warnings(&self) -> &[String] {
+        &self.compatibility_warnings
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ExternalIrInputError {
+    Read(io::Error),
+    TooLarge { limit: usize },
+    Parse(serde_json::Error),
+    UnknownField { path: String },
+    InvalidEnvelope { reason: String },
+}
+
+impl ExternalIrInputError {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::Read(_) => "ir_read_failed",
+            Self::TooLarge { .. } => "ir_input_too_large",
+            Self::Parse(_) => "ir_parse_failed",
+            Self::UnknownField { .. } => "ir_unknown_field",
+            Self::InvalidEnvelope { .. } => "ir_invalid_envelope",
+        }
+    }
+
+    fn report_path(&self) -> Option<String> {
+        match self {
+            Self::UnknownField { path } => Some(path.clone()),
+            Self::Read(_)
+            | Self::TooLarge { .. }
+            | Self::Parse(_)
+            | Self::InvalidEnvelope { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for ExternalIrInputError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(error) => write!(formatter, "failed to read external IR: {error}"),
+            Self::TooLarge { limit } => {
+                write!(
+                    formatter,
+                    "external IR exceeds the configured limit of {limit} bytes"
+                )
+            }
+            Self::Parse(error) => write!(formatter, "failed to parse external IR: {error}"),
+            Self::UnknownField { path } => {
+                write!(formatter, "unknown field in current external IR at {path}")
+            }
+            Self::InvalidEnvelope { reason } => {
+                write!(formatter, "invalid external IR envelope: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExternalIrInputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            Self::TooLarge { .. } => None,
+            Self::Parse(error) => Some(error),
+            Self::UnknownField { .. } | Self::InvalidEnvelope { .. } => None,
+        }
+    }
+}
+
+pub(crate) fn read_external_ir_snapshot<R: Read>(
+    reader: R,
+    limit: usize,
+) -> Result<ExternalIrSnapshot, ExternalIrInputError> {
+    let mut raw_bytes = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(ExternalIrInputError::Read)?;
+    if raw_bytes.len() > limit {
+        return Err(ExternalIrInputError::TooLarge { limit });
+    }
+
+    let (schema, compatibility_warnings) = decode_wire_document(&raw_bytes)?;
+    let digest = Sha256::digest(&raw_bytes);
+    let mut sha256 = String::with_capacity("sha256:".len() + digest.len() * 2);
+    sha256.push_str("sha256:");
+    for byte in digest {
+        use fmt::Write as _;
+        write!(sha256, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+
+    Ok(ExternalIrSnapshot {
+        schema,
+        raw_bytes,
+        sha256,
+        compatibility_warnings,
+    })
+}
+
+fn decode_wire_document(
+    raw_bytes: &[u8],
+) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>), ExternalIrInputError> {
+    let document =
+        serde_json::from_slice::<Value>(raw_bytes).map_err(ExternalIrInputError::Parse)?;
+    let Some(object) = document.as_object() else {
+        return decode_bare_schema(raw_bytes);
+    };
+
+    // A bare `SchemaIr` accepts and warns on arbitrary root fields when no root
+    // `"schema"` wrapper is present.
+    let Some(schema) = object.get("schema") else {
+        return decode_bare_schema(raw_bytes);
+    };
+
+    reject_unknown_fields(object, "", &["schema", "extensions"])?;
+
+    if object
+        .get("extensions")
+        .is_some_and(|extensions| !extensions.is_object())
+    {
+        return Err(ExternalIrInputError::InvalidEnvelope {
+            reason: "`extensions` must be an object".to_owned(),
+        });
+    }
+
+    validate_current_schema(schema, "schema")?;
+    let schema = serde_json::from_value(schema.clone()).map_err(ExternalIrInputError::Parse)?;
+    Ok((schema, Vec::new()))
+}
+
+fn decode_bare_schema(
+    raw_bytes: &[u8],
+) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>), ExternalIrInputError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
+    let mut warnings = Vec::new();
+    let schema = serde_ignored::deserialize(&mut deserializer, |path| {
+        warnings.push(path.to_string());
+    })
+    .map_err(ExternalIrInputError::Parse)?;
+    deserializer.end().map_err(ExternalIrInputError::Parse)?;
+    Ok((schema, warnings))
+}
+
+fn reject_unknown_fields(
+    object: &serde_json::Map<String, Value>,
+    parent_path: &str,
+    allowed: &[&str],
+) -> Result<(), ExternalIrInputError> {
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if let Some(key) = keys.into_iter().find(|key| !allowed.contains(key)) {
+        return Err(ExternalIrInputError::UnknownField {
+            path: qualified_path(parent_path, key),
+        });
+    }
+    Ok(())
+}
+
+fn qualified_path(parent_path: &str, child: impl fmt::Display) -> String {
+    if parent_path.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent_path}.{child}")
+    }
+}
+
+fn validate_current_schema(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["modules"])?;
+    if let Some(modules) = object.get("modules").and_then(Value::as_array) {
+        for (index, module) in modules.iter().enumerate() {
+            validate_module(module, &qualified_path(path, format!("modules.{index}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_module(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(
+        object,
+        path,
+        &[
+            "name",
+            "docstring",
+            "is_package",
+            "classes",
+            "enums",
+            "functions",
+            "properties",
+            "submodules",
+            "prelude",
+            "imports",
+            "type_vars",
+        ],
+    )?;
+    if let Some(classes) = object.get("classes").and_then(Value::as_array) {
+        for (index, class) in classes.iter().enumerate() {
+            validate_class(class, &qualified_path(path, format!("classes.{index}")))?;
+        }
+    }
+    if let Some(enums) = object.get("enums").and_then(Value::as_array) {
+        for (index, enum_value) in enums.iter().enumerate() {
+            validate_enum(enum_value, &qualified_path(path, format!("enums.{index}")))?;
+        }
+    }
+    if let Some(functions) = object.get("functions").and_then(Value::as_array) {
+        for (index, function) in functions.iter().enumerate() {
+            validate_function(
+                function,
+                &qualified_path(path, format!("functions.{index}")),
+            )?;
+        }
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_array) {
+        for (index, property) in properties.iter().enumerate() {
+            validate_property(
+                property,
+                &qualified_path(path, format!("properties.{index}")),
+            )?;
+        }
+    }
+    if let Some(submodules) = object.get("submodules").and_then(Value::as_array) {
+        for (index, submodule) in submodules.iter().enumerate() {
+            validate_module(
+                submodule,
+                &qualified_path(path, format!("submodules.{index}")),
+            )?;
+        }
+    }
+    if let Some(imports) = object.get("imports").and_then(Value::as_array) {
+        for (index, import) in imports.iter().enumerate() {
+            validate_import(import, &qualified_path(path, format!("imports.{index}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_class(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(
+        object,
+        path,
+        &["name", "base_classes", "docstring", "methods", "properties"],
+    )?;
+    if let Some(methods) = object.get("methods").and_then(Value::as_array) {
+        for (index, method) in methods.iter().enumerate() {
+            validate_function(method, &qualified_path(path, format!("methods.{index}")))?;
+        }
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_array) {
+        for (index, property) in properties.iter().enumerate() {
+            validate_property(
+                property,
+                &qualified_path(path, format!("properties.{index}")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_function(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(
+        object,
+        path,
+        &["name", "kind", "params", "return_type", "docstring"],
+    )?;
+    if let Some(kind) = object.get("kind") {
+        validate_function_kind(kind, &qualified_path(path, "kind"))?;
+    }
+    if let Some(params) = object.get("params").and_then(Value::as_array) {
+        for (index, parameter) in params.iter().enumerate() {
+            validate_parameter(parameter, &qualified_path(path, format!("params.{index}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_function_kind(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["Method"])?;
+    if let Some(method) = object.get("Method") {
+        if let Some(method_object) = method.as_object() {
+            reject_unknown_fields(
+                method_object,
+                &qualified_path(path, "Method"),
+                &["method_type"],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_parameter(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["name", "kind", "annotation", "has_default"])
+}
+
+fn validate_property(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(
+        object,
+        path,
+        &[
+            "name",
+            "py_type",
+            "setter_type",
+            "readonly",
+            "docstring",
+            "setter_docstring",
+        ],
+    )
+}
+
+fn validate_enum(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(
+        object,
+        path,
+        &[
+            "name",
+            "kind",
+            "variants",
+            "aliases",
+            "docstring",
+            "is_flag",
+            "is_open",
+            "string_backed",
+            "plain_mirror",
+        ],
+    )?;
+    if let Some(variants) = object.get("variants").and_then(Value::as_array) {
+        for (index, variant) in variants.iter().enumerate() {
+            validate_enum_variant(variant, &qualified_path(path, format!("variants.{index}")))?;
+        }
+    }
+    if let Some(aliases) = object.get("aliases").and_then(Value::as_array) {
+        for (index, alias) in aliases.iter().enumerate() {
+            validate_enum_alias(alias, &qualified_path(path, format!("aliases.{index}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_enum_variant(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["py_name", "value_repr"])
+}
+
+fn validate_enum_alias(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["py_name", "target_py_name", "value_repr"])
+}
+
+fn validate_import(value: &Value, path: &str) -> Result<(), ExternalIrInputError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    reject_unknown_fields(object, path, &["origin", "target"])
+}
+
+pub(crate) struct ExternalIrLoadFailure {
+    pub(crate) operation: OperationFailure,
+    pub(crate) report: Box<ReportWriteAttempt>,
+}
+
+fn external_ir_failure(
+    artifact_paths: &ArtifactPaths,
+    operation_code: OperationCode,
+    diagnostic_code: &'static str,
+    path: Option<String>,
+    message: String,
+) -> ExternalIrLoadFailure {
+    let mut report = GenerationReport::empty();
+    report.push_error(diagnostic_code, path, message.clone());
+    let report = write_report_recovery_detailed(artifact_paths, &report);
+    ExternalIrLoadFailure {
+        operation: OperationFailure::new(operation_code, message),
+        report: Box::new(report),
+    }
+}
+
+pub(crate) fn external_ir_open_failure(
+    artifact_paths: &ArtifactPaths,
+    ir_path: &ArtifactPath,
+    error: IrArtifactOpenError,
+) -> ExternalIrLoadFailure {
+    let (operation_code, diagnostic_code) = match &error {
+        IrArtifactOpenError::Read(_) => (OperationCode::InputReadFailed, "ir_read_failed"),
+        IrArtifactOpenError::Revalidation(_) => (
+            OperationCode::ArtifactRevalidationFailed,
+            "artifact_revalidation_failed",
+        ),
+    };
+    external_ir_failure(
+        artifact_paths,
+        operation_code,
+        diagnostic_code,
+        None,
+        format!(
+            "Failed to read IR file {}: {error}",
+            ir_path.absolute().display()
+        ),
+    )
+}
+
+pub(crate) fn load_external_schema_snapshot(
+    artifact_paths: &ArtifactPaths,
+    ir_path: &ArtifactPath,
+    limit: usize,
+) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
+    let span = tracing::info_span!(
+        "pyo3_bindgen.cli.ir.read",
+        path = %ir_path.absolute().display(),
+    );
+    let _entered = span.enter();
+
+    if let Err(error) = artifact_paths.revalidate() {
+        let operation_code = match std::fs::metadata(ir_path.absolute()) {
+            Err(error)
+                if ir_path.snapshot_file_identity.is_none()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                OperationCode::InputReadFailed
+            }
+            _ => OperationCode::ArtifactRevalidationFailed,
+        };
+        let diagnostic_code = if operation_code == OperationCode::InputReadFailed {
+            "ir_read_failed"
+        } else {
+            "artifact_revalidation_failed"
+        };
+        let message = format!(
+            "Failed to read IR file {}: {error}",
+            ir_path.absolute().display()
+        );
+        return Err(external_ir_failure(
+            artifact_paths,
+            operation_code,
+            diagnostic_code,
+            None,
+            message,
+        ));
+    }
+    let ir_file = open_ir_artifact_file(ir_path)
+        .map_err(|error| external_ir_open_failure(artifact_paths, ir_path, error))?;
+    if let Err(error) = artifact_paths.revalidate() {
+        let message = format!(
+            "Failed to read IR file {}: {error}",
+            ir_path.absolute().display()
+        );
+        return Err(external_ir_failure(
+            artifact_paths,
+            OperationCode::ArtifactRevalidationFailed,
+            "artifact_revalidation_failed",
+            None,
+            message,
+        ));
+    }
+
+    let absolute_path = ir_path.absolute();
+    let snapshot = read_external_ir_snapshot(ir_file, limit).map_err(|error| {
+        let (operation_code, diagnostic_code, path, message) = match error {
+            ExternalIrInputError::Read(error) => (
+                OperationCode::InputReadFailed,
+                "ir_read_failed",
+                None,
+                format!(
+                    "Failed to read IR file {}: {error}",
+                    absolute_path.display()
+                ),
+            ),
+            ExternalIrInputError::TooLarge { limit } => (
+                OperationCode::InputLimitExceeded,
+                "ir_input_too_large",
+                None,
+                format!(
+                    "IR file {} exceeds the configured limit of {limit} bytes",
+                    absolute_path.display()
+                ),
+            ),
+            ExternalIrInputError::Parse(error) => (
+                OperationCode::InputParseFailed,
+                "ir_parse_failed",
+                None,
+                format!(
+                    "Failed to parse IR file {}: {error}",
+                    absolute_path.display()
+                ),
+            ),
+            error => {
+                let code = error.code();
+                let path = error.report_path();
+                (
+                    OperationCode::InputContractFailed,
+                    code,
+                    path,
+                    format!(
+                        "Failed to decode IR file {}: {error}",
+                        absolute_path.display()
+                    ),
+                )
+            }
+        };
+        external_ir_failure(
+            artifact_paths,
+            operation_code,
+            diagnostic_code,
+            path,
+            message,
+        )
+    })?;
+    for path in snapshot.warnings() {
+        tracing::warn!(
+            code = "ir_bare_unknown_field",
+            path = %path,
+            "bare external IR contains an unknown field"
+        );
+    }
+    tracing::debug!(
+        bytes = snapshot.raw_bytes.len(),
+        sha256 = %snapshot.sha256,
+        "external IR read"
+    );
+
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    const VALID_IR: &[u8] = b"{\"modules\":[]}\n";
+
+    fn envelope(schema: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": schema,
+            "extensions": {},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn bare_decode_is_byte_equivalent_and_authoritative() {
+        let raw_bytes = br#"{"modules":[]}
+"#
+        .to_vec();
+
+        let snapshot = read_external_ir_snapshot(Cursor::new(raw_bytes.clone()), raw_bytes.len())
+            .expect("bare IR input should decode");
+
+        assert_eq!(snapshot.raw_bytes, raw_bytes);
+        assert_eq!(snapshot.schema, serde_json::from_slice(&raw_bytes).unwrap());
+        assert!(snapshot.warnings().is_empty());
+    }
+
+    #[test]
+    fn bare_unknown_nested_field_returns_path_qualified_warning() {
+        let raw_bytes = br#"{
+            "modules": [{
+                "name": "mymod",
+                "is_package": false,
+                "classes": [{
+                    "name": "mymod.MyClass",
+                    "bare_typo": true
+                }]
+            }]
+        }"#;
+
+        let snapshot = read_external_ir_snapshot(Cursor::new(raw_bytes), raw_bytes.len())
+            .expect("bare unknown fields remain compatible");
+
+        assert_eq!(
+            snapshot.warnings(),
+            ["modules.0.classes.0.bare_typo".to_owned()]
+        );
+    }
+
+    #[test]
+    fn bare_extensions_metadata_does_not_claim_the_envelope() {
+        let raw_bytes = br#"{
+            "modules": [],
+            "extensions": "producer-metadata"
+        }"#;
+
+        let snapshot = read_external_ir_snapshot(Cursor::new(raw_bytes), raw_bytes.len())
+            .expect("a bare unknown field named extensions remains compatible");
+
+        assert_eq!(snapshot.schema.modules.len(), 0);
+        assert_eq!(snapshot.warnings(), ["extensions".to_owned()]);
+    }
+
+    #[test]
+    fn envelope_rejects_unknown_fields_inside_schema() {
+        let schema = serde_json::json!({
+            "modules": [{
+                "name": "mymod",
+                "is_package": false,
+                "envelope_typo": true
+            }]
+        });
+        let raw_bytes = envelope(schema);
+
+        let error = read_external_ir_snapshot(Cursor::new(raw_bytes), usize::MAX)
+            .expect_err("envelope must reject unknown schema fields");
+
+        assert_eq!(error.code(), "ir_unknown_field");
+        assert!(matches!(
+            error,
+            ExternalIrInputError::UnknownField { path }
+                if path == "schema.modules.0.envelope_typo"
+        ));
+    }
+
+    #[test]
+    fn envelope_accepts_arbitrary_extension_values() {
+        let raw_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": {"modules": []},
+            "extensions": {
+                "producer": {
+                    "nested": [null, true, {"unknown": "is allowed here"}]
+                }
+            }
+        }))
+        .unwrap();
+
+        let snapshot = read_external_ir_snapshot(Cursor::new(raw_bytes), usize::MAX)
+            .expect("extension values are intentionally unconstrained");
+
+        assert_eq!(snapshot.schema.modules.len(), 0);
+        assert!(snapshot.warnings().is_empty());
+    }
+
+    #[test]
+    fn envelope_and_bare_decode_to_equal_schemas() {
+        let bare = serde_json::json!({
+            "modules": [{"name": "mymod", "is_package": false}]
+        });
+        let bare_bytes = serde_json::to_vec(&bare).unwrap();
+        let envelope_bytes = envelope(bare.clone());
+
+        let bare_snapshot = read_external_ir_snapshot(Cursor::new(bare_bytes), usize::MAX).unwrap();
+        let envelope_snapshot =
+            read_external_ir_snapshot(Cursor::new(envelope_bytes), usize::MAX).unwrap();
+
+        assert_eq!(bare_snapshot.schema, envelope_snapshot.schema);
+    }
+
+    #[test]
+    fn external_ir_snapshot_accepts_input_at_exact_limit() {
+        let snapshot = read_external_ir_snapshot(Cursor::new(VALID_IR), VALID_IR.len())
+            .expect("input at the configured limit should succeed");
+
+        assert_eq!(snapshot.raw_bytes, VALID_IR);
+    }
+
+    #[test]
+    fn external_ir_snapshot_rejects_input_over_limit_with_typed_error() {
+        let limit = VALID_IR.len();
+        let oversized = [VALID_IR, b" "].concat();
+
+        let error = read_external_ir_snapshot(Cursor::new(oversized), limit)
+            .expect_err("input over the configured limit should fail");
+
+        assert!(matches!(
+            error,
+            ExternalIrInputError::TooLarge { limit: error_limit } if error_limit == limit
+        ));
+    }
+
+    #[test]
+    fn external_ir_snapshot_hash_is_exact_lowercase_sha256() {
+        let snapshot = read_external_ir_snapshot(Cursor::new(VALID_IR), VALID_IR.len()).unwrap();
+
+        assert_eq!(
+            snapshot.sha256,
+            "sha256:4489b472b977b07cbc2d63195abc8d4842e592bdeeac2aadb2ddf59805a19ce0"
+        );
+    }
+
+    #[test]
+    fn external_ir_snapshot_parses_and_hashes_the_retained_owned_bytes() {
+        let raw_bytes = VALID_IR.to_vec();
+        let snapshot =
+            read_external_ir_snapshot(Cursor::new(raw_bytes.clone()), raw_bytes.len()).unwrap();
+
+        assert_eq!(snapshot.raw_bytes, raw_bytes);
+        assert_eq!(
+            snapshot.schema,
+            serde_json::from_slice(&snapshot.raw_bytes).unwrap()
+        );
+        assert_eq!(snapshot.sha256.len(), "sha256:".len() + 64);
+        assert!(snapshot.sha256[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            snapshot.sha256,
+            "sha256:4489b472b977b07cbc2d63195abc8d4842e592bdeeac2aadb2ddf59805a19ce0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_inode_rewrites_during_and_after_read_cannot_change_captured_bytes() {
+        use std::{
+            fs::{self, File, OpenOptions},
+            os::unix::fs::MetadataExt,
+            path::PathBuf,
+        };
+
+        struct RewriteDuringRead {
+            file: File,
+            path: PathBuf,
+            replacement: &'static [u8],
+            first_chunk: usize,
+            rewritten: bool,
+        }
+
+        impl Read for RewriteDuringRead {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.rewritten {
+                    let count = self.first_chunk.min(buffer.len());
+                    let read = self.file.read(&mut buffer[..count])?;
+                    let mut replacement = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&self.path)?;
+                    replacement.write_all(self.replacement)?;
+                    replacement.sync_all()?;
+                    self.rewritten = true;
+                    return Ok(read);
+                }
+                self.file.read(buffer)
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_same_inode_snapshot_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
+        let original = b"{\"modules\":[],\"padding\":\"old\"}\n";
+        let during_rewrite = b"{\"modules\":[],\"padding\":\"new\"}\n";
+        let after_rewrite = b"{\"modules\":[],\"padding\":\"end\"}\n";
+        fs::write(&path, original).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let first_chunk = original
+            .iter()
+            .position(|byte| *byte == b'o')
+            .expect("fixture contains the old value");
+
+        let snapshot = read_external_ir_snapshot(
+            RewriteDuringRead {
+                file: File::open(&path).unwrap(),
+                path: path.clone(),
+                replacement: during_rewrite,
+                first_chunk,
+                rewritten: false,
+            },
+            original.len(),
+        )
+        .unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(snapshot.raw_bytes, during_rewrite);
+        assert_eq!(
+            snapshot.sha256,
+            "sha256:795a690c6b0321f6c0bb75e4b23326eb248eab51110b128477792e4bed6bb971"
+        );
+
+        fs::write(&path, after_rewrite).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(snapshot.raw_bytes, during_rewrite);
+        assert_eq!(snapshot.schema.modules.len(), 0);
+        let _ = fs::remove_file(path);
+    }
+}

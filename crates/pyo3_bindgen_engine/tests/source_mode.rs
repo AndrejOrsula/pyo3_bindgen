@@ -1,5 +1,7 @@
 use pyo3::types::PyAnyMethods;
-use pyo3_bindgen_engine::{Codegen, Config, ModuleIr};
+use pyo3_bindgen_engine::{
+    BindingSource, Codegen, Config, LiveModules, ModuleIr, PyBindgenResult, SchemaIr,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn empty_module(name: &str) -> ModuleIr {
@@ -16,6 +18,47 @@ fn empty_module(name: &str) -> ModuleIr {
         imports: vec![],
         type_vars: vec![],
     }
+}
+
+#[test]
+fn built_in_source_adapters_share_one_codegen_seam() {
+    let from_ir = Codegen::default()
+        .source(SchemaIr {
+            modules: vec![empty_module("source_ir")],
+        })
+        .expect("SchemaIr must implement BindingSource")
+        .generate()
+        .expect("external source must generate");
+    assert!(from_ir.to_string().contains("source_ir"));
+
+    Codegen::new(Config {
+        generate_dependencies: false,
+        traverse_submodules: false,
+        ..Config::default()
+    })
+    .source(LiveModules::new(["math"]))
+    .expect("LiveModules must implement BindingSource")
+    .generate()
+    .expect("live source must generate");
+}
+
+#[test]
+fn downstream_source_adapter_can_delegate_without_private_domain_access() {
+    struct AuthoredSchema(SchemaIr);
+
+    impl BindingSource for AuthoredSchema {
+        fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
+            Ok(pyo3_bindgen_engine::SchemaSource::Ir(self.0))
+        }
+    }
+
+    Codegen::default()
+        .source(AuthoredSchema(SchemaIr {
+            modules: vec![empty_module("custom_source")],
+        }))
+        .expect("a downstream adapter must cross the public source seam")
+        .generate()
+        .expect("custom source must generate");
 }
 
 #[test]

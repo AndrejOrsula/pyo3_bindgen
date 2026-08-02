@@ -99,7 +99,8 @@ impl Function {
         // call signature. Resolve it first so a signature-less C descriptor still emits
         // the correct instance/static/class API instead of remaining `Unknown` and being
         // dropped during generation.
-        Self::infer_live_method_type(py, &inspect, function, &name, &mut typ)?;
+        let inferred_live_instance_method =
+            Self::infer_live_method_type(py, &inspect, function, &name, &mut typ)?;
 
         // Calling an async function returns a coroutine/async-generator object, not the
         // function's annotated awaited/yield type. Keep that live object as `PyAny`; a
@@ -191,6 +192,28 @@ impl Function {
                 }
             };
 
+            // A raw ordinary-function descriptor normally proves an instance method, but a
+            // non-positional first parameter cannot be stripped as its receiver: `*self`
+            // and `**self` are caller-visible variadics. Fall back to the same static shape
+            // used by unresolved external IR so finalization preserves the whole parameter.
+            if inferred_live_instance_method
+                && parameters.first().is_some_and(|parameter| {
+                    !matches!(
+                        parameter.kind,
+                        ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword
+                    )
+                })
+            {
+                let class_path = match &typ {
+                    FunctionType::Method { class_path, .. } => class_path.clone(),
+                    _ => unreachable!("live instance inference always produces a method"),
+                };
+                typ = FunctionType::Method {
+                    class_path,
+                    typ: MethodType::StaticMethod,
+                };
+            }
+
             // Run the shared post-extraction parameter finalize/validate logic
             // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
             // factored so the IR path (`from_ir`) produces byte-identical output.
@@ -262,13 +285,13 @@ impl Function {
         function: &Bound<'_, PyAny>,
         name: &Path,
         typ: &mut FunctionType,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let class_path = match &*typ {
             FunctionType::Method {
                 class_path,
                 typ: MethodType::Unknown,
             } => class_path.clone(),
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
 
         // Resolve the owning class, then inspect its raw descriptor without invoking
@@ -286,6 +309,7 @@ impl Function {
                     .map(|raw| (class, raw))
             });
 
+        let mut inferred_instance_method = false;
         if let Some((owner, raw)) = owner_and_raw {
             // Infer from actual class-access binding rather than mutable
             // `builtins.classmethod`/`staticmethod` spellings or subclass checks.
@@ -302,13 +326,14 @@ impl Function {
             } else {
                 MethodType::StaticMethod
             };
+            inferred_instance_method = method_type == MethodType::InstanceMethod;
             *typ = FunctionType::Method {
                 class_path,
                 typ: method_type,
             };
         }
 
-        Ok(())
+        Ok(inferred_instance_method)
     }
 
     fn variadic_fallback_parameters() -> Vec<Parameter> {
@@ -1438,10 +1463,16 @@ impl Function {
                 typ: MethodType::Unknown,
             } => {
                 let class_path = class_path.clone();
+                let first_parameter_is_positional = parameters.first().is_some_and(|parameter| {
+                    matches!(
+                        parameter.kind,
+                        ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword
+                    )
+                });
                 match parameters.first().map(|p| p.name.as_rs()) {
                     // A leading `self` receiver -> instance method; the shared
                     // receiver-strip below removes it.
-                    Some("r#self") => {
+                    Some("r#self") if first_parameter_is_positional => {
                         *typ = FunctionType::Method {
                             class_path,
                             typ: MethodType::InstanceMethod,
@@ -1457,7 +1488,7 @@ impl Function {
                     // -- would forward the receiver to Python as an ordinary positional
                     // argument, so every call would raise `TypeError` from the duplicated
                     // class receiver.
-                    Some("cls" | "mcs" | "mcls" | "metacls") => {
+                    Some("cls" | "mcs" | "mcls" | "metacls") if first_parameter_is_positional => {
                         parameters.remove(0);
                         *typ = FunctionType::Method {
                             class_path,

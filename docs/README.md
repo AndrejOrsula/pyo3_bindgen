@@ -1,19 +1,12 @@
 # Documentation
 
-## Release
+Only active source-of-truth documents live here:
 
-- [`release_notes_0.6.md`](release_notes_0.6.md): release contract and user-facing changes.
+- [`EXTERNAL_IR_LOWERING_CONTRACT.md`](EXTERNAL_IR_LOWERING_CONTRACT.md): authoritative `SchemaIr` validation and lowering contract.
+- [`release_notes_0.6.md`](release_notes_0.6.md): compatibility history for the current workspace version.
 
-## External IR design and stability
+Compatibility pointer:
 
-- [`EXTERNAL_IR_LOWERING_CONTRACT.md`](EXTERNAL_IR_LOWERING_CONTRACT.md): lowering contract.
 - [External IR schema additions](EXTERNAL_IR_SCHEMA_ADDITIONS.md): schema evolution history for external IR.
 
-## Regression records
-
-
-## Issue responses
-
-
-## Research
-
+For implementation behavior, precedence is code and tests, then the external-IR contract, then overview or release prose. Update the lowering contract and its compile oracles together when external-IR behavior changes.

@@ -10,7 +10,6 @@ target/
 **/.pytest_cache/
 **/*.pcd
 **/*.py[cod]
-**/*.pyc
 **/*$py.class
 
 ## Shared Objects

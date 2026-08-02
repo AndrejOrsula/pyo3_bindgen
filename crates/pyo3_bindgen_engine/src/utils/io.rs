@@ -1,6 +1,8 @@
 use crate::Result;
 use pyo3::prelude::*;
 use std::{
+    marker::PhantomData,
+    rc::Rc,
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -34,7 +36,7 @@ struct PythonOutputLockState {
 }
 
 impl PythonOutputLock {
-    fn acquire(&self) -> Result<PythonOutputPermit> {
+    fn acquire(&self) -> Result<std::thread::ThreadId> {
         let owner = std::thread::current().id();
         let mut state = self
             .state
@@ -54,7 +56,13 @@ impl PythonOutputLock {
             // last-resort safety-net timeout) rather than failing quickly,
             // since the other thread may simply be making slow-but-legitimate
             // progress on an unrelated, realistically large module.
-            let deadline = Instant::now() + PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT;
+            let wait_started = Instant::now();
+            let deadline = wait_started + PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT;
+            tracing::debug!(
+                timeout_seconds = PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT.as_secs(),
+                thread = ?owner,
+                "waiting for process-wide Python runtime coordination"
+            );
             while state
                 .owner
                 .as_ref()
@@ -62,6 +70,11 @@ impl PythonOutputLock {
             {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    tracing::error!(
+                        waited_milliseconds = wait_started.elapsed().as_millis(),
+                        thread = ?owner,
+                        "Python runtime coordination timed out"
+                    );
                     return Err(crate::PyBindgenError::CodegenError(
                         "Python output coordination is already active on another thread".to_owned(),
                     ));
@@ -71,10 +84,15 @@ impl PythonOutputLock {
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            tracing::debug!(
+                waited_milliseconds = wait_started.elapsed().as_millis(),
+                thread = ?owner,
+                "acquired process-wide Python runtime coordination"
+            );
         }
         state.owner = Some(owner);
         state.depth += 1;
-        Ok(PythonOutputPermit { owner })
+        Ok(owner)
     }
 
     fn release(&self, owner: &std::thread::ThreadId) {
@@ -93,6 +111,16 @@ impl PythonOutputLock {
 
 pub(crate) struct PythonOutputPermit {
     owner: std::thread::ThreadId,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+impl PythonOutputPermit {
+    fn new(owner: std::thread::ThreadId) -> Self {
+        Self {
+            owner,
+            _thread_bound: PhantomData,
+        }
+    }
 }
 
 impl Drop for PythonOutputPermit {
@@ -107,8 +135,10 @@ impl Drop for PythonOutputPermit {
 /// temporary stdlib restoration, and process-global stream replacement cannot overlap on
 /// different threads. The lock is reentrant on the current thread.
 pub(crate) fn acquire_python_runtime(py: pyo3::Python<'_>) -> PyResult<PythonOutputPermit> {
-    py.detach(|| PYTHON_OUTPUT_LOCK.acquire())
-        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+    let owner = py
+        .detach(|| PYTHON_OUTPUT_LOCK.acquire())
+        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PythonOutputPermit::new(owner))
 }
 
 pub fn with_suppressed_python_output<T>(
@@ -124,7 +154,8 @@ pub fn with_suppressed_python_output<T>(
     // generous last-resort timeout, not a short one -- since legitimate
     // concurrent introspection of independent modules can take a while;
     // only a thread re-entering its own held lock is a genuine cycle.
-    let _output_permit = py.detach(|| PYTHON_OUTPUT_LOCK.acquire())?;
+    let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire())?;
+    let _output_permit = PythonOutputPermit::new(owner);
 
     if !suppress_stdout && !suppress_stderr {
         return f();
@@ -143,9 +174,9 @@ pub fn with_suppressed_python_output<T>(
         None,
     )?;
 
-    // Record the original streams and suppress the requested output. The guard
-    // restores the original streams on drop, so restoration ALWAYS happens
-    // regardless of whether `f` returns `Ok`, returns `Err`, or panics.
+    // Record the original streams and suppress the requested output. Normal
+    // returns use explicit fallible cleanup; Drop remains the best-effort path
+    // for setup failures and panics.
     let mut guard = StreamRestoreGuard {
         sys,
         stdout: None,
@@ -162,16 +193,29 @@ pub fn with_suppressed_python_output<T>(
         guard.stderr = Some((stderr_ident, original));
     }
 
-    // Run the function, then explicitly drop the guard to restore the streams
-    // before returning the result.
-    let result = f();
-    drop(guard);
-    result
+    // Run the function, then explicitly finish the guard to restore the streams
+    // before returning the result. A callback failure and a cleanup failure are
+    // both actionable, so retain both messages when they occur together.
+    let callback_result = f();
+    let cleanup_result = guard.finish();
+    match (callback_result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(value), Err(error)) => {
+            drop(value);
+            Err(error.into())
+        }
+        (Err(callback_error), Err(cleanup_error)) => Err(crate::PyBindgenError::CodegenError(
+            format!(
+                "Python output callback failed: {callback_error}; stream restoration failed: {cleanup_error}"
+            ),
+        )),
+    }
 }
 
-/// RAII guard that restores `sys.stdout`/`sys.stderr` to their original objects
-/// when dropped, ensuring Python's streams are never left silenced even if the
-/// wrapped function returns an error or panics.
+/// Guard for restoring `sys.stdout`/`sys.stderr` to their original objects.
+/// Explicit `finish` reports cleanup errors on normal returns; Drop provides
+/// best-effort cleanup for setup failures and unwinding.
 struct StreamRestoreGuard<'py> {
     sys: pyo3::Bound<'py, pyo3::types::PyModule>,
     stdout: Option<(
@@ -184,15 +228,67 @@ struct StreamRestoreGuard<'py> {
     )>,
 }
 
+impl StreamRestoreGuard<'_> {
+    fn finish(mut self) -> PyResult<()> {
+        // Take every entry before attempting restoration. This guarantees that
+        // Drop cannot retry an entry after its explicit fallible attempt, while
+        // still allowing the second selected stream to be attempted if the first
+        // one fails.
+        let stdout = self.stdout.take();
+        let stderr = self.stderr.take();
+        let mut errors = Vec::new();
+
+        if let Some((ident, original)) = stdout {
+            if let Err(error) = self.sys.setattr(ident, &original) {
+                tracing::error!(
+                    stream = "stdout",
+                    error = %error,
+                    "failed to restore Python stream"
+                );
+                errors.push(("stdout", error));
+            }
+        }
+        if let Some((ident, original)) = stderr {
+            if let Err(error) = self.sys.setattr(ident, &original) {
+                tracing::error!(
+                    stream = "stderr",
+                    error = %error,
+                    "failed to restore Python stream"
+                );
+                errors.push(("stderr", error));
+            }
+        }
+
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.pop().expect("one restoration error exists").1),
+            _ => {
+                let details = errors
+                    .into_iter()
+                    .map(|(stream, error)| format!("{stream}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "failed to restore Python streams: {details}"
+                )))
+            }
+        }
+    }
+}
+
 impl Drop for StreamRestoreGuard<'_> {
     fn drop(&mut self) {
-        // Restoration is best-effort: `Drop` cannot surface errors, so any
-        // failure to restore is silently ignored rather than panicking.
-        if let Some((ident, original)) = &self.stdout {
-            let _ = self.sys.setattr(*ident, original);
+        // Drop is only the best-effort path for setup failures and unwinding;
+        // finish() takes completed entries so they are never retried here.
+        if let Some((ident, original)) = self.stdout.take() {
+            if let Err(error) = self.sys.setattr(ident, &original) {
+                tracing::error!(stream = "stdout", error = %error, "failed to restore Python stream");
+            }
         }
-        if let Some((ident, original)) = &self.stderr {
-            let _ = self.sys.setattr(*ident, original);
+        if let Some((ident, original)) = self.stderr.take() {
+            if let Err(error) = self.sys.setattr(ident, &original) {
+                tracing::error!(stream = "stderr", error = %error, "failed to restore Python stream");
+            }
         }
     }
 }
@@ -200,7 +296,7 @@ impl Drop for StreamRestoreGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyAnyMethods;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule};
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -210,6 +306,228 @@ mod tests {
     };
 
     static PYTHON_OUTPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SysStateGuard<'py> {
+        sys: Bound<'py, PyModule>,
+        original_class: Bound<'py, PyAny>,
+        original_stdout: Bound<'py, PyAny>,
+        original_stderr: Bound<'py, PyAny>,
+    }
+
+    impl<'py> SysStateGuard<'py> {
+        fn new(sys: Bound<'py, PyModule>) -> Self {
+            Self {
+                original_class: sys.getattr("__class__").unwrap(),
+                original_stdout: sys.getattr("stdout").unwrap(),
+                original_stderr: sys.getattr("stderr").unwrap(),
+                sys,
+            }
+        }
+
+        fn install_one_shot_failure(&self, fail_name: &str) -> Bound<'py, PyAny> {
+            self.install_one_shot_failures(&[fail_name])
+        }
+
+        fn install_one_shot_failures(&self, fail_names: &[&str]) -> Bound<'py, PyAny> {
+            let py = self.sys.py();
+            let globals = PyDict::new(py);
+            globals.set_item("fail_names", fail_names).unwrap();
+            globals.set_item("sys", &self.sys).unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"
+class OneShotHostileSys(type(sys)):
+    armed = False
+    remaining_failures = set(fail_names)
+
+    def __setattr__(self, name, value):
+        if type(self).armed and name in type(self).remaining_failures:
+            type(self).remaining_failures.remove(name)
+            if not type(self).remaining_failures:
+                type(self).armed = False
+            raise RuntimeError("hostile sys.__setattr__ failed for " + name)
+        return super().__setattr__(name, value)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let hostile_class = globals
+                .get_item("OneShotHostileSys")
+                .unwrap()
+                .expect("hostile sys class exists");
+            self.sys.setattr("__class__", &hostile_class).unwrap();
+            hostile_class
+        }
+
+        fn stream_is_original(&self, name: &str, original: &Bound<'py, PyAny>) -> bool {
+            self.sys.getattr(name).unwrap().is(original)
+        }
+    }
+
+    impl Drop for SysStateGuard<'_> {
+        fn drop(&mut self) {
+            // Restore the module type first so even a still-armed hostile
+            // __setattr__ cannot prevent the stream cleanup below. This is a
+            // test-only last line of defense for assertion/unwind paths.
+            let _ = self.sys.setattr("__class__", &self.original_class);
+            let _ = self.sys.setattr("stdout", &self.original_stdout);
+            let _ = self.sys.setattr("stderr", &self.original_stderr);
+        }
+    }
+
+    #[test]
+    fn cleanup_failure_is_propagated_and_other_stream_is_restored() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let state = SysStateGuard::new(py.import("sys").unwrap());
+            let hostile = state.install_one_shot_failure("stdout");
+
+            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+                hostile.setattr("armed", true)?;
+                Ok(())
+            });
+
+            let error = result.expect_err("stream cleanup failure must be returned");
+            let error = error.to_string();
+            assert!(
+                error.contains("hostile sys.__setattr__ failed for stdout"),
+                "unexpected cleanup error: {error}"
+            );
+            assert!(
+                !state.stream_is_original("stdout", &state.original_stdout),
+                "Drop must not retry a stream already attempted by finish"
+            );
+            assert!(
+                state.stream_is_original("stderr", &state.original_stderr),
+                "finish must attempt the other selected stream after stdout fails"
+            );
+        });
+    }
+
+    #[test]
+    fn both_cleanup_failures_are_aggregated_without_drop_retry() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let state = SysStateGuard::new(py.import("sys").unwrap());
+            let hostile = state.install_one_shot_failures(&["stdout", "stderr"]);
+
+            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+                hostile.setattr("armed", true)?;
+                Ok(())
+            });
+
+            let error = result
+                .expect_err("both stream cleanup failures must be returned")
+                .to_string();
+            assert!(
+                error.contains("stdout")
+                    && error.contains("hostile sys.__setattr__ failed for stdout"),
+                "stdout cleanup error was lost: {error}"
+            );
+            assert!(
+                error.contains("stderr")
+                    && error.contains("hostile sys.__setattr__ failed for stderr"),
+                "stderr cleanup error was lost: {error}"
+            );
+            assert!(
+                !state.stream_is_original("stdout", &state.original_stdout),
+                "Drop must not retry completed stdout cleanup"
+            );
+            assert!(
+                !state.stream_is_original("stderr", &state.original_stderr),
+                "Drop must not retry completed stderr cleanup"
+            );
+        });
+    }
+
+    #[test]
+    fn callback_and_all_cleanup_failures_preserve_every_error_message() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let state = SysStateGuard::new(py.import("sys").unwrap());
+            let hostile = state.install_one_shot_failures(&["stdout", "stderr"]);
+
+            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+                hostile.setattr("armed", true)?;
+                Err(crate::PyBindgenError::CodegenError(
+                    "callback failure sentinel".to_owned(),
+                ))
+            });
+
+            let error = result.expect_err("callback failure must be returned");
+            let error = error.to_string();
+            assert!(
+                error.contains("callback failure sentinel"),
+                "callback error was lost: {error}"
+            );
+            assert!(
+                error.contains("hostile sys.__setattr__ failed for stdout"),
+                "stdout cleanup error was lost: {error}"
+            );
+            assert!(
+                error.contains("hostile sys.__setattr__ failed for stderr"),
+                "stderr cleanup error was lost: {error}"
+            );
+            assert!(
+                !state.stream_is_original("stdout", &state.original_stdout),
+                "Drop must not retry a stream already attempted by finish"
+            );
+            assert!(
+                !state.stream_is_original("stderr", &state.original_stderr),
+                "Drop must not retry completed stderr cleanup"
+            );
+        });
+    }
+
+    #[test]
+    fn partial_setup_failure_restores_an_already_replaced_stream() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let state = SysStateGuard::new(py.import("sys").unwrap());
+            let hostile = state.install_one_shot_failure("stderr");
+            hostile.setattr("armed", true).unwrap();
+
+            let result: crate::Result<()> =
+                with_suppressed_python_output(py, true, true, || Ok(()));
+
+            let error = result.expect_err("partial setup failure must be returned");
+            let error = error.to_string();
+            assert!(
+                error.contains("hostile sys.__setattr__ failed for stderr"),
+                "unexpected setup error: {error}"
+            );
+            assert!(
+                state.stream_is_original("stdout", &state.original_stdout),
+                "setup Drop must restore stdout after stderr setup fails"
+            );
+            assert!(
+                state.stream_is_original("stderr", &state.original_stderr),
+                "stderr must remain unchanged when its replacement fails"
+            );
+        });
+    }
 
     #[test]
     fn embedded_source_execution_honors_stdout_suppression() {
@@ -222,7 +540,8 @@ mod tests {
             // wait for the runtime lock while retaining the interpreter lock, or a
             // current owner that detached before acquiring could be unable to reattach
             // and release it.
-            let _permit = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
             let sys = py.import("sys").unwrap();
             let original_stdout = sys.getattr("stdout").unwrap();
 

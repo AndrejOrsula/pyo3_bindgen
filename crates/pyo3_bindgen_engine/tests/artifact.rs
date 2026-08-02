@@ -1,5 +1,6 @@
 use pyo3_bindgen_engine::{
-    stable_hash, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata, RustArtifact, SchemaIr,
+    stable_hash, ArtifactDurability, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata,
+    RustArtifact, SchemaIr,
 };
 use quote::quote;
 use std::{
@@ -66,6 +67,34 @@ fn rust_artifact_formats_hashes_and_checks_generated_code() {
 
     std::fs::write(&output, "stale").unwrap();
     assert_eq!(artifact.check(&output).unwrap(), ArtifactStatus::Drifted);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn rust_artifact_detailed_write_reports_publication_durability() {
+    let directory = temp_dir("artifact_detailed_success");
+    let output = directory.join("bindings.rs");
+    let artifact = RustArtifact::from_tokens(quote!(
+        pub fn generated() {}
+    ))
+    .unwrap();
+
+    let receipt = artifact.write_detailed(&output).unwrap();
+
+    #[cfg(unix)]
+    assert!(matches!(
+        receipt.durability,
+        ArtifactDurability::DirectorySynchronized
+    ));
+    #[cfg(not(unix))]
+    assert!(matches!(
+        receipt.durability,
+        ArtifactDurability::PlatformUnsupported
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        artifact.contents()
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -380,7 +409,7 @@ fn rust_artifact_preserves_special_destination_mode_bits() {
 
 #[cfg(unix)]
 #[test]
-fn rust_artifact_write_survives_a_post_rename_parent_directory_sync_failure() {
+fn rust_artifact_write_returns_a_durability_error_after_post_rename_failure() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = temp_dir("artifact_parent_sync_failure");
@@ -411,7 +440,8 @@ fn rust_artifact_write_survives_a_post_rename_parent_directory_sync_failure() {
     let result = artifact.write(&output);
 
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(original_mode)).unwrap();
-    result.unwrap();
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("replacement already occurred"));
     assert_eq!(
         std::fs::read_to_string(&output).unwrap(),
         artifact.contents()

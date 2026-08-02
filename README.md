@@ -82,12 +82,12 @@ On its own, the generated Rust code does not provide any performance benefits ov
 Publishable packages live under [`crates/`](crates/README.md); runnable,
 non-publishable usage examples live under [`examples/`](examples/):
 
-- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
-- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
-- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
-- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
+- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
+- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
+- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
+- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
 
-Design notes, regression records, and release material are indexed under
+The external-IR contract and public guides are indexed under
 [`docs/`](docs/README.md).
 
 Features of `pyo3_bindgen`:
@@ -220,6 +220,20 @@ Afterwards, run the `pyo3_bindgen` executable to generate Rust bindings for the 
 pyo3_bindgen -m os sys numpy -o bindings.rs
 ```
 
+Recursive live submodule discovery is best-effort by default. When `--report` is used, each
+attempted origin and final emitted/skipped/failed/truncated outcome is path-qualified and the report
+includes deterministic totals. Use `--strict-completeness` to fail before replacing output whenever
+optional live discovery is incomplete. Library callers select the same policy with
+`Config::strict_completeness`; it does not apply to `--ir`.
+
+The CLI process contract uses stable exit classes: `0` means complete success, `1` means failure
+without a visible or uncertain primary publication, `2` means command-line usage rejection, and
+`3` means output/report publication was visible, uncertain, or not proven durable. Machine-readable
+failures are written as `ERROR[stable_code]: ...` on stderr; human-readable prose is not part of the
+contract. When a distinct report target is independently safe, its version-1 diagnostics also use
+stable report-level codes; those finer diagnostic categories are not required to equal the stderr
+operation code.
+
 > [!TIP]
 > Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
 
@@ -229,11 +243,22 @@ generator itself still builds on PyO3 and may retain the platform's normal
 CPython because static-only interpreters can fail while linking the procedural
 macro before generation begins.
 
+The CLI emits structured lifecycle, source, generation, lock, report, and artifact
+events through `tracing`. Engine warnings remain visible by default. Set `RUST_LOG`
+to inspect phase timings and fields without mixing telemetry into generated STDOUT:
+
+```bash
+RUST_LOG=pyo3_bindgen_cli=info,pyo3_bindgen_engine=debug pyo3_bindgen --ir schema.json -o bindings.rs
+```
+
+Library consumers receive the same engine events but retain control of subscriber
+installation and formatting.
+
 ## Status
 
 This project is in early development, and as such, the API of the generated bindings is not yet stable.
 
-- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some measured results for version `0.6` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer). `sys` and `os` are criterion medians from the linked benchmark; `numpy` is not part of the criterion suite and is instead a single CLI wall-clock run (`pyo3_bindgen -m numpy -o ...`), so it is not directly comparable to the criterion numbers. `torch` did not finish generating within a reasonable time on the machine used for this measurement and was dropped rather than guessed:
+- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some measured results for version `0.6` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer). `sys` and `os` are criterion medians from the linked benchmark; `numpy` is not part of the criterion suite and is instead a single CLI wall-clock run (`pyo3_bindgen -m numpy -o ...`), so it is not directly comparable to the criterion numbers. `torch` did not finish generating within a reasonable time on the machine used for this measurement and was dropped rather than guessed:
   - `sys`: 6.81 ms (1.50k total LoC)
   - `os`: 46.60 ms (9.72k total LoC)
   - `numpy`: 8.53 s, CLI wall-clock (289k total LoC)

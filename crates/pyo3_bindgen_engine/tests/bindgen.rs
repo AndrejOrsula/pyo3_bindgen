@@ -53,6 +53,37 @@ fn live_static_method_keeps_parameter_named_self() {
 }
 
 #[test]
+fn live_inferred_method_keeps_non_positional_self_parameters() {
+    let generated = generate_bindings(
+        indoc::indoc! { r#"
+            class Widget:
+                def collect_star(*self):
+                    return self
+
+                def collect_kwargs(**self):
+                    return self
+        "# },
+        "mod_live_variadic_self",
+    );
+
+    for method in ["collect_star", "collect_kwargs"] {
+        let signature = generated
+            .split(&format!("fn {method}"))
+            .nth(1)
+            .and_then(|rest| rest.split(") ->").next())
+            .unwrap_or_else(|| panic!("missing generated {method} signature: {generated}"));
+        assert!(
+            signature.contains("p_self:"),
+            "live non-positional self must remain caller-visible: {signature}"
+        );
+        assert!(
+            !signature.contains("&self"),
+            "a non-positional first parameter must not become a stripped receiver: {signature}"
+        );
+    }
+}
+
+#[test]
 fn builtin_classmethod_descriptor_keeps_bound_signature() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
@@ -1214,6 +1245,9 @@ fn bindgen_enum_generation_can_be_disabled() {
 
             class Color(Enum):
                 RED = "red"
+
+            class Widget:
+                pass
         "# },
         "mod_bindgen_enum_disabled",
         pyo3_bindgen_engine::Config::builder()
@@ -1222,7 +1256,68 @@ fn bindgen_enum_generation_can_be_disabled() {
     );
 
     assert!(!generated_code.contains("pub enum Color"));
-    assert!(generated_code.contains("pub struct Color"));
+    assert!(
+        !generated_code.contains("pub struct Color"),
+        "disabling enum generation must not emit an enum-derived fallback class: {generated_code}"
+    );
+    assert!(
+        generated_code.contains("pub struct Widget"),
+        "disabling enum generation must preserve unrelated classes: {generated_code}"
+    );
+}
+
+#[test]
+fn external_ir_enum_generation_can_be_disabled_without_fallback_class() {
+    let module = pyo3_bindgen_engine::ModuleIr {
+        name: "mod_external_enum_disabled".to_owned(),
+        docstring: None,
+        is_package: false,
+        classes: vec![pyo3_bindgen_engine::ClassIr {
+            name: "mod_external_enum_disabled.Widget".to_owned(),
+            base_classes: vec![],
+            docstring: None,
+            methods: vec![],
+            properties: vec![],
+        }],
+        enums: vec![pyo3_bindgen_engine::EnumIr {
+            name: "mod_external_enum_disabled.Color".to_owned(),
+            kind: pyo3_bindgen_engine::EnumKindIr::Enum,
+            variants: vec![],
+            aliases: vec![],
+            docstring: None,
+            is_flag: false,
+            is_open: false,
+            string_backed: false,
+            plain_mirror: false,
+        }],
+        functions: vec![],
+        properties: vec![],
+        submodules: vec![],
+        prelude: vec![],
+        imports: vec![],
+        type_vars: vec![],
+    };
+    let generated_code = pyo3_bindgen_engine::Codegen::new(
+        pyo3_bindgen_engine::Config::builder()
+            .generate_enums(false)
+            .enum_ir_class_fallback(true)
+            .build(),
+    )
+    .module_from_ir(module)
+    .unwrap()
+    .generate()
+    .unwrap();
+    let generated_code = prettyplease::unparse(&syn::parse2(generated_code).unwrap());
+
+    assert!(!generated_code.contains("pub enum Color"));
+    assert!(
+        !generated_code.contains("pub struct Color"),
+        "disabling enum generation must not emit an external-IR fallback class: {generated_code}"
+    );
+    assert!(
+        generated_code.contains("pub struct Widget"),
+        "disabling enum generation must preserve unrelated external-IR classes: {generated_code}"
+    );
 }
 
 #[test]

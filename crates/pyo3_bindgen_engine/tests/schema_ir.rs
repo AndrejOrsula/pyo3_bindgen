@@ -3254,6 +3254,111 @@ fn collection_substring_does_not_reserve_wrapper_name() {
     );
 }
 
+/// The external-IR collection wrapper is an opaque handle at extraction time. Its
+/// operations perform the first protocol/element work, and only the exception that
+/// corresponds to the operation's missing-item case is converted to `None`.
+#[test]
+fn external_ir_collection_wrapper_is_lazy_and_preserves_lookup_errors() {
+    let mut module = empty_module("pkg", true);
+    module.functions.push(FunctionIr {
+        name: "pkg.collection".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "Collection[int]".to_owned(),
+        docstring: None,
+    });
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("Collection[int] must be accepted by external IR")
+        .generate()
+        .expect("the external-IR collection wrapper must generate")
+        .to_string();
+
+    let source = [
+        generated.as_str(),
+        r#"
+#[cfg(test)]
+mod collection_contract_tests {
+    use super::PyCollection;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule};
+
+    #[test]
+    fn collection_operations_are_lazy_and_narrowly_typed() -> pyo3::PyResult<()> {
+        pyo3::Python::attach(|py| {
+            let opaque = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    "class Opaque:\n    pass\n\nclass KeyedTypeError:\n    def __getitem__(self, key):\n        raise TypeError('custom keyed type error')\n\nclass KeyedIndexError:\n    def __getitem__(self, key):\n        raise IndexError('custom keyed index error')\n"
+                ),
+                pyo3::ffi::c_str!("collection_contract.py"),
+                pyo3::ffi::c_str!("collection_contract"),
+            )?;
+
+            let opaque_object = opaque.getattr("Opaque")?.call0()?;
+            let opaque_view = opaque_object.extract::<PyCollection<i64>>()?;
+            let error = opaque_view
+                .get(py, 0)
+                .expect_err("a non-subscriptable object must fail on first operation");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+            let empty_list = PyList::empty(py);
+            let list_view = empty_list.as_any().extract::<PyCollection<i64>>()?;
+            assert_eq!(list_view.get(py, 0)?, None);
+
+            let empty_dict = PyDict::new(py);
+            let dict_view = empty_dict.as_any().extract::<PyCollection<i64>>()?;
+            assert_eq!(dict_view.get_by_key(py, "missing")?, None);
+            let error = dict_view
+                .get(py, 0)
+                .expect_err("a dict integer lookup must preserve KeyError");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyKeyError>(py));
+
+            let wrong_list = PyList::new(py, ["not an integer"])?;
+            let wrong_list_view = wrong_list.as_any().extract::<PyCollection<i64>>()?;
+            let error = wrong_list_view
+                .get(py, 0)
+                .expect_err("get must propagate a successful item lookup's extraction error");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+            let error = wrong_list_view
+                .iter(py)
+                .expect_err("iter must propagate an element extraction error");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+            let wrong_dict = PyDict::new(py);
+            wrong_dict.set_item("present", "not an integer")?;
+            let wrong_dict_view = wrong_dict.as_any().extract::<PyCollection<i64>>()?;
+            let error = wrong_dict_view
+                .get_by_key(py, "present")
+                .expect_err("get_by_key must propagate a successful lookup's extraction error");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+            let keyed_type_error = opaque.getattr("KeyedTypeError")?.call0()?;
+            let keyed_type_error = keyed_type_error.extract::<PyCollection<i64>>()?;
+            let error = keyed_type_error
+                .get_by_key(py, "key")
+                .expect_err("custom keyed TypeError must propagate");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+            let keyed_index_error = opaque.getattr("KeyedIndexError")?.call0()?;
+            let keyed_index_error = keyed_index_error.extract::<PyCollection<i64>>()?;
+            let error = keyed_index_error
+                .get_by_key(py, "key")
+                .expect_err("custom keyed IndexError must propagate");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyIndexError>(py));
+
+            Ok(())
+        })
+    }
+}
+"#,
+    ]
+    .join("\n");
+    assert_ir_source_runs(&source, "collection_contract");
+}
+
 /// A base that resolves to an enum is not a class newtype: no `<Enum>Methods` trait
 /// exists and no `#[repr(transparent)]` upcast is sound, so malformed ancestry must be
 /// rejected rather than silently weakened.
@@ -4216,6 +4321,84 @@ fn unknown_method_ir_with_self_receiver_is_an_instance_method() {
     assert!(
         tokens.contains("fn step < 'py > (& self"),
         "a leading 'self' receiver must resolve to an instance method: {tokens}",
+    );
+}
+
+#[test]
+fn unknown_method_ir_with_var_positional_self_keeps_explicit_argument() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.collect_star".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Unknown,
+        },
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::VarPositional,
+            annotation: String::new(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub fn collect_star") && tokens.contains("p_self"),
+        "a non-positional 'self' must remain an explicit variadic argument: {tokens}",
+    );
+    assert!(
+        !tokens.contains("fn collect_star < 'py > (& self"),
+        "a non-positional 'self' must not infer an instance receiver: {tokens}",
+    );
+}
+
+#[test]
+fn unknown_method_ir_with_var_keyword_self_keeps_explicit_argument() {
+    let mut widget = class("pkg.Widget", vec![]);
+    widget.methods = vec![FunctionIr {
+        name: "pkg.Widget.collect_kwargs".to_owned(),
+        kind: FunctionKindIr::Method {
+            method_type: MethodKindIr::Unknown,
+        },
+        params: vec![ParameterIr {
+            name: "self".to_owned(),
+            kind: ParameterKindIr::VarKeyword,
+            annotation: String::new(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+    let mut module = empty_module("pkg", true);
+    module.classes = vec![widget];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("pub fn collect_kwargs") && tokens.contains("p_self"),
+        "a non-positional 'self' must remain an explicit variadic argument: {tokens}",
+    );
+    assert!(
+        !tokens.contains("fn collect_kwargs < 'py > (& self"),
+        "a non-positional 'self' must not infer an instance receiver: {tokens}",
     );
 }
 
@@ -6600,6 +6783,91 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Write `source` into a throwaway crate that depends on the pinned pyo3 and run
+/// its bounded runtime test suite with Python auto-initialization. `tag` disambiguates
+/// the temp dir; `--offline` keeps the consumer test independent of the network.
+fn assert_ir_source_runs(source: &str, tag: &str) {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let crate_dir = std::env::temp_dir().join(format!(
+        "pyo3_bindgen_{tag}_{}_{}",
+        std::process::id(),
+        unique,
+    ));
+    let _ = std::fs::remove_dir_all(&crate_dir);
+    let _guard = TempCrateDir(crate_dir.clone());
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_{tag}_fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+
+    // Poll a child with file-backed output instead of `Command::output`: a broken
+    // generated consumer must not hang the workspace suite, and draining to files
+    // avoids a full stdout/stderr pipe blocking the child before the deadline.
+    let stdout_path = crate_dir.join("cargo-test.stdout");
+    let stderr_path = crate_dir.join("cargo-test.stderr");
+    let stdout = std::fs::File::create(&stdout_path).expect("consumer stdout file must open");
+    let stderr = std::fs::File::create(&stderr_path).expect("consumer stderr file must open");
+    let mut child =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .arg("test")
+            .arg("--quiet")
+            .arg("--offline")
+            .current_dir(&crate_dir)
+            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr))
+            .spawn()
+            .expect("cargo test must spawn");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        match child
+            .try_wait()
+            .expect("cargo test status must be readable")
+        {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "generated collection runtime crate timed out after 60 seconds\nstdout:\n{stdout}\nstderr:\n{stderr}\n\n--- generated lib.rs ---\n{source}"
+                );
+            }
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+
+    assert!(
+        status.success(),
+        "generated collection runtime crate failed\nstatus: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}\n\n--- generated lib.rs ---\n{source}",
     );
 }
 

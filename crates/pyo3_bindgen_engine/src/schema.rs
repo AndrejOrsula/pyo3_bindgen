@@ -6,6 +6,11 @@
 //! of any particular Python package, framework, or domain — a caller translates its
 //! own source of truth into this IR and feeds it to [`crate::Codegen::modules_from_ir`].
 //!
+//! This module is the serialized input contract, not the code-generation domain
+//! model. Validation and lowering convert these wire-facing values into the private
+//! `syntax` model before generation. Source selection and loading live separately in
+//! [`crate::BindingSource`].
+//!
 //! Type annotations travel as plain Python-style strings (e.g. `"list[int]"`,
 //! `"pkg.Class"`, `"X | None"`) and are parsed at the `from_ir` boundary via
 //! [`std::str::FromStr`] for [`crate::typing`]'s `Type`, reusing the exact same
@@ -215,12 +220,12 @@ pub struct EnumIr {
     /// Optional docstring.
     #[serde(default)]
     pub docstring: Option<String>,
-    /// Flag-style enum marker (e.g. `Flag`/`IntFlag`). The current validator
-    /// rejects this unsupported semantic instead of emitting a closed Rust enum.
+    /// Flag-style enum marker (e.g. `Flag`/`IntFlag`). Strict external IR requires
+    /// [`EnumIr::plain_mirror`]; lenient IR accepts the same lossy plain-mirror lowering globally.
     #[serde(default)]
     pub is_flag: bool,
-    /// Open/runtime-populated enum marker. The current validator rejects this
-    /// unsupported semantic instead of discarding unknown runtime values.
+    /// Open/runtime-populated enum marker. Strict external IR requires [`EnumIr::plain_mirror`];
+    /// lenient IR accepts the same lossy plain-mirror lowering globally.
     #[serde(default)]
     pub is_open: bool,
     /// Mirror this enum's Python representation as its member STRING (e.g. Blender
@@ -286,13 +291,4 @@ pub struct ImportIr {
     pub origin: String,
     /// Target dotted path where it is re-exported.
     pub target: String,
-}
-
-/// Optional input discriminator for a unified codegen entry point.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SchemaSource {
-    /// Live introspection of the named modules.
-    Live(Vec<String>),
-    /// A pre-built external schema.
-    Ir(SchemaIr),
 }

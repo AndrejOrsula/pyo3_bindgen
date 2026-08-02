@@ -213,6 +213,19 @@ impl GenerationReport {
 }
 
 impl GenerationDiagnostic {
+    pub(crate) fn info(
+        code: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Info,
+            code: code.into(),
+            path: Some(path.into()),
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn warning(
         code: impl Into<String>,
         path: impl Into<String>,
@@ -245,7 +258,12 @@ pub(crate) fn warn(
 pub(crate) fn emit_warnings(report: &GenerationReport) {
     for diagnostic in &report.diagnostics {
         if diagnostic.severity == DiagnosticSeverity::Warning {
-            eprintln!("WARN: {}", diagnostic.message);
+            tracing::warn!(
+                code = %diagnostic.code,
+                path = ?diagnostic.path,
+                message = %diagnostic.message,
+                "generation diagnostic"
+            );
         }
     }
 }

@@ -219,8 +219,9 @@ impl PyEnum {
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no
     /// `py.import("enum")`, no `__members__`. Reuses the shared (pyo3-free)
-    /// [`Self::classify_variants`] so output matches the live path. The schema
-    /// validator rejects unsupported `is_flag`/`is_open` semantics before this seam.
+    /// [`Self::classify_variants`] so output matches the live path. The schema validator establishes
+    /// the required strict per-enum opt-in (or global leniency) before flag/open IR reaches this seam;
+    /// this constructor then emits the documented plain-mirror lowering.
     pub fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let kind = PyEnumKind::from_ir(ir.kind);

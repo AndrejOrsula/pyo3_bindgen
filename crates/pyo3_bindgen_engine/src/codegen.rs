@@ -1,9 +1,8 @@
 use crate::{
     report::{GenerationDiagnostic, GenerationReport, ModuleReport, OutputMetadata},
-    schema::{SchemaIr, SchemaSource},
-    schema_validation::validate_schema,
+    schema::SchemaIr,
     syntax::{GenerationState, GenerationStats, Ident, Import, ImportMode, Module, Path},
-    Config, PyBindgenError, Result,
+    BindingSource, Config, PyBindgenError, Result, SchemaSource,
 };
 use itertools::Itertools;
 use pyo3::prelude::*;
@@ -58,6 +57,16 @@ enum SourceMode {
     ExternalIr,
 }
 
+impl SourceMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unset => "unset",
+            Self::Live => "live",
+            Self::ExternalIr => "external_ir",
+        }
+    }
+}
+
 fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::ffi::CString> {
     std::ffi::CString::new(value).map_err(|err| {
         PyBindgenError::CodegenError(format!(
@@ -65,6 +74,52 @@ fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::
             err.nul_position()
         ))
     })
+}
+
+fn discovery_counts(diagnostics: &[GenerationDiagnostic], kind: &str) -> [usize; 5] {
+    let attempted = format!("discovery_{kind}_attempted");
+    let emitted = format!("discovery_{kind}_emitted");
+    let skipped = format!("discovery_{kind}_skipped");
+    let failed = format!("discovery_{kind}_failed");
+    let truncated = format!("discovery_{kind}_truncated");
+    let mut counts = [0; 5];
+    for diagnostic in diagnostics {
+        match diagnostic.code.as_str() {
+            code if code == attempted => counts[0] += 1,
+            code if code == emitted => counts[1] += 1,
+            code if code == skipped => counts[2] += 1,
+            code if code == failed => {
+                counts[2] += 1;
+                counts[3] += 1;
+            }
+            code if code == truncated => {
+                counts[2] += 1;
+                counts[4] += 1;
+            }
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn discovery_summary_message(counts: [usize; 5]) -> String {
+    format!(
+        "attempted={};emitted={};skipped={};failed={};truncated={}",
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    )
+}
+
+fn dependency_outcome(
+    origin: &str,
+    outcome: &str,
+    message: impl Into<String>,
+) -> GenerationDiagnostic {
+    let code = format!("discovery_dependency_{outcome}");
+    if outcome == "emitted" {
+        GenerationDiagnostic::info(code, origin, message)
+    } else {
+        GenerationDiagnostic::warning(code, origin, message)
+    }
 }
 
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
@@ -114,6 +169,9 @@ pub struct Codegen {
     /// Raw external schemas accumulated across builder calls. Retained so validation
     /// always sees one complete definition graph before lowering new modules.
     external_ir_schema: Option<SchemaIr>,
+    /// Discovery diagnostics are collected outside the parsed module tree so speculative
+    /// live candidates can carry the same per-origin facts into their selected report.
+    dependency_diagnostics: Vec<GenerationDiagnostic>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,17 +217,77 @@ fn select_live_candidate<T>(
 ) -> Result<T> {
     let (candidate, flat) = match (candidate, flat) {
         (Ok(candidate), Ok(flat)) => (candidate, flat),
-        (Ok(candidate), Err(_)) => return Ok(candidate),
-        (Err(_), Ok(flat)) => return Ok(flat),
-        (Err(_), Err(flat_error)) => return Err(flat_error),
+        (Ok(candidate), Err(error)) => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                flat_error = %error,
+                "adaptive model selection used the only valid candidate"
+            );
+            return Ok(candidate);
+        }
+        (Err(error), Ok(flat)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_error = %error,
+                "adaptive model selection used the only valid candidate"
+            );
+            return Ok(flat);
+        }
+        (Err(candidate_error), Err(flat_error)) => {
+            tracing::error!(
+                candidate_error = %candidate_error,
+                flat_error = %flat_error,
+                "both adaptive generation models failed"
+            );
+            return Err(flat_error);
+        }
     };
 
     match (measure(&candidate), measure(&flat)) {
-        (Ok(candidate_size), Ok(flat_size)) if candidate_size < flat_size => Ok(candidate),
-        (Ok(_), Ok(_)) => Ok(flat),
-        (Ok(_), Err(_)) => Ok(candidate),
-        (Err(_), Ok(_)) => Ok(flat),
-        (Err(_), Err(flat_error)) => Err(flat_error),
+        (Ok(candidate_size), Ok(flat_size)) if candidate_size < flat_size => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                candidate_bytes = candidate_size,
+                flat_bytes = flat_size,
+                "adaptive model selected"
+            );
+            Ok(candidate)
+        }
+        (Ok(candidate_size), Ok(flat_size)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_bytes = candidate_size,
+                flat_bytes = flat_size,
+                "adaptive model selected"
+            );
+            Ok(flat)
+        }
+        (Ok(candidate_size), Err(error)) => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                candidate_bytes = candidate_size,
+                flat_measure_error = %error,
+                "adaptive model selected after measurement failure"
+            );
+            Ok(candidate)
+        }
+        (Err(error), Ok(flat_size)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_measure_error = %error,
+                flat_bytes = flat_size,
+                "adaptive model selected after measurement failure"
+            );
+            Ok(flat)
+        }
+        (Err(candidate_error), Err(flat_error)) => {
+            tracing::error!(
+                candidate_measure_error = %candidate_error,
+                flat_measure_error = %flat_error,
+                "both adaptive model measurements failed"
+            );
+            Err(flat_error)
+        }
     }
 }
 
@@ -242,6 +360,12 @@ impl Codegen {
         self.ensure_live_module_path_available(&actual_path)?;
         let parsed = Module::parse_named(&self.cfg, module, actual_path)?;
         self.ensure_live_module_tree_available(&parsed)?;
+        tracing::debug!(
+            source = "live",
+            module = %parsed.name,
+            submodules = parsed.submodules.len(),
+            "binding source registered"
+        );
         self.modules.push(parsed);
         Ok(self)
     }
@@ -287,6 +411,12 @@ impl Codegen {
 
     /// Add a Python module by its name to the list of modules for which to generate bindings.
     pub fn module_name(mut self, module_name: &str) -> Result<Self> {
+        let span = tracing::info_span!(
+            "pyo3_bindgen.source.load",
+            source = "live",
+            module = module_name,
+        );
+        let _entered = span.enter();
         self.select_source_mode(SourceMode::Live)?;
         let expected_path = Path::from_live_module(module_name)?;
         self.ensure_live_module_path_available(&expected_path)?;
@@ -325,6 +455,13 @@ impl Codegen {
     /// generated in the Rust bindings. This function must be called before attempting to use any functions
     /// of classes from the module.
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
+        let span = tracing::info_span!(
+            "pyo3_bindgen.source.load",
+            source = "embedded_python",
+            module = module_name,
+            source_bytes = source_code.len(),
+        );
+        let _entered = span.enter();
         self.select_source_mode(SourceMode::Live)?;
         let expected_path = Path::from_live_module(module_name)?;
         self.ensure_live_module_path_available(&expected_path)?;
@@ -395,26 +532,26 @@ impl Codegen {
     /// Python interpreter initialization, attachment, import, or introspection. The
     /// engine crate itself still uses PyO3 types and build configuration.
     pub fn modules_from_ir(mut self, schema: SchemaIr) -> Result<Self> {
+        let incoming_modules = schema.modules.len();
+        let span = tracing::info_span!(
+            "pyo3_bindgen.source.load",
+            source = "external_ir",
+            incoming_modules,
+        );
+        let _entered = span.enter();
         self.select_source_mode(SourceMode::ExternalIr)?;
-        let mut combined = self.external_ir_schema.take().unwrap_or(SchemaIr {
-            modules: Vec::new(),
-        });
-        // Retain the full accumulated schema so repeated calls share one validation and
-        // annotation-resolution scope.
-        combined.modules.extend(schema.modules);
-        let combined = validate_schema(combined, &self.cfg)?.into_schema();
-
-        // A later call may add an authored type beneath a standard-looking root
-        // (`typing.Type`, for example), changing how an earlier module's import alias
-        // must lower. Rebuild the syntax tree atomically from the combined schema so
-        // batched and incremental ingestion are order-independent.
-        let modules = combined
-            .modules
-            .iter()
-            .map(|module_ir| Module::from_ir_in_schema(&self.cfg, module_ir, &combined.modules))
-            .collect::<Result<Vec<_>>>()?;
+        let (combined, modules) = crate::external_ir::merge_validate_lower(
+            self.external_ir_schema.take(),
+            schema,
+            &self.cfg,
+        )?;
         self.modules = modules;
         self.external_ir_schema = Some(combined);
+        tracing::debug!(
+            source = "external_ir",
+            modules = self.modules.len(),
+            "binding source validated and lowered"
+        );
         Ok(self)
     }
 
@@ -425,8 +562,41 @@ impl Codegen {
         })
     }
 
+    /// Register an input adapter at the binding-source seam.
+    ///
+    /// The built-in adapters are [`crate::LiveModules`] and [`SchemaIr`]. This generic
+    /// entry point also accepts downstream adapters that acquire a schema or live module
+    /// through another transport before delegating back to the engine.
+    pub fn source<S: BindingSource>(self, source: S) -> Result<Self> {
+        let loaded = {
+            let span = tracing::info_span!(
+                "pyo3_bindgen.source.acquire",
+                adapter = std::any::type_name::<S>(),
+            );
+            let _entered = span.enter();
+            let loaded = source.load();
+            match &loaded {
+                Ok(SchemaSource::Live(names)) => tracing::debug!(
+                    source = "live",
+                    modules = names.len(),
+                    "binding source acquired"
+                ),
+                Ok(SchemaSource::Ir(schema)) => tracing::debug!(
+                    source = "external_ir",
+                    modules = schema.modules.len(),
+                    "binding source acquired"
+                ),
+                Err(error) => {
+                    tracing::error!(error = %error, "binding source acquisition failed");
+                }
+            }
+            loaded
+        }?;
+        self.schema_source(loaded)
+    }
+
     /// Add modules from either a live source (module names) or a pre-built external
-    /// schema, via the [`SchemaSource`] discriminator.
+    /// schema, via the compatibility [`SchemaSource`] discriminator.
     pub fn schema_source(self, source: SchemaSource) -> Result<Self> {
         match source {
             SchemaSource::Live(names) => {
@@ -471,15 +641,33 @@ impl Codegen {
         mut self,
         options: GenerationOptions,
     ) -> Result<GeneratedBindings> {
+        let source = self.source_mode.as_str();
+        let span = tracing::info_span!(
+            "pyo3_bindgen.generate",
+            source,
+            input_modules = self.modules.len(),
+            generate_dependencies = self.cfg.generate_dependencies,
+            deduplicate_inherited_members = self.cfg.deduplicate_inherited_members,
+        );
+        let _entered = span.enter();
+        tracing::info!("generation started");
+
         if self.modules.is_empty() {
-            return Err(PyBindgenError::CodegenError(
+            let error = PyBindgenError::CodegenError(
                 "There are no modules for which to generate bindings".to_string(),
-            ));
+            );
+            tracing::error!(error = %error, "generation failed");
+            return Err(error);
         }
 
         // Parse external modules (if enabled). The external-IR path never imports
         // dependencies (that would require a live interpreter).
         if !self.uses_external_ir() && self.cfg.generate_dependencies {
+            let dependency_span = tracing::debug_span!(
+                "pyo3_bindgen.generate.phase",
+                phase = "dependency_discovery",
+            );
+            let _phase = dependency_span.enter();
             self.parse_dependencies()?;
         }
 
@@ -492,13 +680,26 @@ impl Codegen {
         });
 
         // Canonicalize the module tree
-        self.canonicalize()?;
+        {
+            let canonicalization_span =
+                tracing::debug_span!("pyo3_bindgen.generate.phase", phase = "canonicalization",);
+            let _phase = canonicalization_span.enter();
+            self.canonicalize()?;
+        }
+        tracing::debug!(modules = self.modules.len(), "module tree canonicalized");
 
         // Imported-module fingerprints describe the inspected Python input, not a
         // generation optimization. Snapshot them before live inheritance deduplication
         // removes re-emitted members, then reuse the same immutable values for both the
         // adaptive candidate and its flat fallback.
-        let input_hashes = self.snapshot_input_hashes()?;
+        let input_hashes = {
+            let fingerprint_span = tracing::debug_span!(
+                "pyo3_bindgen.generate.phase",
+                phase = "input_fingerprinting",
+            );
+            let _phase = fingerprint_span.enter();
+            self.snapshot_input_hashes()?
+        };
 
         // Preserve the canonical flat model before the adaptive live pass mutates class
         // hierarchies. If the heuristic elects to deduplicate, the exact formatted
@@ -524,19 +725,54 @@ impl Codegen {
         }
         let used_live_dedup = self.has_any_dedup_participant();
         let candidate = self.generate_canonicalized(options, &input_hashes);
-        let Some(mut flat) = flat_candidate.filter(|_| used_live_dedup) else {
-            return candidate;
+        let result = if let Some(mut flat) = flat_candidate.filter(|_| used_live_dedup) {
+            // A heuristic keeps the common non-beneficial case cheap. Once it elects to
+            // deduplicate, compare the exact canonical Rust bytes against the preserved flat
+            // model. This makes the public strict-size-win guarantee authoritative even for
+            // unusually long module/class names or signatures that defeat a fixed cost model.
+            flat.cfg.deduplicate_inherited_members = false;
+            let flat = flat.generate_canonicalized(options, &input_hashes);
+            select_live_candidate(candidate, flat, |generated| {
+                Ok(crate::RustArtifact::from_tokens(generated.tokens.clone())?.len())
+            })
+        } else {
+            candidate
         };
 
-        // A heuristic keeps the common non-beneficial case cheap. Once it elects to
-        // deduplicate, compare the exact canonical Rust bytes against the preserved flat
-        // model. This makes the public strict-size-win guarantee authoritative even for
-        // unusually long module/class names or signatures that defeat a fixed cost model.
-        flat.cfg.deduplicate_inherited_members = false;
-        let flat = flat.generate_canonicalized(options, &input_hashes);
-        select_live_candidate(candidate, flat, |generated| {
-            Ok(crate::RustArtifact::from_tokens(generated.tokens.clone())?.len())
-        })
+        let result = if self.cfg.strict_completeness && !self.uses_external_ir() {
+            match result {
+                Ok(generated) => {
+                    let submodule_counts =
+                        discovery_counts(&generated.report.diagnostics, "submodule");
+                    let dependency_counts =
+                        discovery_counts(&generated.report.diagnostics, "dependency");
+                    if submodule_counts[2] > 0 || dependency_counts[2] > 0 {
+                        Err(PyBindgenError::CodegenError(format!(
+                            "strict completeness failed: submodule={};dependency={}",
+                            discovery_summary_message(submodule_counts),
+                            discovery_summary_message(dependency_counts),
+                        )))
+                    } else {
+                        Ok(generated)
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            result
+        };
+
+        match &result {
+            Ok(generated) => tracing::info!(
+                modules = generated.report.modules.len(),
+                diagnostics = generated.report.diagnostics.len(),
+                warnings = generated.report.warning_count(),
+                errors = generated.report.error_count(),
+                "generation completed"
+            ),
+            Err(error) => tracing::error!(error = %error, "generation failed"),
+        }
+        result
     }
 
     /// Generate tokens and a report from an already-canonicalized module tree.
@@ -566,6 +802,16 @@ impl Codegen {
         } else {
             ImportMode::Live
         };
+        let import_mode_name = match &import_mode {
+            ImportMode::Live => "live_flat",
+            ImportMode::LiveDeduped => "live_deduplicated",
+            ImportMode::Static(_) => "static_external_ir",
+        };
+        let candidate_span = tracing::debug_span!(
+            "pyo3_bindgen.generate.candidate",
+            import_mode = import_mode_name,
+        );
+        let _candidate = candidate_span.enter();
 
         // Generate the bindings for all modules. Include every qualified import alias
         // globally: annotations in a third module may name `pkg.WidgetAlias` without
@@ -779,94 +1025,241 @@ impl Codegen {
     }
 
     fn parse_dependencies(&mut self) -> Result<()> {
-        fn get_imports_recursive(input: &[Module]) -> Vec<Import> {
-            let mut imports = Vec::new();
-            for module in input {
-                imports.extend(
-                    module
-                        .imports
-                        .iter()
-                        .filter(|import| import.is_external())
-                        .cloned(),
-                );
-                imports.extend(get_imports_recursive(&module.submodules));
+        fn collect_origins(modules: &[Module], origins: &mut Vec<String>) {
+            for module in modules {
+                for import in &module.imports {
+                    if import.is_external() {
+                        origins.push(import.origin.to_py());
+                    }
+                }
+                collect_origins(&module.submodules, origins);
             }
-            imports
         }
 
-        // Get a unique list of all external imports (these could be modules, classes, functions, etc.)
-        let external_imports = get_imports_recursive(&self.modules)
-            .into_iter()
-            .filter(super::syntax::import::Import::is_external)
-            .map(|import| import.origin.clone())
-            .unique()
-            .collect_vec();
-        if external_imports.iter().any(|origin| origin.is_empty()) {
+        let mut external_imports = Vec::new();
+        collect_origins(&self.modules, &mut external_imports);
+        external_imports.sort_unstable();
+        external_imports.dedup();
+        if external_imports.iter().any(String::is_empty) {
             return Err(PyBindgenError::CodegenError(
                 "cannot resolve an empty external import origin".to_owned(),
             ));
         }
 
+        let requested_dependencies = external_imports.len();
+        let modules_before = self.modules.len();
+        tracing::debug!(
+            requested_dependencies,
+            "discovering live Python dependencies"
+        );
+
         // Parse the external imports and add them to the module tree
         let suppress_stdout = self.cfg.suppress_python_stdout;
         let suppress_stderr = self.cfg.suppress_python_stderr;
-        pyo3::Python::attach(|py| {
+        let result = pyo3::Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(
                 py,
                 suppress_stdout,
                 suppress_stderr,
                 || {
-                    external_imports
-                        .iter()
-                        // Resolve each import to the last importable module on its path. This is
-                        // best-effort dependency discovery: a dependency whose root cannot be
-                        // imported is SKIPPED (not a panic) so it never aborts generation of the
-                        // target modules.
-                        .filter_map(|import| {
-                            let root = import.root().unwrap_or_else(|| unreachable!());
-                            let mut last_module = py.import(root.to_py().as_str()).ok()?;
-                            for path in &import[1..] {
+                    crate::runtime_sentinels::prime(py)?;
+                    crate::runtime_sentinels::with_restored(py, || {
+                        // Multiple imported item origins can resolve to the same containing
+                        // module. Parse each module once so its recursive submodule facts are
+                        // not duplicated, while retaining one final dependency outcome for
+                        // every original origin. Cache failures too; retrying the same module
+                        // would make counts depend on origin multiplicity.
+                        let mut resolved_modules: HashMap<String, Option<String>> = self
+                            .modules
+                            .iter()
+                            .map(|module| (module.name.to_py(), None))
+                            .collect();
+                        for origin in &external_imports {
+                            self.dependency_diagnostics.push(GenerationDiagnostic::info(
+                                "discovery_dependency_attempted",
+                                origin,
+                                format!("Attempting to discover dependency '{origin}'."),
+                            ));
+
+                            let origin_path = Path::from_py(origin);
+                            let Some(root) = origin_path.root() else {
+                                self.dependency_diagnostics.push(dependency_outcome(
+                                    origin,
+                                    "skipped",
+                                    "Dependency origin is empty and cannot be imported.",
+                                ));
+                                continue;
+                            };
+
+                            let mut last_module = match py.import(root.to_py().as_str()) {
+                                Ok(module) => module,
+                                Err(error) => {
+                                    self.dependency_diagnostics.push(dependency_outcome(
+                                        origin,
+                                        "failed",
+                                        format!(
+                                            "Could not import dependency root '{}': {error}",
+                                            root
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            };
+
+                            let mut truncation = None;
+                            for (index, path) in origin_path.iter().enumerate().skip(1) {
+                                let is_final = index + 1 == origin_path.len();
                                 match last_module.getattr(path.as_py()) {
                                     Ok(attr) => match attr.cast_into::<pyo3::types::PyModule>() {
                                         Ok(module) => last_module = module,
-                                        Err(_) => break,
+                                        Err(error) if !is_final => {
+                                            truncation = Some(format!(
+                                            "Intermediate dependency segment '{}' under '{}' is not a module: {error}",
+                                            path.as_py(),
+                                            last_module
+                                                .name()
+                                                .map(|name| name.to_string())
+                                                .unwrap_or_else(|_| "<unknown>".to_owned()),
+                                        ));
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            // A final class/function/value is a normal dependency
+                                            // origin; the containing module is what can be emitted.
+                                        }
                                     },
-                                    Err(_) => break,
+                                    Err(error) if !is_final => {
+                                        truncation = Some(format!(
+                                        "Could not resolve intermediate dependency segment '{}' under '{}': {error}",
+                                        path.as_py(),
+                                        last_module
+                                            .name()
+                                            .map(|name| name.to_string())
+                                            .unwrap_or_else(|_| "<unknown>".to_owned()),
+                                    ));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        // A missing final item does not make its module prefix
+                                        // incomplete; only failed intermediate segments truncate.
+                                    }
                                 }
                             }
-                            Some(last_module)
-                        })
-                        // Parse the module and add it to the module tree
-                        .unique_by(|module| {
-                            module
-                                .name()
-                                .map(|name| name.to_string())
-                                .unwrap_or_default()
-                        })
-                        // Filter attributes based on various configurable conditions
-                        .filter(|module| {
-                            let name = module
-                                .name()
-                                .map(|name| name.to_string())
-                                .unwrap_or_default();
-                            self.cfg.is_attr_allowed(
-                                &Ident::from_py(&name),
-                                &Path::from_py(
-                                    &module
-                                        .getattr(pyo3::intern!(py, "__module__"))
-                                        .map(|a| a.to_string())
-                                        .unwrap_or_default(),
-                                ),
+
+                            let module_name =
+                                match last_module.name() {
+                                    Ok(name) => {
+                                        let name = name.to_string();
+                                        if !name.is_empty() {
+                                            name
+                                        } else {
+                                            self.dependency_diagnostics.push(dependency_outcome(
+                                                origin,
+                                                "skipped",
+                                                "Resolved dependency has no module name.",
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        self.dependency_diagnostics.push(dependency_outcome(
+                                    origin,
+                                    "skipped",
+                                    format!("Could not inspect resolved dependency name: {error}"),
+                                ));
+                                        continue;
+                                    }
+                                };
+
+                            let module_origin = Path::from_py(
+                                &last_module
+                                    .getattr(pyo3::intern!(py, "__module__"))
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default(),
+                            );
+                            if !self.cfg.is_attr_allowed(
+                                &Ident::from_py(&module_name),
+                                &module_origin,
                                 &py.get_type::<pyo3::types::PyModule>(),
-                            )
-                        })
-                        .try_for_each(|module| {
-                            self.modules.push(Module::parse(&self.cfg, &module)?);
-                            Ok(())
-                        })
+                            ) {
+                                self.dependency_diagnostics.push(dependency_outcome(
+                                origin,
+                                "skipped",
+                                format!(
+                                    "Resolved dependency module '{module_name}' was excluded by configuration policy."
+                                ),
+                            ));
+                                continue;
+                            }
+
+                            if let Some(previous_failure) = resolved_modules.get(&module_name) {
+                                match previous_failure {
+                                Some(detail) => self.dependency_diagnostics.push(
+                                    dependency_outcome(
+                                        origin,
+                                        "failed",
+                                        format!(
+                                            "Dependency module '{module_name}' previously failed to parse: {detail}"
+                                        ),
+                                    ),
+                                ),
+                                None => match truncation {
+                                    Some(detail) => self.dependency_diagnostics.push(
+                                        dependency_outcome(origin, "truncated", detail),
+                                    ),
+                                    None => self.dependency_diagnostics.push(dependency_outcome(
+                                        origin,
+                                        "emitted",
+                                        format!(
+                                            "Dependency origin '{origin}' uses already-emitted module '{module_name}'."
+                                        ),
+                                    )),
+                                },
+                            }
+                                continue;
+                            }
+
+                            match Module::parse(&self.cfg, &last_module) {
+                                Ok(module) => {
+                                    self.modules.push(module);
+                                    resolved_modules.insert(module_name.clone(), None);
+                                    match truncation {
+                                    Some(detail) => self
+                                        .dependency_diagnostics
+                                        .push(dependency_outcome(origin, "truncated", detail)),
+                                    None => self.dependency_diagnostics.push(dependency_outcome(
+                                        origin,
+                                        "emitted",
+                                        format!(
+                                            "Dependency origin '{origin}' was emitted from module '{module_name}'."
+                                        ),
+                                    )),
+                                }
+                                }
+                                Err(error) => {
+                                    let detail = format!(
+                                    "Could not parse dependency module '{module_name}': {error}"
+                                );
+                                    resolved_modules
+                                        .insert(module_name.clone(), Some(detail.clone()));
+                                    self.dependency_diagnostics
+                                        .push(dependency_outcome(origin, "failed", detail));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
                 },
             )
-        })
+        });
+        if result.is_ok() {
+            tracing::debug!(
+                requested_dependencies,
+                registered_dependencies = self.modules.len().saturating_sub(modules_before),
+                "live Python dependency discovery completed"
+            );
+        }
+        result
     }
 
     fn canonicalize(&mut self) -> Result<()> {
@@ -1692,6 +2085,45 @@ impl Codegen {
             )?;
         }
         diagnostics.append(&mut generation_diagnostics);
+        diagnostics.extend(self.dependency_diagnostics.iter().cloned());
+        // Recursive submodule parsing stores facts on each owning module, while dependency
+        // facts are generation-global. Normalize only these additive facts by full origin so
+        // report order is independent of tree depth; preserve every pre-existing diagnostic's
+        // relative order. For one origin, the attempt always precedes its final outcome.
+        let (mut discovery_facts, mut ordinary_diagnostics): (Vec<_>, Vec<_>) =
+            diagnostics.into_iter().partition(|diagnostic| {
+                diagnostic.code.starts_with("discovery_submodule_")
+                    || diagnostic.code.starts_with("discovery_dependency_")
+            });
+        discovery_facts.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| {
+                    let order = |diagnostic: &GenerationDiagnostic| {
+                        u8::from(!diagnostic.code.ends_with("_attempted"))
+                    };
+                    order(left).cmp(&order(right))
+                })
+                .then_with(|| left.code.cmp(&right.code))
+        });
+        ordinary_diagnostics.append(&mut discovery_facts);
+        let mut diagnostics = ordinary_diagnostics;
+        let submodule_counts = discovery_counts(&diagnostics, "submodule");
+        let dependency_counts = discovery_counts(&diagnostics, "dependency");
+        if submodule_counts[0] > 0 {
+            diagnostics.push(GenerationDiagnostic::info(
+                "discovery_submodule_summary",
+                "generation",
+                discovery_summary_message(submodule_counts),
+            ));
+        }
+        if dependency_counts[0] > 0 {
+            diagnostics.push(GenerationDiagnostic::info(
+                "discovery_dependency_summary",
+                "generation",
+                discovery_summary_message(dependency_counts),
+            ));
+        }
         // Streamed, not materialized: the hash and byte count are identical to those of
         // `tokens.to_string()`, without allocating that (multi-megabyte) rendering.
         let outputs = if options.token_stream_metadata {
@@ -1802,6 +2234,13 @@ mod tests {
         const TEST_NAME: &str = "codegen::tests::adaptive_generation_emits_selected_warning_once";
 
         if std::env::var_os(CHILD_ENV).is_some() {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .without_time()
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
             let methods = (0..20)
                 .map(|index| {
                     format!(

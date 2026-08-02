@@ -1,17 +1,24 @@
-//! Canonical formatting, comparison, and durable publication of generated artifacts.
+//! Canonical formatting, comparison, atomic publication, and durability reporting.
 
 use crate::{stable_hash, PyBindgenResult};
 use proc_macro2::TokenStream;
 use std::fs::OpenOptions;
 use std::{
+    fmt,
     fs::File,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_PARENT_DIRECTORY_SYNC_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 // Win32 `ReplaceFileW` partial-transition errors. Keep the documented numeric
 // values available to host tests even when `windows-sys` is not a host dependency.
@@ -19,6 +26,73 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
 #[cfg(any(test, windows))]
 const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+
+/// Durability status for an atomically published artifact.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ArtifactDurability {
+    /// The destination replacement and parent-directory synchronization succeeded.
+    DirectorySynchronized,
+    /// This platform has no supported parent-directory synchronization operation.
+    PlatformUnsupported,
+    /// The destination replacement succeeded, but parent-directory synchronization failed.
+    DirectorySyncFailed(io::Error),
+}
+
+/// Receipt returned after an artifact has been atomically published.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ArtifactWriteReceipt {
+    /// Durability status for the published destination.
+    pub durability: ArtifactDurability,
+}
+
+/// Typed failure from detailed artifact publication.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ArtifactWriteFailure {
+    /// The destination was not published.
+    NotPublished(io::Error),
+    /// Publication may have happened; the staged file is retained for recovery.
+    PossiblyPublished {
+        /// The replacement error, including recovery context.
+        error: io::Error,
+        /// Path of the retained staged replacement.
+        staged_path: PathBuf,
+    },
+}
+
+impl ArtifactWriteFailure {
+    fn into_io_error(self) -> io::Error {
+        match self {
+            Self::NotPublished(error) | Self::PossiblyPublished { error, .. } => error,
+        }
+    }
+}
+
+impl From<io::Error> for ArtifactWriteFailure {
+    fn from(error: io::Error) -> Self {
+        Self::NotPublished(error)
+    }
+}
+
+impl fmt::Display for ArtifactWriteFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPublished(error) | Self::PossiblyPublished { error, .. } => {
+                error.fmt(formatter)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArtifactWriteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotPublished(error) | Self::PossiblyPublished { error, .. } => Some(error),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StagedFileState {
@@ -62,33 +136,48 @@ impl ReplaceFailure {
         Self { error, staged_file }
     }
 
-    fn finish(self, staged: &Path) -> io::Error {
+    fn into_failure(self, staged: &Path) -> ArtifactWriteFailure {
         match self.staged_file {
             StagedFileState::Unchanged => {
                 let _ = std::fs::remove_file(staged);
-                self.error
+                ArtifactWriteFailure::NotPublished(self.error)
             }
             #[cfg(any(test, windows))]
             StagedFileState::ReplacementPreserved(partial_state) => {
-                let documented_state = match partial_state {
-                    PartialReplaceState::DestinationMayBeAbsent => {
-                        "destination may be absent"
-                    }
-                    PartialReplaceState::DestinationMovedAndMetadataInherited => {
-                        "original destination may have moved to another name; staged replacement may have inherited metadata"
-                    }
-                };
-                io::Error::new(
-                    self.error.kind(),
-                    format!(
-                        "{}; replacement may be partial; staged replacement preserved at {}; {documented_state}",
-                        self.error,
-                        staged.display()
-                    ),
-                )
+                ArtifactWriteFailure::PossiblyPublished {
+                    error: partial_replacement_error(self.error, staged, partial_state),
+                    staged_path: staged.to_path_buf(),
+                }
             }
         }
     }
+
+    #[cfg(test)]
+    fn finish(self, staged: &Path) -> io::Error {
+        self.into_failure(staged).into_io_error()
+    }
+}
+
+#[cfg(any(test, windows))]
+fn partial_replacement_error(
+    error: io::Error,
+    staged: &Path,
+    partial_state: PartialReplaceState,
+) -> io::Error {
+    let documented_state = match partial_state {
+        PartialReplaceState::DestinationMayBeAbsent => "destination may be absent",
+        PartialReplaceState::DestinationMovedAndMetadataInherited => {
+            "original destination may have moved to another name; staged replacement may have inherited metadata"
+        }
+    };
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{}; replacement may be partial; staged replacement preserved at {}; {documented_state}",
+            error,
+            staged.display()
+        ),
+    )
 }
 
 /// Comparison result for an artifact and an existing file.
@@ -166,14 +255,21 @@ impl TextArtifact {
     /// its ACL-preserving replacement API has no supported write-through mode,
     /// so only the staged file can be explicitly synchronized there. If that API
     /// reports a documented partial move, the staged replacement is preserved and
-    /// its recovery path is included in the returned error. On Unix, the parent
-    /// directory is fsynced after a successful replacement on a best-effort
-    /// basis: a failure there (as seen on some overlay/network filesystems)
-    /// only affects the durability of the directory entry's metadata, not the
-    /// file's own contents, so it is logged as a warning rather than returned
-    /// as an error.
+    /// its recovery path is included in the returned error. On Unix, a parent
+    /// directory synchronization failure is returned after the replacement has
+    /// already occurred; use [`Self::write_detailed`] to distinguish that
+    /// durability outcome from pre-publication failures.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         write_atomically(path.as_ref(), self.bytes())
+    }
+
+    /// Publish this artifact and report whether the parent directory was synchronized.
+    #[doc(hidden)]
+    pub fn write_detailed(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        write_atomically_detailed(path.as_ref(), self.bytes())
     }
 }
 
@@ -300,6 +396,15 @@ impl RustArtifact {
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         self.text.write(path)
     }
+
+    /// Publish this artifact and report whether the parent directory was synchronized.
+    #[doc(hidden)]
+    pub fn write_detailed(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        self.text.write_detailed(path)
+    }
 }
 
 impl AsRef<str> for RustArtifact {
@@ -309,6 +414,30 @@ impl AsRef<str> for RustArtifact {
 }
 
 fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    match write_atomically_detailed(path, contents) {
+        Ok(ArtifactWriteReceipt {
+            durability: ArtifactDurability::DirectorySyncFailed(error),
+        }) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "artifact replacement already occurred, but parent directory synchronization failed after replacement: {error}"
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(failure) => Err(failure.into_io_error()),
+    }
+}
+
+fn write_atomically_detailed(
+    path: &Path,
+    contents: &[u8],
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+    let span = tracing::info_span!(
+        "pyo3_bindgen.artifact.write",
+        path = %path.display(),
+        bytes = contents.len(),
+    );
+    let _entered = span.enter();
     path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -317,26 +446,26 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     })?;
     let destination_permissions = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(io::Error::new(
+            return Err(ArtifactWriteFailure::NotPublished(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "artifact path {} must not be a symbolic link destination",
                     path.display()
                 ),
-            ));
+            )));
         }
         Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(io::Error::new(
+            return Err(ArtifactWriteFailure::NotPublished(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "artifact path {} exists but is not a regular file",
                     path.display()
                 ),
-            ));
+            )));
         }
         Ok(metadata) => Some(metadata.permissions()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
+        Err(err) => return Err(err.into()),
     };
 
     let parent = path
@@ -362,7 +491,7 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         match create_staging_file(&temp_path, destination_exists.then_some(path)) {
             Ok(temp_file) => break (temp_path, temp_file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     };
 
@@ -381,29 +510,24 @@ fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Err(err) = staged {
         drop(temp_file);
         let _ = std::fs::remove_file(&temp_path);
-        return Err(err);
+        return Err(err.into());
     }
     drop(temp_file);
 
     if let Err(failure) = replace_file(&temp_path, path, destination_exists) {
-        return Err(failure.finish(&temp_path));
+        return Err(failure.into_failure(&temp_path));
     }
-    // The rename above already durably published `contents` at `path`; only the
-    // directory entry's own metadata-sync remains. Some overlay/network
-    // filesystems reject fsync on a directory fd (e.g. `EINVAL`/`EPERM`/
-    // `ENOSYS`) even though the rename itself succeeded. Treat that as
-    // best-effort: propagating it as this function's `Err` would make callers
-    // believe the write never happened, when the destination already holds the
-    // new bytes.
-    if let Err(err) = sync_parent_directory(parent) {
-        eprintln!(
-            "WARN: fsync of parent directory {} failed after {} was already durably replaced \
-             (directory-entry metadata sync only, file contents are unaffected): {err}",
-            parent.display(),
-            path.display()
+    let durability = parent_directory_durability(parent);
+    if let ArtifactDurability::DirectorySyncFailed(ref err) = durability {
+        tracing::warn!(
+            parent = %parent.display(),
+            path = %path.display(),
+            error = %err,
+            "parent directory metadata sync failed after visible artifact replacement"
         );
     }
-    Ok(())
+    tracing::info!("artifact published");
+    Ok(ArtifactWriteReceipt { durability })
 }
 
 #[cfg(unix)]
@@ -581,14 +705,39 @@ fn windows_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(encoded)
 }
 
-#[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> io::Result<()> {
-    std::fs::File::open(parent)?.sync_all()
+fn parent_directory_durability(parent: &Path) -> ArtifactDurability {
+    #[cfg(unix)]
+    {
+        match sync_parent_directory(parent) {
+            Ok(()) => ArtifactDurability::DirectorySynchronized,
+            Err(error) => ArtifactDurability::DirectorySyncFailed(error),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        ArtifactDurability::PlatformUnsupported
+    }
 }
 
-#[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(test)]
+fn inject_parent_directory_sync_failure() {
+    INJECT_PARENT_DIRECTORY_SYNC_FAILURE.with(|failure| failure.set(true));
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(parent: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if INJECT_PARENT_DIRECTORY_SYNC_FAILURE.with(|failure| {
+        let injected = failure.get();
+        failure.set(false);
+        injected
+    }) {
+        return Err(io::Error::other("injected parent directory sync failure"));
+    }
+
+    std::fs::File::open(parent)?.sync_all()
 }
 
 #[cfg(all(test, windows))]
@@ -616,7 +765,7 @@ mod windows_tests {
 
 #[cfg(test)]
 mod replace_failure_tests {
-    use super::ReplaceFailure;
+    use super::{ArtifactWriteFailure, ReplaceFailure};
     use std::{io, path::PathBuf};
 
     fn staged_file(name: &str) -> PathBuf {
@@ -675,5 +824,83 @@ mod replace_failure_tests {
         assert!(!staged.exists());
         assert_eq!(error.raw_os_error(), Some(1175));
         let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+    }
+
+    #[test]
+    fn known_windows_partial_replace_is_typed_as_possibly_published() {
+        let staged = staged_file("typed_partial_1176");
+        let expected_staged = staged.clone();
+
+        let failure = ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1176))
+            .into_failure(&staged);
+
+        match failure {
+            ArtifactWriteFailure::PossiblyPublished { error, staged_path } => {
+                assert!(error.to_string().contains("destination may be absent"));
+                assert_eq!(staged_path, expected_staged);
+            }
+            ArtifactWriteFailure::NotPublished(_) => {
+                panic!("known partial replacement must be possibly published")
+            }
+        }
+        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod detailed_write_tests {
+    use super::{ArtifactDurability, TextArtifact};
+    use std::io;
+
+    fn output(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_artifact_detailed_{name}_{}_{}",
+            std::process::id(),
+            super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("bindings.rs");
+        (directory, output)
+    }
+
+    #[test]
+    fn injected_parent_sync_failure_is_reported_after_detailed_publication() {
+        let (directory, output) = output("detailed_failure");
+        let artifact = TextArtifact::new("detailed replacement");
+        super::inject_parent_directory_sync_failure();
+
+        let receipt = artifact.write_detailed(&output).unwrap();
+
+        match receipt.durability {
+            ArtifactDurability::DirectorySyncFailed(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                assert!(error.to_string().contains("injected"));
+            }
+            durability => panic!("expected durability failure, got {durability:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            artifact.contents()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn injected_parent_sync_failure_makes_wrapper_return_an_error_after_publication() {
+        let (directory, output) = output("wrapper_failure");
+        let artifact = TextArtifact::new("wrapper replacement");
+        super::inject_parent_directory_sync_failure();
+
+        let error = artifact.write(&output).unwrap_err();
+
+        assert!(error.to_string().contains("replacement already occurred"));
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            artifact.contents()
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
