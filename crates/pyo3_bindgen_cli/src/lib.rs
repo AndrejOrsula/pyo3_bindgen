@@ -19,7 +19,7 @@ pub use outcome::{
 #[cfg(test)]
 use artifacts::{
     artifact_identity_key, artifact_identity_path, artifact_revalidation_identity_matches,
-    conservative_casefold_identity_key, open_ir_artifact_file, validate_windows_artifact_component,
+    conservative_casefold_identity_key, validate_windows_artifact_component, ArtifactPath,
     ArtifactPathKind, IrArtifactOpenError,
 };
 #[cfg(all(test, windows))]
@@ -27,15 +27,13 @@ use artifacts::{
     validate_windows_artifact_path, windows_file_id_identity,
     windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
 };
-use artifacts::{ArtifactPath, ArtifactPaths};
 #[cfg(test)]
 use input::external_ir_open_failure;
-use locking::ArtifactLockSet;
 #[cfg(test)]
 use locking::{artifact_lock_keys, artifact_lock_path, open_artifact_lock, LOCK_OWNER_COUNTER};
 use pyo3_bindgen::{
-    ArtifactDurability, ArtifactWriteFailure, ArtifactWriteReceipt, DiagnosticSeverity,
-    GenerationReport, OutputMetadata, RustArtifact,
+    DiagnosticSeverity, GenerationReport, OutputMetadata, PublicationPlan, PublicationPolicy,
+    PublicationSession, RustArtifact,
 };
 #[cfg(all(test, unix))]
 use reports::revalidate_ir_artifacts_for_read;
@@ -124,16 +122,11 @@ fn pending_state(
     RunState::new(output, report)
 }
 
-fn frozen_state(artifact_paths: &ArtifactPaths, check: bool) -> RunState {
+fn frozen_state_from_plan(plan: &PublicationPlan, check: bool) -> RunState {
+    let targets = plan.targets();
     pending_state(
-        artifact_paths
-            .output
-            .as_ref()
-            .map(|path| path.resolved().to_owned()),
-        artifact_paths
-            .report
-            .as_ref()
-            .map(|path| path.resolved().to_owned()),
+        targets.output().map(|target| target.path().to_owned()),
+        targets.report().map(|target| target.path().to_owned()),
         check,
     )
 }
@@ -152,7 +145,7 @@ fn apply_report_attempt(
 
 fn finish_failure_report(
     mut state: RunState,
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     mut report: GenerationReport,
     primary: OperationFailure,
     diagnostic_code: &'static str,
@@ -160,9 +153,16 @@ fn finish_failure_report(
 ) -> RunOutcome {
     report.outputs.clear();
     report.push_error(diagnostic_code, path, primary.message.clone());
-    let attempt = write_report_recovery_detailed(artifact_paths, &report);
+    let attempt = write_report_recovery_detailed(publication, &report);
     let related = apply_report_attempt(&mut state, attempt);
     RunOutcome::failed(RunFailure::new(primary).with_related(related), state)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum InjectedOutputWrite {
+    NotPublished,
+    DirectorySyncFailed,
 }
 
 fn output_delivery_receipt(
@@ -181,44 +181,14 @@ fn output_delivery_receipt(
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy)]
-enum InjectedOutputWrite {
-    NotPublished,
-    DirectorySyncFailed,
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECT_OUTPUT_WRITE: std::cell::Cell<Option<InjectedOutputWrite>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
 fn inject_output_write_once(failure: InjectedOutputWrite) {
-    INJECT_OUTPUT_WRITE.with(|injected| injected.set(Some(failure)));
-}
-
-fn write_output_detailed(
-    artifact: &RustArtifact,
-    output: &std::path::Path,
-) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-    #[cfg(test)]
-    if let Some(injected) = INJECT_OUTPUT_WRITE.with(std::cell::Cell::take) {
-        return match injected {
-            InjectedOutputWrite::NotPublished => Err(ArtifactWriteFailure::NotPublished(
-                std::io::Error::other("injected output write failure"),
-            )),
-            InjectedOutputWrite::DirectorySyncFailed => {
-                artifact
-                    .write_detailed(output)
-                    .map(|_| ArtifactWriteReceipt {
-                        durability: ArtifactDurability::DirectorySyncFailed(std::io::Error::other(
-                            "injected output directory sync failure",
-                        )),
-                    })
-            }
-        };
-    }
-    artifact.write_detailed(output)
+    let failure = match failure {
+        InjectedOutputWrite::NotPublished => pyo3_bindgen::TestPublicationFailure::NotPublished,
+        InjectedOutputWrite::DirectorySyncFailed => {
+            pyo3_bindgen::TestPublicationFailure::DirectorySyncFailed
+        }
+    };
+    pyo3_bindgen::inject_output_publication_failure_once(failure);
 }
 
 fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunOutcome {
@@ -239,15 +209,18 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             "--check requires --output or --output-dir",
         );
         if args.report.is_some() {
-            if let Ok(report_paths) =
-                ArtifactPaths::snapshot(args.ir.as_deref(), None, args.report.as_deref())
-            {
-                let state = frozen_state(&report_paths, true);
-                match ArtifactLockSet::acquire(None, report_paths.report.as_ref()) {
-                    Ok(_report_lock) => {
+            if let Ok(plan) = PublicationPlan::snapshot(
+                PublicationPolicy::cli(),
+                args.ir.as_deref(),
+                None,
+                args.report.as_deref(),
+            ) {
+                let state = frozen_state_from_plan(&plan, true);
+                match plan.acquire() {
+                    Ok(publication) => {
                         return finish_failure_report(
                             state,
-                            &report_paths,
+                            &publication,
                             GenerationReport::empty(),
                             primary,
                             "invalid_arguments",
@@ -267,7 +240,8 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
         return failed_outcome(primary, provisional_state);
     }
-    let artifact_paths = match ArtifactPaths::snapshot(
+    let plan = match PublicationPlan::snapshot(
+        PublicationPolicy::cli(),
         args.ir.as_deref(),
         requested_output.as_deref(),
         args.report.as_deref(),
@@ -280,12 +254,9 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
     };
-    let mut state = frozen_state(&artifact_paths, args.check);
-    let _artifact_locks = match ArtifactLockSet::acquire(
-        artifact_paths.output.as_ref(),
-        artifact_paths.report.as_ref(),
-    ) {
-        Ok(locks) => locks,
+    let mut state = frozen_state_from_plan(&plan, args.check);
+    let publication = match plan.acquire() {
+        Ok(publication) => publication,
         Err(message) => {
             return failed_outcome(
                 OperationFailure::new(OperationCode::ArtifactLockFailed, message),
@@ -303,13 +274,14 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     // Generate the bindings either from a pre-built IR file (`--ir`) or by live
     // introspection of the modules specified by `--module-name`.
     let mut codegen = pyo3_bindgen::Codegen::new(cfg);
-    if let Some(ir_path) = artifact_paths.ir.as_ref() {
+    if let Some(ir_target) = publication.targets().ir() {
         let input::ExternalIrSnapshot {
             schema,
             raw_bytes,
             sha256,
+            byte_limit,
             compatibility_warnings,
-        } = match input::load_external_schema_snapshot(&artifact_paths, ir_path, max_ir_bytes) {
+        } = match input::load_external_schema_snapshot(&publication, max_ir_bytes) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
                 let related = apply_report_attempt(&mut state, *failure.report);
@@ -319,23 +291,47 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 );
             }
         };
-        external_ir_source = Some((raw_bytes, sha256, compatibility_warnings));
-        codegen = match codegen.source(schema) {
+        tracing::debug!(
+            input_bytes = raw_bytes.len(),
+            input_byte_limit = byte_limit,
+            input_sha256 = %sha256,
+            "bounded external IR source acquired"
+        );
+        external_ir_source = Some((raw_bytes, sha256, byte_limit, compatibility_warnings));
+        let source_context = {
+            let (raw_bytes, sha256, byte_limit, _) = external_ir_source
+                .as_ref()
+                .expect("bounded external IR facts were just retained");
+            pyo3_bindgen::ExternalIrSourceContext::bounded(
+                sha256.clone(),
+                raw_bytes.len(),
+                *byte_limit,
+                "cli:bounded_file_snapshot",
+            )
+        };
+        codegen = match source_context.and_then(|source_context| {
+            codegen.modules_from_ir_with_source_context(schema, source_context)
+        }) {
             Ok(codegen) => codegen,
             Err(err) => {
                 let message = format!(
                     "Failed to build bindings from IR file {}:\n{err}",
-                    ir_path.absolute().display()
+                    ir_target.requested_path().display()
                 );
-                let (raw_bytes, sha256, compatibility_warnings) = external_ir_source
+                let (raw_bytes, sha256, byte_limit, compatibility_warnings) = external_ir_source
                     .as_ref()
                     .expect("external IR provenance is retained before lowering");
                 let mut failure_report = GenerationReport::empty();
-                attach_external_ir_provenance(&mut failure_report, raw_bytes.len(), sha256);
+                attach_external_ir_provenance(
+                    &mut failure_report,
+                    raw_bytes.len(),
+                    sha256,
+                    *byte_limit,
+                );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
                 return finish_failure_report(
                     state,
-                    &artifact_paths,
+                    &publication,
                     failure_report,
                     OperationFailure::new(OperationCode::GenerationFailed, message),
                     "ir_build_failed",
@@ -353,7 +349,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     );
                     return finish_failure_report(
                         state,
-                        &artifact_paths,
+                        &publication,
                         GenerationReport::empty(),
                         OperationFailure::new(OperationCode::ModuleParseFailed, message),
                         "module_parse_failed",
@@ -368,13 +364,20 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         Err(err) => {
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
             let mut failure_report = GenerationReport::empty();
-            if let Some((raw_bytes, sha256, compatibility_warnings)) = external_ir_source.as_ref() {
-                attach_external_ir_provenance(&mut failure_report, raw_bytes.len(), sha256);
+            if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings)) =
+                external_ir_source.as_ref()
+            {
+                attach_external_ir_provenance(
+                    &mut failure_report,
+                    raw_bytes.len(),
+                    sha256,
+                    *byte_limit,
+                );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
             }
             return finish_failure_report(
                 state,
-                &artifact_paths,
+                &publication,
                 failure_report,
                 OperationFailure::new(OperationCode::GenerationFailed, message),
                 "generation_failed",
@@ -389,16 +392,11 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     );
 
     let mut report = generated.report;
-    if let Some((raw_bytes, sha256, compatibility_warnings)) = external_ir_source.as_ref() {
-        attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256);
+    if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings)) =
+        external_ir_source.as_ref()
+    {
+        attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256, *byte_limit);
         attach_external_ir_warnings(&mut report, compatibility_warnings);
-        for module in report
-            .modules
-            .iter_mut()
-            .filter(|module| module.input_kind == "external_ir")
-        {
-            module.source_hash = Some(sha256.clone());
-        }
         tracing::debug!(bytes = raw_bytes.len(), sha256 = %sha256, "external IR provenance attached");
     }
     // CLI reports describe delivered artifacts, not internal generation stages.
@@ -433,7 +431,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
             return finish_failure_report(
                 state,
-                &artifact_paths,
+                &publication,
                 report,
                 OperationFailure::new(OperationCode::StrictCompletenessFailed, message),
                 "strict_completeness_failed",
@@ -447,7 +445,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             let message = format!("Failed to parse generated Rust bindings:\n{err}");
             return finish_failure_report(
                 state,
-                &artifact_paths,
+                &publication,
                 report,
                 OperationFailure::new(OperationCode::GeneratedRustParseFailed, message),
                 "generated_rust_parse_failed",
@@ -455,7 +453,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
     };
-    let output_target = artifact_paths.output.as_ref().map(ArtifactPath::resolved);
+    let output_target = publication.targets().output().map(|target| target.path());
     let delivered_output = || {
         OutputMetadata::from_path_bytes(
             output_target.map(|_| "file").unwrap_or("stdout"),
@@ -488,11 +486,11 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     }
 
     if args.check {
-        if let Err(error) = artifact_paths.revalidate() {
+        if let Err(error) = publication.revalidate() {
             let message = format!("Artifact revalidation failed before output check: {error}");
             return finish_failure_report(
                 state,
-                &artifact_paths,
+                &publication,
                 report,
                 OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
                 "artifact_revalidation_failed",
@@ -500,7 +498,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
         let diagnostics_before_check = report.diagnostics.len();
-        check_output(output_target.unwrap(), &artifact, &mut report, &mut failed);
+        check_output(&publication, &artifact, &mut report, &mut failed);
         if report.diagnostics.len() > diagnostics_before_check {
             let message = report.diagnostics[diagnostics_before_check..]
                 .iter()
@@ -525,12 +523,12 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     }
 
     if !args.check && !failed {
-        if let Err(error) = artifact_paths.revalidate() {
+        if let Err(error) = publication.revalidate() {
             let message =
                 format!("Artifact revalidation failed before output publication: {error}");
             return finish_failure_report(
                 state,
-                &artifact_paths,
+                &publication,
                 report,
                 OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
                 "artifact_revalidation_failed",
@@ -539,39 +537,11 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
         // Write the bindings to a file if the `--output` argument is provided
         if let Some(output) = output_target {
-            match write_output_detailed(&artifact, output) {
-                Ok(receipt) => {
-                    let (durability, failure) = match receipt.durability {
-                        ArtifactDurability::DirectorySynchronized => {
-                            (DeliveryDurability::DirectorySynchronized, None)
-                        }
-                        ArtifactDurability::PlatformUnsupported => {
-                            (DeliveryDurability::PlatformUnsupported, None)
-                        }
-                        ArtifactDurability::DirectorySyncFailed(error) => {
-                            let message = format!(
-                                "Output {} was published, but parent directory synchronization failed: {error}",
-                                output.display()
-                            );
-                            (
-                                DeliveryDurability::DirectorySyncFailed {
-                                    message: error.to_string(),
-                                },
-                                Some(OperationFailure::new(
-                                    OperationCode::OutputDurabilityFailed,
-                                    message,
-                                )),
-                            )
-                        }
-                    };
-                    state.output = DeliveryState::Published(output_delivery_receipt(
-                        &artifact,
-                        DeliveryKind::OutputFile,
-                        Some(output.to_owned()),
-                        durability,
-                    ));
-                    report.outputs.push(delivered_output());
-                    if let Some(failure) = failure {
+            let attempt = publication.publish_output(&artifact);
+            state.output = attempt.delivery;
+            if let Some(failure) = attempt.failure {
+                match failure.code {
+                    OperationCode::OutputDurabilityFailed => {
                         report.push_error(
                             "output_durability_failed",
                             Some(output.display().to_string()),
@@ -580,38 +550,50 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                         operation_failures.push(failure);
                         failed = true;
                     }
+                    OperationCode::ArtifactRevalidationFailed => {
+                        return finish_failure_report(
+                            state,
+                            &publication,
+                            report,
+                            failure,
+                            "artifact_revalidation_failed",
+                            Some(output.display().to_string()),
+                        );
+                    }
+                    OperationCode::OutputWriteFailed => {
+                        return finish_failure_report(
+                            state,
+                            &publication,
+                            report,
+                            failure,
+                            "output_write_failed",
+                            Some(output.display().to_string()),
+                        );
+                    }
+                    OperationCode::OutputPublicationUncertain => {
+                        return finish_failure_report(
+                            state,
+                            &publication,
+                            report,
+                            failure,
+                            "output_publication_uncertain",
+                            Some(output.display().to_string()),
+                        );
+                    }
+                    _ => {
+                        return finish_failure_report(
+                            state,
+                            &publication,
+                            report,
+                            failure,
+                            "output_write_failed",
+                            Some(output.display().to_string()),
+                        );
+                    }
                 }
-                Err(ArtifactWriteFailure::NotPublished(error)) => {
-                    let message = format!("Failed to write to file {}: {error}", output.display());
-                    return finish_failure_report(
-                        state,
-                        &artifact_paths,
-                        report,
-                        OperationFailure::new(OperationCode::OutputWriteFailed, message),
-                        "output_write_failed",
-                        Some(output.display().to_string()),
-                    );
-                }
-                Err(ArtifactWriteFailure::PossiblyPublished { error, staged_path }) => {
-                    let message = format!(
-                        "Output {} may have been published: {error}",
-                        output.display()
-                    );
-                    state.output = DeliveryState::PossiblyPublished {
-                        kind: DeliveryKind::OutputFile,
-                        path: Some(output.to_owned()),
-                        staged_path: Some(staged_path),
-                        message: message.clone(),
-                    };
-                    return finish_failure_report(
-                        state,
-                        &artifact_paths,
-                        report,
-                        OperationFailure::new(OperationCode::OutputPublicationUncertain, message),
-                        "output_publication_uncertain",
-                        Some(output.display().to_string()),
-                    );
-                }
+            }
+            if matches!(state.output, DeliveryState::Published(_)) {
+                report.outputs.push(delivered_output());
             }
         } else {
             // Otherwise, print the bindings to STDOUT
@@ -627,7 +609,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 };
                 return finish_failure_report(
                     state,
-                    &artifact_paths,
+                    &publication,
                     report,
                     OperationFailure::new(OperationCode::OutputPublicationUncertain, message),
                     "output_publication_uncertain",
@@ -652,9 +634,9 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
 
     debug_assert_eq!(failed, !operation_failures.is_empty());
     let mut report_attempt = if operation_failures.is_empty() {
-        write_report_detailed(&artifact_paths, &report)
+        write_report_detailed(&publication, &report)
     } else {
-        write_report_recovery_detailed(&artifact_paths, &report)
+        write_report_recovery_detailed(&publication, &report)
     };
     if operation_failures.is_empty()
         && report_attempt
@@ -672,7 +654,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             revalidation_failure.message.clone(),
         );
         operation_failures.push(revalidation_failure);
-        report_attempt = write_report_recovery_detailed(&artifact_paths, &report);
+        report_attempt = write_report_recovery_detailed(&publication, &report);
     }
     let report_failure = apply_report_attempt(&mut state, report_attempt);
 
@@ -855,9 +837,15 @@ mod tests {
         let output = directory.join("bindings.rs");
         let report = directory.join("report.json");
         let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
-        let paths = ArtifactPaths::snapshot(Some(&ir), Some(&output), Some(&report)).unwrap();
-        let _locks =
-            ArtifactLockSet::acquire(paths.output.as_ref(), paths.report.as_ref()).unwrap();
+        let _publication = PublicationPlan::snapshot(
+            PublicationPolicy::cli(),
+            Some(&ir),
+            Some(&output),
+            Some(&report),
+        )
+        .unwrap()
+        .acquire()
+        .unwrap();
 
         let outcome = run_cli_detailed(external_ir_cli_args(&output, &report));
 
@@ -1125,13 +1113,21 @@ mod tests {
         let report_path = directory.join("report.json");
         std::fs::write(&ir_path, "original").unwrap();
         std::fs::write(&replacement, "replacement").unwrap();
-        let artifact_paths =
-            ArtifactPaths::snapshot(Some(&ir_path), None, Some(&report_path)).unwrap();
-        let ir_path = artifact_paths.ir.as_ref().unwrap();
-        ir_path.revalidate().unwrap();
+        let publication = PublicationPlan::snapshot(
+            PublicationPolicy::cli(),
+            Some(&ir_path),
+            None,
+            Some(&report_path),
+        )
+        .unwrap()
+        .acquire()
+        .unwrap();
+        let ir_target = publication.targets().ir().unwrap();
+        publication.revalidate().unwrap();
 
-        replace_existing_test_file(&replacement, ir_path.absolute());
-        let open_error = open_ir_artifact_file(ir_path)
+        replace_existing_test_file(&replacement, ir_target.requested_path());
+        let open_error = publication
+            .open_ir()
             .expect_err("the opened replacement must not pass the snapshot identity check");
         assert!(matches!(&open_error, IrArtifactOpenError::Revalidation(_)));
         assert!(
@@ -1141,7 +1137,7 @@ mod tests {
             "unexpected error: {open_error}"
         );
 
-        let failure = external_ir_open_failure(&artifact_paths, ir_path, open_error);
+        let failure = external_ir_open_failure(&publication, open_error);
         assert_eq!(
             failure.operation.code,
             OperationCode::ArtifactRevalidationFailed
@@ -1164,7 +1160,7 @@ mod tests {
         let directory = artifact_test_directory("ir_created_after_snapshot");
         let ir_path = directory.join("schema.json");
         let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &ir_path, &directory).unwrap();
-        assert!(snapshot.snapshot_file_identity.is_none());
+        assert!(!snapshot.was_present_at_snapshot());
 
         std::fs::write(&ir_path, "{}").unwrap();
         let error = snapshot
@@ -1812,17 +1808,23 @@ mod tests {
         symlink(&deep, &link).unwrap();
 
         let requested_ir = link.join("..").join("schema.json");
-        let artifact_paths =
-            ArtifactPaths::snapshot(Some(&requested_ir), None, Some(&report)).unwrap();
-        let ir_path = artifact_paths.ir.as_ref().unwrap();
-        let _opened = open_ir_artifact_file(ir_path).unwrap();
+        let publication = PublicationPlan::snapshot(
+            PublicationPolicy::cli(),
+            Some(&requested_ir),
+            None,
+            Some(&report),
+        )
+        .unwrap()
+        .acquire()
+        .unwrap();
+        let _opened = publication.open_ir().unwrap();
 
         // Model the path changing after the raw file was opened but before the
         // whole artifact set is revalidated. Canonical identity remains unchanged,
         // while actual OS traversal through a regular file now fails with ENOTDIR.
         std::fs::remove_file(&link).unwrap();
         symlink(target.join("file"), &link).unwrap();
-        let error = revalidate_ir_artifacts_for_read(&artifact_paths, ir_path)
+        let error = revalidate_ir_artifacts_for_read(&publication)
             .expect_err("post-open raw-path failure must abort the IR read");
         assert!(
             error.contains("Failed to read IR file") && error.contains("Failed to inspect --ir"),

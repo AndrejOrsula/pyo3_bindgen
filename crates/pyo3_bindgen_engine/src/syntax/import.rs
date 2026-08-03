@@ -2,14 +2,14 @@ use super::Path;
 use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct Import {
-    pub origin: Path,
-    pub target: Path,
-    pub import_type: ImportType,
+pub(crate) struct Import {
+    pub(crate) origin: Path,
+    pub(crate) target: Path,
+    pub(crate) import_type: ImportType,
 }
 
 impl Import {
-    pub fn new(origin: Path, target: Path) -> Self {
+    pub(crate) fn new(origin: Path, target: Path) -> Self {
         let import_type = ImportType::from_paths(&origin, &target);
         Self {
             origin,
@@ -18,7 +18,7 @@ impl Import {
         }
     }
 
-    pub fn is_external(&self) -> bool {
+    pub(crate) fn is_external(&self) -> bool {
         self.import_type == ImportType::ExternalImport
     }
 
@@ -30,7 +30,7 @@ impl Import {
         self.origin != self.target
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         owner_rust_path: &Path,
         emitted_origin: &Path,
@@ -63,7 +63,7 @@ impl Import {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum ImportType {
+pub(crate) enum ImportType {
     ExternalImport,
     PackageReexport,
     SubmoduleReexport,

@@ -88,6 +88,299 @@ pub enum DiagnosticSeverity {
     Error,
 }
 
+macro_rules! known_diagnostic_codes {
+    ($($variant:ident => $value:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(crate) enum KnownDiagnosticCode {
+            $($variant),+
+        }
+
+        impl KnownDiagnosticCode {
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $value),+
+                }
+            }
+
+            fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($value => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+known_diagnostic_codes! {
+    AsyncPropertySetterSkipped => "async_property_setter_skipped",
+    AttributeAccessFailed => "attribute_access_failed",
+    BaseClassOutOfScope => "base_class_out_of_scope",
+    ClassAmbiguousWithoutForwarders => "class_ambiguous_without_forwarders",
+    ClassAnnotationNameInvalid => "class_annotation_name_invalid",
+    ClassAnnotationParseFallback => "class_annotation_parse_fallback",
+    ClassAnnotationUnreadable => "class_annotation_unreadable",
+    ClassAnnotationsUnreadable => "class_annotations_unreadable",
+    ClassAttributeInaccessible => "class_attribute_inaccessible",
+    ClassClosureSkipped => "class_closure_skipped",
+    ClassDiamondWinnerUnresolved => "class_diamond_winner_unresolved",
+    ClassForwarderIdentConflict => "class_forwarder_ident_conflict",
+    ClassForwarderWinnerNotCallable => "class_forwarder_winner_not_callable",
+    ClassImportSkipped => "class_import_skipped",
+    ClassInvalidIdentRenamed => "class_invalid_ident_renamed",
+    ClassInvalidIdentSkipped => "class_invalid_ident_skipped",
+    ClassSubclassSkipped => "class_subclass_skipped",
+    ClassSubmoduleSkipped => "class_submodule_skipped",
+    ClassTypeVarSkipped => "class_type_var_skipped",
+    EnumConfiguredRawFallback => "enum_configured_raw_fallback",
+    EnumFlagFallback => "enum_flag_fallback",
+    EnumIntenumOrdDropped => "enum_intenum_ord_dropped",
+    EnumInvalidIdentRenamed => "enum_invalid_ident_renamed",
+    EnumInvalidIdentSkipped => "enum_invalid_ident_skipped",
+    EnumIrMirrorFallback => "enum_ir_mirror_fallback",
+    EnumMirrorFallback => "enum_mirror_fallback",
+    FunctionGeneratedNameRenamed => "function_generated_name_renamed",
+    FunctionInvalidIdentRenamed => "function_invalid_ident_renamed",
+    FunctionInvalidIdentSkipped => "function_invalid_ident_skipped",
+    FunctionParameterBindingCollision => "function_parameter_binding_collision",
+    FunctionSelfParameterRenamed => "function_self_parameter_renamed",
+    FunctionSelfParametersReplaced => "function_self_parameters_replaced",
+    ImportOriginUnresolved => "import_origin_unresolved",
+    LiveAnnotationParseFallback => "live_annotation_parse_fallback",
+    MethodInherentNameRenamed => "method_inherent_name_renamed",
+    MethodSelfParametersReplaced => "method_self_parameters_replaced",
+    MethodStaticFallback => "method_static_fallback",
+    MethodUnknownTypeSkipped => "method_unknown_type_skipped",
+    ModuleInvalidIdentRenamed => "module_invalid_ident_renamed",
+    ModuleInvalidIdentSkipped => "module_invalid_ident_skipped",
+    ModuleMethodSkipped => "module_method_skipped",
+    ProtocolNonRuntimeCheckableFallback => "protocol_non_runtime_checkable_fallback",
+    SignatureAnnotationSourceUntrusted => "signature_annotation_source_untrusted",
+    SubmoduleShadowedByImport => "submodule_shadowed_by_import",
+    TypeVarInvalidIdentRenamed => "type_var_invalid_ident_renamed",
+    TypeVarInvalidIdentSkipped => "type_var_invalid_ident_skipped",
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DiscoverySubject {
+    Submodule,
+    Dependency,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DiscoveryOutcome {
+    Attempted,
+    Emitted,
+    Skipped,
+    Failed,
+    Truncated,
+    Summary,
+}
+
+/// Typed internal view of the stable report string code.
+///
+/// Unknown strings remain round-trippable so a newer producer can be consumed without losing its
+/// machine-readable code. The public serialized `GenerationDiagnostic::code` field stays unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DiagnosticCode {
+    Known(KnownDiagnosticCode),
+    Discovery {
+        subject: DiscoverySubject,
+        outcome: DiscoveryOutcome,
+    },
+    Unknown(String),
+}
+
+impl DiagnosticCode {
+    pub(crate) const fn discovery(subject: DiscoverySubject, outcome: DiscoveryOutcome) -> Self {
+        Self::Discovery { subject, outcome }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Known(code) => code.as_str(),
+            Self::Discovery { subject, outcome } => match (subject, outcome) {
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Attempted) => {
+                    "discovery_submodule_attempted"
+                }
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Emitted) => {
+                    "discovery_submodule_emitted"
+                }
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Skipped) => {
+                    "discovery_submodule_skipped"
+                }
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Failed) => {
+                    "discovery_submodule_failed"
+                }
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Truncated) => {
+                    "discovery_submodule_truncated"
+                }
+                (DiscoverySubject::Submodule, DiscoveryOutcome::Summary) => {
+                    "discovery_submodule_summary"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Attempted) => {
+                    "discovery_dependency_attempted"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Emitted) => {
+                    "discovery_dependency_emitted"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Skipped) => {
+                    "discovery_dependency_skipped"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Failed) => {
+                    "discovery_dependency_failed"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Truncated) => {
+                    "discovery_dependency_truncated"
+                }
+                (DiscoverySubject::Dependency, DiscoveryOutcome::Summary) => {
+                    "discovery_dependency_summary"
+                }
+            },
+            Self::Unknown(value) => value,
+        }
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Unknown(value) => value,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl From<KnownDiagnosticCode> for DiagnosticCode {
+    fn from(value: KnownDiagnosticCode) -> Self {
+        Self::Known(value)
+    }
+}
+
+impl From<&str> for DiagnosticCode {
+    fn from(value: &str) -> Self {
+        if let Some(code) = KnownDiagnosticCode::parse(value) {
+            return Self::Known(code);
+        }
+        match value {
+            "discovery_submodule_attempted" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Attempted)
+            }
+            "discovery_submodule_emitted" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Emitted)
+            }
+            "discovery_submodule_skipped" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Skipped)
+            }
+            "discovery_submodule_failed" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Failed)
+            }
+            "discovery_submodule_truncated" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Truncated)
+            }
+            "discovery_submodule_summary" => {
+                Self::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Summary)
+            }
+            "discovery_dependency_attempted" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Attempted)
+            }
+            "discovery_dependency_emitted" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Emitted)
+            }
+            "discovery_dependency_skipped" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Skipped)
+            }
+            "discovery_dependency_failed" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Failed)
+            }
+            "discovery_dependency_truncated" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Truncated)
+            }
+            "discovery_dependency_summary" => {
+                Self::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Summary)
+            }
+            _ => Self::Unknown(value.to_owned()),
+        }
+    }
+}
+
+impl From<String> for DiagnosticCode {
+    fn from(value: String) -> Self {
+        match Self::from(value.as_str()) {
+            Self::Unknown(_) => Self::Unknown(value),
+            known => known,
+        }
+    }
+}
+
+/// Typed diagnostic used by acquisition, normalization, planning, and emission.
+///
+/// Serialization is deliberately unavailable here. Conversion to the stable public report DTO
+/// happens only when report assembly crosses the engine boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DomainDiagnostic {
+    pub(crate) severity: DomainSeverity,
+    pub(crate) code: DiagnosticCode,
+    pub(crate) path: Option<String>,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DomainSeverity {
+    Info,
+    Warning,
+}
+
+impl From<DomainSeverity> for DiagnosticSeverity {
+    fn from(value: DomainSeverity) -> Self {
+        match value {
+            DomainSeverity::Info => Self::Info,
+            DomainSeverity::Warning => Self::Warning,
+        }
+    }
+}
+
+impl DomainDiagnostic {
+    pub(crate) fn typed_code(&self) -> DiagnosticCode {
+        self.code.clone()
+    }
+
+    pub(crate) fn info(
+        code: impl Into<DiagnosticCode>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DomainSeverity::Info,
+            code: code.into(),
+            path: Some(path.into()),
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn warning(
+        code: impl Into<DiagnosticCode>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: DomainSeverity::Warning,
+            code: code.into(),
+            path: Some(path.into()),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<DomainDiagnostic> for GenerationDiagnostic {
+    fn from(value: DomainDiagnostic) -> Self {
+        Self {
+            severity: value.severity.into(),
+            code: value.code.into_string(),
+            path: value.path,
+            message: value.message,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputMetadata {
     pub kind: String,
@@ -151,16 +444,7 @@ impl GenerationReport {
         Self::new_with_python(Vec::new(), Vec::new(), Vec::new(), None)
     }
 
-    pub(crate) fn new(
-        modules: Vec<ModuleReport>,
-        diagnostics: Vec<GenerationDiagnostic>,
-        outputs: Vec<OutputMetadata>,
-    ) -> Self {
-        Self::new_with_python(modules, diagnostics, outputs, python_metadata())
-    }
-
-    /// Like [`Self::new`] but with an explicit `python` field. The external-IR path
-    /// passes `None` so it never attaches to a Python interpreter.
+    /// Construct a report with metadata captured by the source-acquisition boundary.
     pub(crate) fn new_with_python(
         modules: Vec<ModuleReport>,
         diagnostics: Vec<GenerationDiagnostic>,
@@ -213,27 +497,32 @@ impl GenerationReport {
 }
 
 impl GenerationDiagnostic {
+    pub(crate) fn typed_code(&self) -> DiagnosticCode {
+        DiagnosticCode::from(self.code.clone())
+    }
+
     pub(crate) fn info(
-        code: impl Into<String>,
+        code: impl Into<DiagnosticCode>,
         path: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
         Self {
             severity: DiagnosticSeverity::Info,
-            code: code.into(),
+            code: code.into().into_string(),
             path: Some(path.into()),
             message: message.into(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn warning(
-        code: impl Into<String>,
+        code: impl Into<DiagnosticCode>,
         path: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
         Self {
             severity: DiagnosticSeverity::Warning,
-            code: code.into(),
+            code: code.into().into_string(),
             path: Some(path.into()),
             message: message.into(),
         }
@@ -241,12 +530,12 @@ impl GenerationDiagnostic {
 }
 
 pub(crate) fn warn(
-    diagnostics: &mut Vec<GenerationDiagnostic>,
-    code: impl Into<String>,
+    diagnostics: &mut Vec<DomainDiagnostic>,
+    code: impl Into<DiagnosticCode>,
     path: impl Into<String>,
     message: impl Into<String>,
 ) {
-    diagnostics.push(GenerationDiagnostic::warning(code, path, message));
+    diagnostics.push(DomainDiagnostic::warning(code, path, message));
 }
 
 /// Emit only the warnings belonging to the generation result selected for delivery.
@@ -387,32 +676,57 @@ impl Hasher for StableFnv1a64 {
     }
 }
 
-fn python_metadata() -> Option<PythonMetadata> {
-    pyo3::Python::attach(|py| {
-        let sys = py.import(pyo3::intern!(py, "sys")).ok()?;
-        let platform = py.import(pyo3::intern!(py, "platform")).ok()?;
-        Some(PythonMetadata {
-            implementation: platform
-                .call_method0(pyo3::intern!(py, "python_implementation"))
-                .ok()?
-                .extract()
-                .ok()?,
-            version: sys
-                .getattr(pyo3::intern!(py, "version"))
-                .ok()?
-                .extract()
-                .ok()?,
-            executable: sys
-                .getattr(pyo3::intern!(py, "executable"))
-                .ok()
-                .and_then(|value| value.extract::<String>().ok()),
-        })
+pub(crate) fn python_metadata(py: pyo3::Python<'_>) -> Option<PythonMetadata> {
+    let sys = py.import(pyo3::intern!(py, "sys")).ok()?;
+    let platform = py.import(pyo3::intern!(py, "platform")).ok()?;
+    Some(PythonMetadata {
+        implementation: platform
+            .call_method0(pyo3::intern!(py, "python_implementation"))
+            .ok()?
+            .extract()
+            .ok()?,
+        version: sys
+            .getattr(pyo3::intern!(py, "version"))
+            .ok()?
+            .extract()
+            .ok()?,
+        executable: sys
+            .getattr(pyo3::intern!(py, "executable"))
+            .ok()
+            .and_then(|value| value.extract::<String>().ok()),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{stable_hash, stable_hash_display, OutputMetadata};
+    use super::{
+        stable_hash, stable_hash_display, DiagnosticCode, DiscoveryOutcome, DiscoverySubject,
+        GenerationDiagnostic, KnownDiagnosticCode, OutputMetadata,
+    };
+
+    #[test]
+    fn typed_diagnostic_codes_preserve_stable_and_unknown_strings() {
+        let known = DiagnosticCode::from("attribute_access_failed");
+        assert_eq!(
+            known,
+            DiagnosticCode::Known(KnownDiagnosticCode::AttributeAccessFailed)
+        );
+        assert_eq!(known.as_str(), "attribute_access_failed");
+
+        let discovery =
+            DiagnosticCode::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Truncated);
+        let diagnostic = GenerationDiagnostic::warning(
+            discovery.clone(),
+            "pkg.member",
+            "bounded discovery stopped",
+        );
+        assert_eq!(diagnostic.code, "discovery_dependency_truncated");
+        assert_eq!(diagnostic.typed_code(), discovery);
+
+        let unknown = DiagnosticCode::from("future_diagnostic_code".to_owned());
+        assert_eq!(unknown.as_str(), "future_diagnostic_code");
+        assert_eq!(unknown.into_string(), "future_diagnostic_code");
+    }
 
     /// A token stream exercising the rendering features that could plausibly make the
     /// streamed and materialized paths disagree: joint punctuation (which suppresses the

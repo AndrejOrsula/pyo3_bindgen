@@ -77,6 +77,7 @@ fn hostile_module<'py>(py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py,
 fn assert_hostile_access_filtering(config: Config) {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = hostile_module(py)?;
         assert!(
             module.dict().contains("dict_backed")?,
@@ -172,6 +173,7 @@ fn allowed_module_dict_attributes_bypass_dynamic_access_with_dependencies_enable
 fn missing_all_remains_absent_from_an_ordinary_module() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = PyModule::new(py, "pyo3_bindgen_missing_all")?;
         assert!(!module.dict().contains("__all__")?);
 
@@ -192,6 +194,7 @@ fn missing_all_remains_absent_from_an_ordinary_module() {
 fn non_attribute_all_access_failure_is_reported_once() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = module_from_factory(
             py,
             BROKEN_ALL_ACCESS_SOURCE,
@@ -227,6 +230,7 @@ fn non_attribute_all_access_failure_is_reported_once() {
 fn non_iterable_all_type_failure_is_reported_once() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = PyModule::new(py, "pyo3_bindgen_broken_all_type")?;
         module.setattr("__all__", 42)?;
         let generated = Codegen::default()
@@ -257,6 +261,7 @@ fn non_iterable_all_type_failure_is_reported_once() {
 fn all_iteration_failure_is_reported_once() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = module_from_factory(
             py,
             BROKEN_ALL_ITERATION_SOURCE,

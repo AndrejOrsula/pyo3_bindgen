@@ -8,14 +8,14 @@ pub(crate) mod naming;
 pub(crate) mod property;
 pub(crate) mod type_var;
 
-pub use class::Class;
-pub use common::{
+pub(crate) use class::Class;
+pub(crate) use common::{
     AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
 };
-pub use enumeration::{PyEnum, PyEnumParse};
-pub use function::{Function, FunctionType, MethodType};
-pub use import::Import;
-pub use module::Module;
+pub(crate) use enumeration::{PyEnum, PyEnumParse};
+pub(crate) use function::{Function, FunctionType, MethodType};
+pub(crate) use import::Import;
+pub(crate) use module::Module;
 pub(crate) use module::{GenerationState, GenerationStats, LocalTypes};
-pub use property::{Property, PropertyOwner};
-pub use type_var::TypeVar;
+pub(crate) use property::{Property, PropertyOwner};
+pub(crate) use type_var::TypeVar;

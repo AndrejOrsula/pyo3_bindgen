@@ -1,16 +1,16 @@
 use super::Type;
-use crate::syntax::{LocalTypes, Path};
+use crate::planning::{LocalTypes, Path};
 use itertools::Itertools;
 use quote::quote;
 use std::rc::Rc;
 
 impl Type {
-    pub fn into_rs_owned(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
+    pub(crate) fn into_rs_owned(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
         let owned = self.into_rs(local_types).owned;
         Rc::into_inner(owned).unwrap_or_else(|| unreachable!())
     }
 
-    pub fn into_rs_borrowed(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
+    pub(crate) fn into_rs_borrowed(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
         let borrowed = self.into_rs(local_types).borrowed;
         Rc::into_inner(borrowed).unwrap_or_else(|| unreachable!())
     }
@@ -23,7 +23,7 @@ impl Type {
     /// `Option`. It carries the same `Optional<PyDict>` type as a genuine
     /// `Optional[dict]` parameter but must NOT receive the `None`-preserving
     /// rewrite, which would leave it an `Option` and break the call.
-    pub fn preprocess_borrowed(
+    pub(crate) fn preprocess_borrowed(
         &self,
         ident: &syn::Ident,
         local_types: &LocalTypes,

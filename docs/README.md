@@ -3,6 +3,7 @@
 Only active source-of-truth documents live here:
 
 - [`EXTERNAL_IR_LOWERING_CONTRACT.md`](EXTERNAL_IR_LOWERING_CONTRACT.md): authoritative `SchemaIr` validation and lowering contract.
+- [`CONFIG_CLI_POLICY_MATRIX.md`](CONFIG_CLI_POLICY_MATRIX.md): indexed policy for public configuration, CLI flags, macro behavior, and generated consumer dependencies.
 - [`release_notes_0.6.md`](release_notes_0.6.md): compatibility history for the current workspace version.
 
 Compatibility pointer:

@@ -1,25 +1,25 @@
 use super::{Ident, Path};
-use crate::{report::GenerationDiagnostic, Config, Result};
+use crate::{report::DomainDiagnostic, Config, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct TypeVar {
-    pub name: Path,
+pub(crate) struct TypeVar {
+    pub(crate) name: Path,
 }
 
 impl TypeVar {
-    pub fn new(name: Path) -> Self {
+    pub(crate) fn new(name: Path) -> Self {
         Self { name }
     }
 
     /// Construct a [`TypeVar`] from a generic IR name string with zero `pyo3` usage.
-    pub fn from_ir(name: &str) -> Self {
+    pub(crate) fn from_ir(name: &str) -> Self {
         Self::new(Path::from_py(name))
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         _cfg: &Config,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let typevar_ident: syn::Ident = {
             let name = self.name.name();

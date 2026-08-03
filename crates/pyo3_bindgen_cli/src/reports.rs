@@ -1,65 +1,17 @@
-#[cfg(all(test, unix))]
-use crate::artifacts::ArtifactPath;
-use crate::{
-    args::Args,
-    artifacts::ArtifactPaths,
-    outcome::{
-        DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, OperationCode,
-        OperationFailure,
-    },
-};
+use crate::args::Args;
+pub(crate) use pyo3_bindgen::ReportWriteAttempt;
 use pyo3_bindgen::{
-    ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, DiagnosticSeverity,
-    GenerationDiagnostic, GenerationReport, RustArtifact, TextArtifact,
+    ArtifactStatus, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, PublicationSession,
+    RustArtifact,
 };
-
 #[cfg(test)]
-#[derive(Clone, Copy)]
-enum InjectedReportWrite {
-    NotPublished,
-    DirectorySyncFailed,
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECT_REPORT_WRITE: std::cell::Cell<Option<InjectedReportWrite>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn inject_report_write_failure_once() {
-    INJECT_REPORT_WRITE.with(|failure| failure.set(Some(InjectedReportWrite::NotPublished)));
-}
-
-#[cfg(test)]
-pub(crate) fn inject_report_directory_sync_failure_once() {
-    INJECT_REPORT_WRITE.with(|failure| {
-        failure.set(Some(InjectedReportWrite::DirectorySyncFailed));
-    });
-}
-
-pub(crate) struct ReportWriteAttempt {
-    pub(crate) delivery: DeliveryState,
-    pub(crate) failure: Option<OperationFailure>,
-}
-
-impl ReportWriteAttempt {
-    fn not_requested() -> Self {
-        Self {
-            delivery: DeliveryState::NotRequested,
-            failure: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn into_legacy_result(self) -> Result<(), String> {
-        self.failure.map_or(Ok(()), |failure| Err(failure.message))
-    }
-}
+use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
 
 pub(crate) fn attach_external_ir_provenance(
     report: &mut GenerationReport,
     raw_bytes: usize,
     sha256: &str,
+    byte_limit: usize,
 ) {
     report.diagnostics.insert(
         0,
@@ -67,7 +19,9 @@ pub(crate) fn attach_external_ir_provenance(
             severity: DiagnosticSeverity::Info,
             code: "external_ir_input".to_owned(),
             path: Some(sha256.to_owned()),
-            message: format!("captured {raw_bytes} bytes of authoritative external IR input"),
+            message: format!(
+                "captured {raw_bytes} bytes of authoritative external IR input under a {byte_limit}-byte acquisition limit"
+            ),
         },
     );
 }
@@ -119,13 +73,27 @@ pub(crate) fn apply_warning_policy(args: &Args, report: &mut GenerationReport, f
 }
 
 #[cfg(test)]
+pub(crate) fn inject_report_write_failure_once() {
+    pyo3_bindgen::inject_report_publication_failure_once(
+        pyo3_bindgen::TestPublicationFailure::NotPublished,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn inject_report_directory_sync_failure_once() {
+    pyo3_bindgen::inject_report_publication_failure_once(
+        pyo3_bindgen::TestPublicationFailure::DirectorySyncFailed,
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn failure_with_ir_read_report(
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     message: String,
 ) -> String {
     let mut report = GenerationReport::empty();
     report.push_error("ir_read_failed", None, message.clone());
-    match write_report_recovery(artifact_paths, &report) {
+    match write_report_recovery(publication, &report) {
         Ok(()) => message,
         Err(report_error) => format!("{message}\nAdditionally, {report_error}"),
     }
@@ -133,17 +101,20 @@ pub(crate) fn failure_with_ir_read_report(
 
 #[cfg(all(test, unix))]
 pub(crate) fn revalidate_ir_artifacts_for_read(
-    artifact_paths: &ArtifactPaths,
-    ir_path: &ArtifactPath,
+    publication: &PublicationSession,
 ) -> Result<(), String> {
-    artifact_paths.revalidate().map_err(|err| {
+    publication.revalidate().map_err(|err| {
+        let ir_path = publication
+            .targets()
+            .ir()
+            .expect("IR revalidation test requires an IR target");
         let message = format!(
             "Failed to read IR file {}: {err}",
-            ir_path.absolute().display()
+            ir_path.requested_path().display()
         );
         let mut report = GenerationReport::empty();
         report.push_error("artifact_revalidation_failed", None, message.clone());
-        match write_report_recovery(artifact_paths, &report) {
+        match write_report_recovery(publication, &report) {
             Ok(()) => message,
             Err(report_error) => format!("{message}\nAdditionally, {report_error}"),
         }
@@ -151,37 +122,39 @@ pub(crate) fn revalidate_ir_artifacts_for_read(
 }
 
 pub(crate) fn check_output(
-    output: &std::path::Path,
+    publication: &PublicationSession,
     artifact: &RustArtifact,
     report: &mut GenerationReport,
     failed: &mut bool,
 ) {
-    match artifact.check(output) {
+    let output = publication.targets().output().map(|target| target.path());
+    let output_display = output.map_or_else(
+        || "<unspecified>".to_owned(),
+        |path| path.display().to_string(),
+    );
+    match publication.check_output(artifact) {
         Ok(ArtifactStatus::Current) => {
-            tracing::info!(path = %output.display(), "generated output is current");
+            tracing::info!(path = %output_display, "generated output is current");
         }
         Ok(ArtifactStatus::Drifted) => {
-            tracing::warn!(path = %output.display(), "generated output drift detected");
+            tracing::warn!(path = %output_display, "generated output drift detected");
             report.push_error(
                 "output_drift",
-                Some(output.display().to_string()),
-                format!("generated output drift detected for {}", output.display()),
+                Some(output_display.clone()),
+                format!("generated output drift detected for {output_display}"),
             );
             *failed = true;
         }
         Err(err) => {
             tracing::error!(
-                path = %output.display(),
+                path = %output_display,
                 error = %err,
                 "generated output check failed"
             );
             report.push_error(
                 "output_missing",
-                Some(output.display().to_string()),
-                format!(
-                    "failed to read existing generated output {}: {err}",
-                    output.display()
-                ),
+                Some(output_display.clone()),
+                format!("failed to read existing generated output {output_display}: {err}"),
             );
             *failed = true;
         }
@@ -190,153 +163,27 @@ pub(crate) fn check_output(
 
 #[cfg(test)]
 pub(crate) fn write_report_recovery(
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     report: &GenerationReport,
 ) -> Result<(), String> {
-    write_report_recovery_detailed(artifact_paths, report).into_legacy_result()
+    let attempt = publication.publish_report_recovery(report);
+    attempt
+        .failure
+        .map_or(Ok(()), |failure| Err(failure.message))
 }
 
 pub(crate) fn write_report_detailed(
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     report: &GenerationReport,
 ) -> ReportWriteAttempt {
-    write_report_inner_detailed(artifact_paths, report, false)
+    publication.publish_report(report)
 }
 
 pub(crate) fn write_report_recovery_detailed(
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     report: &GenerationReport,
 ) -> ReportWriteAttempt {
-    write_report_inner_detailed(artifact_paths, report, true)
-}
-
-fn write_report_inner_detailed(
-    artifact_paths: &ArtifactPaths,
-    report: &GenerationReport,
-    recovery: bool,
-) -> ReportWriteAttempt {
-    let Some(path) = artifact_paths.report.as_ref() else {
-        return ReportWriteAttempt::not_requested();
-    };
-    let pending = || DeliveryState::pending(DeliveryKind::Report, Some(path.resolved().to_owned()));
-    let report_json = match serde_json::to_string_pretty(report) {
-        Ok(report_json) => report_json,
-        Err(error) => {
-            return ReportWriteAttempt {
-                delivery: pending(),
-                failure: Some(OperationFailure::new(
-                    OperationCode::ReportSerializationFailed,
-                    format!("Failed to serialize generation report: {error}"),
-                )),
-            };
-        }
-    };
-    let revalidation = if recovery {
-        artifact_paths.revalidate_report_for_recovery()
-    } else {
-        artifact_paths.revalidate()
-    };
-    if let Err(error) = revalidation {
-        return ReportWriteAttempt {
-            delivery: pending(),
-            failure: Some(OperationFailure::new(
-                OperationCode::ArtifactRevalidationFailed,
-                error,
-            )),
-        };
-    }
-    let path = path.resolved();
-    tracing::debug!(
-        path = %path.display(),
-        diagnostics = report.diagnostics.len(),
-        outputs = report.outputs.len(),
-        "writing generation report"
-    );
-    let artifact = TextArtifact::new(report_json);
-    let identity = || DeliveryReceipt {
-        kind: DeliveryKind::Report,
-        path: Some(path.to_owned()),
-        hash: artifact.hash(),
-        bytes: artifact.len(),
-        durability: DeliveryDurability::NotApplicable,
-    };
-    #[cfg(test)]
-    let write_result = match INJECT_REPORT_WRITE.with(std::cell::Cell::take) {
-        Some(InjectedReportWrite::NotPublished) => Err(ArtifactWriteFailure::NotPublished(
-            std::io::Error::other("injected report write failure"),
-        )),
-        Some(InjectedReportWrite::DirectorySyncFailed) => {
-            artifact
-                .write_detailed(path)
-                .map(|_| pyo3_bindgen::ArtifactWriteReceipt {
-                    durability: ArtifactDurability::DirectorySyncFailed(std::io::Error::other(
-                        "injected report directory sync failure",
-                    )),
-                })
-        }
-        None => artifact.write_detailed(path),
-    };
-    #[cfg(not(test))]
-    let write_result = artifact.write_detailed(path);
-    match write_result {
-        Ok(receipt) => match receipt.durability {
-            ArtifactDurability::DirectorySynchronized => {
-                let mut receipt = identity();
-                receipt.durability = DeliveryDurability::DirectorySynchronized;
-                ReportWriteAttempt {
-                    delivery: DeliveryState::Published(receipt),
-                    failure: None,
-                }
-            }
-            ArtifactDurability::PlatformUnsupported => {
-                let mut receipt = identity();
-                receipt.durability = DeliveryDurability::PlatformUnsupported;
-                ReportWriteAttempt {
-                    delivery: DeliveryState::Published(receipt),
-                    failure: None,
-                }
-            }
-            ArtifactDurability::DirectorySyncFailed(error) => {
-                let message = format!(
-                    "Report {} was published, but parent directory synchronization failed: {error}",
-                    path.display()
-                );
-                let mut receipt = identity();
-                receipt.durability = DeliveryDurability::DirectorySyncFailed {
-                    message: error.to_string(),
-                };
-                ReportWriteAttempt {
-                    delivery: DeliveryState::Published(receipt),
-                    failure: Some(OperationFailure::new(
-                        OperationCode::ReportDurabilityFailed,
-                        message,
-                    )),
-                }
-            }
-        },
-        Err(ArtifactWriteFailure::NotPublished(error)) => ReportWriteAttempt {
-            delivery: pending(),
-            failure: Some(OperationFailure::new(
-                OperationCode::ReportWriteFailed,
-                format!("Failed to write report {}: {error}", path.display()),
-            )),
-        },
-        Err(ArtifactWriteFailure::PossiblyPublished { error, staged_path }) => {
-            let message = format!("Report {} may have been published: {error}", path.display());
-            ReportWriteAttempt {
-                delivery: DeliveryState::PossiblyPublished {
-                    kind: DeliveryKind::Report,
-                    path: Some(path.to_owned()),
-                    staged_path: Some(staged_path),
-                    message: message.clone(),
-                },
-                failure: Some(OperationFailure::new(
-                    OperationCode::ReportPublicationUncertain,
-                    message,
-                )),
-            }
-        }
-    }
+    publication.publish_report_recovery(report)
 }
 
 #[cfg(test)]
@@ -365,9 +212,13 @@ mod tests {
         let directory = test_directory("no_report");
         let ir = directory.join("schema.json");
         std::fs::write(&ir, "schema").unwrap();
-        let paths = ArtifactPaths::snapshot(Some(&ir), None, None).unwrap();
+        let publication =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&ir), None, None)
+                .unwrap()
+                .acquire()
+                .unwrap();
 
-        write_report_recovery(&paths, &GenerationReport::empty()).unwrap();
+        write_report_recovery(&publication, &GenerationReport::empty()).unwrap();
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -377,9 +228,17 @@ mod tests {
         let ir = directory.join("schema.json");
         let report_path = directory.join("report.json");
         std::fs::write(&ir, "schema").unwrap();
-        let paths = ArtifactPaths::snapshot(Some(&ir), None, Some(&report_path)).unwrap();
+        let publication = PublicationPlan::snapshot(
+            PublicationPolicy::cli(),
+            Some(&ir),
+            None,
+            Some(&report_path),
+        )
+        .unwrap()
+        .acquire()
+        .unwrap();
 
-        let message = failure_with_ir_read_report(&paths, "failed to read schema".to_owned());
+        let message = failure_with_ir_read_report(&publication, "failed to read schema".to_owned());
         assert_eq!(message, "failed to read schema");
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();

@@ -1,7 +1,7 @@
 use super::{
     AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
 };
-use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
+use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{
@@ -17,23 +17,23 @@ use std::str::FromStr;
 const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct Function {
-    pub name: Path,
-    pub typ: FunctionType,
+pub(crate) struct Function {
+    pub(crate) name: Path,
+    pub(crate) typ: FunctionType,
     parameters: Vec<Parameter>,
     return_annotation: Type,
     docstring: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum FunctionType {
+pub(crate) enum FunctionType {
     Function,
     Method { class_path: Path, typ: MethodType },
     Closure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum MethodType {
+pub(crate) enum MethodType {
     InstanceMethod,
     ClassMethod,
     StaticMethod,
@@ -53,6 +53,16 @@ fn param_binding_suffix(name: &Ident) -> &str {
 }
 
 impl Function {
+    /// Python object path resolved when this callable is emitted.
+    pub(crate) fn import_path(&self) -> Path {
+        match &self.typ {
+            FunctionType::Function | FunctionType::Closure => {
+                self.name.parent().unwrap_or_else(|| unreachable!())
+            }
+            FunctionType::Method { class_path, .. } => class_path.clone(),
+        }
+    }
+
     /// Rough byte size this method contributes when re-emitted as a trait method under the
     /// flat model: a fixed base for the signature and body plus its docstring, which
     /// dominates the variance (a documented method is many times larger than a trivial
@@ -73,12 +83,12 @@ impl Function {
             + crate::utils::text::emitted_docstring_len(cfg, self.docstring.as_deref())
     }
 
-    pub fn parse(
+    pub(crate) fn parse(
         _cfg: &Config,
         function: &pyo3::Bound<pyo3::types::PyAny>,
         name: Path,
         mut typ: FunctionType,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<Self> {
         let py = function.py();
 
@@ -787,7 +797,7 @@ impl Function {
     pub(crate) fn parse_signature_annotation_or_unknown(
         annotation: Bound<'_, pyo3::types::PyAny>,
         signature_chain: Option<&[Bound<'_, pyo3::types::PyAny>]>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         diagnostic_path: &Path,
         subject: String,
     ) -> Type {
@@ -830,7 +840,7 @@ impl Function {
     pub(crate) fn parse_live_annotation_or_unknown(
         annotation: Bound<'_, pyo3::types::PyAny>,
         globals: Option<&Bound<'_, PyDict>>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         diagnostic_path: &Path,
         subject: String,
     ) -> Type {
@@ -1129,11 +1139,11 @@ impl Function {
     /// class, if any). Parameters are converted purely from strings and then run
     /// through the exact same [`Self::finalize_parameters`] logic as [`Self::parse`],
     /// so the output is byte-identical to the live path for an equivalent signature.
-    pub fn from_ir(
+    pub(crate) fn from_ir(
         _cfg: &Config,
         ir: &crate::schema::FunctionIr,
         mut typ: FunctionType,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         local_annotation_types: &rustc_hash::FxHashMap<String, String>,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
@@ -1414,7 +1424,7 @@ impl Function {
         parameters: &mut Vec<Parameter>,
         typ: &mut FunctionType,
         name: &Path,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) {
         // A parameter literally named `_` must be RETAINED, not dropped: dropping
         // it before the receiver strip and positional emission shifts every subsequent
@@ -1706,12 +1716,12 @@ impl Function {
                 .any(|param| param.annotation.mentions_collection())
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
     ) -> Result<FunctionImplementation> {
         let mut impl_fn = proc_macro2::TokenStream::new();
@@ -1901,12 +1911,12 @@ impl Function {
         // Function body (function dispatcher)
         let function_dispatcher = match &self.typ {
             FunctionType::Function | FunctionType::Closure => {
-                import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))
+                import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?
             }
             FunctionType::Method {
                 class_path,
                 typ: MethodType::ClassMethod | MethodType::StaticMethod | MethodType::Constructor,
-            } => import_mode.resolve(class_path),
+            } => import_mode.resolve(class_path)?,
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
                 ..
@@ -2617,7 +2627,7 @@ mod tests {
                 diagnostics
                     .iter()
                     .filter(|diagnostic| {
-                        diagnostic.code == "signature_annotation_source_untrusted"
+                        diagnostic.code.as_str() == "signature_annotation_source_untrusted"
                     })
                     .count(),
                 1,
@@ -2652,7 +2662,10 @@ mod tests {
         assert_eq!(parameters[0].name.as_py(), "\u{e9}");
         assert_eq!(parameters[1].name.as_py(), "e\u{301}");
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].code, "function_parameter_binding_collision");
+        assert_eq!(
+            diagnostics[0].code.as_str(),
+            "function_parameter_binding_collision"
+        );
     }
 
     /// Byte-neutrality guard: `canonical_rust_name` is the identity on ASCII, so an

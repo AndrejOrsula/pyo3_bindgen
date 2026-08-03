@@ -1,14 +1,13 @@
 //! External wire-input acquisition.
 //!
-//! Path identity and revalidation remain in `artifacts`; this module owns the JSON
-//! transport edge and returns the engine's transport-neutral `SchemaIr` value.
+//! Publication owns path identity and revalidation; this module owns the JSON transport
+//! edge and returns the engine's transport-neutral `SchemaIr` value.
 
 use crate::{
-    artifacts::{open_ir_artifact_file, ArtifactPath, ArtifactPaths, IrArtifactOpenError},
     outcome::{OperationCode, OperationFailure},
     reports::{write_report_recovery_detailed, ReportWriteAttempt},
 };
-use pyo3_bindgen::GenerationReport;
+use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, PublicationSession};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +20,7 @@ pub(crate) struct ExternalIrSnapshot {
     pub(crate) schema: pyo3_bindgen::SchemaIr,
     pub(crate) raw_bytes: Vec<u8>,
     pub(crate) sha256: String,
+    pub(crate) byte_limit: usize,
     pub(crate) compatibility_warnings: Vec<String>,
 }
 
@@ -119,6 +119,7 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         schema,
         raw_bytes,
         sha256,
+        byte_limit: limit,
         compatibility_warnings,
     })
 }
@@ -412,7 +413,7 @@ pub(crate) struct ExternalIrLoadFailure {
 }
 
 fn external_ir_failure(
-    artifact_paths: &ArtifactPaths,
+    publication: &PublicationSession,
     operation_code: OperationCode,
     diagnostic_code: &'static str,
     path: Option<String>,
@@ -420,7 +421,7 @@ fn external_ir_failure(
 ) -> ExternalIrLoadFailure {
     let mut report = GenerationReport::empty();
     report.push_error(diagnostic_code, path, message.clone());
-    let report = write_report_recovery_detailed(artifact_paths, &report);
+    let report = write_report_recovery_detailed(publication, &report);
     ExternalIrLoadFailure {
         operation: OperationFailure::new(operation_code, message),
         report: Box::new(report),
@@ -428,11 +429,11 @@ fn external_ir_failure(
 }
 
 pub(crate) fn external_ir_open_failure(
-    artifact_paths: &ArtifactPaths,
-    ir_path: &ArtifactPath,
+    publication: &PublicationSession,
     error: IrArtifactOpenError,
 ) -> ExternalIrLoadFailure {
     let (operation_code, diagnostic_code) = match &error {
+        IrArtifactOpenError::NoPath => (OperationCode::InputReadFailed, "ir_read_failed"),
         IrArtifactOpenError::Read(_) => (OperationCode::InputReadFailed, "ir_read_failed"),
         IrArtifactOpenError::Revalidation(_) => (
             OperationCode::ArtifactRevalidationFailed,
@@ -440,32 +441,46 @@ pub(crate) fn external_ir_open_failure(
         ),
     };
     external_ir_failure(
-        artifact_paths,
+        publication,
         operation_code,
         diagnostic_code,
         None,
         format!(
             "Failed to read IR file {}: {error}",
-            ir_path.absolute().display()
+            publication
+                .targets()
+                .ir()
+                .map(|target| target.requested_path().display().to_string())
+                .unwrap_or_else(|| "<unspecified>".to_owned())
         ),
     )
 }
 
 pub(crate) fn load_external_schema_snapshot(
-    artifact_paths: &ArtifactPaths,
-    ir_path: &ArtifactPath,
+    publication: &PublicationSession,
     limit: usize,
 ) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
+    let Some(ir_target) = publication.targets().ir() else {
+        let message = "publication request has no IR path".to_owned();
+        return Err(external_ir_failure(
+            publication,
+            OperationCode::InputReadFailed,
+            "ir_read_failed",
+            None,
+            message,
+        ));
+    };
+    let ir_path = ir_target.requested_path();
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.ir.read",
-        path = %ir_path.absolute().display(),
+        path = %ir_path.display(),
     );
     let _entered = span.enter();
 
-    if let Err(error) = artifact_paths.revalidate() {
-        let operation_code = match std::fs::metadata(ir_path.absolute()) {
+    if let Err(error) = publication.revalidate() {
+        let operation_code = match std::fs::metadata(ir_path) {
             Err(error)
-                if ir_path.snapshot_file_identity.is_none()
+                if !ir_target.was_present_at_snapshot()
                     && matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -480,27 +495,22 @@ pub(crate) fn load_external_schema_snapshot(
         } else {
             "artifact_revalidation_failed"
         };
-        let message = format!(
-            "Failed to read IR file {}: {error}",
-            ir_path.absolute().display()
-        );
+        let message = format!("Failed to read IR file {}: {error}", ir_path.display());
         return Err(external_ir_failure(
-            artifact_paths,
+            publication,
             operation_code,
             diagnostic_code,
             None,
             message,
         ));
     }
-    let ir_file = open_ir_artifact_file(ir_path)
-        .map_err(|error| external_ir_open_failure(artifact_paths, ir_path, error))?;
-    if let Err(error) = artifact_paths.revalidate() {
-        let message = format!(
-            "Failed to read IR file {}: {error}",
-            ir_path.absolute().display()
-        );
+    let ir_file = publication
+        .open_ir()
+        .map_err(|error| external_ir_open_failure(publication, error))?;
+    if let Err(error) = publication.revalidate() {
+        let message = format!("Failed to read IR file {}: {error}", ir_path.display());
         return Err(external_ir_failure(
-            artifact_paths,
+            publication,
             OperationCode::ArtifactRevalidationFailed,
             "artifact_revalidation_failed",
             None,
@@ -508,7 +518,7 @@ pub(crate) fn load_external_schema_snapshot(
         ));
     }
 
-    let absolute_path = ir_path.absolute();
+    let absolute_path = ir_path;
     let snapshot = read_external_ir_snapshot(ir_file, limit).map_err(|error| {
         let (operation_code, diagnostic_code, path, message) = match error {
             ExternalIrInputError::Read(error) => (
@@ -552,13 +562,7 @@ pub(crate) fn load_external_schema_snapshot(
                 )
             }
         };
-        external_ir_failure(
-            artifact_paths,
-            operation_code,
-            diagnostic_code,
-            path,
-            message,
-        )
+        external_ir_failure(publication, operation_code, diagnostic_code, path, message)
     })?;
     for path in snapshot.warnings() {
         tracing::warn!(
@@ -703,6 +707,7 @@ mod tests {
             .expect("input at the configured limit should succeed");
 
         assert_eq!(snapshot.raw_bytes, VALID_IR);
+        assert_eq!(snapshot.byte_limit, VALID_IR.len());
     }
 
     #[test]

@@ -2185,6 +2185,13 @@ class Permission(Flag):
             "sha256:ce82d1c4a7e037dbe9609e03c3a605dd9f5d5e726048fa51185b27e5fdf6eb55"
         );
         assert!(provenance["message"].as_str().unwrap().contains("14 bytes"));
+        assert!(
+            provenance["message"]
+                .as_str()
+                .unwrap()
+                .contains("67108864-byte acquisition limit"),
+            "failure provenance must retain the bound applied by the source adapter"
+        );
     }
 
     #[test]

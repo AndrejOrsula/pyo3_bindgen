@@ -1,0 +1,480 @@
+//! Canonical token/report emission over the private normalized graph.
+//!
+//! This module is deliberately downstream of source acquisition and normalization.  Its only
+//! inputs are the immutable [`crate::normalized::NormalizedGraph`] and an explicit
+//! [`EmissionPolicy`]; all token
+//! construction, type indexing, model selection, and report assembly stay on this side of the
+//! boundary.
+
+use crate::{
+    codegen::GeneratedBindings,
+    normalized::{NormalizedCandidate, NormalizedCandidates, NormalizedPlan},
+    planning::ImportPrefixes,
+    report::{
+        DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, GenerationDiagnostic,
+        GenerationReport, ModuleReport, OutputMetadata, PythonMetadata,
+    },
+    syntax::{GenerationState, GenerationStats},
+    Result,
+};
+
+/// Select between the adaptive live model and its historical flat fallback.
+///
+/// Either model can fail independently. Preserve whichever model is valid and compare exact
+/// canonical sizes only when both can be measured; if neither succeeds, prefer the historical
+/// flat-path error.
+fn select_live_candidate<T>(
+    candidate: Result<T>,
+    flat: Result<T>,
+    measure: impl Fn(&T) -> Result<usize>,
+) -> Result<T> {
+    let (candidate, flat) = match (candidate, flat) {
+        (Ok(candidate), Ok(flat)) => (candidate, flat),
+        (Ok(candidate), Err(error)) => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                flat_error = %error,
+                "adaptive model selection used the only valid candidate"
+            );
+            return Ok(candidate);
+        }
+        (Err(error), Ok(flat)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_error = %error,
+                "adaptive model selection used the only valid candidate"
+            );
+            return Ok(flat);
+        }
+        (Err(candidate_error), Err(flat_error)) => {
+            tracing::error!(
+                candidate_error = %candidate_error,
+                flat_error = %flat_error,
+                "both adaptive generation models failed"
+            );
+            return Err(flat_error);
+        }
+    };
+
+    match (measure(&candidate), measure(&flat)) {
+        (Ok(candidate_size), Ok(flat_size)) if candidate_size < flat_size => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                candidate_bytes = candidate_size,
+                flat_bytes = flat_size,
+                "adaptive model selected"
+            );
+            Ok(candidate)
+        }
+        (Ok(candidate_size), Ok(flat_size)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_bytes = candidate_size,
+                flat_bytes = flat_size,
+                "adaptive model selected"
+            );
+            Ok(flat)
+        }
+        (Ok(candidate_size), Err(error)) => {
+            tracing::debug!(
+                selected_model = "deduplicated",
+                candidate_bytes = candidate_size,
+                flat_measure_error = %error,
+                "adaptive model selected after measurement failure"
+            );
+            Ok(candidate)
+        }
+        (Err(error), Ok(flat_size)) => {
+            tracing::debug!(
+                selected_model = "flat",
+                candidate_measure_error = %error,
+                flat_bytes = flat_size,
+                "adaptive model selected after measurement failure"
+            );
+            Ok(flat)
+        }
+        (Err(candidate_error), Err(flat_error)) => {
+            tracing::error!(
+                candidate_measure_error = %candidate_error,
+                flat_measure_error = %flat_error,
+                "both adaptive model measurements failed"
+            );
+            Err(flat_error)
+        }
+    }
+}
+
+/// Immutable choices that affect canonical emission or report metadata.
+///
+/// The policy contains no source adapter state, Python objects, wire DTOs, token streams, or
+/// filesystem paths.  `Config` is copied at the phase boundary so a candidate cannot observe
+/// later `Codegen` mutation.
+#[derive(Debug, Clone)]
+pub(crate) struct EmissionPolicy {
+    token_stream_metadata: bool,
+    python_metadata: Option<PythonMetadata>,
+}
+
+impl EmissionPolicy {
+    pub(crate) const fn new(token_stream_metadata: bool) -> Self {
+        Self {
+            token_stream_metadata,
+            python_metadata: None,
+        }
+    }
+
+    pub(crate) fn token_stream_metadata(&self) -> bool {
+        self.token_stream_metadata
+    }
+
+    pub(crate) fn with_python_metadata(mut self, metadata: Option<PythonMetadata>) -> Self {
+        self.python_metadata = metadata;
+        self
+    }
+
+    pub(crate) fn python_metadata(&self) -> Option<PythonMetadata> {
+        self.python_metadata.clone()
+    }
+}
+
+/// Plan, emit, and select one immutable normalized candidate set.
+pub(crate) fn emit_candidates(
+    candidates: &NormalizedCandidates,
+    live_import_prefixes: Option<ImportPrefixes>,
+    policy: &EmissionPolicy,
+) -> Result<GeneratedBindings> {
+    let emit_candidate = |candidate: &NormalizedCandidate, policy: &EmissionPolicy| {
+        NormalizedPlan::build(
+            candidate.graph(),
+            candidate.config(),
+            live_import_prefixes.clone(),
+        )
+        .and_then(|plan| emit_plan(&plan, policy))
+    };
+    let candidate = emit_candidate(candidates.primary(), policy);
+    if let Some(flat) = candidates.flat() {
+        // Once normalization elects the adaptive model, exact canonical byte size remains the
+        // authoritative selector. The proof-based early-winner optimization is intentionally
+        // not performed here.
+        let flat_policy = EmissionPolicy::new(policy.token_stream_metadata())
+            .with_python_metadata(policy.python_metadata());
+        let flat = emit_candidate(flat, &flat_policy);
+        select_live_candidate(candidate, flat, |generated| {
+            Ok(crate::RustArtifact::from_tokens(generated.tokens.clone())?.len())
+        })
+    } else {
+        candidate
+    }
+}
+
+/// Emit deterministic tokens and a report from a fully validated immutable plan.
+pub(crate) fn emit_plan(
+    plan: &NormalizedPlan<'_>,
+    policy: &EmissionPolicy,
+) -> Result<GeneratedBindings> {
+    let graph = plan.graph();
+    let cfg = plan.config();
+    graph.source().trace();
+    let source_kind = graph.source().kind().as_str();
+    let candidate_span = tracing::debug_span!(
+        "pyo3_bindgen.generate.candidate",
+        source = source_kind,
+        import_mode = plan.import_mode_name(),
+    );
+    let _candidate = candidate_span.enter();
+
+    let mut generation_diagnostics = Vec::new();
+    let mut generation_stats = GenerationStats::with_input_hashes(graph.input_hashes().clone());
+    let module_tokens: proc_macro2::TokenStream = {
+        let mut generation_state =
+            GenerationState::new(&mut generation_diagnostics, &mut generation_stats);
+        graph
+            .modules()
+            .iter()
+            .map(|module| {
+                module.generate(
+                    cfg,
+                    graph.modules(),
+                    plan.all_types(),
+                    plan.all_classes(),
+                    plan.non_newtype_paths(),
+                    plan.emit_collection_wrapper(),
+                    plan.import_mode(),
+                    &mut generation_state,
+                )
+            })
+            .collect::<Result<_>>()?
+    };
+
+    // Deduplicated object-model support is generation-global and remains in exactly the same
+    // position as before: before the top-level module tokens.
+    let tokens = if plan.emit_root_support() {
+        let mut tokens = crate::syntax::class::generate_root_trait();
+        if plan.emit_collection_wrapper() {
+            tokens.extend(crate::syntax::class::generate_collection_wrapper());
+        }
+        tokens.extend(module_tokens);
+        tokens
+    } else {
+        module_tokens
+    };
+
+    let report = report_for_tokens(
+        plan,
+        policy,
+        &tokens,
+        generation_diagnostics,
+        &generation_stats,
+    )?;
+    Ok(GeneratedBindings { tokens, report })
+}
+
+pub(crate) fn discovery_counts(
+    diagnostics: &[GenerationDiagnostic],
+    subject: DiscoverySubject,
+) -> [usize; 5] {
+    let mut counts = [0; 5];
+    for diagnostic in diagnostics {
+        let DiagnosticCode::Discovery {
+            subject: diagnostic_subject,
+            outcome,
+        } = diagnostic.typed_code()
+        else {
+            continue;
+        };
+        if diagnostic_subject != subject {
+            continue;
+        }
+        match outcome {
+            DiscoveryOutcome::Attempted => counts[0] += 1,
+            DiscoveryOutcome::Emitted => counts[1] += 1,
+            DiscoveryOutcome::Skipped => counts[2] += 1,
+            DiscoveryOutcome::Failed => {
+                counts[2] += 1;
+                counts[3] += 1;
+            }
+            DiscoveryOutcome::Truncated => {
+                counts[2] += 1;
+                counts[4] += 1;
+            }
+            DiscoveryOutcome::Summary => {}
+        }
+    }
+    counts
+}
+
+pub(crate) fn discovery_summary_message(counts: [usize; 5]) -> String {
+    format!(
+        "attempted={};emitted={};skipped={};failed={};truncated={}",
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    )
+}
+
+fn report_for_tokens(
+    plan: &NormalizedPlan<'_>,
+    policy: &EmissionPolicy,
+    tokens: &proc_macro2::TokenStream,
+    mut generation_diagnostics: Vec<DomainDiagnostic>,
+    generation_stats: &GenerationStats,
+) -> Result<GenerationReport> {
+    let graph = plan.graph();
+    let cfg = plan.config();
+    let mut modules = Vec::<ModuleReport>::new();
+    let mut diagnostics = Vec::<DomainDiagnostic>::new();
+    for module in graph.modules() {
+        module.collect_report_entries(
+            cfg,
+            generation_stats,
+            true,
+            &mut modules,
+            &mut diagnostics,
+        )?;
+    }
+    if let Some(sha256) = graph.source().transport_sha256() {
+        for module in &mut modules {
+            if module.input_kind == "external_ir" {
+                module.source_hash = Some(sha256.to_owned());
+            }
+        }
+    }
+    diagnostics.append(&mut generation_diagnostics);
+    diagnostics.extend(graph.diagnostics().iter().cloned());
+    let diagnostics = diagnostics
+        .into_iter()
+        .map(GenerationDiagnostic::from)
+        .collect::<Vec<_>>();
+    // Recursive submodule parsing stores facts on each owning module, while dependency facts
+    // are generation-global. Normalize only these additive facts by full origin so report order
+    // is independent of tree depth; preserve every pre-existing diagnostic's relative order.
+    let (mut discovery_facts, mut ordinary_diagnostics): (Vec<_>, Vec<_>) =
+        diagnostics.into_iter().partition(|diagnostic| {
+            matches!(diagnostic.typed_code(), DiagnosticCode::Discovery { .. })
+        });
+    discovery_facts.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| {
+                let order = |diagnostic: &GenerationDiagnostic| {
+                    u8::from(!matches!(
+                        diagnostic.typed_code(),
+                        DiagnosticCode::Discovery {
+                            outcome: DiscoveryOutcome::Attempted,
+                            ..
+                        }
+                    ))
+                };
+                order(left).cmp(&order(right))
+            })
+            .then_with(|| left.code.cmp(&right.code))
+    });
+    ordinary_diagnostics.append(&mut discovery_facts);
+    let mut diagnostics = ordinary_diagnostics;
+    let submodule_counts = discovery_counts(&diagnostics, DiscoverySubject::Submodule);
+    let dependency_counts = discovery_counts(&diagnostics, DiscoverySubject::Dependency);
+    if submodule_counts[0] > 0 {
+        diagnostics.push(GenerationDiagnostic::info(
+            DiagnosticCode::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Summary),
+            "generation",
+            discovery_summary_message(submodule_counts),
+        ));
+    }
+    if dependency_counts[0] > 0 {
+        diagnostics.push(GenerationDiagnostic::info(
+            DiagnosticCode::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Summary),
+            "generation",
+            discovery_summary_message(dependency_counts),
+        ));
+    }
+
+    // Streamed, not materialized: the hash and byte count are identical to those of
+    // `tokens.to_string()`, without allocating that (multi-megabyte) rendering.
+    let outputs = if policy.token_stream_metadata() {
+        vec![OutputMetadata::from_display("token_stream", None, tokens)]
+    } else {
+        Vec::new()
+    };
+    Ok(GenerationReport::new_with_python(
+        modules,
+        diagnostics,
+        outputs,
+        policy.python_metadata(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        normalized::NormalizedGraph,
+        planning::ImportPrefixes,
+        syntax::{Module, Path},
+        Config,
+    };
+    use pyo3::types::{PyAnyMethods, PyModule};
+    use rustc_hash::FxHashMap as HashMap;
+
+    fn selection_error(message: &str) -> crate::PyBindgenError {
+        crate::PyBindgenError::CodegenError(message.to_owned())
+    }
+
+    #[test]
+    fn adaptive_selection_preserves_either_valid_model() {
+        let measure = |value: &&str| match *value {
+            "candidate" => Ok(10),
+            "flat" => Ok(20),
+            "bad_candidate_artifact" => Err(selection_error("candidate artifact")),
+            "bad_flat_artifact" => Err(selection_error("flat artifact")),
+            _ => unreachable!(),
+        };
+
+        assert_eq!(
+            select_live_candidate(Ok("candidate"), Err(selection_error("flat")), measure).unwrap(),
+            "candidate",
+        );
+        assert_eq!(
+            select_live_candidate(Err(selection_error("candidate")), Ok("flat"), measure).unwrap(),
+            "flat",
+        );
+        assert_eq!(
+            select_live_candidate(Ok("candidate"), Ok("bad_flat_artifact"), measure).unwrap(),
+            "candidate",
+        );
+        assert_eq!(
+            select_live_candidate(Ok("bad_candidate_artifact"), Ok("flat"), measure).unwrap(),
+            "flat",
+        );
+        assert!(select_live_candidate(
+            Err::<&str, _>(selection_error("candidate")),
+            Err(selection_error("flat")),
+            measure,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("flat"));
+        assert!(select_live_candidate(
+            Ok("bad_candidate_artifact"),
+            Ok("bad_flat_artifact"),
+            measure,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("flat artifact"));
+    }
+
+    #[test]
+    fn live_emission_performs_no_host_imports() {
+        let config = Config::default();
+        let module = crate::live_operation::with_attached(
+            crate::live_operation::LivePolicy::from_config(&config),
+            |py| {
+                let module = PyModule::from_code(
+                    py,
+                    pyo3::ffi::c_str!(
+                        "class Item:\n    pass\n\ndef make() -> Item:\n    return Item()\n"
+                    ),
+                    pyo3::ffi::c_str!("emission_probe.py"),
+                    pyo3::ffi::c_str!("emission_probe"),
+                )?;
+                Module::parse(&config, &module)
+            },
+        )
+        .expect("live fixture parses");
+        let mut hashes = HashMap::default();
+        hashes.insert(module.name.clone(), module.input_hash().unwrap());
+        let graph = NormalizedGraph::from_live(
+            vec![module],
+            hashes,
+            Vec::new(),
+            vec!["test:live_emission".to_owned()],
+        )
+        .unwrap();
+        let prefixes = ImportPrefixes::new(
+            graph
+                .required_import_paths(&config)
+                .into_iter()
+                .map(|path| (path, Path::from_py("emission_probe"))),
+        )
+        .unwrap();
+        let plan = NormalizedPlan::build(&graph, &config, Some(prefixes)).unwrap();
+
+        pyo3::Python::attach(|py| {
+            let tracker_module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    "import builtins\n\nclass Tracker:\n    def __init__(self):\n        self.original = builtins.__import__\n        self.calls = []\n    def __call__(self, name, globals=None, locals=None, fromlist=(), level=0):\n        self.calls.append(name)\n        return self.original(name, globals, locals, fromlist, level)\n\ntracker = Tracker()\n"
+                ),
+                pyo3::ffi::c_str!("emission_import_tracker.py"),
+                pyo3::ffi::c_str!("emission_import_tracker"),
+            )
+            .unwrap();
+            let builtins = py.import(pyo3::intern!(py, "builtins")).unwrap();
+            let tracker = tracker_module.getattr("tracker").unwrap();
+            builtins.setattr("__import__", &tracker).unwrap();
+            let result = emit_plan(&plan, &EmissionPolicy::new(true));
+            let restore = builtins.setattr("__import__", tracker.getattr("original").unwrap());
+            restore.expect("import hook restores");
+            result.expect("pure emission succeeds");
+            assert_eq!(tracker.getattr("calls").unwrap().len().unwrap(), 0);
+        });
+    }
+}

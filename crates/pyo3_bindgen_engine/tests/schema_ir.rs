@@ -1,9 +1,9 @@
 //! Tests for the external schema-source (IR) seam.
 
 use pyo3_bindgen_engine::{
-    ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr,
-    FunctionKindIr, ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr,
-    SchemaIr,
+    ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr,
+    ExternalIrSourceContext, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr, ModuleIr,
+    ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
@@ -87,6 +87,54 @@ fn generate_authored_parent_with_dotted_child(
 
 fn cstr(value: &str) -> std::ffi::CString {
     std::ffi::CString::new(value).unwrap()
+}
+
+#[test]
+fn bounded_external_source_identity_reaches_report_assembly() {
+    let sha256 = format!("sha256:{}", "a".repeat(64));
+    let context = ExternalIrSourceContext::bounded(&sha256, 128, 256, "test:bounded_snapshot")
+        .expect("valid bounded source context");
+    let generated = Codegen::default()
+        .modules_from_ir_with_source_context(
+            SchemaIr {
+                modules: vec![empty_module("bounded_source", false)],
+            },
+            context,
+        )
+        .unwrap()
+        .generate_with_report()
+        .unwrap();
+
+    assert_eq!(generated.report.modules.len(), 1);
+    assert_eq!(
+        generated.report.modules[0].source_hash.as_deref(),
+        Some(sha256.as_str())
+    );
+}
+
+#[test]
+fn bounded_external_source_context_cannot_claim_incremental_inputs() {
+    let context = ExternalIrSourceContext::bounded(
+        format!("sha256:{}", "b".repeat(64)),
+        128,
+        256,
+        "test:bounded_snapshot",
+    )
+    .unwrap();
+    let codegen = Codegen::default()
+        .modules_from_ir_with_source_context(
+            SchemaIr {
+                modules: vec![empty_module("first_snapshot", false)],
+            },
+            context,
+        )
+        .unwrap();
+    let error = codegen
+        .modules_from_ir(SchemaIr {
+            modules: vec![empty_module("second_snapshot", false)],
+        })
+        .expect_err("bounded transport identity must cover exactly one complete schema");
+    assert!(error.to_string().contains("one complete schema snapshot"));
 }
 
 #[test]
@@ -595,6 +643,158 @@ fn forced_custom_ir_parse_errors_never_expose_internal_markers() {
 }
 
 #[test]
+fn external_ir_rejects_balanced_malformed_callable_return_annotations_with_path() {
+    for annotation in [
+        "Callable[int]",
+        "Callable[, str]",
+        "Callable[[int]]",
+        "Callable[[int],]",
+        "Callable[[int], str, bool]",
+        "Callable[[],]",
+    ] {
+        let mut module = empty_module("pkg", false);
+        module.functions = vec![function("pkg.invalid", annotation)];
+
+        let error = Codegen::default()
+            .modules_from_ir(SchemaIr {
+                modules: vec![module],
+            })
+            .expect_err("balanced malformed Callable annotations must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to generate Rust code: external IR function 'pkg.invalid' return annotation {annotation:?} has malformed Callable; expected `Callable[[...], result]` or `Callable[..., result]`"
+            )
+        );
+    }
+}
+
+#[test]
+fn external_ir_rejects_balanced_malformed_callable_parameter_annotations_with_path() {
+    let annotation = "Callable[int]";
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.invalid".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![ParameterIr {
+            name: "callback".to_owned(),
+            kind: ParameterKindIr::PositionalOrKeyword,
+            annotation: annotation.to_owned(),
+            has_default: false,
+        }],
+        return_type: "int".to_owned(),
+        docstring: None,
+    }];
+
+    let error = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect_err("balanced malformed Callable parameter annotations must be rejected");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to generate Rust code: external IR function 'pkg.invalid' parameter 'callback' annotation {annotation:?} has malformed Callable; expected `Callable[[...], result]` or `Callable[..., result]`"
+        )
+    );
+}
+
+#[test]
+fn valid_external_callable_annotations_retain_dynamic_output() {
+    let mut module = empty_module("pkg", false);
+    for (name, annotation) in [
+        ("callable_args", "Callable[[int, str], bool]"),
+        ("callable_any_args", "Callable[..., int]"),
+        ("callable_no_args", "Callable[[], int]"),
+        ("callable_shorthand", "Callable[int, str]"),
+        ("callable_trailing", "Callable[[int], str,]"),
+        ("callable_list_ellipsis", "Callable[[...], str]"),
+    ] {
+        module
+            .functions
+            .push(function(&format!("pkg.{name}"), annotation));
+    }
+
+    let generated = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("valid Callable annotations must remain accepted")
+        .generate()
+        .expect("valid Callable annotations must retain dynamic lowering");
+    let source = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
+    );
+    for name in [
+        "callable_args",
+        "callable_any_args",
+        "callable_no_args",
+        "callable_shorthand",
+        "callable_trailing",
+        "callable_list_ellipsis",
+    ] {
+        let signature = source
+            .split(&format!("pub fn {name}<'py>("))
+            .nth(1)
+            .and_then(|rest| rest.split('{').next())
+            .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"));
+        assert!(
+            signature.contains("PyAny"),
+            "valid Callable `{name}` must retain dynamic PyAny output:\n{signature}"
+        );
+    }
+}
+
+#[test]
+fn callable_suffix_inside_unicode_identifier_is_not_treated_as_standard_callable() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![function("pkg.custom", "ÉCallable[int]")];
+
+    Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .expect("a custom Unicode identifier ending in Callable must retain dynamic fallback")
+        .generate()
+        .expect("custom Unicode annotation must remain generatable");
+}
+
+#[test]
+fn live_malformed_callable_annotations_retain_best_effort_dynamic_fallback() {
+    pyo3::Python::initialize();
+    let generated = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let module = pyo3::types::PyModule::from_code(
+            py,
+            cstr(
+                "def callback(value: 'Callable[int]') -> 'Callable[[int], str]':\n    return value\n",
+            )
+            .as_c_str(),
+            cstr("callable_fallback.py").as_c_str(),
+            cstr("callable_fallback").as_c_str(),
+        )
+        .unwrap();
+        Codegen::default()
+            .module(&module)
+            .unwrap()
+            .generate()
+            .unwrap()
+    });
+    let source = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
+    );
+    let signature = source
+        .split("pub fn callback<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split('{').next())
+        .expect("the live callback must be generated");
+    assert!(
+        signature.contains("PyAny"),
+        "live malformed Callable annotations must retain dynamic fallback:\n{signature}"
+    );
+}
+
+#[test]
 fn standard_identity_import_does_not_hide_canonical_alias_semantics() {
     let mut typing_module = empty_module("typing", false);
     typing_module.imports = vec![ImportIr {
@@ -810,6 +1010,7 @@ fn repeated_ir_ingestion_rebuilds_earlier_standard_root_aliases() {
 fn live_module_function_named_obj_is_generated() {
     pyo3::Python::initialize();
     let tokens = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("def obj() -> int:\n    return 1\n").as_c_str(),
@@ -846,6 +1047,7 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
     // Live introspection of a tiny module.
     pyo3::Python::initialize();
     let live_codegen = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("\"\"\"Tiny module.\"\"\"\n\ndef foo(x: int) -> int:\n    return x\n").as_c_str(),
@@ -4848,6 +5050,7 @@ fn var_args_ir_matches_live_forced_types() {
 
     pyo3::Python::initialize();
     let live_codegen = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("def f(value, *args, **kwargs):\n    return None\n").as_c_str(),
@@ -5741,6 +5944,7 @@ fn class_name_cannot_collide_with_generated_methods_trait() {
 fn live_class_name_cannot_collide_with_generated_methods_trait() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("class Widget:\n    pass\n\nclass WidgetMethods:\n    pass\n").as_c_str(),
@@ -5834,6 +6038,7 @@ fn canonically_equivalent_function_names_cannot_collide() {
 fn sanitized_live_function_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr(
@@ -5950,6 +6155,7 @@ fn sanitized_top_level_module_names_cannot_collide() {
 fn sanitized_live_top_level_module_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let first = pyo3::types::PyModule::from_code(
             py,
             cstr("").as_c_str(),

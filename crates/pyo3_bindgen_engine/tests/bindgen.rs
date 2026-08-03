@@ -641,6 +641,7 @@ fn bindgen_provenance_qualifies_str_when_module_shadows_primitive() {
 fn imported_module_input_hash_tracks_inspected_api_shape() {
     pyo3::Python::initialize();
     let ((first_hash, first_tokens), (second_hash, second_tokens)) = pyo3::Python::attach(|py| {
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
         let first = pyo3::types::PyModule::from_code(
             py,
             pyo3::ffi::c_str!("def alpha(value: int) -> int:\n    return value\n"),
@@ -1895,6 +1896,8 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
     let generated = pyo3::Python::attach(|py| {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule, PyModuleMethods};
 
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+
         let package_name = "mod_live_owner_local_forwarder";
         let package = PyModule::new(py, package_name).unwrap();
         package.setattr("__path__", PyList::empty(py)).unwrap();
@@ -2177,6 +2180,8 @@ fn live_dedup_does_not_mutate_imported_module_fingerprints() {
     pyo3::Python::attach(|py| {
         use pyo3::types::PyModule;
 
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+
         let source = std::ffi::CString::new(format!(
             "class Base:\n{}class Derived(Base):\n    def own(self): ...\n",
             documented_methods(20)
@@ -2228,6 +2233,8 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
+
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
 
         let package = PyModule::new(py, "mod_dedup_pkg").unwrap();
         let submodule = PyModule::new(py, "mod_dedup_pkg.sub").unwrap();

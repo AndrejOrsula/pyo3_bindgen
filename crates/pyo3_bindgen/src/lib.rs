@@ -130,6 +130,30 @@ pub use pyo3_bindgen_engine::{
     SchemaIr, SchemaSource, TextArtifact,
 };
 
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::ExternalIrSourceContext;
+
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::{
+    artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
+    artifact_revalidation_identity_matches, conservative_casefold_identity_key,
+    existing_file_identity, inject_output_publication_failure_once,
+    inject_report_publication_failure_once, open_artifact_lock, open_ir_artifact_file,
+    publish_report, validate_windows_artifact_component, ArtifactLockSet, ArtifactPath,
+    ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity, DeliveryDurability, DeliveryKind,
+    DeliveryReceipt, DeliveryState, ExitClass, IrArtifactOpenError, OperationCode,
+    OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession,
+    ReportWriteAttempt, RunFailure, RunOutcome, RunState, TestPublicationFailure,
+    LOCK_OWNER_COUNTER,
+};
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::{
+    validate_windows_artifact_path, windows_file_id_identity,
+    windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
+};
+
 // Public API re-exports from macros
 #[cfg(feature = "macros")]
 pub use pyo3_bindgen_macros::import_python;

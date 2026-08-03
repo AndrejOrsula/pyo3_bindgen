@@ -2,7 +2,13 @@ use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{
     BindingSource, Codegen, Config, LiveModules, ModuleIr, PyBindgenResult, SchemaIr,
 };
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 fn empty_module(name: &str) -> ModuleIr {
     ModuleIr {
@@ -59,6 +65,66 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
         .expect("a downstream adapter must cross the public source seam")
         .generate()
         .expect("custom source must generate");
+}
+
+#[test]
+fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
+    struct SideEffectingSource {
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl BindingSource for SideEffectingSource {
+        fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(pyo3_bindgen_engine::SchemaSource::Ir(SchemaIr {
+                modules: vec![empty_module("must_not_load")],
+            }))
+        }
+    }
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let codegen = Codegen::default()
+        .module_from_str("value = 1", "live_module")
+        .expect("live module should parse");
+
+    let error = codegen
+        .source(SideEffectingSource {
+            loads: Arc::clone(&loads),
+        })
+        .expect_err("a custom source cannot run after live mode is selected");
+
+    assert!(error.to_string().contains("cannot mix"));
+    assert_eq!(loads.load(Ordering::SeqCst), 0, "load must not execute");
+}
+
+#[test]
+fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
+    struct SideEffectingSource {
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl BindingSource for SideEffectingSource {
+        fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(pyo3_bindgen_engine::SchemaSource::Live(vec![
+                "must_not_load".to_owned(),
+            ]))
+        }
+    }
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let codegen = Codegen::default()
+        .module_from_ir(empty_module("ir_module"))
+        .expect("external IR should parse");
+
+    let error = codegen
+        .source(SideEffectingSource {
+            loads: Arc::clone(&loads),
+        })
+        .expect_err("a custom source cannot run after external IR mode is selected");
+
+    assert!(error.to_string().contains("cannot mix"));
+    assert_eq!(loads.load(Ordering::SeqCst), 0, "load must not execute");
 }
 
 #[test]
@@ -168,6 +234,7 @@ fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
+            Codegen::prime_live_runtime(py).unwrap();
             let module = pyo3::types::PyModule::new(py, "malformed_name").unwrap();
             module.setattr("__name__", py.None()).unwrap();
             Codegen::default().module(&module)
@@ -187,6 +254,7 @@ fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
 fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
     pyo3::Python::initialize();
     let codegen = pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
         let module = pyo3::types::PyModule::new(py, "pyo3_bindgen_missing_parent.child").unwrap();
         Codegen::default().module(&module).unwrap()
     });
@@ -207,6 +275,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
+            Codegen::prime_live_runtime(py).unwrap();
             let source = std::ffi::CString::new(indoc::indoc! {r#"
                 import types
                 class BrokenModule(types.ModuleType):
@@ -245,6 +314,7 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
+            Codegen::prime_live_runtime(py).unwrap();
             let source = std::ffi::CString::new(indoc::indoc! {r#"
                 import types
                 class BrokenModule(types.ModuleType):

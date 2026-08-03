@@ -3,7 +3,7 @@ pub(crate) mod function_definition;
 pub(crate) mod ident;
 pub(crate) mod path;
 
-pub use attribute_variant::AttributeVariant;
-pub use function_definition::{Forwarder, FunctionImplementation, TraitMethod};
-pub use ident::Ident;
-pub use path::{ImportMode, Path};
+pub(crate) use attribute_variant::AttributeVariant;
+pub(crate) use function_definition::{Forwarder, FunctionImplementation, TraitMethod};
+pub(crate) use ident::Ident;
+pub(crate) use path::{ImportMode, Path};

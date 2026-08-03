@@ -525,6 +525,8 @@ fn validate_modules(
             )));
         }
         register_definition(definition_paths, &module.name, "module")?;
+        let local_annotation_types =
+            crate::syntax::Module::ir_annotation_types(module, all_modules);
         for class in &module.classes {
             let mut rust_value_symbols = crate::syntax::naming::SymbolTable::new("value");
             validate_dotted_path("class", &class.name)?;
@@ -567,7 +569,12 @@ fn validate_modules(
                     )));
                 }
                 let method_path = owned_member_path("method", &method.name, &class.name)?;
-                validate_function_parameters(&method_path, &method.params)?;
+                validate_function_annotations(
+                    &method_path,
+                    &method.params,
+                    &method.return_type,
+                    &local_annotation_types,
+                )?;
                 register_definition(definition_paths, &method_path, "method")?;
                 let method_name = method_path
                     .rsplit_once('.')
@@ -602,6 +609,12 @@ fn validate_modules(
             }
             for property in &class.properties {
                 let property_path = owned_member_path("property", &property.name, &class.name)?;
+                validate_property_annotations(
+                    &property_path,
+                    &property.py_type,
+                    property.setter_type.as_deref(),
+                    &local_annotation_types,
+                )?;
                 register_definition(definition_paths, &property_path, "property")?;
                 if namespace_emitted && cfg.generate_classes && cfg.generate_properties {
                     let property_name = property_path
@@ -668,7 +681,12 @@ fn validate_modules(
             }
             validate_dotted_path("function", &function.name)?;
             validate_owner("function", &function.name, "module", &module.name)?;
-            validate_function_parameters(&function.name, &function.params)?;
+            validate_function_annotations(
+                &function.name,
+                &function.params,
+                &function.return_type,
+                &local_annotation_types,
+            )?;
             register_definition(definition_paths, &function.name, "function")?;
             if namespace_emitted && cfg.generate_functions {
                 let python_ident = crate::syntax::Ident::from_py(
@@ -697,6 +715,12 @@ fn validate_modules(
         for property in &module.properties {
             validate_dotted_path("property", &property.name)?;
             validate_owner("property", &property.name, "module", &module.name)?;
+            validate_property_annotations(
+                &property.name,
+                &property.py_type,
+                property.setter_type.as_deref(),
+                &local_annotation_types,
+            )?;
             register_definition(definition_paths, &property.name, "property")?;
             if namespace_emitted && cfg.generate_properties {
                 let property_name = property
@@ -1080,6 +1104,257 @@ fn validate_function_parameters(
     }
 
     Ok(())
+}
+
+fn validate_function_annotations(
+    function: &str,
+    parameters: &[crate::schema::ParameterIr],
+    return_type: &str,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> Result<()> {
+    validate_function_parameters(function, parameters)?;
+    for parameter in parameters {
+        validate_external_callable_annotations(
+            &format!(
+                "external IR function '{function}' parameter '{}' annotation",
+                parameter.name
+            ),
+            &parameter.annotation,
+            local_annotation_types,
+        )?;
+    }
+    validate_external_callable_annotations(
+        &format!("external IR function '{function}' return annotation"),
+        return_type,
+        local_annotation_types,
+    )
+}
+
+fn validate_property_annotations(
+    property: &str,
+    getter_type: &str,
+    setter_type: Option<&str>,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> Result<()> {
+    validate_external_callable_annotations(
+        &format!("external IR property '{property}' getter annotation"),
+        getter_type,
+        local_annotation_types,
+    )?;
+    if let Some(setter_type) = setter_type {
+        validate_external_callable_annotations(
+            &format!("external IR property '{property}' setter annotation"),
+            setter_type,
+            local_annotation_types,
+        )?;
+    }
+    Ok(())
+}
+
+const CALLABLE_FORM: &str = "expected `Callable[[...], result]` or `Callable[..., result]`";
+
+fn validate_external_callable_annotations(
+    location: &str,
+    annotation: &str,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> Result<()> {
+    let bytes = annotation.as_bytes();
+    let mut index = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    while index < bytes.len() {
+        if let Some(quote_character) = quote {
+            if escaped {
+                escaped = false;
+            } else if bytes[index] == b'\\' {
+                escaped = true;
+            } else if bytes[index] == quote_character {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+
+        if matches!(bytes[index], b'\'' | b'"') {
+            quote = Some(bytes[index]);
+            index += 1;
+            continue;
+        }
+
+        const CALLABLE: &[u8] = b"Callable";
+        if bytes[index..].starts_with(CALLABLE) {
+            let end = index + CALLABLE.len();
+            // A non-ASCII byte may be part of a valid Python identifier. Treat it as
+            // an identifier continuation here: falsely accepting an exotic spelling
+            // preserves the established dynamic fallback, while treating the ASCII
+            // suffix of `ÉCallable` as the standard `Callable` would reject valid
+            // authored IR.
+            let boundary = |character: u8| {
+                character.is_ascii() && !(character.is_ascii_alphanumeric() || character == b'_')
+            };
+            if (index == 0 || boundary(bytes[index - 1]))
+                && (end == bytes.len() || boundary(bytes[end]))
+            {
+                let mut path_start = index;
+                while path_start > 0 {
+                    let character = bytes[path_start - 1];
+                    if character.is_ascii_alphanumeric() || matches!(character, b'_' | b'.') {
+                        path_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let path = &annotation[path_start..end];
+                let mut open = end;
+                while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                    open += 1;
+                }
+                if open < bytes.len()
+                    && bytes[open] == b'['
+                    && is_standard_callable_path(path, local_annotation_types)
+                {
+                    if let Some(arguments) = callable_arguments(annotation, open) {
+                        if !valid_callable_arguments(arguments) {
+                            return Err(PyBindgenError::CodegenError(format!(
+                                "{location} {annotation:?} has malformed Callable; {CALLABLE_FORM}"
+                            )));
+                        }
+                    }
+                }
+            }
+            index = end;
+            continue;
+        }
+
+        index += 1;
+    }
+    Ok(())
+}
+
+fn is_standard_callable_path(
+    path: &str,
+    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+) -> bool {
+    let path = local_annotation_types
+        .get(path)
+        .map_or(path, String::as_str);
+    matches!(
+        path,
+        "Callable"
+            | "builtins.Callable"
+            | "collections.Callable"
+            | "collections.abc.Callable"
+            | "typing.Callable"
+            | "typing_extensions.Callable"
+    )
+}
+
+fn callable_arguments(annotation: &str, open: usize) -> Option<&str> {
+    let bytes = annotation.as_bytes();
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for index in open..bytes.len() {
+        let character = bytes[index];
+        if let Some(quote_character) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == b'\\' {
+                escaped = true;
+            } else if character == quote_character {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            b'\'' | b'"' => quote = Some(character),
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&annotation[open + 1..index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn valid_callable_arguments(arguments: &str) -> bool {
+    let mut arguments = split_annotation_arguments(arguments);
+    if arguments
+        .last()
+        .is_some_and(|argument| argument.trim().is_empty())
+    {
+        arguments.pop();
+    }
+    if arguments.len() != 2 {
+        return false;
+    }
+    let parameters = arguments[0].trim();
+    let result = arguments[1].trim();
+    if parameters.is_empty() || result.is_empty() || result == "..." {
+        return false;
+    }
+    if parameters == "..." || !parameters.starts_with('[') {
+        // CPython also accepts the shorthand `Callable[param, result]`.
+        return true;
+    }
+    if !parameters.ends_with(']') {
+        return false;
+    }
+
+    let parameters = parameters[1..parameters.len() - 1].trim();
+    if parameters.is_empty() {
+        return true;
+    }
+    let mut parameters = split_annotation_arguments(parameters);
+    if parameters
+        .last()
+        .is_some_and(|parameter| parameter.trim().is_empty())
+    {
+        parameters.pop();
+    }
+    !parameters.is_empty()
+        && parameters
+            .iter()
+            .all(|parameter| !parameter.trim().is_empty())
+}
+
+fn split_annotation_arguments(arguments: &str) -> Vec<&str> {
+    let bytes = arguments.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, &character) in bytes.iter().enumerate() {
+        if let Some(quote_character) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == b'\\' {
+                escaped = true;
+            } else if character == quote_character {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            b'\'' | b'"' => quote = Some(character),
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&arguments[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&arguments[start..]);
+    parts
 }
 
 fn owned_member_path(kind: &str, path: &str, owner: &str) -> Result<String> {

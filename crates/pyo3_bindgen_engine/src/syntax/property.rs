@@ -1,10 +1,10 @@
 use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
-use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
+use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
 use pyo3::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct Property {
-    pub name: Path,
+pub(crate) struct Property {
+    pub(crate) name: Path,
     owner: PropertyOwner,
     has_getter: bool,
     is_mutable: bool,
@@ -15,7 +15,7 @@ pub struct Property {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum PropertyOwner {
+pub(crate) enum PropertyOwner {
     Module,
     Class,
 }
@@ -26,6 +26,11 @@ pub(crate) struct ParsedLiveProperty {
 }
 
 impl Property {
+    /// Python object path resolved when this property is emitted.
+    pub(crate) fn import_path(&self) -> Path {
+        self.name.parent().unwrap_or_else(|| unreachable!())
+    }
+
     pub(crate) fn is_python_property_object(
         property: &pyo3::Bound<'_, pyo3::types::PyAny>,
     ) -> Result<bool> {
@@ -123,12 +128,12 @@ impl Property {
         }
     }
 
-    pub fn parse(
+    pub(crate) fn parse(
         cfg: &Config,
         property: &pyo3::Bound<pyo3::types::PyAny>,
         name: Path,
         owner: PropertyOwner,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<Self> {
         Ok(
             Self::parse_with_live_annotation(cfg, property, name, owner, None, diagnostics)?
@@ -142,7 +147,7 @@ impl Property {
         name: Path,
         owner: PropertyOwner,
         declared_annotation: Option<&Type>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<ParsedLiveProperty> {
         fn declared_or_unknown(
             declared_annotation: Option<&Type>,
@@ -391,7 +396,7 @@ impl Property {
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no
     /// `inspect.signature()`, no `fget`/`fset` probing.
-    pub fn from_ir(
+    pub(crate) fn from_ir(
         _cfg: &Config,
         ir: &crate::schema::PropertyIr,
         owner: PropertyOwner,
@@ -425,7 +430,7 @@ impl Property {
         self.annotation.mentions_collection() || self.setter_annotation.mentions_collection()
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
@@ -502,7 +507,7 @@ impl Property {
         })
     }
 
-    pub fn generate_getter(
+    pub(crate) fn generate_getter(
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
@@ -542,7 +547,7 @@ impl Property {
         match &self.owner {
             PropertyOwner::Module => {
                 let import =
-                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
+                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?;
                 impl_fn.extend(quote::quote! {
                     pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -606,7 +611,7 @@ impl Property {
         })
     }
 
-    pub fn generate_setter(
+    pub(crate) fn generate_setter(
         &self,
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
@@ -647,7 +652,7 @@ impl Property {
         match &self.owner {
             PropertyOwner::Module => {
                 let import =
-                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()));
+                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?;
                 impl_fn.extend(quote::quote! {
                     pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,

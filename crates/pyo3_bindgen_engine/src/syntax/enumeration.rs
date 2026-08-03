@@ -1,6 +1,6 @@
 use super::{Ident, ImportMode, Path};
 use crate::{
-    report::{EnumAliasReport, EnumReport, EnumVariantReport, GenerationDiagnostic},
+    report::{DomainDiagnostic, EnumAliasReport, EnumReport, EnumVariantReport},
     runtime_sentinels::{self, StdlibModule},
     Config, Result,
 };
@@ -8,8 +8,8 @@ use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct PyEnum {
-    pub name: Path,
+pub(crate) struct PyEnum {
+    pub(crate) name: Path,
     kind: PyEnumKind,
     variants: Vec<PyEnumVariant>,
     aliases: Vec<PyEnumAlias>,
@@ -64,14 +64,14 @@ struct PyEnumAlias {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PyEnumParse {
+pub(crate) enum PyEnumParse {
     NotEnum,
     Unsupported,
     Supported,
 }
 
 impl PyEnum {
-    pub fn classify(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumParse> {
+    pub(crate) fn classify(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumParse> {
         let py = class.py();
         let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;
         if !class.is_subclass(enum_type.as_any())? {
@@ -131,7 +131,7 @@ impl PyEnum {
         any_member
     }
 
-    pub fn parse(
+    pub(crate) fn parse(
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: Path,
@@ -222,7 +222,7 @@ impl PyEnum {
     /// [`Self::classify_variants`] so output matches the live path. The schema validator establishes
     /// the required strict per-enum opt-in (or global leniency) before flag/open IR reaches this seam;
     /// this constructor then emits the documented plain-mirror lowering.
-    pub fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
+    pub(crate) fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let kind = PyEnumKind::from_ir(ir.kind);
 
@@ -337,11 +337,11 @@ impl PyEnum {
         Ok((variants, aliases))
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         cfg: &Config,
         import_mode: &ImportMode,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let name = self.name.name();
         let enum_ident: syn::Ident = match super::naming::rust_ident(
@@ -376,7 +376,7 @@ impl PyEnum {
             }
         };
         let object_name = self.name.to_py();
-        let object_import = import_mode.resolve(&self.name);
+        let object_import = import_mode.resolve(&self.name)?;
 
         let mut output = proc_macro2::TokenStream::new();
         if cfg.generate_docs {

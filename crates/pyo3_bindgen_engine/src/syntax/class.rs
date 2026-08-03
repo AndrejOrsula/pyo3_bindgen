@@ -2,7 +2,7 @@ use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
     MethodType, Path, Property, PropertyOwner,
 };
-use crate::{report::GenerationDiagnostic, typing::Type, Config, Result};
+use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
 
@@ -460,8 +460,8 @@ enum InstanceAssignmentPermission {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub struct Class {
-    pub name: Path,
+pub(crate) struct Class {
+    pub(crate) name: Path,
     /// Author-supplied direct bases. Kept separate from the expanded ancestor
     /// closure so multiple direct interfaces remain visible on `*Methods`.
     ///
@@ -470,7 +470,7 @@ pub struct Class {
     /// returned by `dir()`. It is captured regardless of the deduplication toggle so the
     /// fingerprint remains a property of the Python input, not of generation config.
     /// External IR uses its source-schema hash instead.
-    pub direct_base_classes: Vec<Path>,
+    pub(crate) direct_base_classes: Vec<Path>,
     /// Live-dedup generation scratch: the minimal in-scope ancestor frontier used as
     /// supertraits after out-of-scope direct bases are removed. Kept separate from the
     /// captured direct bases so imported-module identity remains the inspected Python
@@ -488,7 +488,7 @@ pub struct Class {
     /// Excluded from the serialized fingerprint because it is the transitive,
     /// generation-only expansion of the serialized direct-base input above.
     #[serde(skip)]
-    pub base_classes: Vec<Path>,
+    pub(crate) base_classes: Vec<Path>,
     /// Deduplicated live path only: for each member gathered from `dir()` (by Python
     /// name), the dotted `module.qualname` path of the nearest MRO class that owns it in
     /// its `__dict__`. Consumed by [`Self::apply_inheritance_dedup`] to drop members that
@@ -507,11 +507,9 @@ pub struct Class {
     /// and therefore uses the deduplicated object model. An isolated class stays on the
     /// flat model so it never pays the model's per-class overhead (root/marker impls,
     /// forwarders, supertrait indirection) for a hierarchy it cannot exploit -- making
-    /// deduplication a strict size win. Set by [`Codegen::deduplicate_live_inheritance`];
+    /// deduplication a strict size win. Set by normalized live-inheritance planning;
     /// always `false` on the external-IR path (which uses the deduplicated model
     /// unconditionally) and the non-deduplicated live path.
-    ///
-    /// [`Codegen::deduplicate_live_inheritance`]: crate::Codegen
     ///
     /// Transient generation scratch, not part of the class's identity: excluded from the
     /// serialized fingerprint (the decision is derived deterministically from the class
@@ -521,11 +519,23 @@ pub struct Class {
 }
 
 impl Class {
-    pub fn parse(
+    /// Exact Python object paths resolved while emitting this class and its enabled members.
+    pub(crate) fn required_import_paths(&self, cfg: &Config) -> Vec<Path> {
+        let mut paths = vec![self.name.clone()];
+        if cfg.generate_functions {
+            paths.extend(self.methods.iter().map(Function::import_path));
+        }
+        if cfg.generate_properties {
+            paths.extend(self.properties.iter().map(Property::import_path));
+        }
+        paths
+    }
+
+    pub(crate) fn parse(
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: Path,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<Self> {
         let py = class.py();
 
@@ -865,7 +875,7 @@ impl Class {
             methods,
             properties,
             docstring,
-            // Set by `Codegen::deduplicate_live_inheritance` once the full class set is known.
+            // Set by normalized live-inheritance planning once the full class set is known.
             is_dedup_participant: false,
         })
     }
@@ -941,7 +951,7 @@ impl Class {
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
         class_name: &Path,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Vec<LiveClassAnnotation> {
         let py = class.py();
         let Ok(mro) = class
@@ -1499,10 +1509,9 @@ impl Class {
     /// `module.qualname` of the effective declaration. For properties, an annotation
     /// actually used by an emitted accessor wins only when its declaration is nearer in
     /// the MRO than the raw runtime owner; otherwise the nearest `__dict__` owner wins.
-    /// [`Codegen::deduplicate_live_inheritance`] reconciles these against generated
+    /// Normalized live-inheritance planning reconciles these against generated
     /// class names, so out-of-scope ancestors keep their members redeclared.
     ///
-    /// [`Codegen::deduplicate_live_inheritance`]: crate::Codegen
     fn capture_live_hierarchy(
         class: &pyo3::Bound<pyo3::types::PyType>,
         methods: &[Function],
@@ -1600,10 +1609,9 @@ impl Class {
     ///
     /// Returns the number of members dropped -- the direct size saving this class gets
     /// from the deduplicated model, weighed against the model's per-class overhead when
-    /// [`Codegen::deduplicate_live_inheritance`] decides whether the class's inheritance
+    /// Normalized live-inheritance planning decides whether the class's inheritance
     /// component is worth deduplicating.
     ///
-    /// [`Codegen::deduplicate_live_inheritance`]: crate::Codegen
     /// Deduplicated live path, step 1: filter the captured hierarchy to the in-scope
     /// classes and report `(dropped_forwarder_units, estimated_saving_bytes)` for the
     /// members deduplication would drop -- their forwarder-unit count (a mutable property
@@ -1715,11 +1723,10 @@ impl Class {
     }
 
     /// Deduplicated live path: record whether this class's inheritance component was
-    /// judged worth deduplicating (see [`Codegen::deduplicate_live_inheritance`]). Every
+    /// judged worth deduplicating by normalized live-inheritance planning. Every
     /// class in one component shares the same decision -- a deduplicated class cannot
     /// inherit from a flat one -- so the choice is made per component, not per class.
     ///
-    /// [`Codegen::deduplicate_live_inheritance`]: crate::Codegen
     pub(crate) fn set_dedup_participant(&mut self, participate: bool) {
         self.is_dedup_participant = participate;
     }
@@ -1739,10 +1746,10 @@ impl Class {
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no `dir()`,
     /// `getattr()`, or `AttributeVariant::determine()`.
-    pub fn from_ir(
+    pub(crate) fn from_ir(
         cfg: &Config,
         ir: &crate::schema::ClassIr,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         local_annotation_types: &rustc_hash::FxHashMap<String, String>,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
@@ -1805,7 +1812,7 @@ impl Class {
         &self,
         cfg: &Config,
         local_types: &super::LocalTypes,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
     ) -> Result<GeneratedMembers> {
         // Get the names of all methods to avoid name clashes
@@ -2004,7 +2011,7 @@ impl Class {
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
         cfg: &Config,
         import_mode: &ImportMode,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         // Every inherent identifier already present on the newtype, so a synthesized
         // rule-(b) forwarder can never collide (which would be E0201). Seed with the
@@ -2210,7 +2217,7 @@ impl Class {
     fn detect_ambiguous_without_forwarders(
         &self,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) {
         let owns_name = |name: &str| {
             self.methods
@@ -2273,12 +2280,12 @@ impl Class {
     /// whose colliding ancestors span different modules is resolved exactly like a
     /// same-module one. When inherent forwarders are suppressed, it still drives a
     /// detection-only ambiguity diagnostic (no tokens emitted).
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         cfg: &Config,
         local_types: &super::LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
     ) -> Result<proc_macro2::TokenStream> {
@@ -2288,16 +2295,14 @@ impl Class {
         // ancestor nor is one -- gains nothing from the deduplicated object model, so it
         // emits with the flat model instead and avoids that model's per-class overhead
         // (root/marker impls, inherent forwarders, supertrait indirection). Participants
-        // and the external-IR path keep the deduplicated model. `ImportMode::Live` and
-        // `ImportMode::LiveDeduped` resolve imports identically, so this only changes the
-        // emitted object model, never the runtime import behavior.
-        let flat_mode = ImportMode::Live;
-        let import_mode =
-            if matches!(import_mode, ImportMode::LiveDeduped) && !self.is_dedup_participant {
-                &flat_mode
-            } else {
-                import_mode
-            };
+        // and the external-IR path keep the deduplicated model. Both live model choices use
+        // the same pre-resolved prefixes, so this only changes emitted object-model tokens.
+        let flat_mode = import_mode.with_flat_live_model();
+        let import_mode = if import_mode.is_live_deduplicated() && !self.is_dedup_participant {
+            &flat_mode
+        } else {
+            import_mode
+        };
 
         // Documentation
         if cfg.generate_docs {
@@ -2348,7 +2353,7 @@ impl Class {
             }
         };
         let object_name = self.name.to_py();
-        let object_import = import_mode.resolve(&self.name);
+        let object_import = import_mode.resolve(&self.name)?;
 
         // Deduplicated model only (external-IR and live participants): the newtype is a
         // `#[repr(transparent)]` wrapper over its single `Py<PyAny>` field, which is what

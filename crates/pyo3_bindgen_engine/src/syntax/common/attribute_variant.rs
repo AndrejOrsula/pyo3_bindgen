@@ -6,7 +6,7 @@ use crate::{
 use pyo3::prelude::*;
 
 #[derive(Clone, Copy)]
-pub enum AttributeVariant {
+pub(crate) enum AttributeVariant {
     Import,
     Module,
     Class,
@@ -18,7 +18,7 @@ pub enum AttributeVariant {
 }
 
 impl AttributeVariant {
-    pub fn determine(
+    pub(crate) fn determine(
         py: pyo3::prelude::Python,
         attr: &pyo3::Bound<pyo3::prelude::PyAny>,
         attr_type: &pyo3::Bound<pyo3::types::PyType>,

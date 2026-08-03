@@ -7,6 +7,76 @@
 use crate::{PyBindgenResult, SchemaIr};
 use serde::{Deserialize, Serialize};
 
+/// Exact transport facts for a bounded external-IR acquisition.
+///
+/// Materialized [`SchemaIr`] callers do not necessarily have byte-addressed transport facts and
+/// continue to use [`crate::Codegen::modules_from_ir`]. The CLI uses this descriptor so the exact
+/// retained bytes, acquisition limit, and adapter provenance cross the engine boundary together.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExternalIrSourceContext {
+    sha256: String,
+    content_bytes: usize,
+    byte_limit: usize,
+    provenance: String,
+}
+
+impl ExternalIrSourceContext {
+    /// Validate transport facts before they can become normalized source identity.
+    pub fn bounded(
+        sha256: impl Into<String>,
+        content_bytes: usize,
+        byte_limit: usize,
+        provenance: impl Into<String>,
+    ) -> PyBindgenResult<Self> {
+        let sha256 = sha256.into();
+        let provenance = provenance.into();
+        let digest = sha256.strip_prefix("sha256:").unwrap_or_default();
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(crate::PyBindgenError::CodegenError(
+                "external-IR source identity must be a lowercase sha256:<64 hex digits> value"
+                    .to_owned(),
+            ));
+        }
+        if content_bytes > byte_limit {
+            return Err(crate::PyBindgenError::CodegenError(format!(
+                "external-IR source contains {content_bytes} bytes, exceeding its {byte_limit}-byte acquisition limit"
+            )));
+        }
+        if provenance.is_empty() {
+            return Err(crate::PyBindgenError::CodegenError(
+                "external-IR source provenance must not be empty".to_owned(),
+            ));
+        }
+        Ok(Self {
+            sha256,
+            content_bytes,
+            byte_limit,
+            provenance,
+        })
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(crate) const fn content_bytes(&self) -> usize {
+        self.content_bytes
+    }
+
+    pub(crate) const fn byte_limit(&self) -> usize {
+        self.byte_limit
+    }
+
+    pub(crate) fn provenance(&self) -> &str {
+        &self.provenance
+    }
+}
+
 /// A source that can acquire one input for the binding-generation pipeline.
 ///
 /// Implementations consume themselves because source adapters may own files, network
@@ -74,5 +144,33 @@ pub enum SchemaSource {
 impl BindingSource for SchemaSource {
     fn load(self) -> PyBindgenResult<SchemaSource> {
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_external_context_rejects_unproven_transport_facts() {
+        assert!(ExternalIrSourceContext::bounded("fnv1a64:deadbeef", 1, 1, "test").is_err());
+        assert!(ExternalIrSourceContext::bounded(
+            format!("sha256:{}", "A".repeat(64)),
+            1,
+            1,
+            "test"
+        )
+        .is_err());
+        assert!(ExternalIrSourceContext::bounded(
+            format!("sha256:{}", "a".repeat(64)),
+            2,
+            1,
+            "test"
+        )
+        .is_err());
+        assert!(
+            ExternalIrSourceContext::bounded(format!("sha256:{}", "a".repeat(64)), 1, 1, "")
+                .is_err()
+        );
     }
 }

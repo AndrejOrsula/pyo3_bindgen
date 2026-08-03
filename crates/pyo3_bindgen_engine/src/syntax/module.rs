@@ -4,13 +4,15 @@ use super::{
     ImportMode, Path, Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
 use crate::{
-    report::{GeneratedCounts, GenerationDiagnostic, ModuleReport},
+    report::{DomainDiagnostic, GeneratedCounts, ModuleReport},
     Config, Result,
 };
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
+
+pub(crate) use crate::planning::{LocalType, LocalTypes};
 
 const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
 
@@ -30,117 +32,13 @@ pub(crate) struct GenerationStats {
     /// imported-module fingerprint serializes the module's whole subtree, and both
     /// call sites would otherwise compute the identical value twice per module.
     /// Keyed by name, like `counts`/`emitted_modules`: names are unique after
-    /// `Codegen::canonicalize` (see `get_duplicate_modules`).
+    /// normalized canonicalization (see `get_duplicate_modules`).
     input_hashes: HashMap<Path, String>,
 }
 
 pub(crate) struct GenerationState<'a> {
-    diagnostics: &'a mut Vec<GenerationDiagnostic>,
+    diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
-}
-
-/// One local Python type resolved to its internal path representation, alongside a
-/// lazily materialized Rust syntax path.
-///
-/// Building this value is fallible and contextual, but the fallible part is only the
-/// *validation* of the emitted Rust path: `resolve_local_type` still proves at
-/// construction time (eagerly, at the same point and in the same order as before)
-/// that the path is parseable -- either cheaply via [`Path::is_syn_parseable`], or by
-/// running the parse outright and surfacing the original error. The comparatively
-/// expensive `syn` tokenization itself is deferred to [`Self::rust_path`] and, for the
-/// overwhelmingly common shape, never runs at all: this type is constructed M x T
-/// times (~56k for numpy) but its `syn::Path` is read only a few hundred times.
-/// Downstream type lowering therefore still never parses an already-resolved path and
-/// still never panics on an invalid raw identifier.
-///
-/// Note the [`std::cell::OnceCell`] makes `LocalType` (and thus `LocalTypes`) `!Sync`,
-/// which is harmless today (generation is single-threaded) but would have to become a
-/// `once_cell::sync::OnceCell` before this stage could be parallelized per module.
-#[derive(Clone)]
-pub(crate) struct LocalType {
-    pub(crate) path: Path,
-    /// Lazily materialized `syn` form of `Self::path`. Emptiness is *not* a validity
-    /// signal: `resolve_local_type` leaves the cell empty precisely when
-    /// [`Path::is_syn_parseable`] has already proven the deferred parse will succeed,
-    /// and otherwise fills it eagerly. Read only through [`Self::rust_path`].
-    rust_path: std::cell::OnceCell<syn::Path>,
-    /// Whether the referenced local type is a generated mirror `enum` (as opposed to a
-    /// class newtype). A mirror enum derives `Eq`/`Hash`, so a `set[Enum]` element can
-    /// lower to a typed `HashSet<Enum>` instead of the untyped `Bound<PySet>`; a class
-    /// newtype derives only `Debug` and cannot.
-    ///
-    /// Populated from `enum_types`, which is the *non-newtype base* set — enums AND
-    /// type-vars (`Codegen::get_non_newtype_base_types`) — so a type-var path carries
-    /// `is_enum = true`. This over-approximation is inert: type-vars are deliberately
-    /// excluded from `all_types`/`local_types` (see `Codegen::get_all_types`), so the
-    /// sole reader (`Type::is_local_enum`) never resolves a type-var and
-    /// the flag is only ever observed for genuine enum/class paths. A future change that
-    /// registers type-vars as local types must first narrow this to an enums-only source,
-    /// or a `set[TypeVar]` would mis-lower to an uncompilable `HashSet<PyAny>`.
-    pub(crate) is_enum: bool,
-}
-
-impl LocalType {
-    /// The emitted Rust path as a `syn::Path`, parsing it on first access and caching
-    /// the result. The parse only ever runs on a string [`Path::is_syn_parseable`]
-    /// could not cheaply prove -- and any such string was already parsed eagerly in
-    /// `resolve_local_type`, so the `unreachable!()` is genuinely unreachable: an empty
-    /// cell here means the eager validation proved the parse succeeds.
-    pub(crate) fn rust_path(&self) -> &syn::Path {
-        self.rust_path.get_or_init(|| {
-            (&self.path)
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("validated by Path::is_syn_parseable"))
-        })
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LocalTypes {
-    local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
-    global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
-    lookup_scope: Option<Path>,
-    collection_wrapper: Option<std::rc::Rc<LocalType>>,
-}
-
-impl LocalTypes {
-    pub(crate) fn get(&self, path: &Path) -> Option<&LocalType> {
-        if let Some(scope) = &self.lookup_scope {
-            let scoped_path = scope.concat(path);
-            self.global_by_python_path
-                .get(&scoped_path)
-                .or_else(|| self.global_by_python_path.get(path))
-        } else {
-            self.local_by_python_path
-                .get(path)
-                .or_else(|| self.global_by_python_path.get(path))
-        }
-    }
-
-    pub(crate) fn contains_key(&self, path: &Path) -> bool {
-        self.get(path).is_some()
-    }
-
-    pub(crate) fn collection_wrapper(&self) -> Option<&LocalType> {
-        self.collection_wrapper.as_deref()
-    }
-
-    /// View this module's emitted Rust paths through another Python module's annotation
-    /// namespace.
-    ///
-    /// The map values remain relative to the current (emission) module, but short and
-    /// alias-qualified Python names are resolved under `scope`. This is required when a
-    /// descendant emits an inherited collision forwarder from an ancestor's signature:
-    /// replay must use the same owner-module lookup that emitted the winner trait, never
-    /// the descendant module's short aliases.
-    pub(crate) fn scoped_to(&self, scope: Path) -> Self {
-        Self {
-            local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
-            global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
-            lookup_scope: Some(scope),
-            collection_wrapper: self.collection_wrapper.clone(),
-        }
-    }
 }
 
 struct EmittedImport<'a> {
@@ -166,7 +64,7 @@ struct PreludeExtraction<'py> {
 
 impl<'a> GenerationState<'a> {
     pub(crate) fn new(
-        diagnostics: &'a mut Vec<GenerationDiagnostic>,
+        diagnostics: &'a mut Vec<DomainDiagnostic>,
         stats: &'a mut GenerationStats,
     ) -> Self {
         Self { diagnostics, stats }
@@ -195,29 +93,29 @@ fn enum_rust_ident(py_enum: &PyEnum) -> Option<syn::Ident> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct Module {
-    pub name: Path,
-    pub prelude: Vec<Ident>,
-    pub imports: Vec<Import>,
-    pub submodules: Vec<Module>,
-    pub enums: Vec<PyEnum>,
-    pub classes: Vec<Class>,
-    pub type_vars: Vec<TypeVar>,
-    pub functions: Vec<Function>,
-    pub properties: Vec<Property>,
-    pub docstring: Option<String>,
-    pub is_package: bool,
+pub(crate) struct Module {
+    pub(crate) name: Path,
+    pub(crate) prelude: Vec<Ident>,
+    pub(crate) imports: Vec<Import>,
+    pub(crate) submodules: Vec<Module>,
+    pub(crate) enums: Vec<PyEnum>,
+    pub(crate) classes: Vec<Class>,
+    pub(crate) type_vars: Vec<TypeVar>,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) properties: Vec<Property>,
+    pub(crate) docstring: Option<String>,
+    pub(crate) is_package: bool,
     #[serde(skip)]
-    pub source_code: Option<String>,
+    pub(crate) source_code: Option<String>,
     #[serde(skip)]
-    pub diagnostics: Vec<GenerationDiagnostic>,
+    pub(crate) diagnostics: Vec<DomainDiagnostic>,
     /// Content-derived hash of the source IR (external-IR path only).
     ///
     /// `Some` only when this module was built via [`Self::from_ir_in_schema`]. Live
     /// imported modules instead derive their drift hash from the complete inspected
     /// structure.
     #[serde(skip)]
-    pub ir_input_hash: Option<String>,
+    pub(crate) ir_input_hash: Option<String>,
     /// Whether canonicalization synthesized this node solely to own dotted IR modules.
     /// Authored nodes take precedence when same-named siblings are merged.
     #[serde(skip)]
@@ -225,7 +123,7 @@ pub struct Module {
 }
 
 impl Module {
-    pub fn empty(py: pyo3::Python, name: Path) -> Result<Self> {
+    pub(crate) fn empty(py: pyo3::Python, name: Path) -> Result<Self> {
         let module = py.import(name.to_py().as_str())?;
 
         // Extract the docstring of the module
@@ -262,7 +160,7 @@ impl Module {
     /// Unlike [`Self::empty`], this never imports anything: it produces a bare
     /// package node with no docstring. Its deterministic synthetic hash marks the
     /// node as external-IR-derived in reports and generated provenance metadata.
-    pub fn empty_local(name: Path) -> Self {
+    pub(crate) fn empty_local(name: Path) -> Self {
         let synthetic_identity = format!(
             "pyo3_bindgen.synthetic_external_ir_parent\0{}",
             name.to_py()
@@ -578,7 +476,7 @@ impl Module {
     /// to a content-derived hash of the source [`crate::schema::ModuleIr`], making
     /// the drift gate deterministic and independent of any Python interpreter.
     #[cfg(test)]
-    pub fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
+    pub(crate) fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
         Self::from_ir_in_schema(cfg, ir, std::slice::from_ref(ir))
     }
 
@@ -839,7 +737,7 @@ impl Module {
         }
     }
 
-    pub fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
+    pub(crate) fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
         let name = Path::from_live_module(&module.name()?.to_string())?;
         Self::parse_named(cfg, module, name)
     }
@@ -1142,7 +1040,7 @@ impl Module {
             for submodule_name in submodules_to_process {
                 let full_submodule_name = name.join(&submodule_name.clone().into());
                 let full_submodule_name_py = full_submodule_name.to_py();
-                diagnostics.borrow_mut().push(GenerationDiagnostic::info(
+                diagnostics.borrow_mut().push(DomainDiagnostic::info(
                     "discovery_submodule_attempted",
                     full_submodule_name_py.clone(),
                     format!("Attempting to discover submodule '{full_submodule_name}'."),
@@ -1269,14 +1167,14 @@ impl Module {
                                     ),
                                 )
                             };
-                            diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                            diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                                 code,
                                 full_submodule_name_py,
                                 message,
                             ));
                         }
                         Err(error) => {
-                            diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                            diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                                 "discovery_submodule_failed",
                                 full_submodule_name_py,
                                 error,
@@ -1308,7 +1206,7 @@ impl Module {
                 let submodule = match submodule {
                     Ok(submodule) => submodule,
                     Err(error) => {
-                        diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                        diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                             "discovery_submodule_failed",
                             full_submodule_name_py,
                             error,
@@ -1320,14 +1218,14 @@ impl Module {
                 match Self::parse(cfg, &submodule) {
                     Ok(submodule) => {
                         parsed_submodules.push(submodule);
-                        diagnostics.borrow_mut().push(GenerationDiagnostic::info(
+                        diagnostics.borrow_mut().push(DomainDiagnostic::info(
                             "discovery_submodule_emitted",
                             full_submodule_name_py,
                             format!("Discovered submodule '{full_submodule_name}' was emitted."),
                         ));
                     }
                     Err(error) => {
-                        diagnostics.borrow_mut().push(GenerationDiagnostic::warning(
+                        diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                             "discovery_submodule_failed",
                             full_submodule_name_py,
                             format!(
@@ -1372,7 +1270,7 @@ impl Module {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
@@ -1448,28 +1346,15 @@ impl Module {
         // eagerly here. This closure runs `all_types.len()` times per module -- M x T,
         // ~56k for numpy -- so skipping the tokenizer on the common path is the win.
         let resolve_local_type = |python_path: Path, relative_path: Path, is_enum: bool| {
-            let rust_path = if relative_path.is_syn_parseable() {
-                // Proven parseable: defer the tokenizer to `LocalType::rust_path`.
-                std::cell::OnceCell::new()
-            } else {
-                // Undecided by the cheap scan: parse now so any failure is reported here,
-                // with the byte-identical message and ordering as the original eager code.
-                let parsed: syn::Path = (&relative_path).try_into().map_err(|error| {
+            let local_type = LocalType::try_from_path(relative_path.clone(), is_enum).map_err(
+                |error| {
                     crate::PyBindgenError::CodegenError(format!(
                         "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
                         relative_path.to_rs()
                     ))
-                })?;
-                std::cell::OnceCell::from(parsed)
-            };
-            Result::Ok((
-                python_path,
-                LocalType {
-                    path: relative_path,
-                    rust_path,
-                    is_enum,
                 },
-            ))
+            )?;
+            Result::Ok((python_path, local_type))
         };
         let mut imported_local_types = Vec::new();
         for emitted_import in &emitted_imports {
@@ -1562,12 +1447,11 @@ impl Module {
                     .map(|(_, local_type)| std::rc::Rc::new(local_type))
             })
             .transpose()?;
-        let local_types = LocalTypes {
-            local_by_python_path: std::rc::Rc::new(local_by_python_path),
-            global_by_python_path: std::rc::Rc::new(global_by_python_path),
-            lookup_scope: None,
+        let local_types = LocalTypes::from_maps(
+            std::rc::Rc::new(local_by_python_path),
+            std::rc::Rc::new(global_by_python_path),
             collection_wrapper,
-        };
+        );
 
         // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
@@ -1807,7 +1691,7 @@ impl Module {
         cfg: &Config,
         top_level_modules: &[Self],
         import_mode: &ImportMode,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<Vec<EmittedImport<'a>>> {
         let mut value_names = self.module_value_name_plan(cfg);
         let mut emitted = Vec::new();
@@ -1871,7 +1755,7 @@ impl Module {
         Ok(emitted)
     }
 
-    pub(crate) fn import_is_emitted(import: &Import, import_mode: &ImportMode<'_>) -> bool {
+    pub(crate) fn import_is_emitted(import: &Import, import_mode: &ImportMode) -> bool {
         if import_mode.is_static() {
             import.is_nonidentity()
         } else {
@@ -1883,7 +1767,7 @@ impl Module {
         &'a self,
         path: &Path,
         cfg: &Config,
-        import_mode: &ImportMode<'_>,
+        import_mode: &ImportMode,
         imports: &mut Vec<&'a Import>,
     ) {
         imports.extend(self.imports.iter().filter(|import| {
@@ -1905,7 +1789,7 @@ impl Module {
         top_level_modules: &[Self],
         path: &Path,
         cfg: &Config,
-        import_mode: &ImportMode<'_>,
+        import_mode: &ImportMode,
         resolving: &mut Vec<Path>,
         applied_targets: &mut Vec<Path>,
     ) -> Result<Option<(Path, Path, SymbolKind)>> {
@@ -2169,7 +2053,7 @@ impl Module {
         stats: &GenerationStats,
         parent_emitted: bool,
         modules: &mut Vec<ModuleReport>,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<()> {
         let emitted = parent_emitted && stats.emitted_modules.contains(&self.name);
         modules.push(ModuleReport {
@@ -2241,7 +2125,7 @@ impl Module {
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         module_name: &Path,
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
 
@@ -2280,14 +2164,14 @@ impl Module {
                 }
                 Ok(submodule_name) => {
                     let full_submodule_name = module_name.join(&submodule_name.clone().into());
-                    diagnostics.push(GenerationDiagnostic::info(
+                    diagnostics.push(DomainDiagnostic::info(
                         "discovery_submodule_attempted",
                         full_submodule_name.to_py(),
                         format!(
                             "Attempting to discover submodule '{full_submodule_name}'."
                         ),
                     ));
-                    diagnostics.push(GenerationDiagnostic::warning(
+                    diagnostics.push(DomainDiagnostic::warning(
                         "discovery_submodule_skipped",
                         full_submodule_name.to_py(),
                         format!(
@@ -2306,7 +2190,7 @@ impl Module {
         module: &pyo3::Bound<'py, pyo3::types::PyModule>,
         module_name: &Path,
         attr_names: &[Ident],
-        diagnostics: &mut Vec<GenerationDiagnostic>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<PreludeExtraction<'py>> {
         // Read `__all__` without invoking a custom module accessor when the exact value is
         // present in the module dictionary. A genuinely absent `__all__` is ordinary and
@@ -2733,9 +2617,9 @@ mod tests {
         let mut changed = module.clone();
         changed.source_code = Some("print('not part of imported shape')".to_owned());
         changed.ir_input_hash = Some("fnv1a64:ffffffffffffffff".to_owned());
-        changed.diagnostics.push(GenerationDiagnostic {
-            severity: crate::DiagnosticSeverity::Warning,
-            code: "fixture_warning".to_owned(),
+        changed.diagnostics.push(DomainDiagnostic {
+            severity: crate::report::DomainSeverity::Warning,
+            code: "fixture_warning".into(),
             path: Some("fingerprint_fixture".to_owned()),
             message: "not part of imported shape".to_owned(),
         });
@@ -2912,7 +2796,7 @@ mod tests {
                 &all_classes,
                 &HashSet::default(),
                 false,
-                &ImportMode::Static(&known_modules),
+                &ImportMode::Static(known_modules),
                 &mut state,
             )
             .unwrap();

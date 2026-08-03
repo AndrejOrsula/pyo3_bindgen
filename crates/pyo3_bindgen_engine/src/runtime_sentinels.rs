@@ -43,6 +43,64 @@ impl ModuleSnapshot {
             module: module.unbind(),
         })
     }
+
+    fn capture_validated(
+        module: Bound<'_, PyModule>,
+        expected_module: &str,
+        eager_attributes: &[&str],
+        anchors: &[(&str, &str, &str)],
+    ) -> PyResult<Self> {
+        let snapshot = Self::capture(module.clone(), eager_attributes)?;
+        validate_pristine_module(&module, expected_module, anchors)?;
+        Ok(snapshot)
+    }
+}
+
+/// Reject a first snapshot whose stable stdlib anchors were already replaced.
+///
+/// Live introspection is trusted, not a security sandbox; this check targets the accidental
+/// preloaded-module footgun. A protected module and each anchor must still advertise the
+/// canonical stdlib module/name pair before their identities become the process baseline.
+fn validate_pristine_module(
+    module: &Bound<'_, PyModule>,
+    expected_module: &str,
+    anchors: &[(&str, &str, &str)],
+) -> PyResult<()> {
+    let actual_module = module.name()?.to_string();
+    if actual_module != expected_module {
+        return Err(PyRuntimeError::new_err(format!(
+            "refusing to prime live runtime: expected stdlib module '{expected_module}', found '{actual_module}'"
+        )));
+    }
+    for &(attribute, expected_origin, expected_name) in anchors {
+        let value = module.getattr(attribute).map_err(|error| {
+            PyRuntimeError::new_err(format!(
+                "refusing to prime live runtime: stdlib anchor '{expected_module}.{attribute}' is unavailable: {error}"
+            ))
+        })?;
+        let origin = value
+            .getattr(pyo3::intern!(module.py(), "__module__"))
+            .and_then(|origin| origin.extract::<String>())
+            .map_err(|error| {
+                PyRuntimeError::new_err(format!(
+                    "refusing to prime live runtime: stdlib anchor '{expected_module}.{attribute}' has no canonical origin: {error}"
+                ))
+            })?;
+        let name = value
+            .getattr(pyo3::intern!(module.py(), "__name__"))
+            .and_then(|name| name.extract::<String>())
+            .map_err(|error| {
+                PyRuntimeError::new_err(format!(
+                    "refusing to prime live runtime: stdlib anchor '{expected_module}.{attribute}' has no canonical name: {error}"
+                ))
+            })?;
+        if origin != expected_origin || name != expected_name {
+            return Err(PyRuntimeError::new_err(format!(
+                "refusing to prime live runtime: stdlib anchor '{expected_module}.{attribute}' is already replaced (found '{origin}.{name}')"
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct RuntimeStdlib {
@@ -332,9 +390,13 @@ fn optional_module_snapshot(
     py: Python<'_>,
     module_name: &str,
     eager_attributes: &[&str],
+    anchors: &[(&str, &str, &str)],
 ) -> PyResult<Option<ModuleSnapshot>> {
     match py.import(module_name) {
-        Ok(module) => ModuleSnapshot::capture(module, eager_attributes).map(Some),
+        Ok(module) => {
+            ModuleSnapshot::capture_validated(module, module_name, eager_attributes, anchors)
+                .map(Some)
+        }
         Err(error) if is_exact_missing_module(py, &error, module_name) => Ok(None),
         Err(error) => Err(error),
     }
@@ -407,8 +469,9 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
     let _init_guard = StdlibInitGuard::enter()?;
     RUNTIME_STDLIB.get_or_try_init(py, || {
         Ok(RuntimeStdlib {
-            inspect: ModuleSnapshot::capture(
+            inspect: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "inspect"))?,
+                "inspect",
                 &[
                     "signature",
                     "getattr_static",
@@ -419,21 +482,29 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
                     "isroutine",
                     "Signature",
                 ],
+                &[("signature", "inspect", "signature")],
             )?,
-            functools: ModuleSnapshot::capture(
+            functools: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "functools"))?,
+                "functools",
                 &["partial", "partialmethod"],
+                &[("partial", "functools", "partial")],
             )?,
-            c_functools: ModuleSnapshot::capture(
+            c_functools: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "_functools"))?,
+                "_functools",
                 &["partial"],
+                &[("partial", "functools", "partial")],
             )?,
-            enum_module: ModuleSnapshot::capture(
+            enum_module: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "enum"))?,
+                "enum",
                 &["Enum", "Flag", "IntFlag", "IntEnum", "StrEnum"],
+                &[("Enum", "enum", "Enum")],
             )?,
-            typing: ModuleSnapshot::capture(
+            typing: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "typing"))?,
+                "typing",
                 &[
                     "ClassVar",
                     "ForwardRef",
@@ -447,27 +518,37 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
                     "_TupleType",
                     "_UnionGenericAlias",
                 ],
+                &[("TypeVar", "typing", "TypeVar")],
             )?,
-            dataclasses: ModuleSnapshot::capture(
+            dataclasses: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "dataclasses"))?,
+                "dataclasses",
                 &["InitVar", "KW_ONLY", "fields"],
+                &[("fields", "dataclasses", "fields")],
             )?,
-            types: ModuleSnapshot::capture(
+            types: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "types"))?,
+                "types",
                 &["GenericAlias", "UnionType"],
+                &[("GenericAlias", "types", "GenericAlias")],
             )?,
-            pkgutil: ModuleSnapshot::capture(
+            pkgutil: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "pkgutil"))?,
+                "pkgutil",
                 &["iter_modules"],
+                &[("iter_modules", "pkgutil", "iter_modules")],
             )?,
-            builtins: ModuleSnapshot::capture(
+            builtins: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "builtins"))?,
+                "builtins",
                 &["classmethod", "property", "staticmethod"],
+                &[("property", "builtins", "property")],
             )?,
             annotationlib: optional_module_snapshot(
                 py,
                 "annotationlib",
                 &["Format", "ForwardRef", "get_annotations"],
+                &[("get_annotations", "annotationlib", "get_annotations")],
             )?,
         })
     })
@@ -476,6 +557,10 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
 pub(crate) fn prime(py: Python<'_>) -> PyResult<()> {
     let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
     stdlib(py).map(|_| ())
+}
+
+pub(crate) fn is_primed(py: Python<'_>) -> bool {
+    RUNTIME_STDLIB.get(py).is_some()
 }
 
 fn module_snapshot(stdlib: &RuntimeStdlib, module: StdlibModule) -> Option<&ModuleSnapshot> {

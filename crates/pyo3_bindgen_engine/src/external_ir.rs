@@ -6,29 +6,39 @@
 
 use crate::{schema::SchemaIr, schema_validation::validate_schema, syntax::Module, Config, Result};
 
-/// Merge an incoming wire document with previously registered IR, validate the complete
-/// graph, and atomically lower it into the private generation model.
+/// Private acquisition state for incremental external-IR registration.
 ///
 /// Re-lowering the whole accumulated schema is intentional: a later document can add a
 /// type beneath a standard-looking root and thereby change import resolution for an
-/// earlier module. Returning both representations lets [`crate::Codegen`] retain the wire
-/// graph for a future incremental registration without exposing domain internals publicly.
-pub(crate) fn merge_validate_lower(
-    existing: Option<SchemaIr>,
-    incoming: SchemaIr,
-    cfg: &Config,
-) -> Result<(SchemaIr, Vec<Module>)> {
-    let mut combined = existing.unwrap_or(SchemaIr {
-        modules: Vec::new(),
-    });
-    combined.modules.extend(incoming.modules);
-    let combined = validate_schema(combined, cfg)?.into_schema();
+/// earlier module. This owner keeps the wire graph behind the validation/lowering phase
+/// interface; [`crate::Codegen`] receives only the newly validated domain projection.
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalIrState {
+    schema: SchemaIr,
+}
 
-    let modules = combined
-        .modules
-        .iter()
-        .map(|module_ir| Module::from_ir_in_schema(cfg, module_ir, &combined.modules))
-        .collect::<Result<Vec<_>>>()?;
+impl ExternalIrState {
+    /// Merge, validate, and atomically lower one complete accumulated graph.
+    pub(crate) fn register(
+        existing: Option<Self>,
+        incoming: SchemaIr,
+        cfg: &Config,
+    ) -> Result<(Self, Vec<Module>)> {
+        let mut schema = existing.map_or_else(
+            || SchemaIr {
+                modules: Vec::new(),
+            },
+            |state| state.schema,
+        );
+        schema.modules.extend(incoming.modules);
+        let schema = validate_schema(schema, cfg)?.into_schema();
 
-    Ok((combined, modules))
+        let modules = schema
+            .modules
+            .iter()
+            .map(|module_ir| Module::from_ir_in_schema(cfg, module_ir, &schema.modules))
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok((Self { schema }, modules))
+    }
 }
