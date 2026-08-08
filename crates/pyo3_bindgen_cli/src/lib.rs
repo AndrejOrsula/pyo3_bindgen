@@ -4,11 +4,14 @@ mod args;
 mod artifacts;
 mod input;
 mod locking;
+mod name_plan;
 mod observability;
 mod outcome;
 mod reports;
 
 pub use args::{Args, CliArgs};
+#[doc(hidden)]
+pub use name_plan::run_name_plan;
 pub use observability::init_observability;
 #[doc(hidden)]
 pub use outcome::{
@@ -82,26 +85,31 @@ fn run_with_process_policy(
     };
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
+        operation_id = tracing::field::Empty,
         source,
         check = args.check,
-        output = ?args.output,
-        output_directory = ?args.output_dir,
-        report = ?args.report,
+        output_requested = args.output.is_some() || args.output_dir.is_some(),
+        report_requested = args.report.is_some(),
     );
     let _entered = span.enter();
-    tracing::info!("CLI run started");
+    tracing::info!(operation_id = "unavailable", "CLI run started");
     let outcome = run_inner(args, max_ir_bytes, strict_completeness);
+    span.record("operation_id", outcome.operation_id());
     match outcome.failure() {
         None => tracing::info!(
+            operation_id = outcome.operation_id(),
             exit_class = outcome.exit_class().code(),
             "CLI run completed"
         ),
-        Some(failure) => tracing::error!(
-            exit_class = outcome.exit_class().code(),
-            operation_code = failure.primary.code.as_str(),
-            error = %failure.message(),
-            "CLI run failed"
-        ),
+        Some(failure) => {
+            tracing::error!(
+                operation_id = outcome.operation_id(),
+                exit_class = outcome.exit_class().code(),
+                operation_code = failure.primary.code.as_str(),
+                "CLI run failed"
+            );
+            tracing::debug!(error = %failure.message(), "CLI failure detail");
+        }
     }
     outcome
 }
@@ -151,11 +159,20 @@ fn finish_failure_report(
     diagnostic_code: &'static str,
     path: Option<String>,
 ) -> RunOutcome {
+    let operation_id = report.operation_id.clone();
     report.outputs.clear();
     report.push_error(diagnostic_code, path, primary.message.clone());
     let attempt = write_report_recovery_detailed(publication, &report);
     let related = apply_report_attempt(&mut state, attempt);
-    RunOutcome::failed(RunFailure::new(primary).with_related(related), state)
+    let outcome = RunOutcome::failed(RunFailure::new(primary).with_related(related), state);
+    tracing::error!(
+        operation_id = operation_id.as_deref().unwrap_or("unavailable"),
+        exit_class = outcome.exit_class().code(),
+        outcome = "failure",
+        operation_code = outcome.failure().unwrap().primary.code.as_str(),
+        "publication operation completed"
+    );
+    outcome
 }
 
 #[cfg(test)]
@@ -255,7 +272,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
     };
     let mut state = frozen_state_from_plan(&plan, args.check);
-    let publication = match plan.acquire() {
+    let mut publication = match plan.acquire() {
         Ok(publication) => publication,
         Err(message) => {
             return failed_outcome(
@@ -359,7 +376,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             };
         }
     }
-    let generated = match codegen.generate_with_report() {
+    let generated = match codegen.generate_artifact_with_report() {
         Ok(generated) => generated,
         Err(err) => {
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
@@ -385,7 +402,14 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
     };
+    state.set_operation_id(generated.report.operation_id.as_deref());
+    publication.set_operation_id(generated.report.operation_id.as_deref());
     tracing::info!(
+        operation_id = generated
+            .report
+            .operation_id
+            .as_deref()
+            .unwrap_or("unavailable"),
         modules = generated.report.modules.len(),
         diagnostics = generated.report.diagnostics.len(),
         "bindings generated"
@@ -439,20 +463,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
     }
-    let artifact = match RustArtifact::from_tokens(generated.tokens) {
-        Ok(artifact) => artifact,
-        Err(err) => {
-            let message = format!("Failed to parse generated Rust bindings:\n{err}");
-            return finish_failure_report(
-                state,
-                &publication,
-                report,
-                OperationFailure::new(OperationCode::GeneratedRustParseFailed, message),
-                "generated_rust_parse_failed",
-                None,
-            );
-        }
-    };
+    let artifact = generated.artifact;
     let output_target = publication.targets().output().map(|target| target.path());
     let delivered_output = || {
         OutputMetadata::from_path_bytes(
@@ -625,8 +636,12 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             report.outputs.push(delivered_output());
         }
         tracing::info!(
-            destination =
-                output_target.map_or("stdout".to_owned(), |path| path.display().to_string()),
+            operation_id = report.operation_id.as_deref().unwrap_or("unavailable"),
+            target_kind = if output_target.is_some() {
+                "output_file"
+            } else {
+                "stdout"
+            },
             bytes = artifact.len(),
             "bindings delivered"
         );
@@ -658,18 +673,33 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     }
     let report_failure = apply_report_attempt(&mut state, report_attempt);
 
-    if operation_failures.is_empty() {
-        return match report_failure {
+    let operation_id = report.operation_id.clone();
+    let outcome = if operation_failures.is_empty() {
+        match report_failure {
             Some(failure) => failed_outcome(failure, state),
             None => RunOutcome::success(state),
-        };
-    }
-
-    let primary = operation_failures.remove(0);
-    let mut failure = RunFailure::new(primary);
-    failure.related.extend(operation_failures);
-    failure.related.extend(report_failure);
-    RunOutcome::failed(failure, state)
+        }
+    } else {
+        let primary = operation_failures.remove(0);
+        let mut failure = RunFailure::new(primary);
+        failure.related.extend(operation_failures);
+        failure.related.extend(report_failure);
+        RunOutcome::failed(failure, state)
+    };
+    tracing::info!(
+        operation_id = operation_id.as_deref().unwrap_or("unavailable"),
+        exit_class = outcome.exit_class().code(),
+        outcome = if outcome.failure().is_none() {
+            "success"
+        } else {
+            "failure"
+        },
+        operation_code = outcome
+            .failure()
+            .map_or("none", |failure| failure.primary.code.as_str()),
+        "publication operation completed"
+    );
+    outcome
 }
 
 #[cfg(test)]

@@ -203,15 +203,31 @@ impl SourceContext {
         self.identity.transport_sha256()
     }
 
-    pub(crate) fn trace(&self) {
+    pub(crate) const fn transport_bytes(&self) -> Option<usize> {
+        self.identity.transport_bytes
+    }
+
+    pub(crate) const fn transport_byte_limit(&self) -> Option<usize> {
+        match self.limits.content {
+            SourceLimitScope::BoundedWholeDocument { byte_limit } => Some(byte_limit),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn provenance(&self) -> &[String] {
+        &self.provenance.adapters
+    }
+
+    pub(crate) fn trace(&self, operation_id: &str) {
         let (limit_kind, byte_limit) = match self.limits.content {
             SourceLimitScope::NotByteAddressed => ("not_byte_addressed", None),
             SourceLimitScope::MaterializedWholeDocument => ("materialized", None),
             SourceLimitScope::BoundedWholeDocument { byte_limit } => ("bounded", Some(byte_limit)),
         };
         tracing::debug!(
+            operation_id,
             source = self.kind().as_str(),
-            provenance = ?self.provenance.adapters,
+            provenance_count = self.provenance.adapters.len(),
             transport_sha256 = ?self.identity.transport_sha256,
             transport_bytes = ?self.identity.transport_bytes,
             limit_kind,
@@ -266,6 +282,26 @@ pub(crate) struct NormalizedGraph {
 }
 
 impl NormalizedGraph {
+    pub(crate) fn operation_roots(&self) -> Vec<String> {
+        self.source.identity.roots.iter().map(Path::to_py).collect()
+    }
+
+    pub(crate) fn operation_input_hashes(&self) -> Vec<(String, String)> {
+        let mut hashes = self
+            .source
+            .identity
+            .content_hashes
+            .iter()
+            .map(|(path, hash)| (path.to_py(), hash.clone()))
+            .collect::<Vec<_>>();
+        hashes.sort();
+        hashes
+    }
+
+    pub(crate) fn resources(&self) -> Result<crate::resource::StructuralResources> {
+        Ok(structural_resources(&self.modules))
+    }
+
     /// Normalize a live adapter result into the immutable graph boundary.
     #[cfg(test)]
     pub(crate) fn from_live(
@@ -368,6 +404,37 @@ impl NormalizedGraph {
     pub(crate) fn required_import_paths(&self, config: &Config) -> Vec<Path> {
         required_import_paths(&self.modules, config)
     }
+}
+
+fn structural_resources(modules: &[Module]) -> crate::resource::StructuralResources {
+    let mut resources = crate::resource::StructuralResources {
+        model_nodes: 1,
+        recursion_depth: 1,
+        ..crate::resource::StructuralResources::default()
+    };
+    let mut pending = modules
+        .iter()
+        .map(|module| (module, 1usize))
+        .collect::<Vec<_>>();
+    while let Some((module, module_depth)) = pending.pop() {
+        let shape = module.direct_resource_shape();
+        // Canonicalization wraps dotted top-level names in one synthetic module per path
+        // segment. Account for that future depth before `canonicalize` performs the recursive
+        // ordered merge; explicit nesting and dotted identity can each be the deeper shape.
+        let canonical_module_depth = module_depth.max(module.name.len());
+        resources.definitions += shape.definitions;
+        resources.model_nodes += shape.model_nodes;
+        resources.recursion_depth = resources
+            .recursion_depth
+            .max(canonical_module_depth + shape.recursion_depth);
+        pending.extend(
+            module
+                .submodules
+                .iter()
+                .map(|submodule| (submodule, module_depth + 1)),
+        );
+    }
+    resources
 }
 
 /// Stable set of object paths whose importable package prefix live acquisition must resolve.
@@ -479,6 +546,7 @@ impl NormalizedCandidate {
 pub(crate) struct NormalizedCandidates {
     primary: NormalizedCandidate,
     flat: Option<NormalizedCandidate>,
+    module_tree_clones: usize,
 }
 
 impl NormalizedCandidates {
@@ -489,13 +557,21 @@ impl NormalizedCandidates {
     pub(crate) const fn flat(&self) -> Option<&NormalizedCandidate> {
         self.flat.as_ref()
     }
+
+    /// Exact number of full module-tree clones performed to preserve adaptive candidates.
+    pub(crate) const fn module_tree_clones(&self) -> usize {
+        self.module_tree_clones
+    }
 }
 
 /// Canonicalize source-model inputs and construct the immutable adaptive candidates.
 ///
 /// Live parents cross this boundary as ordinary acquired domain values, so normalization is a
 /// callback-free deterministic transform. External IR creates its synthetic parents locally.
-pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidates> {
+pub(crate) fn normalize(
+    input: NormalizationInput,
+    budget: &crate::resource::BudgetTracker,
+) -> Result<NormalizedCandidates> {
     let NormalizationInput {
         acquisition,
         config,
@@ -504,6 +580,10 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
         live_parents,
     } = input;
     let source = acquisition.kind();
+    budget.check_structure(
+        crate::ResourcePhase::Normalization,
+        structural_resources(&modules),
+    )?;
 
     let modules = {
         let phase =
@@ -512,6 +592,10 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
         canonicalize(source, modules, live_parents)?
     };
     tracing::debug!(modules = modules.len(), "module tree canonicalized");
+    budget.check_structure(
+        crate::ResourcePhase::Normalization,
+        structural_resources(&modules),
+    )?;
 
     let input_hashes = {
         let phase = tracing::debug_span!(
@@ -525,10 +609,11 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
     // Preserve the canonical flat model before the adaptive live pass mutates class hierarchies.
     // The exact formatted bytes are still compared downstream after both candidates are planned
     // and emitted.
-    let flat_modules = (source == SourceKind::Live
+    let preserve_flat = source == SourceKind::Live
         && config.deduplicate_inherited_members
-        && config.generate_classes)
-        .then(|| modules.clone());
+        && config.generate_classes;
+    let flat_modules = preserve_flat.then(|| modules.clone());
+    let module_tree_clones = usize::from(preserve_flat);
 
     let mut primary_modules = modules;
     if source == SourceKind::ExternalIr {
@@ -544,6 +629,7 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
         primary_modules,
         input_hashes.clone(),
         dependency_diagnostics.clone(),
+        budget,
     )?;
     let primary = NormalizedCandidate {
         graph: primary_graph,
@@ -564,6 +650,7 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
                 flat_modules,
                 input_hashes,
                 dependency_diagnostics,
+                budget,
             )?,
             config: flat_config,
         })
@@ -571,7 +658,11 @@ pub(crate) fn normalize(input: NormalizationInput) -> Result<NormalizedCandidate
         None
     };
 
-    Ok(NormalizedCandidates { primary, flat })
+    Ok(NormalizedCandidates {
+        primary,
+        flat,
+        module_tree_clones,
+    })
 }
 
 fn build_graph(
@@ -579,7 +670,12 @@ fn build_graph(
     modules: Vec<Module>,
     input_hashes: HashMap<Path, String>,
     diagnostics: Vec<DomainDiagnostic>,
+    budget: &crate::resource::BudgetTracker,
 ) -> Result<NormalizedGraph> {
+    budget.check_structure(
+        crate::ResourcePhase::Normalization,
+        structural_resources(&modules),
+    )?;
     NormalizedGraph::from_acquisition(acquisition, modules, input_hashes, diagnostics)
 }
 
@@ -1709,6 +1805,50 @@ mod tests {
                     .any(|diagnostic| diagnostic.code.as_str() == "attribute_access_failed"));
             }
         }
+    }
+
+    #[test]
+    fn structural_resource_measurements_are_deterministic() {
+        let graph = graph(SourceKind::ExternalIr);
+        let first = graph.resources().expect("resource measurement succeeds");
+        let second = graph.resources().expect("resource measurement repeats");
+
+        assert_eq!(first, second);
+        assert_eq!(first.definitions, 6);
+        assert_eq!(first.recursion_depth, 3);
+        assert!(first.model_nodes > first.definitions);
+    }
+
+    #[test]
+    fn structural_budget_runs_before_recursive_normalization_validation() {
+        let mut module = Module::empty_local(Path::from_py("deep.leaf"));
+        for depth in (0..64).rev() {
+            let mut parent = Module::empty_local(Path::from_py(&format!("deep.level_{depth}")));
+            parent.submodules.push(module);
+            module = parent;
+        }
+        let budget = crate::GenerationBudget {
+            max_recursion_depth: 8,
+            max_peak_rss_delta_bytes: None,
+            ..crate::GenerationBudget::default()
+        };
+        let error = normalize(
+            NormalizationInput {
+                acquisition: AcquisitionFacts::live(vec!["test".to_owned()]),
+                config: Config::default(),
+                modules: vec![module],
+                dependency_diagnostics: Vec::new(),
+                live_parents: Vec::new(),
+            },
+            &crate::resource::BudgetTracker::new(budget),
+        )
+        .expect_err("structural budget must reject before recursive validation");
+        let crate::PyBindgenError::ResourceLimitExceeded(error) = error else {
+            panic!("expected typed structural limit, got {error}");
+        };
+        assert_eq!(error.kind, crate::ResourceKind::RecursionDepth);
+        assert_eq!(error.phase, crate::ResourcePhase::Normalization);
+        assert!(error.observed > error.limit);
     }
 
     #[test]

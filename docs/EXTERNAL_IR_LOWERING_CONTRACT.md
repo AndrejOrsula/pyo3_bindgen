@@ -38,6 +38,14 @@ authoritative even if the path is rewritten afterward. Reports retain both ident
 SHA-256 proves wire-content identity; FNV preserves existing deterministic generation and drift
 compatibility. Neither path identity nor a later reread substitutes for captured bytes.
 
+Programmatic `module_from_ir`/`modules_from_ir` calls accumulate raw schemas without validating or
+lowering the growing graph. Source-mode and bounded transport failures remain registration-time
+errors. Schema-semantic validation and lowering happen exactly once when `generate`,
+`generate_with_report`, or `build` consumes the complete graph, so those errors are deliberately
+terminal. Batch and incremental registration of the same ordered modules produce identical
+canonical bytes. See [`RESOURCE_BUDGETS.md`](RESOURCE_BUDGETS.md) for the pre-validation graph
+limits and migration details.
+
 ## Type lowering
 
 `T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are

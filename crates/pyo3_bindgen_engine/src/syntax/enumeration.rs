@@ -71,6 +71,15 @@ pub(crate) enum PyEnumParse {
 }
 
 impl PyEnum {
+    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+        let nodes = 1 + self.variants.len() + self.aliases.len();
+        crate::resource::StructuralResources {
+            definitions: nodes,
+            recursion_depth: 1,
+            model_nodes: nodes,
+        }
+    }
+
     pub(crate) fn classify(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumParse> {
         let py = class.py();
         let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;

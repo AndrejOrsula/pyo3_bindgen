@@ -138,6 +138,9 @@ impl StdlibInitGuard {
         });
         if reentrant {
             tracing::error!(
+                operation_id = "unavailable",
+                component = "stdlib_sentinel_initialization",
+                outcome = "reentrant_rejected",
                 "reentrant runtime sentinel initialization rejected before PyOnceLock entry"
             );
             Err(PyRuntimeError::new_err(
@@ -271,6 +274,9 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
         if states_match(py, states) {
             if pass > 1 {
                 tracing::debug!(
+                    operation_id = "unavailable",
+                    component = "stdlib_snapshot_restoration",
+                    outcome = "stabilized",
                     restore_passes = pass,
                     "stdlib snapshot restoration stabilized"
                 );
@@ -291,10 +297,13 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
     );
     let error = first_error.expect("restoration instability always records an error");
     tracing::error!(
+        operation_id = "unavailable",
+        component = "stdlib_snapshot_restoration",
+        outcome = "failed",
         restore_passes = MAX_RESTORE_PASSES,
-        error = %error,
         "stdlib snapshot restoration failed to stabilize"
     );
+    tracing::debug!(error = %error, "stdlib snapshot restoration failure detail");
     latch_integrity_failure(py, &error);
     Err(error)
 }

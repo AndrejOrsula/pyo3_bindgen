@@ -606,6 +606,47 @@ pub(crate) enum Type {
 }
 
 impl Type {
+    /// Iteratively count type nodes and maximum annotation depth.
+    pub(crate) fn resource_shape(&self) -> (usize, usize) {
+        let mut nodes = 0;
+        let mut max_depth = 0;
+        let mut pending = vec![(self, 1usize)];
+        while let Some((current, depth)) = pending.pop() {
+            nodes += 1;
+            max_depth = max_depth.max(depth);
+            match current {
+                Self::Optional(inner)
+                | Self::Collection(inner)
+                | Self::PyFrozenSet(inner)
+                | Self::PyList(inner)
+                | Self::PySet(inner) => pending.push((inner, depth + 1)),
+                Self::FixedArray(inner, dimensions) => {
+                    nodes += dimensions.len();
+                    pending.push((inner, depth + 1));
+                }
+                Self::Union(types) | Self::PyTuple(types) => {
+                    pending.extend(types.iter().map(|item| (item, depth + 1)));
+                }
+                Self::PyDict {
+                    key_type,
+                    value_type,
+                } => {
+                    pending.push((key_type, depth + 1));
+                    pending.push((value_type, depth + 1));
+                }
+                Self::PyFunction {
+                    param_types,
+                    return_annotation,
+                } => {
+                    pending.extend(param_types.iter().map(|item| (item, depth + 1)));
+                    pending.push((return_annotation, depth + 1));
+                }
+                _ => {}
+            }
+        }
+        (nodes, max_depth)
+    }
+
     pub(crate) fn mentions_collection(&self) -> bool {
         match self {
             Self::Collection(..) => true,

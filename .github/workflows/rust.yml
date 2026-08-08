@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Documentation contract
+        run: scripts/check-docs.sh
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
           toolchain: stable
@@ -115,6 +117,8 @@ jobs:
       - name: stable | Install cargo llvm-cov
         if: ${{ matrix.toolchain == 'stable' }}
         uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-llvm-cov
+        with:
+          tool: cargo-llvm-cov@0.8.6
       - name: stable | Generate coverage
         if: ${{ matrix.toolchain == 'stable' }}
         run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info
@@ -125,6 +129,47 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
           fail_ci_if_error: false
+
+  platform-runtime:
+    needs: rustfmt
+    name: platform/runtime | ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-cpython
+            os: windows-2025
+            python: "3.10.20"
+          - label: macos-cpython
+            os: macos-15
+            python: "3.10.20"
+          - label: linux-pypy
+            os: ubuntu-24.04
+            python: "pypy3.10-v7.3.17"
+          - label: linux-free-threaded
+            os: ubuntu-24.04
+            python: "3.14.0t"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify selected interpreter
+        run: python -VV
+      - name: Native full workspace tests
+        env:
+          PYO3_PYTHON: python
+        run: cargo test --workspace --all-targets --all-features --locked --verbose
 
   compile-sweep:
     needs: rustfmt
@@ -176,12 +221,7 @@ jobs:
       - name: Compile sweep
         env:
           PYO3_BINDGEN_SWEEP_TARGET_DIR: ${{ runner.temp }}/sweep-target
-        # `--test-threads=1` is mandatory: the batches share one cargo target directory.
-        # `--nocapture` keeps any `SKIPPED heavy target ...` notice visible; libtest hides
-        # the output of passing tests, which would make an all-skipped run look green.
-        run: >-
-          cargo test -p pyo3_bindgen_engine --test compile_sweep --locked --verbose
-          -- --ignored --test-threads=1 --nocapture
+        run: scripts/compile-sweep.sh --tier all --require-heavy
 
   native-platforms:
     needs: rustfmt
@@ -337,33 +377,6 @@ jobs:
           cargo check --locked -p pyo3_bindgen_macros
 
   deny:
-    name: dependencies | ${{ matrix.manifest }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - manifest: Cargo.toml
-            fixture_dir: ""
-          - manifest: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
-            fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
-          - manifest: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
-            fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Materialize locked consumer fixture
-        if: ${{ matrix.fixture_dir != '' }}
-        env:
-          FIXTURE_DIR: ${{ matrix.fixture_dir }}
-        run: |
-          cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
-          cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1; cargo-deny 0.20.2
-        with:
-          manifest-path: ${{ matrix.manifest }}
-          arguments: --all-features --config deny.toml
-          command: check
-          command-arguments: --allow license-exception-not-encountered advisories bans licenses sources
+    uses: ./.github/workflows/cargo-deny.yml
+    permissions:
+      contents: read

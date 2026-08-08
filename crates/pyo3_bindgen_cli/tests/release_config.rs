@@ -39,6 +39,9 @@ fn assert_actions_are_sha_pinned(name: &str, workflow: &str) {
         let Some(reference) = line.strip_prefix("uses:") else {
             continue;
         };
+        if reference.trim().starts_with("./.github/workflows/") {
+            continue;
+        }
         let (_, revision) = reference
             .trim()
             .split_once('@')
@@ -659,6 +662,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             .expect("pre-commit workflow should exist");
     let security_workflow = std::fs::read_to_string(root.join(".github/workflows/security.yml"))
         .expect("scheduled security workflow should exist");
+    let cargo_deny_workflow =
+        std::fs::read_to_string(root.join(".github/workflows/cargo-deny.yml"))
+            .expect("reusable cargo-deny workflow should exist");
     let publish_workflow = std::fs::read_to_string(root.join(".github/workflows/publish.yml"))
         .expect("manual publish workflow should exist");
     let security_policy = std::fs::read_to_string(root.join("SECURITY.md"))
@@ -673,6 +679,34 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("release preflight should exist");
     let workspace_publisher = std::fs::read_to_string(root.join("scripts/publish-workspace.sh"))
         .expect("workspace publisher should exist");
+    let release_common = std::fs::read_to_string(root.join("scripts/release-common.sh"))
+        .expect("shared release policy should exist");
+
+    for (name, script) in [
+        ("release preflight", release_preflight.as_str()),
+        ("workspace publisher", workspace_publisher.as_str()),
+    ] {
+        assert!(
+            script.contains("source \"${SCRIPT_DIR}/release-common.sh\""),
+            "{name} should source the shared release policy"
+        );
+        assert!(
+            !script.contains("resolve_executable()")
+                && !script.contains("reject_pyo3_environment_overrides()")
+                && !script.contains("metadata = json.load(sys.stdin)"),
+            "{name} should not duplicate shared release-policy implementations"
+        );
+    }
+    assert!(
+        release_common.contains("metadata = json.load(sys.stdin)")
+            && release_preflight.contains(
+                "release_common_workspace_metadata \"$CARGO_BIN\" \"$PYTHON_BIN\" \"$RUST_TOOLCHAIN\" sorted"
+            )
+            && workspace_publisher.contains(
+                "release_common_workspace_metadata \"$CARGO_BIN\" \"$PYTHON_BIN\" \"$RUST_TOOLCHAIN\""
+            ),
+        "both release entrypoints should use the shared manifest validator"
+    );
 
     for variable in [
         "PYO3_BUILD_EXTENSION_MODULE",
@@ -688,8 +722,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "UNSAFE_PYO3_SKIP_VERSION_CHECK",
     ] {
         assert!(
-            release_preflight.contains(variable) && workspace_publisher.contains(variable),
-            "both release scripts must reject the PyO3 override {variable}"
+            release_common.contains(variable),
+            "shared release policy must reject the PyO3 override {variable}"
         );
     }
 
@@ -698,9 +732,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         ("pre-commit", pre_commit_workflow.as_str()),
         ("security", security_workflow.as_str()),
         ("publish", publish_workflow.as_str()),
+        ("cargo-deny", cargo_deny_workflow.as_str()),
     ] {
         assert_actions_are_sha_pinned(name, workflow);
-        assert_checkouts_do_not_persist_credentials(name, workflow);
         assert_repository_permissions_are_read_only(name, workflow);
         assert!(
             workflow.contains("permissions:") && workflow.contains("contents: read"),
@@ -717,6 +751,24 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "{name} workflow must not grant Dependabot updates a review-bypassing auto-merge path"
         );
     }
+    for (name, workflow) in [
+        ("Rust", rust_workflow.as_str()),
+        ("pre-commit", pre_commit_workflow.as_str()),
+        ("publish", publish_workflow.as_str()),
+        ("cargo-deny", cargo_deny_workflow.as_str()),
+    ] {
+        assert_checkouts_do_not_persist_credentials(name, workflow);
+    }
+    assert!(
+        security_workflow.contains("workflow_call:")
+            && security_workflow.contains("uses: ./.github/workflows/cargo-deny.yml")
+            && !security_workflow.contains("- uses: actions/checkout@"),
+        "security workflow should be validated as a local reusable caller"
+    );
+    assert!(
+        cargo_deny_workflow.contains("workflow_call:"),
+        "cargo-deny workflow should be reusable"
+    );
     assert_pre_commit_revisions_are_sha_pinned(&pre_commit_config);
     assert!(
         !dependabot_config.to_lowercase().contains("auto-merge")
@@ -834,50 +886,55 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     assert!(
         publish_workflow.contains("RELEASE_RUST_TOOLCHAIN: \"1.97.0\"")
-            && release_preflight.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
-            && workspace_publisher.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
+            && release_common.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
             && release_preflight.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
             && workspace_publisher.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
+            && release_preflight.contains("release_common_validate_release_versions")
+            && workspace_publisher.contains("release_common_validate_release_versions")
             && !release_preflight.contains("+stable")
             && !workspace_publisher.contains("+stable"),
         "release packaging and publication should use one exact Rust toolchain"
     );
     assert!(
         publish_workflow.contains("RELEASE_PYTHON_VERSION: \"3.10.20\"")
-            && release_preflight.contains("PINNED_PYTHON_VERSION=\"3.10.20\"")
-            && workspace_publisher.contains("PINNED_PYTHON_VERSION=\"3.10.20\"")
+            && release_common.contains("PINNED_PYTHON_VERSION=\"3.10.20\"")
             && release_preflight.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
             && workspace_publisher.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
-            && release_preflight.contains("sys.implementation.name")
-            && release_preflight.contains("release requires CPython")
-            && release_preflight.contains("Py_ENABLE_SHARED")
-            && release_preflight.contains("Py_ENABLE_SHARED\") == 1")
-            && release_preflight.contains("release requires a shared, linkable CPython")
-            && release_preflight.contains("export PYO3_PYTHON")
-            && workspace_publisher.contains("export PYO3_PYTHON"),
+            && release_common.contains("sys.implementation.name")
+            && release_common.contains("release requires CPython")
+            && release_common.contains("Py_ENABLE_SHARED")
+            && release_common.contains("Py_ENABLE_SHARED\") == 1")
+            && release_common.contains("release requires a shared, linkable CPython")
+            && release_common.contains("export PYO3_PYTHON")
+            && release_preflight.contains(
+                "release_common_validate_python \"$PYTHON_BIN\" \"$PYTHON_VERSION\" true"
+            )
+            && workspace_publisher.contains(
+                "release_common_validate_python \"$PYTHON_BIN\" \"$PYTHON_VERSION\" false"
+            ),
         "release packaging should use one exact shared Python interpreter"
     );
+    let version_validation = bounded_section(
+        &release_common,
+        "release_common_validate_release_versions() {",
+        "release_common_validate_python() {",
+        "shared release policy",
+    );
+    for required in [
+        "[[ \"$rust_toolchain\" == \"$PINNED_RUST_TOOLCHAIN\" ]]",
+        "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}",
+        "[[ \"$python_version\" == \"$PINNED_PYTHON_VERSION\" ]]",
+        "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}",
+    ] {
+        assert!(
+            version_validation.contains(required),
+            "shared release policy should enforce checked-in release pins in normal mode: {required}"
+        );
+    }
     for (name, script) in [
         ("release preflight", release_preflight.as_str()),
         ("workspace publisher", workspace_publisher.as_str()),
     ] {
-        let normal_pin_gate = bounded_section(
-            script,
-            "if [[ \"$CHECK_ONLY\" == false ]]; then",
-            "actual_python",
-            name,
-        );
-        for required in [
-            "[[ \"$RUST_TOOLCHAIN\" == \"$PINNED_RUST_TOOLCHAIN\" ]]",
-            "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}",
-            "[[ \"$PYTHON_VERSION\" == \"$PINNED_PYTHON_VERSION\" ]]",
-            "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}",
-        ] {
-            assert!(
-                normal_pin_gate.contains(required),
-                "{name} should enforce checked-in release pins in normal mode: {required}"
-            );
-        }
         assert!(
             script.contains(
                 "--check accepts exact-version overrides for local structural validation"
@@ -1012,7 +1069,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "publish handoff should require one candidate tag in every repository checkout boundary"
     );
     assert!(
-        security_workflow.contains("schedule:") && security_workflow.contains("cargo-deny-action@"),
+        security_workflow.contains("schedule:")
+            && cargo_deny_workflow.contains("cargo-deny-action@"),
         "security workflow should refresh advisory evidence on a schedule"
     );
     for required in [
@@ -1025,8 +1083,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "command-arguments: --allow license-exception-not-encountered advisories bans licenses sources",
     ] {
         assert!(
-            rust_workflow.contains(required) && security_workflow.contains(required),
-            "pull-request and scheduled dependency checks should cover {required}"
+            cargo_deny_workflow.contains(required),
+            "reusable dependency checks should cover {required}"
         );
     }
     assert!(

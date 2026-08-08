@@ -1,14 +1,44 @@
 use pyo3::types::PyAnyMethods;
 use serde::{Deserialize, Serialize};
-use std::{hash::Hasher, path::Path};
+use std::{collections::BTreeMap, hash::Hasher, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
+    /// Deterministic correlation fingerprint for this source/config operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// Whether source discovery produced a complete graph.
+    #[serde(default = "report_complete_default")]
+    pub complete: bool,
     pub generator: GeneratorMetadata,
     pub python: Option<PythonMetadata>,
     pub modules: Vec<ModuleReport>,
     pub diagnostics: Vec<GenerationDiagnostic>,
     pub outputs: Vec<OutputMetadata>,
+}
+
+const fn report_complete_default() -> bool {
+    true
+}
+
+/// A generation report together with forward-compatible root-level extensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationReportDocument {
+    #[serde(flatten)]
+    pub report: GenerationReport,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+impl GenerationReportDocument {
+    /// Wrap a report in a document with no extension fields.
+    #[must_use]
+    pub fn new(report: GenerationReport) -> Self {
+        Self {
+            report,
+            extensions: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,7 +471,10 @@ impl GenerationReport {
     /// paths rely on.
     #[must_use]
     pub fn empty() -> Self {
-        Self::new_with_python(Vec::new(), Vec::new(), Vec::new(), None)
+        let mut report = Self::new_with_python(Vec::new(), Vec::new(), Vec::new(), None);
+        report.operation_id = Some("unavailable".to_owned());
+        report.complete = false;
+        report
     }
 
     /// Construct a report with metadata captured by the source-acquisition boundary.
@@ -452,6 +485,8 @@ impl GenerationReport {
         python: Option<PythonMetadata>,
     ) -> Self {
         Self {
+            operation_id: None,
+            complete: true,
             generator: GeneratorMetadata {
                 name: "pyo3_bindgen".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -701,8 +736,10 @@ pub(crate) fn python_metadata(py: pyo3::Python<'_>) -> Option<PythonMetadata> {
 mod tests {
     use super::{
         stable_hash, stable_hash_display, DiagnosticCode, DiscoveryOutcome, DiscoverySubject,
-        GenerationDiagnostic, KnownDiagnosticCode, OutputMetadata,
+        GenerationDiagnostic, GenerationReport, GenerationReportDocument, KnownDiagnosticCode,
+        OutputMetadata,
     };
+    use serde_json::json;
 
     #[test]
     fn typed_diagnostic_codes_preserve_stable_and_unknown_strings() {
@@ -726,6 +763,40 @@ mod tests {
         let unknown = DiagnosticCode::from("future_diagnostic_code".to_owned());
         assert_eq!(unknown.as_str(), "future_diagnostic_code");
         assert_eq!(unknown.into_string(), "future_diagnostic_code");
+    }
+
+    #[test]
+    fn report_document_new_flattens_the_report() {
+        let report = GenerationReport::empty();
+        let document = GenerationReportDocument::new(report.clone());
+
+        assert_eq!(
+            serde_json::to_value(&document).unwrap(),
+            serde_json::to_value(report).unwrap()
+        );
+        assert!(document.extensions.is_empty());
+    }
+
+    #[test]
+    fn report_document_round_trips_root_extensions() {
+        let mut report = GenerationReport::empty();
+        report.operation_id = Some("op:test".to_owned());
+        let mut document = GenerationReportDocument::new(report.clone());
+        document.extensions.insert(
+            "future_metadata".to_owned(),
+            json!({"enabled": true, "version": 2}),
+        );
+
+        let encoded = serde_json::to_value(&document).unwrap();
+        assert_eq!(encoded["operation_id"], "op:test");
+        assert_eq!(
+            encoded["future_metadata"],
+            json!({"enabled": true, "version": 2})
+        );
+
+        let decoded: GenerationReportDocument = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.report, report);
+        assert_eq!(decoded.extensions, document.extensions);
     }
 
     /// A token stream exercising the rendering features that could plausibly make the

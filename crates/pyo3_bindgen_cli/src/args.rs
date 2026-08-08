@@ -5,7 +5,12 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
 /// Process-level CLI arguments layered over the reusable generation arguments.
 #[doc(hidden)]
 #[derive(Debug, Parser)]
-#[command(author, version, about)]
+#[command(
+    author,
+    version,
+    about,
+    after_help = "Producer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
+)]
 pub struct CliArgs {
     #[command(flatten)]
     args: Args,

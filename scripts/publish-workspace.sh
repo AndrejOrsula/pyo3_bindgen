@@ -13,25 +13,19 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly REPOSITORY_ROOT
+source "${SCRIPT_DIR}/release-common.sh"
 readonly PREFLIGHT="${SCRIPT_DIR}/release-preflight.sh"
 CARGO_BIN="${CARGO_BIN:-cargo}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 GIT_BIN="${GIT_BIN:-git}"
 CURL_BIN="${CURL_BIN:-curl}"
-readonly PINNED_RUST_TOOLCHAIN="1.97.0"
-readonly PINNED_PYTHON_VERSION="3.10.20"
 readonly RUST_TOOLCHAIN="${RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}}"
 readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}}"
 readonly CRATES_IO_API="https://crates.io/api/v1"
 readonly POLL_TIMEOUT_SECONDS="${PUBLISH_POLL_TIMEOUT_SECONDS:-300}"
 readonly POLL_INTERVAL_SECONDS="${PUBLISH_POLL_INTERVAL_SECONDS:-10}"
 readonly CURL_TIMEOUT_SECONDS="${PUBLISH_CURL_TIMEOUT_SECONDS:-30}"
-readonly -a PACKAGES=(
-    pyo3_bindgen_engine
-    pyo3_bindgen_macros
-    pyo3_bindgen
-    pyo3_bindgen_cli
-)
+readonly -a PACKAGES=("${RELEASE_PACKAGES[@]}")
 
 CHECK_ONLY=false
 REQUESTED_TAG=""
@@ -72,52 +66,6 @@ note() {
     printf 'crate publisher: %s\n' "$*"
 }
 
-resolve_executable() {
-    local requested="$1"
-    local destination="$2"
-    local candidate directory executable_name absolute_directory
-
-    if [[ "$requested" == */* ]]; then
-        candidate="$requested"
-    else
-        candidate="$(type -P -- "$requested")" || die "required executable not found in PATH: $requested"
-    fi
-    [[ -f "$candidate" && -x "$candidate" ]] || die "required command is not an executable file: $requested"
-
-    if [[ "$candidate" == */* ]]; then
-        directory="${candidate%/*}"
-        executable_name="${candidate##*/}"
-        [[ -n "$directory" ]] || directory="/"
-    else
-        directory="."
-        executable_name="$candidate"
-    fi
-    absolute_directory="$(cd -- "$directory" && pwd -P)" || die "could not resolve executable directory for: $requested"
-    candidate="${absolute_directory}/${executable_name}"
-    [[ -f "$candidate" && -x "$candidate" ]] || die "resolved command is not an executable file: $candidate"
-    printf -v "$destination" '%s' "$candidate"
-}
-
-reject_pyo3_environment_overrides() {
-    local variable
-    local -a variables=(
-        PYO3_BUILD_EXTENSION_MODULE
-        PYO3_CONFIG_FILE
-        PYO3_CROSS
-        PYO3_CROSS_LIB_DIR
-        PYO3_CROSS_PYTHON_VERSION
-        PYO3_CROSS_PYTHON_IMPLEMENTATION
-        PYO3_NO_PYTHON
-        PYO3_PRINT_CONFIG
-        PYO3_USE_ABI3_FORWARD_COMPATIBILITY
-        PYO3_USE_STABLE_ABI_FORWARD_COMPATIBILITY
-        UNSAFE_PYO3_SKIP_VERSION_CHECK
-    )
-    for variable in "${variables[@]}"; do
-        [[ ! -v "$variable" ]] || die "${variable} must be unset; release configuration is derived from PYTHON_BIN"
-    done
-}
-
 cleanup() {
     if ((${#TEMP_FILES[@]} > 0)); then
         rm -f -- "${TEMP_FILES[@]}"
@@ -154,22 +102,15 @@ is_positive_integer "$POLL_TIMEOUT_SECONDS" || die "PUBLISH_POLL_TIMEOUT_SECONDS
 is_positive_integer "$POLL_INTERVAL_SECONDS" || die "PUBLISH_POLL_INTERVAL_SECONDS must be a positive integer"
 is_positive_integer "$CURL_TIMEOUT_SECONDS" || die "PUBLISH_CURL_TIMEOUT_SECONDS must be a positive integer"
 
-resolve_executable "$CARGO_BIN" CARGO_BIN
-resolve_executable "$PYTHON_BIN" PYTHON_BIN
-resolve_executable "$GIT_BIN" GIT_BIN
-resolve_executable "$CURL_BIN" CURL_BIN
+release_common_resolve_executable "$CARGO_BIN" CARGO_BIN
+release_common_resolve_executable "$PYTHON_BIN" PYTHON_BIN
+release_common_resolve_executable "$GIT_BIN" GIT_BIN
+release_common_resolve_executable "$CURL_BIN" CURL_BIN
 readonly CARGO_BIN PYTHON_BIN GIT_BIN CURL_BIN
 export CARGO_BIN PYTHON_BIN GIT_BIN
-reject_pyo3_environment_overrides
-[[ "$RUST_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_RUST_TOOLCHAIN must be an exact X.Y.Z version"
-[[ "$PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_PYTHON_VERSION must be an exact X.Y.Z version"
-if [[ "$CHECK_ONLY" == false ]]; then
-    [[ "$RUST_TOOLCHAIN" == "$PINNED_RUST_TOOLCHAIN" ]] || die "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}; got ${RUST_TOOLCHAIN}"
-    [[ "$PYTHON_VERSION" == "$PINNED_PYTHON_VERSION" ]] || die "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}; got ${PYTHON_VERSION}"
-fi
-actual_python_version="$("$PYTHON_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" || die "could not query ${PYTHON_BIN} version"
-[[ "$actual_python_version" == "$PYTHON_VERSION" ]] || die "${PYTHON_BIN} is Python ${actual_python_version}; release requires ${PYTHON_VERSION}"
-export PYO3_PYTHON="$PYTHON_BIN"
+release_common_reject_pyo3_environment_overrides
+release_common_validate_release_versions "$CHECK_ONLY" "$RUST_TOOLCHAIN" "$PYTHON_VERSION"
+release_common_validate_python "$PYTHON_BIN" "$PYTHON_VERSION" false
 [[ -x "$PREFLIGHT" ]] || die "release preflight is not executable: ${PREFLIGHT}"
 
 preflight_args=()
@@ -190,37 +131,7 @@ if [[ "$CHECK_ONLY" == false ]]; then
     [[ "$post_preflight_head" == "$release_head" ]] || die "HEAD changed across preflight: started at ${release_head}, ended at ${post_preflight_head}"
 fi
 
-metadata_line="$({
-    "$CARGO_BIN" "+${RUST_TOOLCHAIN}" metadata --format-version 1 --no-deps --locked
-} | "$PYTHON_BIN" -c '
-import json
-import sys
-
-ordered = [
-    "pyo3_bindgen_engine",
-    "pyo3_bindgen_macros",
-    "pyo3_bindgen",
-    "pyo3_bindgen_cli",
-]
-metadata = json.load(sys.stdin)
-packages = {package["name"]: package for package in metadata["packages"]}
-missing = [name for name in ordered if name not in packages]
-if missing:
-    raise SystemExit("missing release packages: " + ", ".join(missing))
-versions = {packages[name]["version"] for name in ordered}
-if len(versions) != 1:
-    raise SystemExit("release packages do not share one version")
-repositories = {packages[name].get("repository") for name in ordered}
-if len(repositories) != 1 or None in repositories:
-    raise SystemExit("release packages do not share one repository URL")
-print(
-    next(iter(versions))
-    + "\t"
-    + metadata["target_directory"]
-    + "\t"
-    + next(iter(repositories))
-)
-')" || die "could not read release package metadata"
+metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN")" || die "could not read release package metadata"
 
 IFS=$'\t' read -r workspace_version target_directory repository_url <<<"$metadata_line"
 [[ -n "$workspace_version" && -n "$target_directory" && -n "$repository_url" ]] || die "incomplete package metadata"

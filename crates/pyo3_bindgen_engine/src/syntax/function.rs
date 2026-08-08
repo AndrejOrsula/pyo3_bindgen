@@ -53,6 +53,21 @@ fn param_binding_suffix(name: &Ident) -> &str {
 }
 
 impl Function {
+    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+        let (return_nodes, return_depth) = self.return_annotation.resource_shape();
+        let mut resources = crate::resource::StructuralResources {
+            definitions: 1,
+            recursion_depth: return_depth,
+            model_nodes: 1 + return_nodes,
+        };
+        for parameter in &self.parameters {
+            let (nodes, depth) = parameter.annotation.resource_shape();
+            resources.model_nodes += 1 + nodes;
+            resources.recursion_depth = resources.recursion_depth.max(depth);
+        }
+        resources
+    }
+
     /// Python object path resolved when this callable is emitted.
     pub(crate) fn import_path(&self) -> Path {
         match &self.typ {

@@ -14,9 +14,31 @@ use crate::{
         DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, GenerationDiagnostic,
         GenerationReport, ModuleReport, OutputMetadata, PythonMetadata,
     },
+    resource::{BudgetTracker, ResourceKind, ResourcePhase},
     syntax::{GenerationState, GenerationStats},
     Result,
 };
+
+pub(crate) struct EmittedBindings {
+    pub(crate) generated: GeneratedBindings,
+    pub(crate) artifact: crate::RustArtifact,
+    pub(crate) selected_model: &'static str,
+    pub(crate) canonical_renders: usize,
+    pub(crate) module_tree_clones: usize,
+    pub(crate) validation_lowering_passes: usize,
+    pub(crate) normalization_passes: usize,
+}
+
+impl EmittedBindings {
+    pub(crate) const fn work(&self) -> crate::GenerationWork {
+        crate::GenerationWork {
+            validation_lowering_passes: self.validation_lowering_passes,
+            normalization_passes: self.normalization_passes,
+            module_tree_clones: self.module_tree_clones,
+            canonical_renders: self.canonical_renders,
+        }
+    }
+}
 
 /// Select between the adaptive live model and its historical flat fallback.
 ///
@@ -113,6 +135,7 @@ fn select_live_candidate<T>(
 pub(crate) struct EmissionPolicy {
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
+    operation_id: Option<String>,
 }
 
 impl EmissionPolicy {
@@ -120,6 +143,7 @@ impl EmissionPolicy {
         Self {
             token_stream_metadata,
             python_metadata: None,
+            operation_id: None,
         }
     }
 
@@ -135,6 +159,17 @@ impl EmissionPolicy {
     pub(crate) fn python_metadata(&self) -> Option<PythonMetadata> {
         self.python_metadata.clone()
     }
+
+    pub(crate) fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
+    }
+
+    pub(crate) fn operation_id(&self) -> &str {
+        self.operation_id
+            .as_deref()
+            .expect("operation identity is attached before emission")
+    }
 }
 
 /// Plan, emit, and select one immutable normalized candidate set.
@@ -142,26 +177,64 @@ pub(crate) fn emit_candidates(
     candidates: &NormalizedCandidates,
     live_import_prefixes: Option<ImportPrefixes>,
     policy: &EmissionPolicy,
-) -> Result<GeneratedBindings> {
-    let emit_candidate = |candidate: &NormalizedCandidate, policy: &EmissionPolicy| {
-        NormalizedPlan::build(
-            candidate.graph(),
-            candidate.config(),
-            live_import_prefixes.clone(),
-        )
-        .and_then(|plan| emit_plan(&plan, policy))
-    };
-    let candidate = emit_candidate(candidates.primary(), policy);
+    budget: &BudgetTracker,
+) -> Result<EmittedBindings> {
+    let canonical_renders = std::cell::Cell::new(0usize);
+    let selection_span = tracing::debug_span!(
+        "pyo3_bindgen.generate.selection",
+        operation_id = policy.operation_id(),
+    );
+    let _selection = selection_span.enter();
+    let emit_candidate =
+        |candidate: &NormalizedCandidate, policy: &EmissionPolicy, selected_model| {
+            NormalizedPlan::build(
+                candidate.graph(),
+                candidate.config(),
+                live_import_prefixes.clone(),
+            )
+            .and_then(|plan| emit_plan(&plan, policy))
+            .and_then(|generated| {
+                let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
+                canonical_renders.set(canonical_renders.get() + 1);
+                budget.check_whole_resource(
+                    ResourceKind::OutputBytes,
+                    ResourcePhase::Emission,
+                    artifact.len() as u128,
+                )?;
+                Ok(EmittedBindings {
+                    generated,
+                    artifact,
+                    selected_model,
+                    canonical_renders: canonical_renders.get(),
+                    module_tree_clones: candidates.module_tree_clones(),
+                    validation_lowering_passes: 0,
+                    normalization_passes: 0,
+                })
+            })
+        };
+    let candidate = emit_candidate(
+        candidates.primary(),
+        policy,
+        if candidates.flat().is_some() {
+            "deduplicated"
+        } else {
+            "single"
+        },
+    );
     if let Some(flat) = candidates.flat() {
         // Once normalization elects the adaptive model, exact canonical byte size remains the
         // authoritative selector. The proof-based early-winner optimization is intentionally
         // not performed here.
         let flat_policy = EmissionPolicy::new(policy.token_stream_metadata())
-            .with_python_metadata(policy.python_metadata());
-        let flat = emit_candidate(flat, &flat_policy);
-        select_live_candidate(candidate, flat, |generated| {
-            Ok(crate::RustArtifact::from_tokens(generated.tokens.clone())?.len())
-        })
+            .with_python_metadata(policy.python_metadata())
+            .with_operation_id(policy.operation_id());
+        let flat = emit_candidate(flat, &flat_policy, "flat");
+        select_live_candidate(candidate, flat, |emitted| Ok(emitted.artifact.len())).map(
+            |mut emitted| {
+                emitted.canonical_renders = canonical_renders.get();
+                emitted
+            },
+        )
     } else {
         candidate
     }
@@ -174,10 +247,11 @@ pub(crate) fn emit_plan(
 ) -> Result<GeneratedBindings> {
     let graph = plan.graph();
     let cfg = plan.config();
-    graph.source().trace();
+    graph.source().trace(policy.operation_id());
     let source_kind = graph.source().kind().as_str();
     let candidate_span = tracing::debug_span!(
         "pyo3_bindgen.generate.candidate",
+        operation_id = policy.operation_id(),
         source = source_kind,
         import_mode = plan.import_mode_name(),
     );
@@ -353,12 +427,11 @@ fn report_for_tokens(
     } else {
         Vec::new()
     };
-    Ok(GenerationReport::new_with_python(
-        modules,
-        diagnostics,
-        outputs,
-        policy.python_metadata(),
-    ))
+    let mut report =
+        GenerationReport::new_with_python(modules, diagnostics, outputs, policy.python_metadata());
+    report.operation_id = Some(policy.operation_id().to_owned());
+    report.complete = graph.completeness().is_complete();
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -378,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_selection_preserves_either_valid_model() {
+    fn adaptive_selection_covers_win_tie_and_fallback() {
         let measure = |value: &&str| match *value {
             "candidate" => Ok(10),
             "flat" => Ok(20),
@@ -394,6 +467,16 @@ mod tests {
         assert_eq!(
             select_live_candidate(Err(selection_error("candidate")), Ok("flat"), measure).unwrap(),
             "flat",
+        );
+        assert_eq!(
+            select_live_candidate(Ok("candidate"), Ok("flat"), measure).unwrap(),
+            "candidate",
+            "the exact smaller canonical artifact wins",
+        );
+        assert_eq!(
+            select_live_candidate(Ok("candidate"), Ok("flat"), |_| Ok(10)).unwrap(),
+            "flat",
+            "an exact-size tie preserves the historical flat model",
         );
         assert_eq!(
             select_live_candidate(Ok("candidate"), Ok("bad_flat_artifact"), measure).unwrap(),
@@ -470,7 +553,10 @@ mod tests {
             let builtins = py.import(pyo3::intern!(py, "builtins")).unwrap();
             let tracker = tracker_module.getattr("tracker").unwrap();
             builtins.setattr("__import__", &tracker).unwrap();
-            let result = emit_plan(&plan, &EmissionPolicy::new(true));
+            let result = emit_plan(
+                &plan,
+                &EmissionPolicy::new(true).with_operation_id("op:test"),
+            );
             let restore = builtins.setattr("__import__", tracker.getattr("original").unwrap());
             restore.expect("import hook restores");
             result.expect("pure emission succeeds");

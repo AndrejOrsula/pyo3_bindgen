@@ -161,24 +161,49 @@ def ready():
         let ir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
 
-        cli_command()
+        let assert = cli_command()
             .env("RUST_LOG", "pyo3_bindgen_cli=info,pyo3_bindgen_engine=info")
+            // Non-terminal stderr is never colored. Remove ambient color controls so this test
+            // proves terminal detection itself owns the default policy.
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
             .arg("--ir")
             .arg(ir)
             .arg("--output")
             .arg(output)
             .arg("--report")
-            .arg(report)
+            .arg(&report)
             .assert()
-            .success()
-            .stderr(
-                predicate::str::contains("pyo3_bindgen.cli.run")
-                    .and(predicate::str::contains("source=\"external_ir\""))
-                    .and(predicate::str::contains("pyo3_bindgen.source.acquire"))
-                    .and(predicate::str::contains("generation completed"))
-                    .and(predicate::str::contains("artifact published"))
-                    .and(predicate::str::contains("time.busy=")),
-            );
+            .success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+        for required in [
+            "pyo3_bindgen.cli.run",
+            "source=\"external_ir\"",
+            "operation_id=\"op:fnv1a64:",
+            "pyo3_bindgen.source.acquire",
+            "generation completed",
+            "pyo3_bindgen.publication.output",
+            "artifact published",
+            "output publication completed",
+            "durability=",
+            "hash=\"fnv1a64:",
+            "time.busy=",
+        ] {
+            assert!(stderr.contains(required), "missing {required:?}: {stderr}");
+        }
+        assert!(!stderr.contains("\u{1b}["), "non-TTY stderr was colored");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+        let operation_id = report["operation_id"].as_str().unwrap();
+        let completion = stderr
+            .lines()
+            .find(|line| line.contains("CLI run completed"))
+            .expect("CLI completion event should be emitted");
+        assert!(
+            completion.contains(operation_id),
+            "CLI completion and report must share one operation ID: {completion}"
+        );
     }
 
     #[test]

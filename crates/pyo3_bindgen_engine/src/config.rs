@@ -15,7 +15,7 @@ pub const FORBIDDEN_TYPE_NAMES: [&str; 7] = [
 const DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES: [&str; 4] = ["builtins", "testing", "tests", "test"];
 
 /// Configuration for `Codegen` engine.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, typed_builder::TypedBuilder)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, typed_builder::TypedBuilder)]
 pub struct Config {
     /// Flag that determines whether to recursively generate code for all submodules of the target modules.
     #[builder(default = true)]

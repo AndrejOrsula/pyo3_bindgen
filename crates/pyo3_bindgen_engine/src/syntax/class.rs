@@ -519,6 +519,27 @@ pub(crate) struct Class {
 }
 
 impl Class {
+    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+        let mut resources = crate::resource::StructuralResources {
+            definitions: 1,
+            recursion_depth: 1 + self.base_classes.len(),
+            model_nodes: 1 + self.direct_base_classes.len() + self.base_classes.len(),
+        };
+        for method in &self.methods {
+            let shape = method.resource_shape();
+            resources.definitions += shape.definitions;
+            resources.model_nodes += shape.model_nodes;
+            resources.recursion_depth = resources.recursion_depth.max(shape.recursion_depth);
+        }
+        for property in &self.properties {
+            let shape = property.resource_shape();
+            resources.definitions += shape.definitions;
+            resources.model_nodes += shape.model_nodes;
+            resources.recursion_depth = resources.recursion_depth.max(shape.recursion_depth);
+        }
+        resources
+    }
+
     /// Exact Python object paths resolved while emitting this class and its enabled members.
     pub(crate) fn required_import_paths(&self, cfg: &Config) -> Vec<Path> {
         let mut paths = vec![self.name.clone()];

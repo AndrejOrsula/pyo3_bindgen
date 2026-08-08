@@ -14,5 +14,9 @@ pub enum PyBindgenError {
     #[error("Failed to generate Rust code: {0}")]
     CodegenError(String),
     #[error(transparent)]
+    ResourceLimitExceeded(#[from] crate::resource::ResourceLimitExceeded),
+    #[error(transparent)]
+    ResourceMeasurementUnavailable(#[from] crate::resource::ResourceMeasurementUnavailable),
+    #[error(transparent)]
     Infallible(#[from] std::convert::Infallible),
 }

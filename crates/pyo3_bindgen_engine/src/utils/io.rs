@@ -59,8 +59,11 @@ impl PythonOutputLock {
             let wait_started = Instant::now();
             let deadline = wait_started + PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT;
             tracing::debug!(
-                timeout_seconds = PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT.as_secs(),
-                thread = ?owner,
+                operation_id = "unavailable",
+                component = "python_runtime_coordination",
+                outcome = "contended",
+                waited_milliseconds = 0,
+                timeout_milliseconds = PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT.as_millis(),
                 "waiting for process-wide Python runtime coordination"
             );
             while state
@@ -71,8 +74,10 @@ impl PythonOutputLock {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     tracing::error!(
+                        operation_id = "unavailable",
+                        component = "python_runtime_coordination",
+                        outcome = "timeout",
                         waited_milliseconds = wait_started.elapsed().as_millis(),
-                        thread = ?owner,
                         "Python runtime coordination timed out"
                     );
                     return Err(crate::PyBindgenError::CodegenError(
@@ -85,8 +90,10 @@ impl PythonOutputLock {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             tracing::debug!(
+                operation_id = "unavailable",
+                component = "python_runtime_coordination",
+                outcome = "acquired",
                 waited_milliseconds = wait_started.elapsed().as_millis(),
-                thread = ?owner,
                 "acquired process-wide Python runtime coordination"
             );
         }
@@ -241,20 +248,28 @@ impl StreamRestoreGuard<'_> {
         if let Some((ident, original)) = stdout {
             if let Err(error) = self.sys.setattr(ident, &original) {
                 tracing::error!(
+                    operation_id = "unavailable",
+                    component = "python_stream_restoration",
                     stream = "stdout",
-                    error = %error,
+                    outcome = "failed",
+                    restore_passes = 1,
                     "failed to restore Python stream"
                 );
+                tracing::debug!(error = %error, "Python stream restoration failure detail");
                 errors.push(("stdout", error));
             }
         }
         if let Some((ident, original)) = stderr {
             if let Err(error) = self.sys.setattr(ident, &original) {
                 tracing::error!(
+                    operation_id = "unavailable",
+                    component = "python_stream_restoration",
                     stream = "stderr",
-                    error = %error,
+                    outcome = "failed",
+                    restore_passes = 1,
                     "failed to restore Python stream"
                 );
+                tracing::debug!(error = %error, "Python stream restoration failure detail");
                 errors.push(("stderr", error));
             }
         }
@@ -282,12 +297,28 @@ impl Drop for StreamRestoreGuard<'_> {
         // finish() takes completed entries so they are never retried here.
         if let Some((ident, original)) = self.stdout.take() {
             if let Err(error) = self.sys.setattr(ident, &original) {
-                tracing::error!(stream = "stdout", error = %error, "failed to restore Python stream");
+                tracing::error!(
+                    operation_id = "unavailable",
+                    component = "python_stream_restoration",
+                    stream = "stdout",
+                    outcome = "failed",
+                    restore_passes = 1,
+                    "failed to restore Python stream"
+                );
+                tracing::debug!(error = %error, "Python stream restoration failure detail");
             }
         }
         if let Some((ident, original)) = self.stderr.take() {
             if let Err(error) = self.sys.setattr(ident, &original) {
-                tracing::error!(stream = "stderr", error = %error, "failed to restore Python stream");
+                tracing::error!(
+                    operation_id = "unavailable",
+                    component = "python_stream_restoration",
+                    stream = "stderr",
+                    outcome = "failed",
+                    restore_passes = 1,
+                    "failed to restore Python stream"
+                );
+                tracing::debug!(error = %error, "Python stream restoration failure detail");
             }
         }
     }

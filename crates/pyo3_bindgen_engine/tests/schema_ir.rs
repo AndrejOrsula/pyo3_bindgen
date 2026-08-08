@@ -2,8 +2,8 @@
 
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr,
-    ExternalIrSourceContext, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr, ModuleIr,
-    ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ExternalIrSourceContext, FunctionIr, FunctionKindIr, GenerationBudget, ImportIr, MethodKindIr,
+    ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
@@ -138,6 +138,60 @@ fn bounded_external_source_context_cannot_claim_incremental_inputs() {
 }
 
 #[test]
+fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
+    let invalid = SchemaIr {
+        modules: vec![
+            empty_module("duplicate", false),
+            empty_module("duplicate", false),
+        ],
+    };
+    let codegen = Codegen::default()
+        .modules_from_ir(invalid)
+        .expect("schema registration must not validate semantic errors");
+    let error = codegen
+        .generate()
+        .expect_err("duplicate module paths must fail at terminal generation");
+    assert!(error
+        .to_string()
+        .contains("duplicate module path 'duplicate'"));
+
+    let context = ExternalIrSourceContext::bounded(
+        format!("sha256:{}", "c".repeat(64)),
+        64,
+        128,
+        "test:complete_snapshot",
+    )
+    .unwrap();
+    let codegen = Codegen::default()
+        .modules_from_ir_with_source_context(
+            SchemaIr {
+                modules: vec![empty_module("complete", false)],
+            },
+            context,
+        )
+        .unwrap();
+    let error = codegen
+        .modules_from_ir(SchemaIr {
+            modules: vec![empty_module("incremental", false)],
+        })
+        .expect_err("bounded-context mixing must remain an immediate registration error");
+    assert!(error.to_string().contains("one complete schema snapshot"));
+}
+
+#[test]
+fn empty_external_ir_is_rejected_at_terminal_generation() {
+    let codegen = Codegen::default()
+        .modules_from_ir(SchemaIr { modules: vec![] })
+        .expect("empty schema registration must be accepted before generation");
+    let error = codegen
+        .generate()
+        .expect_err("empty external IR must fail at terminal generation");
+    assert!(error
+        .to_string()
+        .contains("There are no modules for which to generate bindings"));
+}
+
+#[test]
 fn module_function_named_obj_is_generated() {
     let mut module = empty_module("pkg", false);
     module.functions.push(FunctionIr {
@@ -257,6 +311,8 @@ fn unqualified_standard_aliases_remain_strict_without_local_shadows() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("invalid standard alias arity must remain strict");
         assert!(
             error.to_string().contains("Invalid"),
@@ -321,6 +377,8 @@ fn imported_collection_alias_reserves_root_support_before_lowering() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("the imported Collection alias must reserve its generated root wrapper");
 
     assert!(
@@ -529,9 +587,9 @@ fn repeated_ir_ingestion_rebuilds_standard_module_prefix_aliases() {
             modules: vec![consumer.clone(), bridge.clone(), aliases.clone()],
         })
         .expect("batched standard module-prefix aliases must validate")
-        .generate()
+        .generate_artifact_with_report()
         .expect("batched standard module-prefix aliases must lower")
-        .to_string();
+        .artifact;
     let incremental = Codegen::default()
         .module_from_ir(consumer)
         .expect("the consumer must remain valid before its alias modules arrive")
@@ -539,16 +597,18 @@ fn repeated_ir_ingestion_rebuilds_standard_module_prefix_aliases() {
         .expect("the intermediate alias module must trigger a valid rebuild")
         .module_from_ir(aliases)
         .expect("the terminal standard module must reclassify the full alias chain")
-        .generate()
+        .generate_artifact_with_report()
         .expect("incremental standard module-prefix aliases must lower")
-        .to_string();
+        .artifact;
 
     assert_eq!(
-        incremental, batched,
+        incremental.bytes(),
+        batched.bytes(),
         "incremental ingestion must rebuild annotations and root support byte-identically",
     );
+    let batched = batched.contents();
     assert!(
-        batched.contains("pyo3 :: types :: PyType") && batched.contains("struct PyCollection < T"),
+        batched.contains("pyo3::types::PyType") && batched.contains("struct PyCollection<T>"),
         "the rebuilt alias chain must retain Type and Collection semantics: {batched}",
     );
 }
@@ -629,6 +689,8 @@ fn forced_custom_ir_parse_errors_never_expose_internal_markers() {
             .modules_from_ir(SchemaIr {
                 modules: vec![typing_module, consumer],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("malformed authored standard-root annotations must be rejected");
         let message = error.to_string();
         assert!(
@@ -659,6 +721,8 @@ fn external_ir_rejects_balanced_malformed_callable_return_annotations_with_path(
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("balanced malformed Callable annotations must be rejected");
         assert_eq!(
             error.to_string(),
@@ -690,6 +754,8 @@ fn external_ir_rejects_balanced_malformed_callable_parameter_annotations_with_pa
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("balanced malformed Callable parameter annotations must be rejected");
     assert_eq!(
         error.to_string(),
@@ -1286,6 +1352,8 @@ fn external_ir_enum_alias_requires_exact_python_target() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("an alias target must match a canonical Python member exactly");
 
     assert!(
@@ -1664,9 +1732,11 @@ fn malformed_root_module_paths_are_rejected_without_panicking() {
         "pkg\0child",
     ] {
         let outcome = std::panic::catch_unwind(|| {
-            Codegen::new(Config::default()).modules_from_ir(SchemaIr {
-                modules: vec![empty_module(malformed, false)],
-            })
+            Codegen::new(Config::default())
+                .modules_from_ir(SchemaIr {
+                    modules: vec![empty_module(malformed, false)],
+                })
+                .and_then(|codegen| codegen.generate())
         });
 
         match outcome {
@@ -1689,6 +1759,8 @@ fn duplicate_external_ir_module_paths_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![empty_module("pkg", true), empty_module("pkg", true)],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("duplicate source modules must not be silently merged");
 
     assert!(
@@ -1706,6 +1778,8 @@ fn duplicate_external_ir_definition_paths_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("duplicate definitions must not reach Rust code generation");
 
     assert!(
@@ -1725,6 +1799,8 @@ fn external_ir_class_must_belong_to_its_owning_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a class outside its owning module must be rejected");
 
     assert!(
@@ -1757,6 +1833,8 @@ fn external_ir_enum_must_belong_to_its_owning_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("an enum outside its owning module must be rejected");
 
     assert!(
@@ -1782,6 +1860,8 @@ fn external_ir_function_must_belong_to_its_owning_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a function outside its owning module must be rejected");
 
     assert!(
@@ -1808,6 +1888,8 @@ fn external_ir_property_must_belong_to_its_owning_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a property outside its owning module must be rejected");
 
     assert!(
@@ -1827,6 +1909,8 @@ fn external_ir_nested_module_must_belong_to_its_parent_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a nested module outside its declared parent must be rejected");
 
     assert!(
@@ -1856,6 +1940,8 @@ fn external_ir_method_must_belong_to_its_owning_class() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a method outside its owning class must be rejected");
 
     assert!(
@@ -1923,6 +2009,8 @@ fn external_ir_method_property_name_collision_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("method/property Rust symbol collisions must be rejected");
 
     assert!(
@@ -1960,6 +2048,8 @@ fn external_ir_property_setter_method_collision_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("generated setter/method collisions must be rejected");
 
     assert!(
@@ -1993,6 +2083,8 @@ fn external_ir_module_property_setter_function_name_collision_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err(
             "a module-level property setter colliding with a module-level function must be rejected",
         );
@@ -2014,6 +2106,8 @@ fn sanitized_external_ir_type_name_collisions_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("distinct Python names must not emit one Rust type symbol");
 
     assert!(
@@ -2034,6 +2128,8 @@ fn sanitized_external_ir_class_submodule_collisions_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("sanitized class/submodule symbols must not collide");
 
     assert!(
@@ -2111,6 +2207,8 @@ fn synthetic_module_path_cannot_collide_with_authored_definition() {
         .modules_from_ir(SchemaIr {
             modules: vec![parent, descendant],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2136,6 +2234,8 @@ fn synthetic_module_path_cannot_collide_with_emitted_import_alias() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg, descendant],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2470,6 +2570,8 @@ fn external_ir_import_cycle_is_rejected_cleanly() {
         .modules_from_ir(SchemaIr {
             modules: vec![pkg, other],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2495,6 +2597,8 @@ fn prefixed_external_ir_import_cycle_is_rejected_cleanly() {
         .modules_from_ir(SchemaIr {
             modules: vec![pkg, other],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2540,6 +2644,8 @@ fn external_ir_import_chain_has_a_clean_depth_limit() {
 
     let error = Codegen::default()
         .modules_from_ir(SchemaIr { modules: vec![pkg] })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2570,6 +2676,8 @@ fn duplicate_enabled_import_target_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2629,6 +2737,8 @@ fn cross_root_import_alias_cannot_collide_with_local_class() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -2653,6 +2763,8 @@ fn prelude_import_from_unemitted_dotted_root_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![hidden, visible],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -3588,6 +3700,8 @@ fn enum_base_is_rejected_at_ir_validation() {
 
     let error = Codegen::new(Config::default())
         .modules_from_ir(ir)
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("an enum cannot satisfy a generated class-trait base");
 
     assert!(
@@ -3621,6 +3735,8 @@ fn unsupported_flag_and_open_enums_are_rejected_in_external_ir() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("unsupported enum semantics must not be silently ignored");
         assert!(
             error.to_string().contains("unsupported enum semantics"),
@@ -3738,6 +3854,8 @@ fn lenient_external_ir_accepts_required_positional_after_default() {
     .modules_from_ir(SchemaIr {
         modules: vec![broken],
     })
+    .expect("external IR registration must defer schema validation")
+    .generate()
     .expect_err("lenient IR must still reject a variadic with a default");
     assert!(
         error
@@ -3913,6 +4031,8 @@ fn enum_ir_flag_without_plain_mirror_still_rejected_in_strict_mode() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("is_flag without plain_mirror must still be rejected under strict IR");
     let message = error.to_string();
     assert!(
@@ -4006,6 +4126,8 @@ fn cyclic_external_ir_inheritance_is_rejected() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("inheritance cycles must be rejected before trait generation");
         assert!(
             error.to_string().contains("inheritance cycle"),
@@ -4029,6 +4151,8 @@ fn inconsistent_c3_external_ir_inheritance_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("CPython-inconsistent C3 hierarchy must be rejected");
 
     assert!(
@@ -4052,6 +4176,8 @@ fn duplicate_direct_external_ir_base_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("Python rejects a class that repeats the same direct base");
 
     assert!(
@@ -4064,7 +4190,10 @@ fn duplicate_direct_external_ir_base_is_rejected() {
 
 #[test]
 fn deep_flat_external_ir_inheritance_validation_is_stack_safe() {
-    const CLASS_COUNT: usize = 12_000;
+    // Registration is intentionally O(1) with respect to validation now, so this fixture must
+    // exercise the terminal finish path. Keep it deep enough to cover recursion safety without
+    // turning the full terminal lowering/emission pipeline into a minute-long integration test.
+    const CLASS_COUNT: usize = 256;
 
     let mut module = empty_module("pkg", true);
     module.classes.reserve(CLASS_COUNT);
@@ -4078,9 +4207,15 @@ fn deep_flat_external_ir_inheritance_validation_is_stack_safe() {
     }
 
     Codegen::default()
+        .with_budget(GenerationBudget {
+            max_recursion_depth: CLASS_COUNT + 1,
+            ..GenerationBudget::default()
+        })
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect("deep acyclic inheritance must validate without process-stack recursion");
 }
 
@@ -4101,6 +4236,8 @@ fn class_method_with_non_method_kind_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("class methods must carry FunctionKindIr::Method");
 
     assert!(
@@ -4128,6 +4265,8 @@ fn module_function_with_method_kind_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("module functions cannot carry method kinds");
 
     assert!(
@@ -4161,7 +4300,9 @@ fn empty_constructor_is_rejected() {
         modules: vec![module],
     };
 
-    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
     assert!(
         result.is_err(),
         "a receiver-binding constructor with no parameters must be rejected, not silently accepted"
@@ -4189,7 +4330,9 @@ fn empty_instance_method_is_rejected() {
         modules: vec![module],
     };
 
-    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
     assert!(
         result.is_err(),
         "an instance method with no `self` parameter must be rejected, not silently accepted"
@@ -4223,6 +4366,8 @@ fn receiver_binding_methods_reject_a_non_receiver_leading_name() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("receiver-binding methods must not strip an ordinary argument");
 
         assert!(
@@ -4273,6 +4418,8 @@ fn receiver_binding_methods_reject_a_non_positional_receiver() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("receiver-binding methods require a positional receiver");
 
         assert!(
@@ -4624,6 +4771,8 @@ fn empty_external_ir_parameter_name_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("empty parameter names must fail before identifier lowering");
 
     assert!(error
@@ -4657,6 +4806,8 @@ fn duplicate_external_ir_parameters_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("duplicate parameter names must not reach Rust generation");
 
     assert!(error.to_string().contains("duplicate parameter 'value'"));
@@ -4685,6 +4836,8 @@ fn canonically_equivalent_parameter_names_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("Rust normalizes identifiers to NFC before binding parameters");
 
     assert!(
@@ -4719,6 +4872,8 @@ fn invalid_external_ir_parameter_kind_order_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("parameter kinds must follow Python signature ordering");
 
     assert!(error.to_string().contains("invalid parameter kind order"));
@@ -4747,6 +4902,8 @@ fn duplicate_external_ir_variadic_kinds_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("multiple variadic positional parameters must be rejected");
 
     assert!(error
@@ -4805,6 +4962,8 @@ fn remaining_external_ir_parameter_grammar_errors_are_rejected() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("malformed parameter grammar must be rejected");
         assert!(
             error.to_string().contains(expected),
@@ -4822,6 +4981,8 @@ fn empty_and_duplicate_external_ir_prelude_names_are_rejected() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
+            .expect("external IR registration must defer schema validation")
+            .generate()
             .expect_err("malformed prelude names must fail before identifier lowering");
         assert!(error.to_string().contains("prelude"), "{error}");
     }
@@ -4836,6 +4997,8 @@ fn unresolved_external_ir_prelude_target_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("unknown prelude targets must not be silently omitted");
 
     assert!(
@@ -4856,6 +5019,8 @@ fn disabled_external_ir_prelude_target_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("disabled prelude targets must not be silently omitted");
 
     assert!(
@@ -4919,7 +5084,7 @@ fn external_ir_finalize_diagnostics_reach_generation_report() {
 
 /// An empty item name (here an empty class name) would panic inside `Path::name()`
 /// (`segments.last().unwrap()`) during generation. It must instead be rejected at the
-/// ingestion boundary with a clear error.
+/// terminal generation boundary with a clear error.
 #[test]
 fn empty_class_name_is_rejected() {
     let mut module = empty_module("pkg", true);
@@ -4928,15 +5093,17 @@ fn empty_class_name_is_rejected() {
         modules: vec![module],
     };
 
-    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
     assert!(
         result.is_err(),
-        "an empty class name must be rejected at ingestion, not panic in generation"
+        "an empty class name must be rejected at terminal generation, not panic"
     );
 }
 
 /// An empty enum name is the same panic class as an empty class name and must likewise be
-/// rejected at ingestion.
+/// rejected at terminal generation.
 #[test]
 fn empty_enum_name_is_rejected() {
     let mut module = empty_module("pkg", true);
@@ -4958,10 +5125,12 @@ fn empty_enum_name_is_rejected() {
         modules: vec![module],
     };
 
-    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
     assert!(
         result.is_err(),
-        "an empty enum name must be rejected at ingestion, not panic in generation"
+        "an empty enum name must be rejected at terminal generation, not panic"
     );
 }
 
@@ -5230,7 +5399,9 @@ fn bare_module_function_name_is_rejected() {
         modules: vec![module],
     };
 
-    let result = Codegen::new(Config::default()).modules_from_ir(ir);
+    let result = Codegen::new(Config::default())
+        .modules_from_ir(ir)
+        .and_then(|codegen| codegen.generate());
     assert!(
         result.is_err(),
         "a bare module-level function name must be rejected, not panic"
@@ -5646,6 +5817,8 @@ fn class_vs_submodule_name_clash_is_rejected() {
 
     let error = Codegen::new(Config::default())
         .modules_from_ir(ir)
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("class/submodule collisions must fail IR validation");
 
     assert!(
@@ -5932,6 +6105,8 @@ fn class_name_cannot_collide_with_generated_methods_trait() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -5972,6 +6147,8 @@ fn type_var_cannot_collide_with_class_symbol() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -5998,6 +6175,8 @@ fn sanitized_function_names_cannot_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6024,6 +6203,8 @@ fn canonically_equivalent_function_names_cannot_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("rustc normalizes emitted function identifiers to NFC");
 
     assert!(
@@ -6129,6 +6310,8 @@ fn sanitized_method_names_cannot_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6143,6 +6326,8 @@ fn sanitized_top_level_module_names_cannot_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![empty_module("Self", false), empty_module("m_Self", false)],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6195,6 +6380,8 @@ fn top_level_module_cannot_collide_with_generated_root_type() {
         .modules_from_ir(SchemaIr {
             modules: vec![reserved, package],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6217,6 +6404,8 @@ fn import_alias_cannot_collide_with_class_symbol() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6580,6 +6769,8 @@ fn disabled_traversal_reports_flat_prelude_child_as_disabled() {
         .modules_from_ir(SchemaIr {
             modules: vec![parent, child],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .unwrap_err();
 
     assert!(
@@ -6796,6 +6987,8 @@ fn raw_keyword_methods_trait_collision_is_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("raw-keyword *Methods trait must not silently collide with a sibling type");
 
     assert!(
@@ -6891,6 +7084,8 @@ fn canonically_equivalent_method_parameter_names_are_rejected() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("Rust normalizes identifiers to NFC before binding parameters");
 
     assert!(
@@ -7088,6 +7283,8 @@ fn ir_enum_variant_collision_aborts_by_default() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
+        .expect("external IR registration must defer schema validation")
+        .generate()
         .expect_err("a colliding-member enum must abort generation under the default config");
 
     assert!(

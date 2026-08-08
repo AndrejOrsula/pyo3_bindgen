@@ -164,6 +164,17 @@ pub enum DeliveryDurability {
     DirectorySyncFailed { message: String },
 }
 
+impl DeliveryDurability {
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotApplicable => "not_applicable",
+            Self::DirectorySynchronized => "directory_synchronized",
+            Self::PlatformUnsupported => "platform_unsupported",
+            Self::DirectorySyncFailed { .. } => "directory_sync_failed",
+        }
+    }
+}
+
 /// Content identity and durability of a verified or visible delivery.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,12 +232,27 @@ impl DeliveryState {
 pub struct RunState {
     pub output: DeliveryState,
     pub report: DeliveryState,
+    operation_id: String,
 }
 
 impl RunState {
     #[doc(hidden)]
     pub fn new(output: DeliveryState, report: DeliveryState) -> Self {
-        Self { output, report }
+        Self {
+            output,
+            report,
+            operation_id: "unavailable".to_owned(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_operation_id(&mut self, operation_id: Option<&str>) {
+        self.operation_id = operation_id.unwrap_or("unavailable").to_owned();
+    }
+
+    #[doc(hidden)]
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
     }
 
     fn creates_partial_failure(&self) -> bool {
@@ -282,6 +308,11 @@ impl RunOutcome {
             | Self::Failure { state, .. }
             | Self::PartialSuccess { state, .. } => state,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn operation_id(&self) -> &str {
+        self.state().operation_id()
     }
 
     #[doc(hidden)]
@@ -363,6 +394,7 @@ impl PublicationPlan {
         Ok(PublicationSession {
             policy: self.policy,
             paths: self.paths,
+            operation_id: None,
             _locks: locks,
         })
     }
@@ -373,10 +405,16 @@ impl PublicationPlan {
 pub struct PublicationSession {
     policy: PublicationPolicy,
     paths: ArtifactPaths,
+    operation_id: Option<String>,
     _locks: ArtifactLockSet,
 }
 
 impl PublicationSession {
+    #[doc(hidden)]
+    pub fn set_operation_id(&mut self, operation_id: Option<&str>) {
+        self.operation_id = operation_id.map(str::to_owned);
+    }
+
     #[doc(hidden)]
     pub const fn policy(&self) -> PublicationPolicy {
         self.policy
@@ -389,7 +427,18 @@ impl PublicationSession {
 
     #[doc(hidden)]
     pub fn revalidate(&self) -> Result<(), String> {
-        self.paths.revalidate()
+        let result = self.paths.revalidate();
+        let targets = self.targets();
+        let target_count = usize::from(targets.ir().is_some())
+            + usize::from(targets.output().is_some())
+            + usize::from(targets.report().is_some());
+        tracing::debug!(
+            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+            target_count,
+            result = if result.is_ok() { "ok" } else { "failed" },
+            "artifact targets revalidated"
+        );
+        result
     }
 
     #[doc(hidden)]
@@ -415,6 +464,12 @@ impl PublicationSession {
 
     #[doc(hidden)]
     pub fn publish_output(&self, artifact: &RustArtifact) -> PublicationAttempt {
+        let span = tracing::info_span!(
+            "pyo3_bindgen.publication.output",
+            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+            target_kind = "output_file",
+        );
+        let _entered = span.enter();
         let Some(output) = self.paths.output.as_ref() else {
             return PublicationAttempt::failure(
                 DeliveryKind::OutputFile,
@@ -450,24 +505,64 @@ impl PublicationSession {
                     }),
             },
         );
-        output_attempt(
+        let attempt = output_attempt(
             output.resolved(),
             artifact,
             write_result,
             OperationCode::OutputWriteFailed,
             OperationCode::OutputPublicationUncertain,
             OperationCode::OutputDurabilityFailed,
-        )
+        );
+        if let DeliveryState::Published(receipt) = &attempt.delivery {
+            tracing::info!(
+                operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+                target_kind = "output_file",
+                outcome = if attempt.failure.is_none() {
+                    "published"
+                } else {
+                    "partially_published"
+                },
+                bytes = receipt.bytes,
+                hash = receipt.hash.as_str(),
+                durability = receipt.durability.as_str(),
+                "output publication completed"
+            );
+        }
+        attempt
     }
 
     #[doc(hidden)]
     pub fn publish_report(&self, report: &GenerationReport) -> ReportWriteAttempt {
-        publish_report_inner(&self.paths, report, false)
+        let attempt = publish_report_inner(&self.paths, report, false);
+        tracing::info!(
+            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+            target_kind = "report",
+            recovery = false,
+            result = if attempt.failure.is_none() {
+                "published"
+            } else {
+                "failed"
+            },
+            "report delivery completed"
+        );
+        attempt
     }
 
     #[doc(hidden)]
     pub fn publish_report_recovery(&self, report: &GenerationReport) -> ReportWriteAttempt {
-        publish_report_inner(&self.paths, report, true)
+        let attempt = publish_report_inner(&self.paths, report, true);
+        tracing::info!(
+            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+            target_kind = "report",
+            recovery = true,
+            result = if attempt.failure.is_none() {
+                "published"
+            } else {
+                "failed"
+            },
+            "report delivery completed"
+        );
+        attempt
     }
 }
 
@@ -1716,10 +1811,8 @@ struct ArtifactLock {
 
 impl ArtifactLock {
     fn acquire(identity: &Path, identity_key: &[u8]) -> Result<Self, String> {
-        let span = tracing::debug_span!(
-            "pyo3_bindgen.publication.artifact_lock",
-            identity = %identity.display(),
-        );
+        let started = std::time::Instant::now();
+        let span = tracing::debug_span!("pyo3_bindgen.publication.artifact_lock");
         let _entered = span.enter();
         let path = artifact_lock_path_inner(identity_key)?;
         let owner = format!(
@@ -1740,11 +1833,23 @@ impl ArtifactLock {
                     identity.display(),
                     path.display()
                 );
-                tracing::warn!(lock_path = %path.display(), error = %err, "artifact lock contention");
+                tracing::warn!(
+                    path_hash = %crate::stable_hash(path.as_os_str().as_encoded_bytes()),
+                    contended = true,
+                    acquisition_ms = started.elapsed().as_millis(),
+                    result = "contended",
+                    "artifact lock contention"
+                );
                 message
             } else {
                 let message = format!("Failed to acquire artifact lock {}: {err}", path.display());
-                tracing::error!(lock_path = %path.display(), error = %err, "artifact lock acquisition failed");
+                tracing::error!(
+                    path_hash = %crate::stable_hash(path.as_os_str().as_encoded_bytes()),
+                    contended = false,
+                    acquisition_ms = started.elapsed().as_millis(),
+                    result = "failed",
+                    "artifact lock acquisition failed"
+                );
                 message
             }
         })?;
@@ -1758,7 +1863,13 @@ impl ArtifactLock {
                     path.display()
                 )
             })?;
-        tracing::debug!(lock_path = %path.display(), "artifact lock acquired");
+        tracing::debug!(
+            path_hash = %crate::stable_hash(path.as_os_str().as_encoded_bytes()),
+            contended = false,
+            acquisition_ms = started.elapsed().as_millis(),
+            result = "acquired",
+            "artifact lock acquired"
+        );
         Ok(Self { _file: file })
     }
 }

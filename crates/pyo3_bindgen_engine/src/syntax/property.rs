@@ -26,6 +26,16 @@ pub(crate) struct ParsedLiveProperty {
 }
 
 impl Property {
+    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+        let (getter_nodes, getter_depth) = self.annotation.resource_shape();
+        let (setter_nodes, setter_depth) = self.setter_annotation.resource_shape();
+        crate::resource::StructuralResources {
+            definitions: 1,
+            recursion_depth: getter_depth.max(setter_depth),
+            model_nodes: 1 + getter_nodes + setter_nodes,
+        }
+    }
+
     /// Python object path resolved when this property is emitted.
     pub(crate) fn import_path(&self) -> Path {
         self.name.parent().unwrap_or_else(|| unreachable!())

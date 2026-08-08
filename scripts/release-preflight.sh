@@ -13,11 +13,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly REPOSITORY_ROOT
+source "${SCRIPT_DIR}/release-common.sh"
 CARGO_BIN="${CARGO_BIN:-cargo}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 GIT_BIN="${GIT_BIN:-git}"
-readonly PINNED_RUST_TOOLCHAIN="1.97.0"
-readonly PINNED_PYTHON_VERSION="3.10.20"
 readonly RUST_TOOLCHAIN="${RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}}"
 readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}}"
 
@@ -51,52 +50,6 @@ note() {
     printf 'release preflight: %s\n' "$*"
 }
 
-resolve_executable() {
-    local requested="$1"
-    local destination="$2"
-    local candidate directory executable_name absolute_directory
-
-    if [[ "$requested" == */* ]]; then
-        candidate="$requested"
-    else
-        candidate="$(type -P -- "$requested")" || die "required executable not found in PATH: $requested"
-    fi
-    [[ -f "$candidate" && -x "$candidate" ]] || die "required command is not an executable file: $requested"
-
-    if [[ "$candidate" == */* ]]; then
-        directory="${candidate%/*}"
-        executable_name="${candidate##*/}"
-        [[ -n "$directory" ]] || directory="/"
-    else
-        directory="."
-        executable_name="$candidate"
-    fi
-    absolute_directory="$(cd -- "$directory" && pwd -P)" || die "could not resolve executable directory for: $requested"
-    candidate="${absolute_directory}/${executable_name}"
-    [[ -f "$candidate" && -x "$candidate" ]] || die "resolved command is not an executable file: $candidate"
-    printf -v "$destination" '%s' "$candidate"
-}
-
-reject_pyo3_environment_overrides() {
-    local variable
-    local -a variables=(
-        PYO3_BUILD_EXTENSION_MODULE
-        PYO3_CONFIG_FILE
-        PYO3_CROSS
-        PYO3_CROSS_LIB_DIR
-        PYO3_CROSS_PYTHON_VERSION
-        PYO3_CROSS_PYTHON_IMPLEMENTATION
-        PYO3_NO_PYTHON
-        PYO3_PRINT_CONFIG
-        PYO3_USE_ABI3_FORWARD_COMPATIBILITY
-        PYO3_USE_STABLE_ABI_FORWARD_COMPATIBILITY
-        UNSAFE_PYO3_SKIP_VERSION_CHECK
-    )
-    for variable in "${variables[@]}"; do
-        [[ ! -v "$variable" ]] || die "${variable} must be unset; release configuration is derived from PYTHON_BIN"
-    done
-}
-
 while (($# > 0)); do
     case "$1" in
         --check)
@@ -118,63 +71,19 @@ while (($# > 0)); do
     esac
 done
 
-resolve_executable "$CARGO_BIN" CARGO_BIN
-resolve_executable "$PYTHON_BIN" PYTHON_BIN
-resolve_executable "$GIT_BIN" GIT_BIN
+release_common_resolve_executable "$CARGO_BIN" CARGO_BIN
+release_common_resolve_executable "$PYTHON_BIN" PYTHON_BIN
+release_common_resolve_executable "$GIT_BIN" GIT_BIN
 readonly CARGO_BIN PYTHON_BIN GIT_BIN
-reject_pyo3_environment_overrides
-[[ "$RUST_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_RUST_TOOLCHAIN must be an exact X.Y.Z version"
-[[ "$PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_PYTHON_VERSION must be an exact X.Y.Z version"
-if [[ "$CHECK_ONLY" == false ]]; then
-    [[ "$RUST_TOOLCHAIN" == "$PINNED_RUST_TOOLCHAIN" ]] || die "normal release requires RELEASE_RUST_TOOLCHAIN=${PINNED_RUST_TOOLCHAIN}; got ${RUST_TOOLCHAIN}"
-    [[ "$PYTHON_VERSION" == "$PINNED_PYTHON_VERSION" ]] || die "normal release requires RELEASE_PYTHON_VERSION=${PINNED_PYTHON_VERSION}; got ${PYTHON_VERSION}"
-fi
-actual_python_implementation="$("$PYTHON_BIN" -c 'import sys; print(sys.implementation.name)')" || die "could not query ${PYTHON_BIN} implementation"
-[[ "$actual_python_implementation" == "cpython" ]] || die "${PYTHON_BIN} is ${actual_python_implementation}; release requires CPython"
-actual_python_version="$("$PYTHON_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" || die "could not query ${PYTHON_BIN} version"
-[[ "$actual_python_version" == "$PYTHON_VERSION" ]] || die "${PYTHON_BIN} is Python ${actual_python_version}; release requires ${PYTHON_VERSION}"
-python_shared="$("$PYTHON_BIN" -c 'import sysconfig; print(int(sysconfig.get_config_var("Py_ENABLE_SHARED") == 1))')" || die "could not query whether ${PYTHON_BIN} provides shared libpython"
-[[ "$python_shared" == "1" ]] || die "${PYTHON_BIN} is static-only; release requires a shared, linkable CPython"
-export PYO3_PYTHON="$PYTHON_BIN"
+release_common_reject_pyo3_environment_overrides
+release_common_validate_release_versions "$CHECK_ONLY" "$RUST_TOOLCHAIN" "$PYTHON_VERSION"
+release_common_validate_python "$PYTHON_BIN" "$PYTHON_VERSION" true
 
 cd -- "$REPOSITORY_ROOT"
 
-metadata_line="$({
-    "$CARGO_BIN" "+${RUST_TOOLCHAIN}" metadata --format-version 1 --no-deps --locked
-} | "$PYTHON_BIN" -c '
-import json
-import sys
+metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN" sorted)" || die "could not read release metadata with stable Cargo"
 
-required = {
-    "pyo3_bindgen_engine",
-    "pyo3_bindgen_macros",
-    "pyo3_bindgen",
-    "pyo3_bindgen_cli",
-}
-metadata = json.load(sys.stdin)
-packages = {package["name"]: package for package in metadata["packages"]}
-missing = sorted(required - packages.keys())
-if missing:
-    raise SystemExit("missing release packages: " + ", ".join(missing))
-
-selected = [packages[name] for name in sorted(required)]
-versions = {package["version"] for package in selected}
-repositories = {package.get("repository") for package in selected}
-if len(versions) != 1:
-    raise SystemExit("release packages do not share one version")
-if len(repositories) != 1 or None in repositories:
-    raise SystemExit("release packages do not share one repository URL")
-for package in selected:
-    registries = package.get("publish")
-    if registries is not None and "crates-io" not in registries:
-        raise SystemExit(
-            "{} does not permit publishing to crates-io".format(package["name"])
-        )
-
-print(next(iter(versions)) + "\t" + next(iter(repositories)))
-')" || die "could not read release metadata with stable Cargo"
-
-IFS=$'\t' read -r workspace_version repository_url <<<"$metadata_line"
+IFS=$'\t' read -r workspace_version _target_directory repository_url <<<"$metadata_line"
 [[ -n "$workspace_version" && -n "$repository_url" ]] || die "incomplete release metadata"
 
 expected_tag="v${workspace_version}"

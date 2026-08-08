@@ -1,4 +1,9 @@
+use std::io::IsTerminal;
 use tracing_subscriber::{fmt::format::FmtSpan, EnvFilter};
+
+fn ansi_enabled(stderr_is_terminal: bool, no_color: bool) -> bool {
+    stderr_is_terminal && !no_color
+}
 
 /// Install the CLI's structured tracing subscriber.
 ///
@@ -12,5 +17,22 @@ pub fn init_observability() {
         .with_env_filter(filter)
         .with_span_events(FmtSpan::CLOSE)
         .with_writer(std::io::stderr)
+        .with_ansi(ansi_enabled(
+            std::io::stderr().is_terminal(),
+            std::env::var_os("NO_COLOR").is_some(),
+        ))
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_requires_a_terminal_and_no_color_absence() {
+        assert!(ansi_enabled(true, false));
+        assert!(!ansi_enabled(true, true));
+        assert!(!ansi_enabled(false, false));
+        assert!(!ansi_enabled(false, true));
+    }
 }

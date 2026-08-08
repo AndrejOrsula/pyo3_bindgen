@@ -1,6 +1,7 @@
 use super::{Ident, Path};
 use crate::{PyBindgenError, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 /// Canonical spelling rustc uses when comparing Unicode identifiers.
@@ -192,6 +193,35 @@ pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
     let prefixed = Ident::from_py(&canonical_rust_name(&format!("V{rust_name}")));
     syn::parse_str::<syn::Ident>(prefixed.as_rs()).ok()?;
     Some(prefixed)
+}
+
+/// Owned, public representation of one planned enum variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumVariantPlan {
+    pub python_name: String,
+    pub rust_name: String,
+}
+
+pub(crate) fn enum_variant_ident_string(python_name: &str) -> Option<String> {
+    enum_variant_ident(python_name).map(|ident| ident.to_string())
+}
+
+pub(crate) fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
+    let mut used_rust_names = HashSet::default();
+
+    python_names
+        .iter()
+        .filter_map(|python_name| {
+            let rust_name = enum_variant_ident_string(python_name)?;
+            if !used_rust_names.insert(canonical_rust_name(&rust_name)) {
+                return None;
+            }
+            Some(EnumVariantPlan {
+                python_name: python_name.clone(),
+                rust_name,
+            })
+        })
+        .collect()
 }
 
 /// Collision-checking symbol table for one Rust namespace.

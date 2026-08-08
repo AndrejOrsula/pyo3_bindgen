@@ -94,7 +94,7 @@ fn stdlib_random_bound_methods_generate_function_bindings() {
 }
 
 #[test]
-fn external_ir_module_method_is_rejected_before_codegen() {
+fn external_ir_module_method_is_rejected_at_terminal_validation() {
     use pyo3_bindgen_engine::{
         FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
     };
@@ -128,6 +128,8 @@ fn external_ir_module_method_is_rejected_before_codegen() {
                 type_vars: vec![],
             }],
         })
+        .expect("registration defers whole-graph semantic validation")
+        .generate()
         .expect_err("module functions cannot carry method semantics");
 
     assert!(

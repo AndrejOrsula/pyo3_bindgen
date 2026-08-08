@@ -7,9 +7,11 @@ mod emission;
 mod external_ir;
 mod live_operation;
 mod normalized;
+mod operation;
 mod planning;
 mod publication;
 mod report;
+mod resource;
 mod runtime_sentinels;
 mod schema;
 mod schema_validation;
@@ -27,8 +29,23 @@ pub use artifact::{
     ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, RustArtifact,
     TextArtifact,
 };
-pub use codegen::{Codegen, GeneratedBindings};
+pub use codegen::{Codegen, GeneratedArtifact, GeneratedBindings, GenerationWork};
 pub use config::Config;
+
+pub use syntax::naming::EnumVariantPlan;
+
+/// Convert one Python enum member name to its owned Rust variant spelling.
+#[must_use]
+pub fn enum_variant_ident(python_name: &str) -> Option<String> {
+    syntax::naming::enum_variant_ident_string(python_name)
+}
+
+/// Plan representable enum variants in input order, keeping the first Rust-name occurrence.
+#[must_use]
+pub fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
+    syntax::naming::plan_enum_variants(python_names)
+}
+
 #[doc(hidden)]
 pub use publication::{
     artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
@@ -50,8 +67,12 @@ pub use publication::{
 };
 pub use report::{
     stable_hash, DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport,
-    GeneratedCounts, GenerationDiagnostic, GenerationReport, GeneratorMetadata, ModuleReport,
-    OutputMetadata, PythonMetadata,
+    GeneratedCounts, GenerationDiagnostic, GenerationReport, GenerationReportDocument,
+    GeneratorMetadata, ModuleReport, OutputMetadata, PythonMetadata,
+};
+pub use resource::{
+    GenerationBudget, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
+    ResourcePhase,
 };
 pub use schema::{
     ClassIr, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ImportIr,

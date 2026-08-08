@@ -63,6 +63,10 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen_engine::EnumVariantIr
     );
     assert_engine_reexport!(
+        pyo3_bindgen::EnumVariantPlan,
+        pyo3_bindgen_engine::EnumVariantPlan
+    );
+    assert_engine_reexport!(
         pyo3_bindgen::EnumVariantReport,
         pyo3_bindgen_engine::EnumVariantReport
     );
@@ -86,6 +90,14 @@ fn facade_reexports_preserve_public_type_identities() {
     assert_engine_reexport!(
         pyo3_bindgen::GenerationReport,
         pyo3_bindgen_engine::GenerationReport
+    );
+    assert_engine_reexport!(
+        pyo3_bindgen::GenerationReportDocument,
+        pyo3_bindgen_engine::GenerationReportDocument
+    );
+    assert_engine_reexport!(
+        pyo3_bindgen::GenerationWork,
+        pyo3_bindgen_engine::GenerationWork
     );
     assert_engine_reexport!(
         pyo3_bindgen::GeneratorMetadata,
@@ -155,6 +167,28 @@ fn facade_reexports_preserve_public_type_identities() {
     let facade_hash = pyo3_bindgen::stable_hash("facade");
     let engine_hash = pyo3_bindgen_engine::stable_hash("facade");
     assert_eq!(facade_hash, engine_hash);
+    assert_eq!(
+        pyo3_bindgen::enum_variant_ident("café"),
+        Some("Café".to_owned())
+    );
+    assert_eq!(
+        pyo3_bindgen::plan_enum_variants(&[
+            "AL_PHA".to_owned(),
+            "al_pha".to_owned(),
+            "!!!".to_owned(),
+            "self".to_owned(),
+        ]),
+        vec![
+            pyo3_bindgen::EnumVariantPlan {
+                python_name: "AL_PHA".to_owned(),
+                rust_name: "AlPha".to_owned(),
+            },
+            pyo3_bindgen::EnumVariantPlan {
+                python_name: "self".to_owned(),
+                rust_name: "VSelf".to_owned(),
+            },
+        ]
+    );
 
     fn accepts_facade_source<T: pyo3_bindgen::BindingSource>(
         source: T,

@@ -123,6 +123,35 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Structural resources directly owned by this module (excluding submodules).
+    ///
+    /// Imports and preludes are references rather than definitions. Enum variants and aliases,
+    /// class members, module members, type variables, and every module node are definitions.
+    pub(crate) fn direct_resource_shape(&self) -> crate::resource::StructuralResources {
+        let mut resources = crate::resource::StructuralResources {
+            definitions: 1 + self.type_vars.len(),
+            recursion_depth: 1,
+            model_nodes: 1
+                + self.prelude.len()
+                + self.imports.len()
+                + self.type_vars.len()
+                + self.diagnostics.len(),
+        };
+        for shape in self
+            .enums
+            .iter()
+            .map(PyEnum::resource_shape)
+            .chain(self.classes.iter().map(Class::resource_shape))
+            .chain(self.functions.iter().map(Function::resource_shape))
+            .chain(self.properties.iter().map(Property::resource_shape))
+        {
+            resources.definitions += shape.definitions;
+            resources.model_nodes += shape.model_nodes;
+            resources.recursion_depth = resources.recursion_depth.max(shape.recursion_depth);
+        }
+        resources
+    }
+
     pub(crate) fn empty(py: pyo3::Python, name: Path) -> Result<Self> {
         let module = py.import(name.to_py().as_str())?;
 

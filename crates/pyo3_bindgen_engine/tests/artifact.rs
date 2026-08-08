@@ -309,6 +309,52 @@ fn codegen_generation_report_describes_unformatted_token_text() {
     );
 }
 
+#[test]
+fn incremental_and_batched_external_ir_have_identical_canonical_artifacts() {
+    let modules = (0..100)
+        .map(|index| ModuleIr {
+            name: format!("module_{index:03}"),
+            is_package: false,
+            docstring: None,
+            classes: vec![],
+            enums: vec![],
+            functions: vec![],
+            properties: vec![],
+            submodules: vec![],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        })
+        .collect::<Vec<_>>();
+    let config = Config::builder()
+        .generate_provenance(false)
+        .generate_preludes(false)
+        .build();
+
+    let mut incremental = Codegen::new(config.clone());
+    for module in modules.iter().cloned() {
+        incremental = incremental
+            .module_from_ir(module)
+            .expect("incremental raw schema registration must remain infallible");
+    }
+    let batch = Codegen::new(config)
+        .modules_from_ir(SchemaIr { modules })
+        .expect("batch raw schema registration must remain infallible");
+
+    let incremental = RustArtifact::from_tokens(
+        incremental
+            .generate()
+            .expect("incremental external IR must generate"),
+    )
+    .unwrap();
+    let batch =
+        RustArtifact::from_tokens(batch.generate().expect("batched external IR must generate"))
+            .unwrap();
+
+    assert_eq!(incremental.bytes(), batch.bytes());
+    assert_eq!(incremental.hash(), batch.hash());
+}
+
 #[cfg(unix)]
 #[test]
 fn rust_artifact_refuses_a_symlink_destination() {

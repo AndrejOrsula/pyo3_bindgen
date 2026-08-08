@@ -160,14 +160,16 @@ fn codegen_rejects_live_introspection_after_external_ir() {
 }
 
 #[test]
-fn repeated_external_ir_calls_share_one_validation_scope() {
+fn repeated_external_ir_calls_share_one_terminal_validation_scope() {
     let codegen = Codegen::default()
         .module_from_ir(empty_module("pkg"))
         .expect("first external IR module should parse");
 
     let error = codegen
         .module_from_ir(empty_module("pkg"))
-        .expect_err("duplicate modules across builder calls must be rejected");
+        .expect("external IR registration must defer duplicate validation")
+        .generate()
+        .expect_err("duplicate modules across builder calls must be rejected at generation");
 
     assert!(
         error.to_string().contains("duplicate module path 'pkg'"),

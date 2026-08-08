@@ -2,9 +2,10 @@ use crate::{
     emission::EmissionPolicy,
     normalized::{normalize, AcquisitionFacts, NormalizationInput, SourceKind},
     report::{DomainDiagnostic, GenerationReport, OutputMetadata},
+    resource::{BudgetTracker, ResourcePhase, StructuralResources},
     schema::SchemaIr,
     syntax::{Module, Path},
-    BindingSource, Config, PyBindgenError, Result, SchemaSource,
+    BindingSource, Config, GenerationBudget, PyBindgenError, Result, SchemaSource,
 };
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -65,13 +66,14 @@ impl SourceMode {
 #[derive(Debug, Default, Clone)]
 pub struct Codegen {
     cfg: Config,
+    budget: GenerationBudget,
     modules: Vec<Module>,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
     /// A generation run has exactly one source adapter. Mixing live Python objects
     /// with external IR would apply one global import strategy to incompatible modules.
     source_mode: SourceMode,
-    /// Validation/lowering-owned state for incremental external registration.
+    /// Raw external-IR state retained until terminal generation.
     external_ir_state: Option<crate::external_ir::ExternalIrState>,
     /// Exact bounded transport facts when an adapter can prove them.
     external_ir_source_context: Option<crate::source::ExternalIrSourceContext>,
@@ -86,6 +88,28 @@ pub struct Codegen {
 pub struct GeneratedBindings {
     pub tokens: proc_macro2::TokenStream,
     pub report: GenerationReport,
+}
+
+/// Canonically formatted bindings and their structured generation report.
+#[derive(Debug, Clone)]
+pub struct GeneratedArtifact {
+    pub artifact: crate::RustArtifact,
+    pub report: GenerationReport,
+    /// Deterministic whole-operation work accounting for scale evidence.
+    pub work: GenerationWork,
+}
+
+/// Deterministic terminal work performed by one generation operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct GenerationWork {
+    /// Complete external graphs validated and lowered. Live generation records zero.
+    pub validation_lowering_passes: usize,
+    /// Complete candidate sets normalized.
+    pub normalization_passes: usize,
+    /// Full module-tree clones used to preserve adaptive candidates.
+    pub module_tree_clones: usize,
+    /// Canonical Rust artifacts rendered across all attempted candidates.
+    pub canonical_renders: usize,
 }
 
 impl Codegen {
@@ -165,6 +189,13 @@ impl Codegen {
             cfg,
             ..Default::default()
         }
+    }
+
+    /// Select operation resource limits independently from generation configuration.
+    #[must_use]
+    pub fn with_budget(mut self, budget: GenerationBudget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Snapshot stdlib identities used by live introspection.
@@ -283,8 +314,9 @@ impl Codegen {
     /// introspection.
     ///
     /// The caller-supplied module order is preserved verbatim. This path performs no
-    /// Python interpreter initialization, attachment, import, or introspection. The
-    /// engine crate itself still uses PyO3 types and build configuration.
+    /// Python interpreter initialization, attachment, import, or introspection. Raw schemas are
+    /// accumulated here; schema validation and lowering occur once at [`Self::generate`] or
+    /// [`Self::build`]. The engine crate itself still uses PyO3 types and build configuration.
     pub fn modules_from_ir(self, schema: SchemaIr) -> Result<Self> {
         self.register_external_ir(schema, None)
     }
@@ -333,20 +365,19 @@ impl Codegen {
         if let Some(context) = &context {
             self.record_source_provenance(context.provenance());
         }
-        let (state, modules) = crate::external_ir::ExternalIrState::register(
-            self.external_ir_state.take(),
-            schema,
-            &self.cfg,
-        )?;
-        self.modules = modules;
+        let state =
+            crate::external_ir::ExternalIrState::register(self.external_ir_state.take(), schema);
+        let pending_modules = state.pending_module_count();
+        let registrations = state.registration_count();
         self.external_ir_state = Some(state);
         if context.is_some() {
             self.external_ir_source_context = context;
         }
         tracing::debug!(
             source = "external_ir",
-            modules = self.modules.len(),
-            "binding source validated and lowered"
+            pending_modules,
+            registrations,
+            "binding source registered"
         );
         Ok(self)
     }
@@ -392,7 +423,12 @@ impl Codegen {
                     "binding source acquired"
                 ),
                 Err(error) => {
-                    tracing::error!(error = %error, "binding source acquisition failed");
+                    tracing::error!(
+                        operation_id = "unavailable",
+                        failure_kind = "source_acquisition",
+                        "binding source acquisition failed"
+                    );
+                    tracing::debug!(error = %error, "binding source acquisition failure detail");
                 }
             }
             loaded
@@ -419,13 +455,25 @@ impl Codegen {
         // The report is dropped wholesale here (this is also the `import_python!` path),
         // so do not pay for the token-stream hash nobody will read.
         let policy = EmissionPolicy::new(false);
-        Ok(self.generate_with_report_inner(policy)?.tokens)
+        Ok(self.generate_with_report_inner(policy)?.generated.tokens)
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
     pub fn generate_with_report(self) -> Result<GeneratedBindings> {
         let policy = EmissionPolicy::new(true);
-        self.generate_with_report_inner(policy)
+        Ok(self.generate_with_report_inner(policy)?.generated)
+    }
+
+    /// Generate one canonical artifact and its report without requiring callers to re-render the
+    /// selected token candidate. The report's output list is empty until a caller delivers it.
+    pub fn generate_artifact_with_report(self) -> Result<GeneratedArtifact> {
+        let emitted = self.generate_with_report_inner(EmissionPolicy::new(false))?;
+        let work = emitted.work();
+        Ok(GeneratedArtifact {
+            artifact: emitted.artifact,
+            report: emitted.generated.report,
+            work,
+        })
     }
 
     /// The shared body of the generation entry points, parameterized by report-only options.
@@ -433,10 +481,13 @@ impl Codegen {
     /// Kept by-value (`mut self`) exactly like the public wrappers: the pipeline consumes the
     /// acquired model during normalization, and a borrowing receiver would be a breaking change
     /// to the public surface.
-    fn generate_with_report_inner(self, policy: EmissionPolicy) -> Result<GeneratedBindings> {
-        let generated = self.generate_with_report_unemitted(policy)?;
-        crate::report::emit_warnings(&generated.report);
-        Ok(generated)
+    fn generate_with_report_inner(
+        self,
+        policy: EmissionPolicy,
+    ) -> Result<crate::emission::EmittedBindings> {
+        let emitted = self.generate_with_report_unemitted(policy)?;
+        crate::report::emit_warnings(&emitted.generated.report);
+        Ok(emitted)
     }
 
     /// Build and select the final result without exposing diagnostics from speculative
@@ -445,23 +496,70 @@ impl Codegen {
     fn generate_with_report_unemitted(
         mut self,
         policy: EmissionPolicy,
-    ) -> Result<GeneratedBindings> {
+    ) -> Result<crate::emission::EmittedBindings> {
+        let budget = BudgetTracker::new(self.budget);
         let source = self.source_mode.as_str();
+        let pending_external_modules = self
+            .external_ir_state
+            .as_ref()
+            .map_or(0, crate::external_ir::ExternalIrState::pending_module_count);
+        let input_modules = if self.source_mode == SourceMode::ExternalIr {
+            pending_external_modules
+        } else {
+            self.modules.len()
+        };
         let span = tracing::info_span!(
             "pyo3_bindgen.generate",
+            operation_id = tracing::field::Empty,
             source,
-            input_modules = self.modules.len(),
+            input_modules,
+            pending_external_modules,
             generate_dependencies = self.cfg.generate_dependencies,
             deduplicate_inherited_members = self.cfg.deduplicate_inherited_members,
         );
         let _entered = span.enter();
-        tracing::info!("generation started");
+        tracing::info!(operation_id = "unavailable", "generation started");
+
+        let mut validation_lowering_passes = 0;
+        if self.source_mode == SourceMode::ExternalIr {
+            if let Some(state) = self.external_ir_state.take() {
+                let pending_modules = state.pending_module_count();
+                let registrations = state.registration_count();
+                let phase = tracing::debug_span!(
+                    "pyo3_bindgen.generate.phase",
+                    phase = "external_ir_validation_lowering",
+                    pending_modules,
+                    registrations,
+                );
+                let _entered = phase.enter();
+                budget.check_structure(ResourcePhase::Validation, state.resources()?)?;
+                budget.checkpoint_wall(ResourcePhase::Validation)?;
+                budget.checkpoint_peak_rss_delta(ResourcePhase::Validation)?;
+                let finish = state.finish(&self.cfg)?;
+                validation_lowering_passes += finish.validation_lowering_passes;
+                tracing::debug!(
+                    pending_modules,
+                    modules = finish.modules.len(),
+                    registrations = finish.registration_count,
+                    validation_lowering_passes = finish.validation_lowering_passes,
+                    "external IR graph validated and lowered"
+                );
+                self.modules = finish.modules;
+                budget.checkpoint_wall(ResourcePhase::Lowering)?;
+                budget.checkpoint_peak_rss_delta(ResourcePhase::Lowering)?;
+            }
+        }
 
         if self.modules.is_empty() {
             let error = PyBindgenError::CodegenError(
                 "There are no modules for which to generate bindings".to_string(),
             );
-            tracing::error!(error = %error, "generation failed");
+            tracing::error!(
+                operation_id = "unavailable",
+                failure_kind = "empty_input",
+                "generation failed"
+            );
+            tracing::debug!(error = %error, "generation failure detail");
             return Err(error);
         }
 
@@ -519,6 +617,8 @@ impl Codegen {
                 (parents, Some(prefixes), metadata)
             }
         };
+        budget.checkpoint_wall(ResourcePhase::Registration)?;
+        budget.checkpoint_peak_rss_delta(ResourcePhase::Registration)?;
         let normalized = {
             let phase =
                 tracing::debug_span!("pyo3_bindgen.generate.phase", phase = "normalization",);
@@ -530,32 +630,73 @@ impl Codegen {
                 dependency_diagnostics: std::mem::take(&mut self.dependency_diagnostics),
                 live_parents,
             };
-            normalize(input)?
+            normalize(input, &budget)?
         };
+        let operation_id =
+            crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?;
+        span.record("operation_id", operation_id.as_str());
+        let mut resources = normalized.primary().graph().resources()?;
+        if let Some(flat) = normalized.flat() {
+            let flat = flat.graph().resources()?;
+            resources = StructuralResources {
+                definitions: resources.definitions.max(flat.definitions),
+                recursion_depth: resources.recursion_depth.max(flat.recursion_depth),
+                model_nodes: resources.model_nodes.max(flat.model_nodes),
+            };
+        }
+        budget.check_structure(ResourcePhase::Normalization, resources)?;
+        budget.checkpoint_wall(ResourcePhase::Normalization)?;
+        budget.checkpoint_peak_rss_delta(ResourcePhase::Normalization)?;
         let primary = normalized.primary();
         let graph_complete = primary.graph().completeness().is_complete();
-        let policy = policy.with_python_metadata(python_metadata);
-        let result = crate::emission::emit_candidates(&normalized, live_import_prefixes, &policy);
+        let policy = policy
+            .with_python_metadata(python_metadata)
+            .with_operation_id(operation_id.as_str());
+        let result =
+            crate::emission::emit_candidates(&normalized, live_import_prefixes, &policy, &budget)
+                .and_then(|mut emitted| {
+                    budget.checkpoint_wall(ResourcePhase::Emission)?;
+                    budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
+                    emitted.validation_lowering_passes = validation_lowering_passes;
+                    emitted.normalization_passes = 1;
+                    Ok(emitted)
+                });
 
         let result = if config.strict_completeness && !source_kind.is_external_ir() {
             match result {
-                Ok(generated) => {
+                Ok(emitted) => {
                     let submodule_counts = crate::emission::discovery_counts(
-                        &generated.report.diagnostics,
+                        &emitted.generated.report.diagnostics,
                         crate::report::DiscoverySubject::Submodule,
                     );
                     let dependency_counts = crate::emission::discovery_counts(
-                        &generated.report.diagnostics,
+                        &emitted.generated.report.diagnostics,
                         crate::report::DiscoverySubject::Dependency,
                     );
                     if !graph_complete || submodule_counts[2] > 0 || dependency_counts[2] > 0 {
+                        tracing::error!(
+                            operation_id = operation_id.as_str(),
+                            failure_kind = "strict_completeness",
+                            complete = graph_complete,
+                            submodule_attempted = submodule_counts[0],
+                            submodule_emitted = submodule_counts[1],
+                            submodule_skipped = submodule_counts[2],
+                            submodule_failed = submodule_counts[3],
+                            submodule_truncated = submodule_counts[4],
+                            dependency_attempted = dependency_counts[0],
+                            dependency_emitted = dependency_counts[1],
+                            dependency_skipped = dependency_counts[2],
+                            dependency_failed = dependency_counts[3],
+                            dependency_truncated = dependency_counts[4],
+                            "strict completeness failed"
+                        );
                         Err(PyBindgenError::CodegenError(format!(
                             "strict completeness failed: submodule={};dependency={}",
                             crate::emission::discovery_summary_message(submodule_counts),
                             crate::emission::discovery_summary_message(dependency_counts),
                         )))
                     } else {
-                        Ok(generated)
+                        Ok(emitted)
                     }
                 }
                 Err(error) => Err(error),
@@ -565,14 +706,56 @@ impl Codegen {
         };
 
         match &result {
-            Ok(generated) => tracing::info!(
-                modules = generated.report.modules.len(),
-                diagnostics = generated.report.diagnostics.len(),
-                warnings = generated.report.warning_count(),
-                errors = generated.report.error_count(),
-                "generation completed"
-            ),
-            Err(error) => tracing::error!(error = %error, "generation failed"),
+            Ok(emitted) => {
+                let submodules = crate::emission::discovery_counts(
+                    &emitted.generated.report.diagnostics,
+                    crate::report::DiscoverySubject::Submodule,
+                );
+                let dependencies = crate::emission::discovery_counts(
+                    &emitted.generated.report.diagnostics,
+                    crate::report::DiscoverySubject::Dependency,
+                );
+                tracing::info!(
+                    operation_id = operation_id.as_str(),
+                    selected_candidate = emitted.selected_model,
+                    canonical_renders = emitted.canonical_renders,
+                    candidate_clones = emitted.module_tree_clones,
+                    validation_lowering_passes = emitted.validation_lowering_passes,
+                    normalization_passes = emitted.normalization_passes,
+                    modules = emitted.generated.report.modules.len(),
+                    diagnostics = emitted.generated.report.diagnostics.len(),
+                    warnings = emitted.generated.report.warning_count(),
+                    errors = emitted.generated.report.error_count(),
+                    complete = graph_complete,
+                    strict_requested = config.strict_completeness,
+                    submodule_attempted = submodules[0],
+                    submodule_emitted = submodules[1],
+                    submodule_skipped = submodules[2],
+                    submodule_failed = submodules[3],
+                    submodule_truncated = submodules[4],
+                    dependency_attempted = dependencies[0],
+                    dependency_emitted = dependencies[1],
+                    dependency_skipped = dependencies[2],
+                    dependency_failed = dependencies[3],
+                    dependency_truncated = dependencies[4],
+                    "generation completed"
+                );
+            }
+            Err(error) => {
+                let failure_kind = match error {
+                    PyBindgenError::ResourceLimitExceeded(_) => "resource_limit_exceeded",
+                    PyBindgenError::ResourceMeasurementUnavailable(_) => {
+                        "resource_measurement_unavailable"
+                    }
+                    _ => "generation_failed",
+                };
+                tracing::error!(
+                    operation_id = operation_id.as_str(),
+                    failure_kind,
+                    "generation failed"
+                );
+                tracing::debug!(error = %error, "generation failure detail");
+            }
         }
         result
     }
@@ -590,7 +773,7 @@ impl Codegen {
         output_path: impl AsRef<std::path::Path>,
     ) -> Result<GenerationReport> {
         let output_path = output_path.as_ref();
-        let publication = crate::PublicationPlan::snapshot(
+        let mut publication = crate::PublicationPlan::snapshot(
             crate::PublicationPolicy::codegen(),
             None,
             Some(output_path),
@@ -602,16 +785,17 @@ impl Codegen {
         // `report.outputs` is replaced with the written-file entry below, so the
         // token-stream hash would be computed only to be thrown away.
         let policy = EmissionPolicy::new(false);
-        let GeneratedBindings { tokens, mut report } = self.generate_with_report_inner(policy)?;
-        let artifact = crate::RustArtifact::from_tokens(tokens)?;
-        let publication_attempt = publication.publish_output(&artifact);
+        let emitted = self.generate_with_report_inner(policy)?;
+        publication.set_operation_id(emitted.generated.report.operation_id.as_deref());
+        let mut report = emitted.generated.report;
+        let publication_attempt = publication.publish_output(&emitted.artifact);
         if let Some(failure) = publication_attempt.failure {
             return Err(PyBindgenError::CodegenError(failure.message));
         }
         report.outputs = vec![OutputMetadata::from_path_bytes(
             "file",
             Some(output_path),
-            artifact.bytes(),
+            emitted.artifact.bytes(),
         )];
         Ok(report)
     }
@@ -621,6 +805,53 @@ impl Codegen {
 mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn execution_accounting_counts_terminal_work_exactly() {
+        let external = Codegen::default()
+            .modules_from_ir(crate::SchemaIr {
+                modules: vec![crate::ModuleIr {
+                    name: "accounting_external".to_owned(),
+                    docstring: None,
+                    is_package: false,
+                    classes: vec![],
+                    enums: vec![],
+                    functions: vec![],
+                    properties: vec![],
+                    submodules: vec![],
+                    prelude: vec![],
+                    imports: vec![],
+                    type_vars: vec![],
+                }],
+            })
+            .unwrap()
+            .generate_with_report_inner(EmissionPolicy::new(false))
+            .unwrap();
+        assert_eq!(external.canonical_renders, 1);
+        assert_eq!(external.module_tree_clones, 0);
+        assert_eq!(external.validation_lowering_passes, 1);
+        assert_eq!(external.normalization_passes, 1);
+
+        let methods = (0..20)
+            .map(|index| {
+                format!(
+                    "    def method_{index}(self, value: int, text: str) -> int:\n\
+                     \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
+                     \x20       return value\n"
+                )
+            })
+            .collect::<String>();
+        let source = format!("class Base:\n{methods}\nclass Derived(Base):\n    pass\n");
+        let adaptive = Codegen::default()
+            .module_from_str(&source, "accounting_live")
+            .unwrap()
+            .generate_with_report_inner(EmissionPolicy::new(false))
+            .unwrap();
+        assert_eq!(adaptive.canonical_renders, 2);
+        assert_eq!(adaptive.module_tree_clones, 1);
+        assert_eq!(adaptive.validation_lowering_passes, 0);
+        assert_eq!(adaptive.normalization_passes, 1);
+    }
 
     /// `ROOT_SUPPORT_COST` is a hand-measured byte count of the root-support block that the
     /// adaptive dedup decision charges globally. The block itself is ordinary generated code
