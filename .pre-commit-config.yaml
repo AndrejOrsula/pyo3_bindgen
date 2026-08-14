@@ -43,7 +43,7 @@ repos:
     rev: 2ccb47ff45ad361a21071a7eedda4c37e6ae8c5a # v2.4.2
     hooks:
       - id: codespell
-        args: ["--ignore-words-list", "crate"]
+        args: ["--ignore-words-list", "crate,ser"]
 
   - repo: https://github.com/executablebooks/mdformat
     rev: 82912cdaea4fb830f751504486a7879c70526547 # 1.0.0

@@ -204,6 +204,10 @@ def ready():
             completion.contains(operation_id),
             "CLI completion and report must share one operation ID: {completion}"
         );
+        assert!(
+            completion.contains("operation_code=\"ok\""),
+            "CLI completion must carry a stable success operation code: {completion}"
+        );
     }
 
     #[test]

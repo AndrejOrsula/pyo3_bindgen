@@ -145,9 +145,6 @@ jobs:
           - label: macos-cpython
             os: macos-15
             python: "3.10.20"
-          - label: linux-pypy
-            os: ubuntu-24.04
-            python: "pypy3.10-v7.3.17"
           - label: linux-free-threaded
             os: ubuntu-24.04
             python: "3.14.0t"

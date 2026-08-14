@@ -7,7 +7,13 @@ fn main() {
     // Expose the resolved PyO3 requirement for generation reports. Cargo rewrites
     // workspace dependencies into table-form dependencies in packaged manifests,
     // so inspect the package manifest first and the workspace root as a fallback.
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A shared target directory can reuse this build-script binary across checkouts.
+    // Resolve the manifest root when the binary runs instead of embedding the checkout
+    // that originally compiled it, and invalidate cached output when that root changes.
+    println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("Cargo must provide CARGO_MANIFEST_DIR to build scripts");
     for directory in manifest_dir.ancestors() {
         let manifest_path = directory.join("Cargo.toml");
         println!("cargo:rerun-if-changed={}", manifest_path.display());

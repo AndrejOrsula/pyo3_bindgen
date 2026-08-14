@@ -184,8 +184,42 @@ fn deeply_dotted_module_name_is_bounded_before_recursive_canonicalization() {
         panic!("expected typed depth evidence");
     };
     assert_eq!(error.kind, ResourceKind::RecursionDepth);
-    assert_eq!(error.phase, ResourcePhase::Normalization);
+    assert_eq!(error.phase, ResourcePhase::Validation);
     assert!(error.observed >= 64);
+    assert_eq!(error.limit, 8);
+}
+
+#[test]
+fn combined_dotted_module_and_annotation_depth_is_bounded_before_lowering() {
+    let mut input = schema();
+    let module_name = (0..6)
+        .map(|index| format!("segment_{index}"))
+        .collect::<Vec<_>>()
+        .join(".");
+    input.modules[0].name.clone_from(&module_name);
+    input.modules[0].functions.push(FunctionIr {
+        name: format!("{module_name}.deep_type"),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: "list[list[int]]".to_owned(),
+        docstring: None,
+    });
+
+    let error = Codegen::default()
+        .with_budget(GenerationBudget {
+            max_recursion_depth: 8,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(input)
+        .unwrap()
+        .generate()
+        .expect_err("combined dotted and annotation depth must fail before lowering");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed depth evidence");
+    };
+    assert_eq!(error.kind, ResourceKind::RecursionDepth);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 9);
     assert_eq!(error.limit, 8);
 }
 

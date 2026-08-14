@@ -99,6 +99,7 @@ fn run_with_process_policy(
         None => tracing::info!(
             operation_id = outcome.operation_id(),
             exit_class = outcome.exit_class().code(),
+            operation_code = "ok",
             "CLI run completed"
         ),
         Some(failure) => {
@@ -376,11 +377,11 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             };
         }
     }
-    let generated = match codegen.generate_artifact_with_report() {
+    let generated = match codegen.generate_artifact_with_report_detailed() {
         Ok(generated) => generated,
-        Err(err) => {
+        Err(failure) => {
+            let (err, mut failure_report) = failure.into_parts();
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
-            let mut failure_report = GenerationReport::empty();
             if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings)) =
                 external_ir_source.as_ref()
             {
@@ -392,6 +393,8 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
             }
+            state.set_operation_id(failure_report.operation_id.as_deref());
+            publication.set_operation_id(failure_report.operation_id.as_deref());
             return finish_failure_report(
                 state,
                 &publication,

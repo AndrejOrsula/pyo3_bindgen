@@ -1,4 +1,5 @@
 use pyo3::types::PyAnyMethods;
+use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, hash::Hasher, path::Path};
 
@@ -22,12 +23,46 @@ const fn report_complete_default() -> bool {
 }
 
 /// A generation report together with forward-compatible root-level extensions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GenerationReportDocument {
     #[serde(flatten)]
     pub report: GenerationReport,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+impl Serialize for GenerationReportDocument {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut report = serde_json::to_value(&self.report).map_err(S::Error::custom)?;
+        let fields = report
+            .as_object_mut()
+            .ok_or_else(|| S::Error::custom("generation report must serialize as a JSON object"))?;
+
+        // `operation_id` is part of the report schema even when serde omits it from this
+        // instance's output. Populate it only in the probe so collision checks follow serde's
+        // field names without maintaining a duplicate list.
+        let mut reserved_report = self.report.clone();
+        if reserved_report.operation_id.is_none() {
+            reserved_report.operation_id = Some(String::new());
+        }
+        let reserved_report = serde_json::to_value(reserved_report).map_err(S::Error::custom)?;
+        let reserved_fields = reserved_report
+            .as_object()
+            .ok_or_else(|| S::Error::custom("generation report must serialize as a JSON object"))?;
+
+        for (key, value) in &self.extensions {
+            if reserved_fields.contains_key(key) {
+                return Err(S::Error::custom(format!(
+                    "report extension key '{key}' is reserved by GenerationReport"
+                )));
+            }
+            fields.insert(key.clone(), value.clone());
+        }
+        report.serialize(serializer)
+    }
 }
 
 impl GenerationReportDocument {
@@ -797,6 +832,24 @@ mod tests {
         let decoded: GenerationReportDocument = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.report, report);
         assert_eq!(decoded.extensions, document.extensions);
+    }
+
+    #[test]
+    fn report_document_rejects_reserved_extension_keys() {
+        let mut report = GenerationReport::empty();
+        report.operation_id = None;
+        let mut document = GenerationReportDocument::new(report);
+        document.extensions.insert(
+            "operation_id".to_owned(),
+            json!("op:fnv1a64:0000000000000000"),
+        );
+
+        let error = serde_json::to_value(document)
+            .expect_err("extensions must not overwrite base report fields");
+        assert!(
+            error.to_string().contains("operation_id"),
+            "collision error must identify the reserved field: {error}"
+        );
     }
 
     /// A token stream exercising the rendering features that could plausibly make the

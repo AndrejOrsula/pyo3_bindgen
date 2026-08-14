@@ -2,6 +2,26 @@
 mod build_support;
 
 #[test]
+fn build_script_resolves_manifest_directory_at_execution_time() {
+    let build_script =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
+            .expect("engine build script should exist");
+
+    assert!(
+        build_script.contains("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR"),
+        "shared target directories must invalidate build output when the checkout changes"
+    );
+    assert!(
+        build_script.contains(r#"std::env::var_os("CARGO_MANIFEST_DIR")"#),
+        "the build script must resolve its checkout when it executes"
+    );
+    assert!(
+        !build_script.contains(r#"env!("CARGO_MANIFEST_DIR")"#),
+        "compile-time checkout paths poison reused build-script binaries"
+    );
+}
+
+#[test]
 fn pyo3_version_parser_supports_workspace_and_packaged_manifests() {
     let workspace = r#"pyo3 = { version = "=0.29.0", default-features = false }"#;
     let packaged = r#"

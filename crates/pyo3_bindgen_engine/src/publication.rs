@@ -533,28 +533,24 @@ impl PublicationSession {
 
     #[doc(hidden)]
     pub fn publish_report(&self, report: &GenerationReport) -> ReportWriteAttempt {
-        let attempt = publish_report_inner(&self.paths, report, false);
-        tracing::info!(
-            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
-            target_kind = "report",
-            recovery = false,
-            result = if attempt.failure.is_none() {
-                "published"
-            } else {
-                "failed"
-            },
-            "report delivery completed"
-        );
-        attempt
+        self.publish_report_with_recovery(report, false)
     }
 
     #[doc(hidden)]
     pub fn publish_report_recovery(&self, report: &GenerationReport) -> ReportWriteAttempt {
-        let attempt = publish_report_inner(&self.paths, report, true);
+        self.publish_report_with_recovery(report, true)
+    }
+
+    fn publish_report_with_recovery(
+        &self,
+        report: &GenerationReport,
+        recovery: bool,
+    ) -> ReportWriteAttempt {
+        let attempt = publish_report_inner(&self.paths, report, recovery);
         tracing::info!(
             operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
             target_kind = "report",
-            recovery = true,
+            recovery,
             result = if attempt.failure.is_none() {
                 "published"
             } else {
@@ -1742,11 +1738,10 @@ pub struct ArtifactLockSet {
 
 impl ArtifactLockSet {
     fn acquire(paths: &ArtifactPaths) -> Result<Self, String> {
-        let span = tracing::debug_span!(
-            "pyo3_bindgen.publication.artifact_locks",
-            requested_paths =
-                usize::from(paths.output.is_some()) + usize::from(paths.report.is_some()),
-        );
+        let requested_targets =
+            usize::from(paths.output.is_some()) + usize::from(paths.report.is_some());
+        let span =
+            tracing::debug_span!("pyo3_bindgen.publication.artifact_locks", requested_targets,);
         let _entered = span.enter();
         let mut identities = Vec::new();
         for path in [paths.output.as_ref(), paths.report.as_ref()]
@@ -1766,7 +1761,11 @@ impl ArtifactLockSet {
         for (key, identity) in identities {
             locks.push(ArtifactLock::acquire(&identity, &key)?);
         }
-        tracing::debug!(locks = locks.len(), "artifact lock set acquired");
+        tracing::debug!(
+            requested_targets,
+            lock_count = locks.len(),
+            "artifact lock set acquired"
+        );
         Ok(Self { _locks: locks })
     }
 }
@@ -2447,6 +2446,59 @@ mod interface_tests {
             serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
         assert_eq!(decoded, report);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn artifact_lock_set_emits_aggregate_counts() {
+        const CHILD_ENV: &str = "PYO3_BINDGEN_LOCK_SUMMARY_CHILD";
+        const TEST_NAME: &str =
+            "publication::interface_tests::artifact_lock_set_emits_aggregate_counts";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .without_time()
+                .with_target(false)
+                // The parent asserts plain-text `key=value` substrings; ANSI styling would split
+                // them, and the default depends on ambient `NO_COLOR`/`FORCE_COLOR`.
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let directory = test_directory();
+            let output = directory.join("bindings.rs");
+            let report = directory.join("report.json");
+            let _session = PublicationPlan::snapshot(
+                PublicationPolicy::cli(),
+                None,
+                Some(&output),
+                Some(&report),
+            )
+            .unwrap()
+            .acquire()
+            .unwrap();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "lock-summary child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let summary = stderr
+            .lines()
+            .find(|line| line.contains("artifact lock set acquired"))
+            .unwrap_or_else(|| panic!("lock summary missing: {stderr}"));
+        for field in ["requested_targets=2", "lock_count="] {
+            assert!(summary.contains(field), "missing {field:?}: {summary}");
+        }
     }
 
     #[test]

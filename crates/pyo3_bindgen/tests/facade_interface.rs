@@ -80,6 +80,10 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen_engine::GeneratedBindings
     );
     assert_engine_reexport!(
+        pyo3_bindgen::GeneratedArtifactFailure,
+        pyo3_bindgen_engine::GeneratedArtifactFailure
+    );
+    assert_engine_reexport!(
         pyo3_bindgen::GeneratedCounts,
         pyo3_bindgen_engine::GeneratedCounts
     );

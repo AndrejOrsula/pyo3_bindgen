@@ -20,7 +20,9 @@ validation/lowering. It is not a second transport-byte limit.
 
 Structural limits are measured by iterative graph walks, without serializing or recursively cloning
 the graph. They are checked against raw external IR before recursive validation and before dotted
-module names are recursively canonicalized, then again against the normalized candidate set.
+module names are recursively canonicalized, then again against the normalized candidate set. Raw
+metering combines each dotted or explicitly nested module depth with its direct member/type depth;
+neither dimension can hide an over-limit combined shape until normalization.
 Wall/RSS failures are operation-global and cannot be swallowed by adaptive fallback. Every failure
 is typed: `ResourceLimitExceeded` carries `ResourceKind`,
 `ResourcePhase`, observed value, and limit. A requested finite RSS limit on an unsupported target
@@ -34,8 +36,10 @@ External-IR registration only accumulates raw schemas. Source-mode and bounded t
 remain immediate; graph-semantic validation and lowering errors now occur at terminal generation.
 This permits any number of incremental registrations without repeated whole-graph work.
 
-Run the reproducible timing suite with `cargo bench -p pyo3_bindgen_engine --bench scale`. Run the
-isolated child-process RSS matrix with:
+Run the reproducible timing suite with `cargo bench -p pyo3_bindgen_engine --bench scale`. The
+NumPy row and its frozen byte oracle require `numpy==2.2.4`, matching the compile-sweep pin; the
+matrix fails with an explicit version error otherwise. Run the isolated child-process RSS matrix
+with:
 
 ```text
 cargo test -p pyo3_bindgen_engine --test scale_workloads \
@@ -46,4 +50,17 @@ The matrix covers wide schemas, deep inheritance, dense imports, 1,000 increment
 adaptive live candidates, and NumPy-scale live generation. Budget failures through `build` are
 tested to publish no output. `GeneratedArtifact::work` and each matrix row record exact whole-graph
 validation/lowering passes, normalization passes, preserved module-tree clones, and canonical
-renders without adding runtime measurements to deterministic report JSON.
+renders without adding runtime measurements to deterministic report JSON. The parent matrix parses
+each child record and pins these deterministic output/work oracles:
+
+| Case | Output bytes | Stable hash | Validation/lowering | Normalization | Module-tree clones | Canonical renders |
+|---|---:|---|---:|---:|---:|---:|
+| `wide` | 419,214 | `fnv1a64:6e885e896bc3a5dc` | 1 | 1 | 0 | 1 |
+| `deep` | 247,648 | `fnv1a64:7e9967fbf5cb3d59` | 1 | 1 | 0 | 1 |
+| `dense` | 3,674 | `fnv1a64:78a8e6e5de4fc149` | 1 | 1 | 0 | 1 |
+| `incremental` | 321,216 | `fnv1a64:ffa1f40131fa2927` | 1 | 1 | 0 | 1 |
+| `adaptive` | 69,716 | `fnv1a64:2075a802804f04bd` | 0 | 1 | 1 | 2 |
+| `numpy` | 13,114,958 | `fnv1a64:1287bfa540376e3c` | 0 | 1 | 1 | 2 |
+
+Elapsed time and peak-RSS delta remain printed and parsed as useful environment evidence, but are
+intentionally not exact assertions because scheduler and allocator behavior are not deterministic.

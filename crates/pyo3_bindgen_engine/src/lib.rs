@@ -29,7 +29,9 @@ pub use artifact::{
     ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, RustArtifact,
     TextArtifact,
 };
-pub use codegen::{Codegen, GeneratedArtifact, GeneratedBindings, GenerationWork};
+pub use codegen::{
+    Codegen, GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, GenerationWork,
+};
 pub use config::Config;
 
 pub use syntax::naming::EnumVariantPlan;

@@ -98,6 +98,17 @@ impl ExternalIrState {
             )
         }
 
+        fn add_member_resources(
+            resources: &mut crate::resource::StructuralResources,
+            module_depth: usize,
+            shape: (usize, usize),
+        ) {
+            let (nodes, depth) = shape;
+            resources.definitions += 1;
+            resources.model_nodes += nodes;
+            resources.recursion_depth = resources.recursion_depth.max(module_depth + depth);
+        }
+
         fn inheritance_depth(classes: &HashMap<&str, &[String]>) -> usize {
             let mut depths = HashMap::<&str, usize>::default();
             for root in classes.keys().copied() {
@@ -154,7 +165,17 @@ impl ExternalIrState {
             resources.definitions += 1 + module.type_vars.len();
             resources.model_nodes +=
                 1 + module.prelude.len() + module.imports.len() + module.type_vars.len();
-            resources.recursion_depth = resources.recursion_depth.max(module_depth + 1);
+            // Validation precedes canonicalization, which expands every dotted module name into
+            // one path segment per synthetic parent. Count that future depth without building the
+            // recursive canonical tree so an over-depth raw name fails in the validation phase.
+            let dotted_module_depth = module
+                .name
+                .chars()
+                .filter(|&character| character == '.')
+                .count()
+                + 1;
+            let canonical_module_depth = module_depth.max(dotted_module_depth);
+            resources.recursion_depth = resources.recursion_depth.max(canonical_module_depth + 1);
 
             for item in &module.enums {
                 let nodes = 1 + item.variants.len() + item.aliases.len();
@@ -166,29 +187,33 @@ impl ExternalIrState {
                 resources.model_nodes += 1 + item.base_classes.len();
                 classes.insert(item.name.as_str(), item.base_classes.as_slice());
                 for method in &item.methods {
-                    let (nodes, depth) = function_shape(method);
-                    resources.definitions += 1;
-                    resources.model_nodes += nodes;
-                    resources.recursion_depth = resources.recursion_depth.max(module_depth + depth);
+                    add_member_resources(
+                        &mut resources,
+                        canonical_module_depth,
+                        function_shape(method),
+                    );
                 }
                 for property in &item.properties {
-                    let (nodes, depth) = property_shape(property);
-                    resources.definitions += 1;
-                    resources.model_nodes += nodes;
-                    resources.recursion_depth = resources.recursion_depth.max(module_depth + depth);
+                    add_member_resources(
+                        &mut resources,
+                        canonical_module_depth,
+                        property_shape(property),
+                    );
                 }
             }
             for function in &module.functions {
-                let (nodes, depth) = function_shape(function);
-                resources.definitions += 1;
-                resources.model_nodes += nodes;
-                resources.recursion_depth = resources.recursion_depth.max(module_depth + depth);
+                add_member_resources(
+                    &mut resources,
+                    canonical_module_depth,
+                    function_shape(function),
+                );
             }
             for property in &module.properties {
-                let (nodes, depth) = property_shape(property);
-                resources.definitions += 1;
-                resources.model_nodes += nodes;
-                resources.recursion_depth = resources.recursion_depth.max(module_depth + depth);
+                add_member_resources(
+                    &mut resources,
+                    canonical_module_depth,
+                    property_shape(property),
+                );
             }
             pending.extend(
                 module

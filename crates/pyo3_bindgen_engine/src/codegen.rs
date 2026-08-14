@@ -99,6 +99,56 @@ pub struct GeneratedArtifact {
     pub work: GenerationWork,
 }
 
+/// A generation error together with the report context available at the failure boundary.
+#[derive(Debug)]
+pub struct GeneratedArtifactFailure {
+    error: PyBindgenError,
+    report: Box<GenerationReport>,
+}
+
+impl GeneratedArtifactFailure {
+    fn new(error: PyBindgenError, operation_id: Option<String>) -> Self {
+        let mut report = GenerationReport::empty();
+        if let Some(operation_id) = operation_id {
+            report.operation_id = Some(operation_id);
+        }
+        Self {
+            error,
+            report: Box::new(report),
+        }
+    }
+
+    /// Return the underlying typed generation error.
+    #[must_use]
+    pub const fn error(&self) -> &PyBindgenError {
+        &self.error
+    }
+
+    /// Return the failure report carrying any established operation identity.
+    #[must_use]
+    pub fn report(&self) -> &GenerationReport {
+        self.report.as_ref()
+    }
+
+    /// Split the failure into its typed error and report context.
+    #[must_use]
+    pub fn into_parts(self) -> (PyBindgenError, GenerationReport) {
+        (self.error, *self.report)
+    }
+}
+
+impl std::fmt::Display for GeneratedArtifactFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl std::error::Error for GeneratedArtifactFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Deterministic terminal work performed by one generation operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct GenerationWork {
@@ -455,19 +505,38 @@ impl Codegen {
         // The report is dropped wholesale here (this is also the `import_python!` path),
         // so do not pay for the token-stream hash nobody will read.
         let policy = EmissionPolicy::new(false);
-        Ok(self.generate_with_report_inner(policy)?.generated.tokens)
+        Ok(self
+            .generate_with_report_inner_tracking(policy, None)?
+            .generated
+            .tokens)
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
     pub fn generate_with_report(self) -> Result<GeneratedBindings> {
         let policy = EmissionPolicy::new(true);
-        Ok(self.generate_with_report_inner(policy)?.generated)
+        Ok(self
+            .generate_with_report_inner_tracking(policy, None)?
+            .generated)
     }
 
     /// Generate one canonical artifact and its report without requiring callers to re-render the
     /// selected token candidate. The report's output list is empty until a caller delivers it.
     pub fn generate_artifact_with_report(self) -> Result<GeneratedArtifact> {
-        let emitted = self.generate_with_report_inner(EmissionPolicy::new(false))?;
+        self.generate_artifact_with_report_detailed()
+            .map_err(|failure| failure.error)
+    }
+
+    /// Generate one canonical artifact while preserving report correlation on failure.
+    pub fn generate_artifact_with_report_detailed(
+        self,
+    ) -> std::result::Result<GeneratedArtifact, GeneratedArtifactFailure> {
+        let mut operation_id = None;
+        let emitted = self
+            .generate_with_report_inner_tracking(
+                EmissionPolicy::new(false),
+                Some(&mut operation_id),
+            )
+            .map_err(|error| GeneratedArtifactFailure::new(error, operation_id))?;
         let work = emitted.work();
         Ok(GeneratedArtifact {
             artifact: emitted.artifact,
@@ -476,16 +545,12 @@ impl Codegen {
         })
     }
 
-    /// The shared body of the generation entry points, parameterized by report-only options.
-    ///
-    /// Kept by-value (`mut self`) exactly like the public wrappers: the pipeline consumes the
-    /// acquired model during normalization, and a borrowing receiver would be a breaking change
-    /// to the public surface.
-    fn generate_with_report_inner(
+    fn generate_with_report_inner_tracking(
         self,
         policy: EmissionPolicy,
+        operation_id: Option<&mut Option<String>>,
     ) -> Result<crate::emission::EmittedBindings> {
-        let emitted = self.generate_with_report_unemitted(policy)?;
+        let emitted = self.generate_with_report_unemitted(policy, operation_id)?;
         crate::report::emit_warnings(&emitted.generated.report);
         Ok(emitted)
     }
@@ -496,6 +561,7 @@ impl Codegen {
     fn generate_with_report_unemitted(
         mut self,
         policy: EmissionPolicy,
+        operation_id_out: Option<&mut Option<String>>,
     ) -> Result<crate::emission::EmittedBindings> {
         let budget = BudgetTracker::new(self.budget);
         let source = self.source_mode.as_str();
@@ -634,6 +700,9 @@ impl Codegen {
         };
         let operation_id =
             crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?;
+        if let Some(operation_id_out) = operation_id_out {
+            *operation_id_out = Some(operation_id.as_str().to_owned());
+        }
         span.record("operation_id", operation_id.as_str());
         let mut resources = normalized.primary().graph().resources()?;
         if let Some(flat) = normalized.flat() {
@@ -785,7 +854,7 @@ impl Codegen {
         // `report.outputs` is replaced with the written-file entry below, so the
         // token-stream hash would be computed only to be thrown away.
         let policy = EmissionPolicy::new(false);
-        let emitted = self.generate_with_report_inner(policy)?;
+        let emitted = self.generate_with_report_inner_tracking(policy, None)?;
         publication.set_operation_id(emitted.generated.report.operation_id.as_deref());
         let mut report = emitted.generated.report;
         let publication_attempt = publication.publish_output(&emitted.artifact);
@@ -825,7 +894,7 @@ mod tests {
                 }],
             })
             .unwrap()
-            .generate_with_report_inner(EmissionPolicy::new(false))
+            .generate_with_report_inner_tracking(EmissionPolicy::new(false), None)
             .unwrap();
         assert_eq!(external.canonical_renders, 1);
         assert_eq!(external.module_tree_clones, 0);
@@ -845,7 +914,7 @@ mod tests {
         let adaptive = Codegen::default()
             .module_from_str(&source, "accounting_live")
             .unwrap()
-            .generate_with_report_inner(EmissionPolicy::new(false))
+            .generate_with_report_inner_tracking(EmissionPolicy::new(false), None)
             .unwrap();
         assert_eq!(adaptive.canonical_renders, 2);
         assert_eq!(adaptive.module_tree_clones, 1);
@@ -887,6 +956,8 @@ mod tests {
                 .with_max_level(tracing::Level::WARN)
                 .without_time()
                 .with_target(false)
+                // Keep parent-side substring assertions hermetic against ambient color variables.
+                .with_ansi(false)
                 .with_writer(std::io::stderr)
                 .finish();
             let _subscriber = tracing::subscriber::set_default(subscriber);
@@ -990,5 +1061,69 @@ mod tests {
                 .contains("duplicate live module path 'candidate.shared'"),
             "unexpected error: {error}",
         );
+    }
+
+    #[test]
+    fn single_candidate_generation_emits_selection_summary() {
+        const CHILD_ENV: &str = "PYO3_BINDGEN_SELECTION_SUMMARY_CHILD";
+        const TEST_NAME: &str =
+            "codegen::tests::single_candidate_generation_emits_selection_summary";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .without_time()
+                .with_target(false)
+                // The parent asserts plain-text `key=value` substrings; ANSI styling would split
+                // them, and the default depends on ambient `NO_COLOR`/`FORCE_COLOR`.
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            Codegen::default()
+                .modules_from_ir(crate::SchemaIr {
+                    modules: vec![crate::ModuleIr {
+                        name: "selection_summary".to_owned(),
+                        docstring: None,
+                        is_package: false,
+                        classes: vec![],
+                        enums: vec![],
+                        functions: vec![],
+                        properties: vec![],
+                        submodules: vec![],
+                        prelude: vec![],
+                        imports: vec![],
+                        type_vars: vec![],
+                    }],
+                })
+                .unwrap()
+                .generate_artifact_with_report()
+                .unwrap();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "selection-summary child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let summary = stderr
+            .lines()
+            .find(|line| line.contains("generation candidate selected"))
+            .unwrap_or_else(|| panic!("selection summary missing: {stderr}"));
+        for field in [
+            "operation_id=\"op:fnv1a64:",
+            "selected_candidate=\"single\"",
+            "candidate_bytes=",
+        ] {
+            assert!(summary.contains(field), "missing {field:?}: {summary}");
+        }
     }
 }

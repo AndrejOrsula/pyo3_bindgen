@@ -221,7 +221,7 @@ pub(crate) fn emit_candidates(
             "single"
         },
     );
-    if let Some(flat) = candidates.flat() {
+    let selected = if let Some(flat) = candidates.flat() {
         // Once normalization elects the adaptive model, exact canonical byte size remains the
         // authoritative selector. The proof-based early-winner optimization is intentionally
         // not performed here.
@@ -237,7 +237,15 @@ pub(crate) fn emit_candidates(
         )
     } else {
         candidate
-    }
+    };
+    let emitted = selected?;
+    tracing::debug!(
+        operation_id = policy.operation_id(),
+        selected_candidate = emitted.selected_model,
+        candidate_bytes = emitted.artifact.len(),
+        "generation candidate selected"
+    );
+    Ok(emitted)
 }
 
 /// Emit deterministic tokens and a report from a fully validated immutable plan.

@@ -1,4 +1,6 @@
-use pyo3_bindgen_engine::{Codegen, Config, ModuleIr, SchemaIr};
+use pyo3_bindgen_engine::{
+    Codegen, Config, GenerationBudget, ModuleIr, PyBindgenError, ResourceKind, SchemaIr,
+};
 
 fn schema() -> SchemaIr {
     SchemaIr {
@@ -61,4 +63,42 @@ fn empty_pre_identity_report_uses_the_stable_unavailable_identity() {
         serde_json::to_value(report).unwrap()["operation_id"],
         "unavailable"
     );
+}
+
+#[test]
+fn post_normalization_failure_carries_the_operation_id() {
+    let failure = Codegen::default()
+        .with_budget(GenerationBudget {
+            max_output_bytes: 1,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(SchemaIr {
+            modules: vec![ModuleIr {
+                name: "correlated_failure".to_owned(),
+                docstring: None,
+                is_package: false,
+                classes: vec![],
+                enums: vec![],
+                functions: vec![],
+                properties: vec![],
+                submodules: vec![],
+                prelude: vec![],
+                imports: vec![],
+                type_vars: vec![],
+            }],
+        })
+        .unwrap()
+        .generate_artifact_with_report_detailed()
+        .expect_err("one output byte must be insufficient");
+
+    assert!(matches!(
+        failure.error(),
+        PyBindgenError::ResourceLimitExceeded(error) if error.kind == ResourceKind::OutputBytes
+    ));
+    let operation_id = failure
+        .report()
+        .operation_id
+        .as_deref()
+        .expect("failure report must carry correlation identity");
+    assert!(operation_id.starts_with("op:fnv1a64:"));
 }

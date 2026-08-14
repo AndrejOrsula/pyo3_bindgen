@@ -125,12 +125,12 @@ pub use pyo3_bindgen_engine::{
     ArtifactWriteFailure, ArtifactWriteReceipt, BindingSource, ClassIr, Codegen, Config,
     DiagnosticSeverity, EnumAliasIr, EnumAliasReport, EnumIr, EnumKindIr, EnumReport,
     EnumVariantIr, EnumVariantPlan, EnumVariantReport, FunctionIr, FunctionKindIr,
-    GeneratedArtifact, GeneratedBindings, GeneratedCounts, GenerationBudget, GenerationDiagnostic,
-    GenerationReport, GenerationReportDocument, GenerationWork, GeneratorMetadata, ImportIr,
-    LiveModules, MethodKindIr, ModuleIr, ModuleReport, OutputMetadata, ParameterIr,
-    ParameterKindIr, PropertyIr, PyBindgenError, PyBindgenResult, PythonMetadata, ResourceKind,
-    ResourceLimitExceeded, ResourceMeasurementUnavailable, ResourcePhase, RustArtifact, SchemaIr,
-    SchemaSource, TextArtifact,
+    GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, GeneratedCounts,
+    GenerationBudget, GenerationDiagnostic, GenerationReport, GenerationReportDocument,
+    GenerationWork, GeneratorMetadata, ImportIr, LiveModules, MethodKindIr, ModuleIr, ModuleReport,
+    OutputMetadata, ParameterIr, ParameterKindIr, PropertyIr, PyBindgenError, PyBindgenResult,
+    PythonMetadata, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
+    ResourcePhase, RustArtifact, SchemaIr, SchemaSource, TextArtifact,
 };
 
 #[doc(hidden)]
