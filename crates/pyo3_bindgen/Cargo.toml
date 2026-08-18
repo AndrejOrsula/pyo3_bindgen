@@ -31,6 +31,9 @@ num-complex = [
     "pyo3_bindgen_engine/num-complex",
     "pyo3_bindgen_macros?/num-complex",
 ]
+# Publication fault injection and lock instrumentation for this workspace's own tests.
+# Never enable it for a published consumer: it exposes a way to fail a real publication.
+internal-test-hooks = ["pyo3_bindgen_engine/internal-test-hooks"]
 
 [package.metadata.docs.rs]
 all-features = true

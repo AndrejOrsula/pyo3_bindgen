@@ -140,14 +140,20 @@ pub use pyo3_bindgen_engine::ExternalIrSourceContext;
 pub use pyo3_bindgen_engine::{
     artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
     artifact_revalidation_identity_matches, conservative_casefold_identity_key,
-    existing_file_identity, inject_output_publication_failure_once,
-    inject_report_publication_failure_once, open_artifact_lock, open_ir_artifact_file,
-    publish_report, validate_windows_artifact_component, ArtifactLockSet, ArtifactPath,
-    ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity, DeliveryDurability, DeliveryKind,
-    DeliveryReceipt, DeliveryState, ExitClass, IrArtifactOpenError, OperationCode,
-    OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession,
-    ReportWriteAttempt, RunFailure, RunOutcome, RunState, TestPublicationFailure,
-    LOCK_OWNER_COUNTER,
+    existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
+    validate_windows_artifact_component, ArtifactLockSet, ArtifactPath, ArtifactPathKind,
+    ArtifactPaths, CurrentArtifactIdentity, DeliveryDurability, DeliveryKind, DeliveryReceipt,
+    DeliveryState, ExitClass, IrArtifactOpenError, OperationCode, OperationFailure,
+    PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession, ReportWriteAttempt,
+    RunFailure, RunOutcome, RunState,
+};
+
+/// Re-exported only for this workspace's own tests; see the engine's `internal-test-hooks` feature.
+#[cfg(feature = "internal-test-hooks")]
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::{
+    inject_output_publication_failure_once, inject_report_publication_failure_once,
+    TestPublicationFailure, LOCK_OWNER_COUNTER,
 };
 
 #[cfg(windows)]

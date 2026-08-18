@@ -1437,7 +1437,14 @@ fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
 
     // Explicit DFS avoids overflowing the process stack on valid, deeply chained
     // schemas. Each frame stores the next base edge to inspect.
-    for class in graph.keys() {
+    //
+    // Roots are visited in sorted order, not hash order: a schema containing more than one cycle
+    // reports whichever cycle is reached first, and `FxHashMap` iteration follows hash values that
+    // differ between 32- and 64-bit targets. Sorting makes the reported cycle, and its starting
+    // node, identical on every platform.
+    let mut roots = graph.keys().cloned().collect::<Vec<_>>();
+    roots.sort();
+    for class in &roots {
         if states.get(class) == Some(&VisitState::Complete) {
             continue;
         }

@@ -490,21 +490,7 @@ impl PublicationSession {
                 )),
             };
         }
-        let write_result = take_injected_output_failure().map_or_else(
-            || artifact.write_detailed(output.resolved()),
-            |failure| match failure {
-                TestPublicationFailure::NotPublished => Err(ArtifactWriteFailure::NotPublished(
-                    io::Error::other("injected output write failure"),
-                )),
-                TestPublicationFailure::DirectorySyncFailed => artifact
-                    .write_detailed(output.resolved())
-                    .map(|_| crate::artifact::ArtifactWriteReceipt {
-                        durability: ArtifactDurability::DirectorySyncFailed(io::Error::other(
-                            "injected output directory sync failure",
-                        )),
-                    }),
-            },
-        );
+        let write_result = write_output_artifact(artifact, output.resolved());
         let attempt = output_attempt(
             output.resolved(),
             artifact,
@@ -2272,21 +2258,7 @@ fn publish_report_inner(
         "writing generation report"
     );
     let artifact = TextArtifact::new(report_json);
-    let write_result = take_injected_report_failure().map_or_else(
-        || artifact.write_detailed(path.resolved()),
-        |failure| match failure {
-            TestPublicationFailure::NotPublished => Err(ArtifactWriteFailure::NotPublished(
-                io::Error::other("injected report write failure"),
-            )),
-            TestPublicationFailure::DirectorySyncFailed => artifact
-                .write_detailed(path.resolved())
-                .map(|_| crate::artifact::ArtifactWriteReceipt {
-                    durability: ArtifactDurability::DirectorySyncFailed(io::Error::other(
-                        "injected report directory sync failure",
-                    )),
-                }),
-        },
-    );
+    let write_result = write_report_artifact(&artifact, path.resolved());
     let identity = |durability| {
         delivery_receipt(
             DeliveryKind::Report,
@@ -2534,35 +2506,105 @@ mod interface_tests {
     }
 }
 
-/// Fault-injection selector used by the publication guarantee tests.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TestPublicationFailure {
-    NotPublished,
-    DirectorySyncFailed,
+/// Write the generated artifact, honouring an injected failure when the test hooks are compiled in.
+///
+/// A default build has no injection state at all: this reduces to the real write, and the selector
+/// type below does not exist. Exporting a way to fail a real publication is exactly what the
+/// `internal-test-hooks` feature keeps out of published crates.
+#[cfg(not(feature = "internal-test-hooks"))]
+fn write_output_artifact(
+    artifact: &RustArtifact,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    artifact.write_detailed(path)
 }
 
-thread_local! {
-    static INJECT_OUTPUT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-        const { std::cell::Cell::new(None) };
-    static INJECT_REPORT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-        const { std::cell::Cell::new(None) };
+#[cfg(not(feature = "internal-test-hooks"))]
+fn write_report_artifact(
+    artifact: &TextArtifact,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    artifact.write_detailed(path)
 }
 
-#[doc(hidden)]
-pub fn inject_output_publication_failure_once(failure: TestPublicationFailure) {
-    INJECT_OUTPUT_FAILURE.with(|slot| slot.set(Some(failure)));
+#[cfg(feature = "internal-test-hooks")]
+mod test_hooks {
+    use super::{ArtifactDurability, ArtifactWriteFailure, Path, RustArtifact, TextArtifact};
+    use crate::artifact::ArtifactWriteReceipt;
+    use std::io;
+
+    /// Fault-injection selector used by the publication guarantee tests.
+    #[doc(hidden)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TestPublicationFailure {
+        NotPublished,
+        DirectorySyncFailed,
+    }
+
+    thread_local! {
+        static INJECT_OUTPUT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
+            const { std::cell::Cell::new(None) };
+        static INJECT_REPORT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[doc(hidden)]
+    pub fn inject_output_publication_failure_once(failure: TestPublicationFailure) {
+        INJECT_OUTPUT_FAILURE.with(|slot| slot.set(Some(failure)));
+    }
+
+    #[doc(hidden)]
+    pub fn inject_report_publication_failure_once(failure: TestPublicationFailure) {
+        INJECT_REPORT_FAILURE.with(|slot| slot.set(Some(failure)));
+    }
+
+    fn injected(
+        failure: TestPublicationFailure,
+        write: impl Fn() -> Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
+        what: &'static str,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        match failure {
+            TestPublicationFailure::NotPublished => Err(ArtifactWriteFailure::NotPublished(
+                io::Error::other(format!("injected {what} write failure")),
+            )),
+            TestPublicationFailure::DirectorySyncFailed => write().map(|_| ArtifactWriteReceipt {
+                durability: ArtifactDurability::DirectorySyncFailed(io::Error::other(format!(
+                    "injected {what} directory sync failure"
+                ))),
+            }),
+        }
+    }
+
+    pub(super) fn write_output_artifact(
+        artifact: &RustArtifact,
+        path: &Path,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        INJECT_OUTPUT_FAILURE
+            .with(std::cell::Cell::take)
+            .map_or_else(
+                || artifact.write_detailed(path),
+                |failure| injected(failure, || artifact.write_detailed(path), "output"),
+            )
+    }
+
+    pub(super) fn write_report_artifact(
+        artifact: &TextArtifact,
+        path: &Path,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        INJECT_REPORT_FAILURE
+            .with(std::cell::Cell::take)
+            .map_or_else(
+                || artifact.write_detailed(path),
+                |failure| injected(failure, || artifact.write_detailed(path), "report"),
+            )
+    }
 }
 
-#[doc(hidden)]
-pub fn inject_report_publication_failure_once(failure: TestPublicationFailure) {
-    INJECT_REPORT_FAILURE.with(|slot| slot.set(Some(failure)));
-}
+#[cfg(feature = "internal-test-hooks")]
+pub use test_hooks::{
+    inject_output_publication_failure_once, inject_report_publication_failure_once,
+    TestPublicationFailure,
+};
 
-fn take_injected_output_failure() -> Option<TestPublicationFailure> {
-    INJECT_OUTPUT_FAILURE.with(std::cell::Cell::take)
-}
-
-fn take_injected_report_failure() -> Option<TestPublicationFailure> {
-    INJECT_REPORT_FAILURE.with(std::cell::Cell::take)
-}
+#[cfg(feature = "internal-test-hooks")]
+use test_hooks::{write_output_artifact, write_report_artifact};

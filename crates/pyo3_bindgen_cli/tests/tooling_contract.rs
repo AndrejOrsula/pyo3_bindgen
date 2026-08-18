@@ -415,3 +415,95 @@ fn excluded_package_names_exist_in_the_workspace() {
         }
     }
 }
+
+/// Collect the names re-exported by `#[doc(hidden)] pub use` blocks in one crate root, skipping
+/// blocks gated behind `internal-test-hooks`.
+fn unconditional_hidden_exports(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(offset) = rest.find("#[doc(hidden)]") {
+        let preceding = &rest[..offset];
+        let block_is_test_gated = preceding
+            .lines()
+            .rev()
+            .take_while(|line| line.trim_start().starts_with("#[") || line.trim().is_empty())
+            .any(|line| line.contains("internal-test-hooks"));
+        let after = &rest[offset..];
+        let Some(end) = after.find(';') else { break };
+        let item = &after[..end];
+        rest = &after[end..];
+        if block_is_test_gated || !item.contains("pub use") {
+            continue;
+        }
+        let list = item.split_once('{').map_or_else(
+            || item.rsplit("::").next().unwrap_or_default(),
+            |(_, tail)| tail,
+        );
+        for name in list.split(',') {
+            let name = name.trim().trim_end_matches('}').trim();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `#[doc(hidden)]` re-exports are a real semver surface on two published crates, so their
+/// membership must change deliberately. Publication fault injection and the lock-owner counter
+/// must never appear here: they are reachable only behind `internal-test-hooks`, which no
+/// published consumer enables.
+#[test]
+fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
+    const TEST_ONLY: [&str; 4] = [
+        "LOCK_OWNER_COUNTER",
+        "TestPublicationFailure",
+        "inject_output_publication_failure_once",
+        "inject_report_publication_failure_once",
+    ];
+    let root = workspace_root();
+    let engine = fs::read_to_string(root.join("crates/pyo3_bindgen_engine/src/lib.rs"))
+        .expect("engine crate root should exist");
+    let facade = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
+        .expect("facade crate root should exist");
+
+    let engine_hidden = unconditional_hidden_exports(&engine);
+    let facade_hidden = unconditional_hidden_exports(&facade);
+    assert_eq!(
+        engine_hidden.len(),
+        39,
+        "engine hidden surface changed; review it as a public-API change: {engine_hidden:?}"
+    );
+    assert_eq!(
+        facade_hidden.len(),
+        37,
+        "facade hidden surface changed; review it as a public-API change: {facade_hidden:?}"
+    );
+
+    for name in TEST_ONLY {
+        assert!(
+            !engine_hidden.contains(&name.to_owned()),
+            "{name} must stay behind the `internal-test-hooks` feature in the engine"
+        );
+        assert!(
+            !facade_hidden.contains(&name.to_owned()),
+            "{name} must stay behind the `internal-test-hooks` feature in the facade"
+        );
+        assert!(
+            engine.contains(name) && facade.contains(name),
+            "{name} should still be re-exported behind the feature"
+        );
+    }
+
+    // The facade omits exactly the engine-only publication target types.
+    let facade_only: Vec<_> = facade_hidden
+        .iter()
+        .filter(|name| !engine_hidden.contains(name))
+        .collect();
+    assert!(
+        facade_only.is_empty(),
+        "facade must not widen the hidden surface beyond the engine: {facade_only:?}"
+    );
+}

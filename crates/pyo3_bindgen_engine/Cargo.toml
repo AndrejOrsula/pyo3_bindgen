@@ -53,6 +53,9 @@ windows-sys = { workspace = true, features = [
 default = []
 numpy = []
 num-complex = ["pyo3/num-complex"]
+# Publication fault injection and lock instrumentation for this workspace's own tests.
+# Never enable it for a published consumer: it exposes a way to fail a real publication.
+internal-test-hooks = []
 
 [[bench]]
 name = "bindgen"

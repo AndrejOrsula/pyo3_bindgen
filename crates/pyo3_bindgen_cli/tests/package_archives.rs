@@ -21,9 +21,14 @@ const FACADE_PACKAGE_PATCHES: &[&str] = &["pyo3_bindgen_engine", "pyo3_bindgen_m
 const MACRO_PACKAGE_PATCHES: &[&str] = &["pyo3_bindgen_engine"];
 const CLI_PACKAGE_PATCHES: &[&str] =
     &["pyo3_bindgen", "pyo3_bindgen_engine", "pyo3_bindgen_macros"];
-const CARGO_TIMEOUT: Duration = Duration::from_secs(180);
-const CONSUMER_TIMEOUT: Duration = Duration::from_secs(180);
-const CLI_PROCESS_TIMEOUT: Duration = Duration::from_secs(45);
+// These bounds exist to catch a hung child, not to assert build performance. Each nested `cargo`
+// call compiles PyO3 and the packaged crate from scratch, so a busy machine or a fresh toolchain
+// can legitimately take several minutes: a tight bound turns that into a spurious failure, which
+// is exactly what a 180-second version did three times on a loaded machine while passing when
+// run alone. Keep them generous enough that only a real hang trips them.
+const CARGO_TIMEOUT: Duration = Duration::from_secs(900);
+const CONSUMER_TIMEOUT: Duration = Duration::from_secs(900);
+const CLI_PROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 const CLI_LONG_FLAGS: &[&str] = &[
     "--blocklist-name",
     "--check",
