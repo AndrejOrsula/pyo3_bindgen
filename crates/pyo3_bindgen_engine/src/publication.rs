@@ -1422,11 +1422,6 @@ pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn windows_file_system_uppercase(input: &[u16]) -> io::Result<Vec<u16>> {
-    use std::ptr;
-    use windows_sys::Win32::Globalization::{
-        LCMapStringEx, LCMAP_UPPERCASE, LOCALE_NAME_INVARIANT,
-    };
-
     let mut output = Vec::with_capacity(input.len());
     let mut segment_start = 0;
     let mut index = 0;

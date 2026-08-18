@@ -129,9 +129,9 @@ fi
 
 note "public tag parity OK: ${expected_tag} -> ${head_commit}"
 note "running locked Rust ${RUST_TOOLCHAIN} package gate (default features)"
-"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude examples --locked
+"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude pyo3_bindgen_examples --locked
 note "running locked Rust ${RUST_TOOLCHAIN} package gate (all features)"
-"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude examples --all-features --locked
+"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude pyo3_bindgen_examples --all-features --locked
 final_head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
 [[ "$final_head_commit" == "$head_commit" ]] || die "HEAD changed during preflight: started at ${head_commit}, ended at ${final_head_commit}"
 final_tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"

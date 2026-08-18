@@ -1,5 +1,5 @@
 [package]
-name = "examples"
+name = "pyo3_bindgen_examples"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

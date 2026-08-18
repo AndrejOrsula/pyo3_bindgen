@@ -721,7 +721,9 @@ fn parent_directory_durability(parent: &Path) -> ArtifactDurability {
     }
 }
 
-#[cfg(test)]
+// Only the Unix parent-directory sync path can have its failure injected, and the tests that
+// do so are themselves Unix-only.
+#[cfg(all(test, unix))]
 fn inject_parent_directory_sync_failure() {
     INJECT_PARENT_DIRECTORY_SYNC_FAILURE.with(|failure| failure.set(true));
 }

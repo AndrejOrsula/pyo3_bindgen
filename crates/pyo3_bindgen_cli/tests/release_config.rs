@@ -967,7 +967,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .find("unset CARGO_REGISTRY_TOKEN")
         .expect("release preflight should discard the crates.io token before packaging");
     let package_position = release_preflight
-        .find("package --workspace --exclude examples --locked")
+        .find("package --workspace --exclude pyo3_bindgen_examples --locked")
         .expect("release preflight should package the workspace");
     assert!(
         token_check_position < token_unset_position && token_unset_position < package_position,

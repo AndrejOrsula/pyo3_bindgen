@@ -583,7 +583,7 @@ pub(crate) fn load_external_schema_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
 
     const VALID_IR: &[u8] = b"{\"modules\":[]}\n";
 
@@ -760,6 +760,7 @@ mod tests {
     fn same_inode_rewrites_during_and_after_read_cannot_change_captured_bytes() {
         use std::{
             fs::{self, File, OpenOptions},
+            io::Write,
             os::unix::fs::MetadataExt,
             path::PathBuf,
         };

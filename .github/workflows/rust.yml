@@ -101,7 +101,7 @@ jobs:
         if: ${{ matrix.toolchain == 'stable' }}
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo hack --workspace --exclude examples --feature-powerset --locked check --all-targets
+        run: cargo hack --workspace --exclude pyo3_bindgen_examples --feature-powerset --locked check --all-targets
       - name: stable | individual feature consumers
         if: ${{ matrix.toolchain == 'stable' }}
         env:

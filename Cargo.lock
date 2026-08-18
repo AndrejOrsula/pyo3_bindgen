@@ -308,14 +308,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
 
 [[package]]
-name = "examples"
-version = "0.6.0"
-dependencies = [
- "pyo3",
- "pyo3_bindgen",
-]
-
-[[package]]
 name = "float-cmp"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,6 +666,14 @@ dependencies = [
  "typed-builder",
  "unicode-normalization",
  "windows-sys",
+]
+
+[[package]]
+name = "pyo3_bindgen_examples"
+version = "0.6.0"
+dependencies = [
+ "pyo3",
+ "pyo3_bindgen",
 ]
 
 [[package]]

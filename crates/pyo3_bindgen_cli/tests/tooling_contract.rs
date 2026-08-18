@@ -359,3 +359,59 @@ mod unix {
         );
     }
 }
+
+/// Every `--exclude <package>` in CI and release scripts must name a real
+/// workspace member. A silently stale name is not a cargo error: the exclusion simply stops
+/// applying, so a package the release gate believes it skipped is built, tested, and packaged.
+#[test]
+fn excluded_package_names_exist_in_the_workspace() {
+    let root = workspace_root();
+    let manifest =
+        fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
+    // `members` and `default-members` repeat the same paths, so collect the declared package names
+    // through a set rather than trusting either list's length.
+    let mut members = manifest
+        .lines()
+        .filter_map(|line| {
+            let path = line.trim().trim_end_matches(',').trim_matches('"');
+            (path.starts_with("crates/") || path == "examples").then_some(path)
+        })
+        .map(|path| {
+            let member = fs::read_to_string(root.join(path).join("Cargo.toml"))
+                .unwrap_or_else(|_| panic!("workspace member {path} should have a manifest"));
+            member
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("name = "))
+                .map(|name| name.trim().trim_matches('"').to_owned())
+                .unwrap_or_else(|| panic!("workspace member {path} should declare a name"))
+        })
+        .collect::<Vec<_>>();
+    members.sort();
+    members.dedup();
+    assert_eq!(
+        members,
+        [
+            "pyo3_bindgen",
+            "pyo3_bindgen_cli",
+            "pyo3_bindgen_engine",
+            "pyo3_bindgen_examples",
+            "pyo3_bindgen_macros",
+        ],
+        "workspace membership changed; update every `--exclude` site with it"
+    );
+
+    for relative in [".github/workflows/rust.yml", "scripts/release-preflight.sh"] {
+        let text = fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|_| panic!("{relative} should exist"));
+        for (offset, _) in text.match_indices("--exclude ") {
+            let excluded = text[offset + "--exclude ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            assert!(
+                members.iter().any(|member| member == excluded),
+                "{relative} excludes `{excluded}`, which is not a workspace member: {members:?}"
+            );
+        }
+    }
+}

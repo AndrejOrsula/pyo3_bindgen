@@ -26,12 +26,11 @@ unicode-normalization = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# Exactly the features this crate imports. Declaring more would silently satisfy a dependency's
+# missing declaration through feature unification, hiding a crate that cannot build on its own.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Globalization",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
