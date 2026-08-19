@@ -139,12 +139,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Native lanes track the CPython minor series, not the release packaging patch:
+          # `actions/setup-python` only offers the patches its runner images ship, and 3.10.20
+          # exists for neither macOS 15 on arm64 nor Windows 2025. The exact 3.10.20 interpreter
+          # stays pinned where it is load-bearing, in `publish.yml` and the release scripts.
           - label: windows-cpython
             os: windows-2025
-            python: "3.10.20"
+            python: "3.10"
           - label: macos-cpython
             os: macos-15
-            python: "3.10.20"
+            python: "3.10"
           - label: linux-free-threaded
             os: ubuntu-24.04
             python: "3.14.0t"

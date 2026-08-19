@@ -568,7 +568,14 @@ mod tests {
             let restore = builtins.setattr("__import__", tracker.getattr("original").unwrap());
             restore.expect("import hook restores");
             result.expect("pure emission succeeds");
-            assert_eq!(tracker.getattr("calls").unwrap().len().unwrap(), 0);
+            // Report the offending module names, not just a count: this invariant has held on
+            // GIL builds while failing on free-threaded ones, and a bare count says nothing
+            // about which import to chase.
+            let calls: Vec<String> = tracker.getattr("calls").unwrap().extract().unwrap();
+            assert!(
+                calls.is_empty(),
+                "emission must not import host modules, but imported {calls:?}"
+            );
         });
     }
 }

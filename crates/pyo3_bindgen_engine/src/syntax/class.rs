@@ -997,40 +997,46 @@ impl Class {
             let is_dataclass = class_dict
                 .get_item(pyo3::intern!(py, "__dataclass_fields__"))
                 .is_ok();
-            let raw_annotations = match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
-                Ok(raw_annotations) => raw_annotations,
-                Err(_) if py.version_info() >= (3, 14) => {
-                    let lazy_annotations = (|| {
-                        let kwargs = pyo3::types::PyDict::new(py);
-                        kwargs.set_item(
-                            pyo3::intern!(py, "format"),
-                            Function::annotationlib_string_format(py)?,
-                        )?;
-                        crate::runtime_sentinels::attr(
-                            py,
-                            crate::runtime_sentinels::StdlibModule::Annotationlib,
-                            "get_annotations",
-                        )?
-                        .call((&owner,), Some(&kwargs))
-                    })();
-                    match lazy_annotations {
-                        Ok(annotations) => annotations,
-                        Err(_) => {
-                            crate::report::warn(
-                                diagnostics,
-                                "class_annotations_unreadable",
-                                owner_path.to_py(),
-                                format!(
-                                    "Class '{owner_path}' has unreadable deferred annotations. \
-                                         Its annotated fields will not be generated for \
-                                         '{class_name}'."
-                                ),
-                            );
-                            continue;
-                        }
+            // Under PEP 649 the deferred path must be tried *first*. Reading `__annotations__`
+            // succeeds on 3.14 precisely by running `__annotate__`, which executes the annotation
+            // expressions; guarding the `annotationlib` call behind that read failing meant the
+            // safe path was never taken and generation evaluated user code. `Function::signature`
+            // already orders this correctly for callables.
+            let raw_annotations = if py.version_info() >= (3, 14) {
+                let lazy_annotations = (|| {
+                    let kwargs = pyo3::types::PyDict::new(py);
+                    kwargs.set_item(
+                        pyo3::intern!(py, "format"),
+                        Function::annotationlib_string_format(py)?,
+                    )?;
+                    crate::runtime_sentinels::attr(
+                        py,
+                        crate::runtime_sentinels::StdlibModule::Annotationlib,
+                        "get_annotations",
+                    )?
+                    .call((&owner,), Some(&kwargs))
+                })();
+                match lazy_annotations {
+                    Ok(annotations) => annotations,
+                    Err(_) => {
+                        crate::report::warn(
+                            diagnostics,
+                            "class_annotations_unreadable",
+                            owner_path.to_py(),
+                            format!(
+                                "Class '{owner_path}' has unreadable deferred annotations. \
+                                     Its annotated fields will not be generated for \
+                                     '{class_name}'."
+                            ),
+                        );
+                        continue;
                     }
                 }
-                Err(_) => continue,
+            } else {
+                match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
+                    Ok(raw_annotations) => raw_annotations,
+                    Err(_) => continue,
+                }
             };
             let Ok(items) = raw_annotations
                 .call_method0(pyo3::intern!(py, "items"))

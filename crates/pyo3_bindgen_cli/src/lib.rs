@@ -717,7 +717,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        directory
+        // Publication reports the resolved path, so the expected paths derived from this directory
+        // must be resolved too. On macOS `env::temp_dir()` sits under `/var`, a symlink to
+        // `/private/var`, which otherwise makes every delivery-path assertion fail there alone.
+        std::fs::canonicalize(&directory).unwrap_or(directory)
     }
 
     fn external_ir_cli_args(output: &Path, report: &Path) -> CliArgs {

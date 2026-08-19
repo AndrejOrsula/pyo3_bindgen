@@ -539,7 +539,18 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
                 py.import(pyo3::intern!(py, "types"))?,
                 "types",
                 &["GenericAlias", "UnionType"],
-                &[("GenericAlias", "types", "GenericAlias")],
+                // `types.GenericAlias` only exists from 3.9 on. Anchoring it unconditionally
+                // conflates "absent because the interpreter predates it" with "replaced by
+                // something else", which is the only thing this check exists to catch, and made
+                // priming refuse outright on 3.8. Where the attribute exists it is still anchored,
+                // so a deleted or substituted one is still rejected. `UnionType` is deliberately
+                // eager-only: it arrives in 3.10 and both consumers already degrade to `false`
+                // when it is missing.
+                if py.version_info() >= (3, 9) {
+                    &[("GenericAlias", "types", "GenericAlias")]
+                } else {
+                    &[]
+                },
             )?,
             pkgutil: ModuleSnapshot::capture_validated(
                 py.import(pyo3::intern!(py, "pkgutil"))?,

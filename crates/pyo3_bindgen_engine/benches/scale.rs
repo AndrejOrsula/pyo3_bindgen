@@ -4,6 +4,12 @@ use pyo3_bindgen_engine::{
 };
 use std::time::Duration;
 
+/// Whether the interpreter this bench binary embeds can import `module`.
+fn importable(module: &str) -> bool {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| py.import(module).is_ok())
+}
+
 fn empty_module(name: impl Into<String>) -> ModuleIr {
     ModuleIr {
         name: name.into(),
@@ -145,15 +151,27 @@ fn scale_benchmarks(criterion: &mut Criterion) {
                 .unwrap()
         });
     });
-    live.bench_function("numpy_live", |bench| {
-        bench.iter(|| {
-            Codegen::default()
-                .module_name(black_box("numpy"))
-                .unwrap()
-                .generate()
-                .unwrap()
+    // `cargo test --all-targets` runs benches in test mode, so this heavy target must follow the
+    // same contract as the compile sweep: skip when the package is absent, and fail closed only
+    // when the caller declares it required. Most CI lanes install no third-party Python packages,
+    // and an unconditional `numpy` bench turned every one of them red.
+    if importable("numpy") {
+        live.bench_function("numpy_live", |bench| {
+            bench.iter(|| {
+                Codegen::default()
+                    .module_name(black_box("numpy"))
+                    .unwrap()
+                    .generate()
+                    .unwrap()
+            });
         });
-    });
+    } else {
+        assert!(
+            std::env::var_os("PYO3_BINDGEN_REQUIRE_HEAVY").is_none(),
+            "PYO3_BINDGEN_REQUIRE_HEAVY is set but the numpy live workload cannot import numpy"
+        );
+        eprintln!("skipping scale_live/numpy_live: numpy is not importable");
+    }
     live.finish();
 }
 

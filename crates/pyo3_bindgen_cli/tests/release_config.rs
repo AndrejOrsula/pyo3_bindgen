@@ -448,13 +448,20 @@ exec "${RELEASE_TEST_REAL_PYTHON:?}" "$@"
         .nth(1)
         .expect("rustc should report a version")
         .to_owned();
-    assert!(
-        rust_version.split('.').count() == 3
-            && rust_version
-                .split('.')
-                .all(|component| component.parse::<u64>().is_ok()),
-        "current rustc version must be exact X.Y.Z, got {rust_version}"
-    );
+    // The version is only an input for building a valid exact-version toolchain override; this
+    // test is about how the release scripts stabilize relative tool paths before `cd`. A
+    // pre-release toolchain such as `1.99.0-beta.1` has no exact `X.Y.Z` spelling, so the
+    // precondition cannot be met and the honest outcome is a skip, not a failure.
+    let exact_version = rust_version.split('.').count() == 3
+        && rust_version
+            .split('.')
+            .all(|component| component.parse::<u64>().is_ok());
+    if !exact_version {
+        eprintln!(
+            "skipping release script override test: rustc reports {rust_version}, not an exact X.Y.Z"
+        );
+        return;
+    }
 
     let mut python_candidates = Vec::<OsString>::new();
     if let Some(configured) = std::env::var_os("PYO3_PYTHON") {
