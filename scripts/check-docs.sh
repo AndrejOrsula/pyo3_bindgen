@@ -38,6 +38,8 @@ if missing_from_index:
     names = ", ".join(path.relative_to(root).as_posix() for path in missing_from_index)
     raise SystemExit(f"active Markdown documents missing from docs/README.md: {names}")
 
+
+
 errors = []
 for source in sorted({index.resolve(), *indexed}):
     if not source.is_file():

@@ -1,10 +1,11 @@
-<!-- policy-matrix: format=markdown-table; schema=1; row-identity=Index; one-control-per-row=true -->
+<!-- policy-matrix: format=markdown-table; row-identity=Index; one-control-per-row=true -->
+
 # Configuration, CLI, Macro, and Consumer Policy Matrix
 
 This is the indexed policy source for the public `Config` fields, the CLI, the
-procedural macro, and names that generated code requires from its consumer.
-Each row has one control and one exact behavior statement. `Source-mode
-applicability` is `live`, `external-ir`, `both`, or `n/a`; `none` is an
+procedural macro, names that generated code requires from its consumer, and
+workspace-internal controls that are published but unsupported for consumers.
+Each row has one control and one exact behavior statement. `Source-mode applicability` is `live`, `external-ir`, `both`, or `n/a`; `none` is an
 explicit empty conflict or dependency entry.
 
 ## Indexed policy rows
@@ -77,3 +78,4 @@ explicit empty conflict or dependency entry.
 | DEP-001 | consumer-dependency | `generated ::pyo3` | none | Generated bindings always reference the consumer's `pyo3` crate directly, so the consumer declares the compatible `pyo3` dependency itself. | `pyo3_bindgen_engine::syntax` | required | both | none | `pyo3 = "0.29"` directly in the consumer |
 | DEP-002 | consumer-dependency | `feature:numpy -> ::numpy::PyUntypedArray` | none | With generator feature `numpy`, map unknown-dtype `numpy.ndarray` annotations to `::numpy::PyUntypedArray`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `numpy = "0.29"` directly in the consumer |
 | DEP-003 | consumer-dependency | `feature:num-complex -> ::num_complex::Complex64` | none | With generator feature `num-complex`, map Python `complex` annotations to `::num_complex::Complex64`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `num-complex = "0.4"` directly in the consumer and PyO3 feature `num-complex` |
+| INT-001 | workspace-internal | `feature:internal-test-hooks` | none | Workspace-internal only, and unsupported for consumers: it exposes publication fault injection and the lock-owner counter, so enabling it lets a caller fail the next real publication on its thread. A default build compiles neither the hooks nor their state. The CLI requests it through a dev-dependency on the facade, which keeps it out of the binary the CLI publishes. | `pyo3_bindgen_engine::publication`; re-exported by `pyo3_bindgen` | feature disabled | both | none | none; never enable it in a consumer |

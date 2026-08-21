@@ -13,4 +13,5 @@ Compatibility pointer:
 
 - [External IR schema additions](EXTERNAL_IR_SCHEMA_ADDITIONS.md): schema evolution history for external IR.
 
-For implementation behavior, precedence is code and tests, then the external-IR contract, then overview or release prose. Update the lowering contract and its compile oracles together when external-IR behavior changes. Run `scripts/check-docs.sh` after changing the active index or local Markdown links.
+For implementation behavior, precedence is code and tests, then the external-IR contract, then overview or release prose. Update the lowering contract and its compile oracles together when external-IR behavior changes. Run `scripts/check-docs.sh` after changing the active index, local Markdown links, or the set of
+root-level Markdown documents; every root document except `README.md` and `SECURITY.md` must be

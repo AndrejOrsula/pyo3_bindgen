@@ -11,6 +11,7 @@ const MATRIX: &str = include_str!("../../../docs/CONFIG_CLI_POLICY_MATRIX.md");
 const CONFIG_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/config.rs");
 const FACADE_MANIFEST: &str = include_str!("../../pyo3_bindgen/Cargo.toml");
 const ENGINE_MANIFEST: &str = include_str!("../../pyo3_bindgen_engine/Cargo.toml");
+const CLI_MANIFEST: &str = include_str!("../Cargo.toml");
 const MACRO_SOURCE: &str = include_str!("../../pyo3_bindgen_macros/src/lib.rs");
 const SYNTAX_CLASS_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/syntax/class.rs");
 const TYPE_EMISSION_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/typing/into_rs.rs");
@@ -499,6 +500,7 @@ fn assert_complete_row_schema(rows: &[PolicyRow]) {
         "cli-flag",
         "macro-policy",
         "consumer-dependency",
+        "workspace-internal",
     ];
     let allowed_applicability = ["live", "external-ir", "both", "n/a"];
 
@@ -726,6 +728,38 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     );
     assert!(TYPE_EMISSION_SOURCE.contains("::numpy::PyUntypedArray"));
     assert!(TYPE_EMISSION_SOURCE.contains("::num_complex::Complex64"));
+
+    let internal_rows = rows_by_kind(&rows, "workspace-internal");
+    assert_eq!(
+        internal_rows.keys().cloned().collect::<BTreeSet<_>>(),
+        ["feature:internal-test-hooks"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "every workspace-internal control needs exactly one matrix row"
+    );
+    assert!(
+        ENGINE_MANIFEST
+            .lines()
+            .any(|line| line.trim() == "internal-test-hooks = []")
+            && FACADE_MANIFEST.lines().any(|line| {
+                line.trim() == "internal-test-hooks = [\"pyo3_bindgen_engine/internal-test-hooks\"]"
+            }),
+        "the internal test hooks must stay a declared, non-default feature of engine and facade"
+    );
+    assert!(
+        !FACADE_MANIFEST.contains("default = [\"internal-test-hooks\"")
+            && !ENGINE_MANIFEST.contains("default = [\"internal-test-hooks\""),
+        "publication fault injection must never reach a default build"
+    );
+    assert!(
+        CLI_MANIFEST.contains("[dev-dependencies]")
+            && CLI_MANIFEST
+                .split("[dev-dependencies]")
+                .nth(1)
+                .is_some_and(|section| section.contains("features = [\"internal-test-hooks\"]")),
+        "the CLI must request the internal test hooks as a dev-dependency only"
+    );
 }
 
 fn minimal_ir_json() -> String {
