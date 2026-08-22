@@ -1391,97 +1391,57 @@ pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
     use std::os::windows::ffi::OsStrExt;
 
     let encoded = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    let uppercase = windows_file_system_uppercase(&encoded).map_err(|err| {
-        format!(
-            "Failed to normalize Windows artifact identity {}: {err}",
-            path.display()
-        )
-    })?;
-    Ok(uppercase.into_iter().flat_map(u16::to_le_bytes).collect())
+    Ok(utf16_uppercase_fold(&encoded)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect())
+}
+
+/// Ordinal uppercase fold over UTF-16 code units, used for the Windows identity key.
+///
+/// This is deliberately not a locale mapping and not a normalization. Windows file systems compare
+/// names by upcasing each code point through a frozen table, so this applies Unicode uppercase to
+/// each scalar value and leaves everything else exactly as it was found. Two properties the callers
+/// depend on follow from that, and both are pinned by the tests below:
+///
+/// - Greek capital sigma and Greek final sigma fold together, because a case-insensitive volume
+///   treats them as one name and a collision between them must be refused rather than missed.
+/// - `İ` stays distinct from a decomposed `i` followed by a combining dot above, because no
+///   normalization runs here. The Unix key in [`conservative_casefold_identity_key`] normalizes and
+///   therefore merges that pair, which is why the two platforms cannot share one key.
+///
+/// Unpaired surrogates are preserved verbatim rather than replaced, so two paths that differ only
+/// in an unpaired surrogate keep distinct keys instead of colliding on a replacement character.
+///
+/// The fold is conservative in one direction only. Unicode full uppercase can expand one scalar
+/// into several, so `ß` folds to `SS` where a file system's simple upcase table leaves it alone.
+/// That can refuse a pair of names the volume would have accepted as distinct; it cannot miss a
+/// collision, which is the direction that matters for a key guarding artifact writes.
+///
+/// It stays compiled on every target rather than behind `cfg(windows)` so that the tests which pin
+/// those properties run in the ordinary local suite. The previous implementation asked the
+/// operating system, which meant no local gate could observe its behavior at all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn utf16_uppercase_fold(input: &[u16]) -> Vec<u16> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut buffer = [0_u16; 2];
+    for decoded in char::decode_utf16(input.iter().copied()) {
+        match decoded {
+            Ok(scalar) => {
+                for upper in scalar.to_uppercase() {
+                    output.extend_from_slice(upper.encode_utf16(&mut buffer));
+                }
+            }
+            Err(unpaired) => output.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    output
 }
 
 #[cfg(not(any(unix, windows)))]
 #[doc(hidden)]
 pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
     Ok(path.to_string_lossy().into_owned().into_bytes())
-}
-
-#[cfg(windows)]
-fn windows_file_system_uppercase(input: &[u16]) -> io::Result<Vec<u16>> {
-    let mut output = Vec::with_capacity(input.len());
-    let mut segment_start = 0;
-    let mut index = 0;
-    while index < input.len() {
-        let segment_len = match input[index] {
-            0xd800..=0xdbff if matches!(input.get(index + 1), Some(0xdc00..=0xdfff)) => 2,
-            0xd800..=0xdfff => {
-                append_windows_uppercase_segment(&input[segment_start..index], &mut output)?;
-                output.push(input[index]);
-                index += 1;
-                segment_start = index;
-                continue;
-            }
-            _ => 1,
-        };
-        index += segment_len;
-    }
-    append_windows_uppercase_segment(&input[segment_start..], &mut output)?;
-    Ok(output)
-}
-
-#[cfg(windows)]
-fn append_windows_uppercase_segment(input: &[u16], output: &mut Vec<u16>) -> io::Result<()> {
-    use std::ptr;
-    use windows_sys::Win32::Globalization::{
-        LCMapStringEx, LCMAP_UPPERCASE, LOCALE_NAME_INVARIANT,
-    };
-
-    if input.is_empty() {
-        return Ok(());
-    }
-    let input_len = i32::try_from(input.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Windows artifact identity exceeds the NLS API length limit",
-        )
-    })?;
-    let required = unsafe {
-        LCMapStringEx(
-            LOCALE_NAME_INVARIANT,
-            LCMAP_UPPERCASE,
-            input.as_ptr(),
-            input_len,
-            ptr::null_mut(),
-            0,
-            ptr::null(),
-            ptr::null(),
-            0,
-        )
-    };
-    if required == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let start = output.len();
-    output.resize(start + required as usize, 0);
-    let written = unsafe {
-        LCMapStringEx(
-            LOCALE_NAME_INVARIANT,
-            LCMAP_UPPERCASE,
-            input.as_ptr(),
-            input_len,
-            output[start..].as_mut_ptr(),
-            required,
-            ptr::null(),
-            ptr::null(),
-            0,
-        )
-    };
-    if written == 0 {
-        output.truncate(start);
-        return Err(io::Error::last_os_error());
-    }
-    output.truncate(start + written as usize);
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -2339,6 +2299,80 @@ pub fn publish_report(
     recovery: bool,
 ) -> ReportWriteAttempt {
     publish_report_inner(&publication.paths, report, recovery)
+}
+
+#[cfg(test)]
+mod identity_fold_tests {
+    use super::utf16_uppercase_fold;
+
+    fn fold(text: &str) -> Vec<u16> {
+        utf16_uppercase_fold(&text.encode_utf16().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn greek_final_sigma_folds_onto_capital_sigma() {
+        assert_eq!(fold("\u{3a3}.rs"), fold("\u{3c2}.rs"));
+        assert_eq!(fold("\u{3c3}.rs"), fold("\u{3c2}.rs"));
+    }
+
+    #[test]
+    fn dotted_capital_i_stays_distinct_from_a_decomposed_lowercase_i() {
+        assert_ne!(fold("\u{130}.rs"), fold("i\u{307}.rs"));
+    }
+
+    #[test]
+    fn ascii_and_non_basic_plane_case_pairs_fold_together() {
+        assert_eq!(fold("bindings.rs"), fold("BINDINGS.RS"));
+        // Deseret small letter long I and its capital, which need surrogate pairs.
+        assert_eq!(fold("\u{10428}.rs"), fold("\u{10400}.rs"));
+    }
+
+    #[test]
+    fn unpaired_surrogates_survive_verbatim_and_stay_distinct() {
+        let leading = [0xd800, u16::from(b'.'), u16::from(b'r'), u16::from(b's')];
+        let other_leading = [0xd801, u16::from(b'.'), u16::from(b'r'), u16::from(b's')];
+        let trailing = [0xdc00, u16::from(b'.'), u16::from(b'r'), u16::from(b's')];
+        let folded_suffix = [u16::from(b'.'), u16::from(b'R'), u16::from(b'S')];
+
+        assert_eq!(
+            utf16_uppercase_fold(&leading),
+            [&[0xd800][..], &folded_suffix[..]].concat(),
+            "an unpaired leading surrogate must pass through while the rest still folds"
+        );
+        assert_eq!(
+            utf16_uppercase_fold(&trailing),
+            [&[0xdc00][..], &folded_suffix[..]].concat()
+        );
+        assert_ne!(
+            utf16_uppercase_fold(&leading),
+            utf16_uppercase_fold(&other_leading)
+        );
+    }
+
+    #[test]
+    fn a_surrogate_pair_is_decoded_rather_than_folded_as_two_halves() {
+        // U+10428 is a lowercase letter whose two code units are meaningless on their own.
+        let pair = "\u{10428}".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(
+            utf16_uppercase_fold(&pair),
+            "\u{10400}".encode_utf16().collect::<Vec<_>>()
+        );
+        // Folding each half alone must not produce the same units, or the pair was never decoded.
+        let halves = [
+            utf16_uppercase_fold(&pair[..1]),
+            utf16_uppercase_fold(&pair[1..]),
+        ]
+        .concat();
+        assert_eq!(halves, pair);
+    }
+
+    #[test]
+    fn folding_is_idempotent_and_preserves_the_empty_input() {
+        assert_eq!(utf16_uppercase_fold(&[]), Vec::<u16>::new());
+        let once = fold("Straße/Σ/i\u{307}.rs");
+        assert_eq!(utf16_uppercase_fold(&once), once);
+    }
 }
 
 #[cfg(test)]
