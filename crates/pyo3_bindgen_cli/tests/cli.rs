@@ -1,17 +1,23 @@
+#[path = "support/owned_temp.rs"]
+mod owned_temp;
+
 mod test_cli {
+    use super::owned_temp::SpawnOwned;
     use assert_cmd::cargo::cargo_bin_cmd;
     use predicates::prelude::*;
     use std::{
         fs,
         process::Stdio,
         thread,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant},
     };
 
     const BIN_NAME: &str = "pyo3_bindgen";
 
     fn cli_command() -> assert_cmd::Command {
-        cargo_bin_cmd!("pyo3_bindgen")
+        let mut command = cargo_bin_cmd!("pyo3_bindgen");
+        command.timeout(Duration::from_secs(30));
+        command
     }
 
     fn expected_file_publication_exit_code() -> i32 {
@@ -30,19 +36,8 @@ mod test_cli {
         }
     }
 
-    fn temp_dir(test_name: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "pyo3_bindgen_cli_{test_name}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        path
+    fn temp_dir(test_name: &str) -> super::owned_temp::TempDir {
+        super::owned_temp::TempDir::create(test_name)
     }
 
     fn canonical_display_path(path: &std::path::Path) -> String {
@@ -602,7 +597,7 @@ class Choice(Enum):
             .arg(&report)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&marker);
 
@@ -667,7 +662,7 @@ class Choice(Enum):
             .arg(&report)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&marker);
 
@@ -721,7 +716,7 @@ class Choice(Enum):
             .arg(&report)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&marker);
 
@@ -781,7 +776,7 @@ class Choice(Enum):
             .arg(&requested_output)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&marker);
 
@@ -933,7 +928,7 @@ def ready():
             .arg(&sigma_output)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&marker);
 
@@ -980,7 +975,7 @@ def ready():
             .arg(&report)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_owned(&temp_dir)
             .unwrap();
         wait_for_path(&first_marker);
         abandoned.kill().unwrap();

@@ -1,6 +1,6 @@
 use clap::{error::ErrorKind, Parser};
 use pyo3_bindgen_cli::{
-    init_observability, run_cli_detailed, run_name_plan, CliArgs, ExitClass, OperationCode,
+    init_observability, run_cli_detailed, run_name_plan_detailed, CliArgs, ExitClass, OperationCode,
 };
 use std::process::ExitCode;
 
@@ -13,11 +13,16 @@ fn main() -> ExitCode {
             eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
             return ExitCode::from(ExitClass::Usage.code());
         }
-        return match run_name_plan() {
+        return match run_name_plan_detailed() {
             Ok(()) => ExitCode::from(ExitClass::Success.code()),
             Err(error) => {
-                eprintln!("ERROR[invalid_arguments]: {error}");
-                ExitCode::from(ExitClass::Usage.code())
+                eprintln!("ERROR[{}]: {}", error.code.as_str(), error.message);
+                let class = match error.code {
+                    OperationCode::InvalidArguments => ExitClass::Usage,
+                    OperationCode::OutputPublicationUncertain => ExitClass::PartialPublication,
+                    _ => ExitClass::Failure,
+                };
+                ExitCode::from(class.code())
             }
         };
     }

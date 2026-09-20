@@ -217,15 +217,35 @@ fn resolve_emitted_definition_kind_in_schema(
 ///
 /// Validation is centralized here so every IR entry point observes the same
 /// invariants before `Path::from_py` can normalize malformed input.
-pub(crate) struct ValidatedSchema(SchemaIr);
+pub(crate) struct ValidatedSchema<'a>(&'a SchemaIr);
 
-impl ValidatedSchema {
-    pub(crate) fn into_schema(self) -> SchemaIr {
+impl<'a> ValidatedSchema<'a> {
+    pub(crate) fn into_schema(self) -> &'a SchemaIr {
         self.0
     }
 }
 
-pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<ValidatedSchema> {
+const MAX_SUBMODULE_DEPTH: usize = 256;
+
+pub(crate) fn validate_schema<'a>(
+    schema: &'a SchemaIr,
+    cfg: &crate::Config,
+) -> Result<ValidatedSchema<'a>> {
+    // Index construction below is recursive. Check its hard ceiling iteratively
+    // even when callers raise the configurable generation budget above it.
+    let mut pending = schema
+        .modules
+        .iter()
+        .map(|module| (module, 0))
+        .collect::<Vec<_>>();
+    while let Some((module, depth)) = pending.pop() {
+        if depth > MAX_SUBMODULE_DEPTH {
+            return Err(PyBindgenError::CodegenError(format!(
+                "external IR submodule nesting exceeds the supported depth ({MAX_SUBMODULE_DEPTH})"
+            )));
+        }
+        pending.extend(module.submodules.iter().map(|child| (child, depth + 1)));
+    }
     let mut module_paths = rustc_hash::FxHashSet::default();
     let mut definition_paths = rustc_hash::FxHashMap::default();
     let mut class_paths = rustc_hash::FxHashSet::default();
@@ -513,7 +533,6 @@ fn validate_modules(
     // Bound submodule-nesting recursion so a pathologically deep in-memory `SchemaIr` (the
     // JSON path is already capped by serde's recursion limit) fails with a clear error
     // instead of overflowing the stack.
-    const MAX_SUBMODULE_DEPTH: usize = 256;
     if depth > MAX_SUBMODULE_DEPTH {
         return Err(PyBindgenError::CodegenError(format!(
             "external IR submodule nesting exceeds the supported depth ({MAX_SUBMODULE_DEPTH})"
@@ -653,7 +672,8 @@ fn validate_modules(
         for py_enum in &module.enums {
             validate_dotted_path("enum", &py_enum.name)?;
             validate_owner("enum", &py_enum.name, "module", &module.name)?;
-            if !cfg.lenient_external_ir
+            if cfg.generate_enums
+                && !cfg.lenient_external_ir
                 && !py_enum.plain_mirror
                 && (py_enum.is_flag || py_enum.is_open)
             {

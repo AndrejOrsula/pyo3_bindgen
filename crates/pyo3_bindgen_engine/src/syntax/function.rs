@@ -2312,6 +2312,7 @@ mod tests {
     fn partialmethod_source_supports_legacy_and_dunder_metadata() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             py.run(
                 pyo3::ffi::c_str!(
@@ -2375,6 +2376,7 @@ mod tests {
     fn functools_partial_source_requires_exact_type_identity() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             py.run(
                 pyo3::ffi::c_str!(
@@ -2408,6 +2410,7 @@ mod tests {
     fn bound_method_and_globals_metadata_require_exact_runtime_objects() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             let source = std::ffi::CString::new(indoc::indoc! {r#"
                 async def async_target(*args):
@@ -2465,9 +2468,51 @@ mod tests {
     }
 
     #[test]
+    fn callable_projection_fixture_waits_for_runtime_restoration() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        pyo3::Python::initialize();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (worker, observation) = pyo3::Python::attach(|py| {
+            let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
+            let original = inspect.getattr("iscoroutine").unwrap();
+            inspect.delattr("iscoroutine").unwrap();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = std::panic::catch_unwind(
+                    callable_projection_binds_descriptors_like_runtime_special_lookup,
+                );
+                let _ = finished_tx.send(result.is_ok());
+                result
+            });
+            let observation = py.detach(move || {
+                let started = started_rx.recv_timeout(Duration::from_secs(5));
+                let finished = finished_rx.recv_timeout(Duration::from_millis(250));
+                (started, finished)
+            });
+            // Restore and release before inspecting the worker's result, including
+            // the intentionally failing pre-fix path. No poisoned stdlib escapes.
+            inspect.setattr("iscoroutine", original).unwrap();
+            drop(permit);
+            (worker, observation)
+        });
+        let result = worker.join().unwrap();
+        assert!(observation.0.is_ok(), "fixture worker must start");
+        assert!(
+            matches!(observation.1, Err(mpsc::RecvTimeoutError::Timeout)),
+            "fixture must wait for the runtime permit before reading inspect"
+        );
+        assert!(result.is_ok(), "fixture must succeed after restoration");
+    }
+
+    #[test]
     fn callable_projection_binds_descriptors_like_runtime_special_lookup() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             let source = std::ffi::CString::new(indoc::indoc! {r#"
                 import inspect
@@ -2731,6 +2776,7 @@ mod tests {
     fn postponed_builtin_shadow_rewrite_uses_exact_globals_bindings() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             globals.set_item("__name__", "fixture").unwrap();
 

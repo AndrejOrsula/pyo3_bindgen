@@ -197,6 +197,14 @@ uncooperative process. If Windows reports that a partial replacement may have
 moved or removed the destination, the synchronized staged replacement is preserved
 and its recovery path is returned in the error.
 
+Hashed lock files persist so concurrent callers keep referring to the same lock
+inode. Do not remove lock files while cooperating writers may be active. Abrupt
+process termination can leave `.pyo3-bindgen.*.tmp` staging files; no automatic
+recovery sweep deletes potentially active or recoverable data. Directory-sync
+receipts describe synchronization of the immediate destination parent only, not
+newly created ancestor directory entries or a crash/reboot guarantee. Callers
+requiring that stronger guarantee must provision durable parent directories first.
+
 When the CLI publishes an output or report but the platform cannot prove parent-
 directory synchronization, it preserves the published receipt and returns exit
 class 3 for partial publication with the existing typed durability failure code.

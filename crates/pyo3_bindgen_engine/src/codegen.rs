@@ -402,10 +402,12 @@ impl Codegen {
             incoming_modules,
         );
         let _entered = span.enter();
+        let extends_existing = self.external_ir_state.is_some();
+        // Own raw input in the iterative-drop guard before any registration rejection.
+        let state =
+            crate::external_ir::ExternalIrState::register(self.external_ir_state.take(), schema);
         self.select_source_mode(SourceMode::ExternalIr)?;
-        if self.external_ir_state.is_some()
-            && (self.external_ir_source_context.is_some() || context.is_some())
-        {
+        if extends_existing && (self.external_ir_source_context.is_some() || context.is_some()) {
             return Err(PyBindgenError::CodegenError(
                 "a bounded external-IR source context describes one complete schema snapshot and cannot be combined with incremental IR registration"
                     .to_owned(),
@@ -415,8 +417,6 @@ impl Codegen {
         if let Some(context) = &context {
             self.record_source_provenance(context.provenance());
         }
-        let state =
-            crate::external_ir::ExternalIrState::register(self.external_ir_state.take(), schema);
         let pending_modules = state.pending_module_count();
         let registrations = state.registration_count();
         self.external_ir_state = Some(state);

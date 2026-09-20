@@ -11,7 +11,7 @@ mod reports;
 
 pub use args::{Args, CliArgs};
 #[doc(hidden)]
-pub use name_plan::run_name_plan;
+pub use name_plan::{run_name_plan, run_name_plan_detailed};
 pub use observability::init_observability;
 #[doc(hidden)]
 pub use outcome::{

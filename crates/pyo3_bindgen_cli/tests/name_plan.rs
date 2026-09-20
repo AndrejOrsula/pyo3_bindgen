@@ -4,6 +4,25 @@ use predicates::prelude::*;
 const MAX_NAMES: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn name_plan_output_io_failure_is_not_usage_rejection() {
+    let mut raw = std::process::Command::new("sh");
+    raw.args([
+        "-c",
+        "exec \"$1\" name-plan > /dev/full",
+        "name-plan-io",
+        env!("CARGO_BIN_EXE_pyo3_bindgen"),
+    ]);
+    let mut command = assert_cmd::Command::from_std(raw);
+    command
+        .write_stdin(r#"{"python_names":["Example"]}"#)
+        .timeout(std::time::Duration::from_secs(10));
+    command.assert().code(3).stderr(predicate::str::contains(
+        "ERROR[output_publication_uncertain]",
+    ));
+}
+
 fn request_with_names(count: usize, name: &str) -> Vec<u8> {
     let mut request = String::from(r#"{"python_names":["#);
     for index in 0..count {

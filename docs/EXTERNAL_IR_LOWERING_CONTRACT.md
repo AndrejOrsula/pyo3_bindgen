@@ -132,6 +132,9 @@ and every other Python error propagate.
 `enum_ir_class_fallback` wrapper that would otherwise replace a non-representable mirror. Authored
 `ClassIr` entries remain governed independently by `generate_classes`. The same no-enum/no-fallback
 rule applies to live introspection.
+Disabled enums do not request unsupported flag/open lowering semantics, so those
+semantics alone cannot reject a schema when the gate is off. Their authored
+identities, ownership, and duplicate-definition rules still undergo validation.
 
 | IR shape | Default (strict) | `--lenient-ir` |
 |---|---|---|

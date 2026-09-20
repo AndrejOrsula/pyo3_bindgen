@@ -1249,6 +1249,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     let bootstrap = run_block(&action, "Prefer rustup-managed Rust proxies");
     let repair = run_block(&action, "Repair missing rustup proxies");
     let verify = run_block(&action, "Verify selected Rust toolchain");
+    let inherited = run_block(&action, "Verify inherited Rust environment");
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock should follow the Unix epoch")
@@ -1303,6 +1304,8 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
             .env("GITHUB_PATH", &github_path)
             .env("GITHUB_ENV", &github_env)
             .env("RUST_TOOLCHAIN", "fixture")
+            .env("RUSTUP_TOOLCHAIN", "fixture")
+            .env("RUNNER_ENVIRONMENT", "github-hosted")
             .output()
             .expect("Rust setup fixture should start")
     };
@@ -1326,8 +1329,16 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         format!("{}\n", rustup_bin.display()),
         "clean-runner bootstrap must publish the path before the installer runs"
     );
+    let bootstrap_env = std::fs::read_to_string(&github_env)
+        .expect("bootstrap should persist PATH for nested installer actions");
     assert!(
-        !github_env.exists(),
+        bootstrap_env
+            .lines()
+            .any(|line| line == format!("PATH={}:{hostile_path}", rustup_bin.display())),
+        "bootstrap must persist proxy precedence through GITHUB_ENV as well as GITHUB_PATH"
+    );
+    assert!(
+        !bootstrap_env.contains("RUSTUP_TOOLCHAIN="),
         "bootstrap must not persist a toolchain before post-install validation"
     );
 
@@ -1427,10 +1438,15 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         .find_map(|line| line.strip_prefix("RUSTUP_TOOLCHAIN="))
         .expect("Rust setup should persist the selected toolchain");
     assert_eq!(persisted_toolchain, "fixture");
+    let persisted_path = persisted_env
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("PATH="))
+        .expect("Rust setup should persist PATH for subsequent commands");
     let nested_output = Command::new("bash")
         .arg("-c")
         .arg("set -euo pipefail; test \"$(type -P cargo)\" = \"$EXPECTED_CARGO\"; cargo --version")
-        .env("PATH", &selected_path)
+        .env("PATH", persisted_path)
         .env("RUSTUP_TOOLCHAIN", persisted_toolchain)
         .env("EXPECTED_CARGO", rustup_bin.join("cargo"))
         .output()
@@ -1445,6 +1461,18 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         String::from_utf8_lossy(&nested_output.stdout),
         format!("{cargo_version}\n"),
         "nested Rust setup command should use the selected Cargo version"
+    );
+    let inherited_output = run(&inherited, &cargo_home, persisted_path);
+    assert!(
+        inherited_output.status.success(),
+        "inherited Rust environment must work without local PATH repair: {}",
+        String::from_utf8_lossy(&inherited_output.stderr)
+    );
+    let lost_path = run(&inherited, &cargo_home, &hostile_path);
+    assert!(
+        !lost_path.status.success()
+            && String::from_utf8_lossy(&lost_path.stderr).contains("inherited cargo path is wrong"),
+        "inherited-environment validation must reject lost proxy precedence"
     );
     assert!(
         !hostile_marker.exists(),
@@ -1505,6 +1533,21 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         "Rust setup must reject a relative CARGO_HOME\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&relative_home.stdout),
         String::from_utf8_lossy(&relative_home.stderr)
+    );
+
+    // Two failing version commands must not compare as matching empty strings.
+    for executable in [
+        rustup_bin.join("cargo"),
+        rustup_bin.join("rustc"),
+        global_rustup,
+    ] {
+        write_executable(&executable, "#!/bin/sh\nexit 91\n");
+    }
+    let failed_versions = run(&inherited, &cargo_home, &selected_path);
+    assert_eq!(
+        failed_versions.status.code(),
+        Some(91),
+        "inherited version checks must propagate command failures"
     );
 }
 
@@ -1768,10 +1811,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let cargo_deny_job = workflow_job(&cargo_deny_workflow, "cargo-deny");
     let normalized_cargo_deny_job = normalize_whitespace(cargo_deny_job);
     assert!(
-        cargo_deny_job
-            .contains("uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c\n")
+        cargo_deny_job.contains("uses: ./.github/actions/setup-rust\n")
             && cargo_deny_job.contains("          toolchain: stable\n"),
-        "cargo-deny must provision the stable Cargo toolchain before native checks"
+        "cargo-deny must use the same isolated stable Rust setup before native checks"
     );
     assert!(
         cargo_deny_job

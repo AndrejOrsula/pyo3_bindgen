@@ -314,6 +314,15 @@ impl Path {
         }
     }
 
+    /// Optional object metadata may be absent, but a present path must be canonical.
+    pub(crate) fn from_live_metadata(value: &str) -> crate::Result<Self> {
+        if value.is_empty() {
+            Ok(Self::default())
+        } else {
+            Self::from_live_module(value)
+        }
+    }
+
     pub(crate) fn into_rs(self) -> String {
         std::iter::repeat_n(String::new(), usize::from(self.leading_colon))
             .chain(self.segments.into_iter().map(Ident::into_rs))

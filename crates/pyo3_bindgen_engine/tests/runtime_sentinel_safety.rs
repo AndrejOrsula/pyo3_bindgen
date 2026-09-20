@@ -1,5 +1,9 @@
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 #[test]
 fn public_stdlib_replacements_do_not_change_live_api_classification() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -152,6 +156,7 @@ fn public_stdlib_replacements_do_not_change_live_api_classification() {
 
 #[test]
 fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"

@@ -996,33 +996,36 @@ impl Module {
                         }
                     }
                 };
-                let attr_module = Path::from_py(
+                let attr_module = match Path::from_live_metadata(
                     &attr
                         .getattr(pyo3::intern!(py, "__module__"))
                         .map(|a| a.to_string())
                         .unwrap_or_default(),
-                );
+                ) {
+                    Ok(path) => path,
+                    Err(error) => return Some(Err(error)),
+                };
                 let attr_type = attr.get_type();
 
-                Some((attr, attr_name, attr_module, attr_type))
-            })
-            // Filter attributes based on the remaining (module-path) conditions.
-            .filter(|(_attr, _attr_name, attr_module, _attr_type)| {
-                cfg.is_module_allowed(attr_module)
+                Some(Ok((attr, attr_name, attr_module, attr_type)))
             })
             // Iterate over the remaining attributes and parse them
-            .try_for_each(|(attr, attr_name, attr_module, attr_type)| {
+            .try_for_each(|entry| {
+                let (attr, attr_name, attr_module, attr_type) = entry?;
+                if !cfg.is_module_allowed(&attr_module) {
+                    return Ok(());
+                }
                 let attr_name_full = name.join(&attr_name.clone().into());
                 match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, true)
                     ?
                 {
                     AttributeVariant::Import => {
-                        let origin = attr_module.join(&Path::from_py(
+                        let origin = attr_module.join(&Path::from_live_metadata(
                             &attr
                                 .getattr(pyo3::intern!(py, "__name__"))
                                 .map(|a| a.to_string())
                                 .unwrap_or(attr_name.as_py().to_owned()),
-                        ));
+                        )?);
 
                         // Skip if the origin is the same as the target
                         if origin == attr_name_full {
@@ -2483,20 +2486,24 @@ impl Module {
 
         // If the generation of dependencies is disabled, retain only reexports.
         if !cfg.generate_dependencies {
-            resolved_names.retain(|attr_name| {
+            let mut retained = Vec::with_capacity(resolved_names.len());
+            for attr_name in resolved_names {
                 let attr = resolved_attrs
-                    .get(attr_name)
+                    .get(&attr_name)
                     .expect("resolved names and attributes are populated together");
-                module_name.root().is_some_and(|root_module| {
-                    let attr_module = Path::from_py(
+                if let Some(root_module) = module_name.root() {
+                    let attr_module = Path::from_live_metadata(
                         &attr
                             .getattr(pyo3::intern!(module.py(), "__module__"))
                             .map(|a| a.to_string())
                             .unwrap_or_default(),
-                    );
-                    attr_module.starts_with(&root_module)
-                })
-            });
+                    )?;
+                    if attr_module.starts_with(&root_module) {
+                        retained.push(attr_name);
+                    }
+                }
+            }
+            resolved_names = retained;
         }
 
         // Retain only allowed attributes

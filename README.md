@@ -250,7 +250,9 @@ optional live discovery is incomplete. Library callers select the same policy wi
 
 The CLI process contract uses stable exit classes: `0` means complete success, `1` means failure
 without a visible or uncertain primary publication, `2` means command-line usage rejection, and
-`3` means output/report publication was visible, uncertain, or not proven durable. Machine-readable
+`3` means a failed operation has visible primary output, uncertain output/report delivery,
+or output/report durability that could not be proved. A durable diagnostic report alone does
+not change a primary failure from `1` to `3`. Machine-readable
 failures are written as `ERROR[stable_code]: ...` on stderr; human-readable prose is not part of the
 contract. When a distinct report target is independently safe, its version-1 diagnostics also use
 stable report-level codes; those finer diagnostic categories are not required to equal the stderr

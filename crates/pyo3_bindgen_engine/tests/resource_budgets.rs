@@ -4,6 +4,9 @@ use pyo3_bindgen_engine::{
 };
 use std::{path::PathBuf, time::Duration};
 
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
 fn schema() -> SchemaIr {
     SchemaIr {
         modules: vec![ModuleIr {
@@ -73,6 +76,121 @@ fn structural_limits_fail_before_emission_with_typed_evidence() {
         assert_eq!(error.phase, ResourcePhase::Validation);
         assert!(error.observed > error.limit);
     }
+}
+
+#[test]
+fn wide_annotation_nodes_fail_before_lowering() {
+    for annotation in [
+        "tuple[int, int, int, int, int, int, int, int, int, int, int, int]",
+        "Callable[[int, int, int, int, int, int, int, int, int, int, int, int], int]",
+        "Array[int; 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]",
+        "int | str | float | bytes | bool | complex | object | None",
+    ] {
+        let mut input = schema();
+        input.modules[0].functions.push(FunctionIr {
+            name: "budgeted.wide".into(),
+            kind: FunctionKindIr::Function,
+            params: vec![],
+            return_type: annotation.into(),
+            docstring: None,
+        });
+        let error = Codegen::default()
+            .with_budget(GenerationBudget {
+                max_model_nodes: 10,
+                ..GenerationBudget::default()
+            })
+            .modules_from_ir(input)
+            .unwrap()
+            .generate()
+            .expect_err("wide type must exceed the raw node budget");
+        let PyBindgenError::ResourceLimitExceeded(error) = error else {
+            panic!("expected resource failure for {annotation}: {error}");
+        };
+        assert_eq!(error.kind, ResourceKind::ModelNodes);
+        assert_eq!(error.phase, ResourcePhase::Validation, "{annotation}");
+    }
+}
+
+#[test]
+fn deep_raw_schema_rejection_is_stack_safe() {
+    const CHILD: &str = "PYO3_BINDGEN_DEEP_RAW_SCHEMA_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // A small explicit stack makes this a bounded regression, not a large-memory test.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                for mode in 0..4 {
+                    let mut root = schema().modules.pop().unwrap();
+                    for _ in 0..5_000 {
+                        let mut parent = schema().modules.pop().unwrap();
+                        parent.submodules.push(root);
+                        root = parent;
+                    }
+                    if mode == 3 {
+                        let context = pyo3_bindgen_engine::ExternalIrSourceContext::bounded(
+                            format!("sha256:{}", "0".repeat(64)),
+                            0,
+                            0,
+                            "deep-registration-rejection",
+                        )
+                        .unwrap();
+                        let error = Codegen::default()
+                            .modules_from_ir_with_source_context(schema(), context)
+                            .unwrap()
+                            .module_from_ir(root)
+                            .expect_err("bounded snapshots cannot be extended");
+                        assert!(error.to_string().contains("one complete schema snapshot"));
+                        continue;
+                    }
+                    let budget = GenerationBudget {
+                        max_recursion_depth: if mode == 1 { usize::MAX } else { 32 },
+                        ..GenerationBudget::default()
+                    };
+                    let codegen = Codegen::default()
+                        .with_budget(budget)
+                        .module_from_ir(root)
+                        .unwrap();
+                    if mode == 2 {
+                        drop(codegen);
+                        continue;
+                    }
+                    let error = codegen.generate().expect_err("deep raw input must fail");
+                    if mode == 1 {
+                        assert!(
+                            error.to_string().contains("supported depth (256)"),
+                            "{error}"
+                        );
+                    } else {
+                        assert!(matches!(error, PyBindgenError::ResourceLimitExceeded(_)));
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        return;
+    }
+    let mut scratch = bounded_consumer::OwnedTempDir::allocate("deep_raw_schema").unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "deep_raw_schema_rejection_is_stack_safe",
+            "--nocapture",
+        ])
+        .env(CHILD, "1");
+    let output = scratch.run(&mut command, Duration::from_secs(15)).unwrap();
+    assert!(
+        output.status.success(),
+        "deep raw child failed: {}\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("1 passed; 0 failed"),
+        "{}",
+        output.stdout
+    );
 }
 
 #[test]

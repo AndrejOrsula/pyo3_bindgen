@@ -1,6 +1,9 @@
 use pyo3::types::{PyAnyMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config};
 
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 const HOSTILE_MODULE_SOURCE: &str = r#"
 import types
 
@@ -194,16 +197,19 @@ fn assert_hostile_access_filtering(config: Config) {
 
 #[test]
 fn allowed_module_dict_attributes_bypass_dynamic_access() {
+    let _fixture = python_fixture::isolate();
     assert_hostile_access_filtering(Config::default());
 }
 
 #[test]
 fn allowed_module_dict_attributes_bypass_dynamic_access_with_dependencies_enabled() {
+    let _fixture = python_fixture::isolate();
     assert_hostile_access_filtering(Config::builder().generate_dependencies(true).build());
 }
 
 #[test]
 fn missing_all_remains_absent_from_an_ordinary_module() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -225,6 +231,7 @@ fn missing_all_remains_absent_from_an_ordinary_module() {
 
 #[test]
 fn non_attribute_all_access_failure_is_reported_once() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -261,6 +268,7 @@ fn non_attribute_all_access_failure_is_reported_once() {
 
 #[test]
 fn non_iterable_all_type_failure_is_reported_once() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -292,6 +300,7 @@ fn non_iterable_all_type_failure_is_reported_once() {
 
 #[test]
 fn all_iteration_failure_is_reported_once() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -328,6 +337,7 @@ fn all_iteration_failure_is_reported_once() {
 
 #[test]
 fn hostile_module_dir_exception_remains_a_public_python_error() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -358,6 +368,7 @@ fn hostile_module_dir_exception_remains_a_public_python_error() {
 
 #[test]
 fn duplicate_module_dir_names_are_emitted_once() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -391,6 +402,7 @@ fn duplicate_module_dir_names_are_emitted_once() {
 
 #[test]
 fn empty_module_dir_name_keeps_the_public_codegen_error() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();

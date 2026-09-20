@@ -29,6 +29,9 @@ runs:
         rustup_bin="${cargo_home}/bin"
         export PATH="${rustup_bin}:${PATH}"
         printf '%s\n' "${rustup_bin}" >> "${GITHUB_PATH}"
+        # Nested actions and subsequent steps must inherit the same precedence
+        # that the local verification uses, even with a runner-provided PATH.
+        printf 'PATH=%s\n' "${PATH}" >> "${GITHUB_ENV}"
 
     - name: Install selected Rust toolchain
       uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
@@ -154,3 +157,26 @@ runs:
           "${RUST_TOOLCHAIN}" "${actual_cargo}" "${selected_cargo_version}" \
           "${actual_rustc}" "${selected_rustc_version}"
         printf 'RUSTUP_TOOLCHAIN=%s\n' "${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
+
+    - name: Verify inherited Rust environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Deliberately do not repair PATH here: this checks the environment that
+        # subsequent steps and their child processes will actually inherit.
+        rustup_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        for proxy in cargo rustc rustup; do
+          actual="$(type -P "${proxy}" || true)"
+          [[ "${actual}" == "${rustup_bin}/${proxy}" ]] || {
+            printf 'inherited %s path is wrong: %s\n' "${proxy}" "${actual}" >&2
+            exit 1
+          }
+        done
+        for tool in cargo rustc; do
+          inherited_version="$("${tool}" --version)"
+          selected_version="$(rustup run "${RUSTUP_TOOLCHAIN:?}" "${tool}" --version)"
+          [[ "${inherited_version}" == "${selected_version}" ]] || {
+            printf 'inherited %s toolchain is wrong\n' "${tool}" >&2
+            exit 1
+          }
+        done

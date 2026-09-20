@@ -1,8 +1,12 @@
 use indoc::indoc;
 use pyo3::types::PyAnyMethods;
 
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 #[test]
 fn class_name_filter_precedes_hostile_member_access() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc! { r#"
@@ -159,6 +163,7 @@ fn class_name_filter_precedes_hostile_member_access() {
 
 #[test]
 fn class_dir_failure_is_propagated() {
+    let _fixture = python_fixture::isolate();
     let error = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc! { r#"
@@ -184,6 +189,7 @@ fn class_dir_failure_is_propagated() {
 
 #[test]
 fn duplicate_class_dir_names_are_emitted_once() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc! { r#"
@@ -216,6 +222,7 @@ fn duplicate_class_dir_names_are_emitted_once() {
 
 #[test]
 fn empty_class_dir_name_keeps_the_public_codegen_error() {
+    let _fixture = python_fixture::isolate();
     let error = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc! { r#"

@@ -18,6 +18,17 @@ pub(crate) struct ExternalIrState {
     registration_count: usize,
 }
 
+impl Drop for ExternalIrState {
+    fn drop(&mut self) {
+        // Raw input may be much deeper than either budget or validation allows.
+        // Rejection (and dropping an unused Codegen) must not recursively drop it.
+        let mut pending = std::mem::take(&mut self.schema.modules);
+        while let Some(mut module) = pending.pop() {
+            pending.append(&mut module.submodules);
+        }
+    }
+}
+
 /// The one terminal validation/lowering result for an accumulated external schema.
 #[derive(Debug)]
 pub(crate) struct ExternalIrFinish {
@@ -29,23 +40,15 @@ pub(crate) struct ExternalIrFinish {
 impl ExternalIrState {
     /// Merge one raw schema into the pending external graph without validation or lowering.
     pub(crate) fn register(existing: Option<Self>, incoming: SchemaIr) -> Self {
-        let (mut schema, registration_count) = existing.map_or_else(
-            || {
-                (
-                    SchemaIr {
-                        modules: Vec::new(),
-                    },
-                    0,
-                )
+        let mut state = existing.unwrap_or_else(|| Self {
+            schema: SchemaIr {
+                modules: Vec::new(),
             },
-            |state| (state.schema, state.registration_count),
-        );
-        schema.modules.extend(incoming.modules);
-
-        Self {
-            schema,
-            registration_count: registration_count + 1,
-        }
+            registration_count: 0,
+        });
+        state.schema.modules.extend(incoming.modules);
+        state.registration_count += 1;
+        state
     }
 
     pub(crate) fn pending_module_count(&self) -> usize {
@@ -69,6 +72,11 @@ impl ExternalIrState {
                         max_depth = max_depth.max(depth);
                     }
                     ']' | ')' => depth = depth.saturating_sub(1).max(1),
+                    // Count width before parsing/lowering allocates type relations.
+                    // This intentionally overestimates punctuation in opaque metadata.
+                    ',' | ';' => nodes += 1,
+                    // An unbracketed PEP-604 union adds a container plus a branch.
+                    '|' => nodes += 2,
                     _ => {}
                 }
             }
@@ -228,7 +236,7 @@ impl ExternalIrState {
 
     /// Validate and lower the complete accumulated graph exactly once at terminal generation.
     pub(crate) fn finish(self, cfg: &Config) -> Result<ExternalIrFinish> {
-        let schema = validate_schema(self.schema, cfg)?.into_schema();
+        let schema = validate_schema(&self.schema, cfg)?.into_schema();
 
         // Prepared once for the whole schema: the mappings it holds are schema-wide, and
         // rebuilding them per module made lowering quadratic in module count.

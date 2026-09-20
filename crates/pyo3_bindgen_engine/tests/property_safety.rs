@@ -1,10 +1,14 @@
 use pyo3::types::PyAnyMethods;
 
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
 #[test]
 fn malformed_property_setter_signature_falls_back_to_unknown_annotation() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -35,6 +39,7 @@ fn malformed_property_setter_signature_falls_back_to_unknown_annotation() {
 
 #[test]
 fn malformed_live_property_annotations_warn_and_fall_back_to_unknown() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -81,6 +86,7 @@ fn malformed_live_property_annotations_warn_and_fall_back_to_unknown() {
 
 #[test]
 fn reentrant_module_dir_stdlib_poison_does_not_corrupt_function_signature() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -110,6 +116,7 @@ fn reentrant_module_dir_stdlib_poison_does_not_corrupt_function_signature() {
 
 #[test]
 fn parallel_live_parsing_scopes_target_stdlib_mutations() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     let canonical_property = pyo3::Python::attach(|py| {
         py.import(pyo3::intern!(py, "builtins"))
@@ -118,7 +125,7 @@ fn parallel_live_parsing_scopes_target_stdlib_mutations() {
             .unwrap()
             .unbind()
     });
-    let poison = std::thread::spawn(move || {
+    let poison = python_fixture::Worker::spawn(move || {
         pyo3_bindgen_engine::Codegen::default()
             .module_from_str(
                 indoc::indoc! { r#"
@@ -138,24 +145,22 @@ fn parallel_live_parsing_scopes_target_stdlib_mutations() {
             .map_err(|error| error.to_string())
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
+    let observed = loop {
         let poison_visible = pyo3::Python::attach(|py| {
-            !py.import(pyo3::intern!(py, "builtins"))
+            py.import(pyo3::intern!(py, "builtins"))
                 .unwrap()
                 .getattr(pyo3::intern!(py, "property"))
-                .unwrap()
-                .is(canonical_property.bind(py))
+                .is_ok_and(|property| !property.is(canonical_property.bind(py)))
         });
         if poison_visible {
-            break;
+            break true;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "poison target did not reach its concurrent mutation window",
-        );
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
         std::thread::yield_now();
-    }
-    let victim = std::thread::spawn(move || {
+    };
+    let victim = python_fixture::Worker::spawn(move || {
         pyo3_bindgen_engine::Codegen::default()
             .module_from_str(
                 indoc::indoc! { r#"
@@ -171,18 +176,24 @@ fn parallel_live_parsing_scopes_target_stdlib_mutations() {
             .map_err(|error| error.to_string())
     });
 
-    poison
-        .join()
+    // Reap both workers before any assertion can unwind and release fixture isolation.
+    let poison_result = poison.join();
+    let victim_result = victim.join();
+    assert!(
+        observed,
+        "poison target did not reach its concurrent mutation window"
+    );
+    poison_result
         .expect("poison generation thread must not panic")
         .expect("poison target must remain inspectable");
-    victim
-        .join()
+    victim_result
         .expect("victim generation thread must not panic")
         .expect("parallel target must not observe another target's stdlib poison");
 }
 
 #[test]
 fn wrapped_and_async_property_getters_use_the_exposed_callable_semantics() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -262,7 +273,24 @@ fn wrapped_and_async_property_getters_use_the_exposed_callable_semantics() {
 }
 
 #[test]
+fn fixture_worker_is_joined_before_assertion_unwind_returns() {
+    let _fixture = python_fixture::isolate();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_finished = finished.clone();
+    let result = std::panic::catch_unwind(move || {
+        let _worker = python_fixture::Worker::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            worker_finished.store(true, std::sync::atomic::Ordering::Release);
+        });
+        panic!("injected parent assertion failure");
+    });
+    assert!(result.is_err());
+    assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
 fn async_property_accessors_use_callable_object_semantics() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -558,6 +586,7 @@ fn async_property_accessors_use_callable_object_semantics() {
 
 #[test]
 fn property_callable_descriptors_and_func_spoofs_follow_runtime_binding() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -757,6 +786,7 @@ fn property_callable_descriptors_and_func_spoofs_follow_runtime_binding() {
 
 #[test]
 fn property_callable_annotation_globals_are_exact_or_untyped() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -926,6 +956,7 @@ fn property_callable_annotation_globals_are_exact_or_untyped() {
 
 #[test]
 fn mutable_builtins_property_does_not_change_property_semantics() {
+    let _fixture = python_fixture::isolate();
     let source = indoc::indoc! { r#"
                 import builtins
                 import datetime
@@ -1013,6 +1044,7 @@ fn mutable_builtins_property_does_not_change_property_semantics() {
 
 #[test]
 fn postponed_pseudo_field_spelling_respects_shadowed_module_roots() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -1065,6 +1097,7 @@ fn generate_live_module(module_name: &str) -> String {
 
 #[test]
 fn readonly_c_member_descriptors_do_not_emit_setters() {
+    let _fixture = python_fixture::isolate();
     let datetime = generate_live_module("datetime");
     for setter in ["set_days", "set_seconds", "set_microseconds"] {
         assert!(
@@ -1084,6 +1117,7 @@ fn readonly_c_member_descriptors_do_not_emit_setters() {
 
 #[test]
 fn declared_python_slot_member_descriptor_still_emits_setter() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
             indoc::indoc! { r#"
@@ -1107,6 +1141,7 @@ fn declared_python_slot_member_descriptor_still_emits_setter() {
 
 #[test]
 fn mutable_member_descriptor_alias_does_not_drop_slot_setter() {
+    let _fixture = python_fixture::isolate();
     let source = indoc::indoc! { r#"
                 import inspect
                 import types
@@ -1206,6 +1241,7 @@ const PEP649_STRING_ORACLE_SUFFIX: &str = indoc::indoc! { r#"
 
 #[test]
 fn pep649_annotations_preserve_shape_and_types_with_string_introspection() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     if !pyo3::Python::attach(|py| py.version_info() >= (3, 14)) {
         return;
@@ -1766,6 +1802,7 @@ mod tests {{
 
 #[test]
 fn live_class_annotations_generate_typed_runtime_fields_safely() {
+    let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(LIVE_ANNOTATED_FIELDS_SOURCE, "mod_live_annotated_fields")
         .expect("annotated source must parse without evaluating its annotations")

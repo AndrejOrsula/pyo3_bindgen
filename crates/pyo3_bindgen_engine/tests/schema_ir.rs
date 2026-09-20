@@ -3751,6 +3751,41 @@ fn unsupported_flag_and_open_enums_are_rejected_in_external_ir() {
 }
 
 #[test]
+fn disabled_flag_and_open_enums_do_not_request_unsupported_semantics() {
+    for (is_flag, is_open) in [(true, false), (false, true), (true, true)] {
+        let mut module = empty_module("pkg", true);
+        module.enums.push(EnumIr {
+            name: "pkg.Permission".into(),
+            kind: EnumKindIr::Enum,
+            variants: vec![],
+            aliases: vec![],
+            docstring: None,
+            is_flag,
+            is_open,
+            string_backed: false,
+            plain_mirror: false,
+        });
+        let config = Config::builder().generate_enums(false).build();
+        let generated = Codegen::new(config.clone())
+            .module_from_ir(module.clone())
+            .unwrap()
+            .generate()
+            .expect("disabled enum semantics must not be lowered");
+        assert!(!generated.to_string().contains("Permission"));
+
+        module.enums[0].name = "other.Permission".into();
+        assert!(
+            Codegen::new(config)
+                .module_from_ir(module)
+                .unwrap()
+                .generate()
+                .is_err(),
+            "disabled enums must retain owner validation"
+        );
+    }
+}
+
+#[test]
 fn lenient_external_ir_emits_flag_and_open_enums_as_plain_mirrors() {
     for (is_flag, is_open) in [(true, false), (false, true), (true, true)] {
         let mut module = empty_module("pkg", true);

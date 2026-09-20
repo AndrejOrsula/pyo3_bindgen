@@ -55,6 +55,13 @@ parser representation. The raw graph is checked before recursive validation and 
 module names are recursively canonicalized, then again against the normalized candidate set. Raw
 metering combines each dotted or explicitly nested module depth with its direct member/type depth;
 neither dimension can hide an over-limit combined shape until normalization.
+Raw annotation node metering is conservative: delimiters and element separators
+account for tuple/callable width, array dimensions, and PEP-604 branches before
+type lowering. Punctuation inside opaque metadata may be overcounted; normalized
+node counts remain a separate check. A 256-level explicit submodule hard ceiling
+is checked iteratively before recursive indexing even when the configurable
+budget is raised. Registration rejection, raw-state validation failure, and disposal
+drain nested modules iteratively, including when an unused `Codegen` is dropped.
 Wall/RSS failures are operation-global and cannot be swallowed by adaptive fallback. Every failure
 is typed: `ResourceLimitExceeded` carries `ResourceKind`,
 `ResourcePhase`, observed value, and limit. A requested finite RSS limit on an unsupported target

@@ -720,12 +720,12 @@ impl Class {
                 .get(attr_name.as_py())
                 .map(|index| &annotations[*index]);
 
-            let attr_module = Path::from_py(
+            let attr_module = Path::from_live_metadata(
                 &attr
                     .getattr(pyo3::intern!(py, "__module__"))
                     .map(|a| a.to_string())
                     .unwrap_or_default(),
-            );
+            )?;
             let attr_type = attr.get_type();
             let runtime_variant =
                 AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)?;
@@ -1606,7 +1606,9 @@ impl Class {
         } else {
             format!("{module}.{qualname}")
         };
-        (!dotted.is_empty()).then(|| Path::from_py(&dotted))
+        Path::from_live_metadata(&dotted)
+            .ok()
+            .filter(|path| !path.is_empty())
     }
 
     fn capture_live_direct_bases(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<Vec<Path>> {

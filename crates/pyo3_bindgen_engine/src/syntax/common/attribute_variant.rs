@@ -82,12 +82,12 @@ impl AttributeVariant {
         // string (an empty one is harmless here) rather than `Ident::from_py`, which
         // debug-asserts on empty input. It is only compared against the literal "partial".
         let attr_type_name = attr_type.name().map(|n| n.to_string()).unwrap_or_default();
-        let attr_type_module = Path::from_py(
+        let attr_type_module = Path::from_live_metadata(
             &attr_type
                 .getattr(pyo3::intern!(py, "__module__"))
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
-        );
+        )?;
 
         let attr_type_module = attr_type_module.to_py();
         let is_closure = attr_type_module.as_str() == "functools"
@@ -216,9 +216,51 @@ mod tests {
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 
     #[test]
+    fn closure_classification_fixture_waits_for_runtime_restoration() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        pyo3::Python::initialize();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (worker, observation) = pyo3::Python::attach(|py| {
+            let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let functools = py.import(pyo3::intern!(py, "functools")).unwrap();
+            let original = functools.getattr("partial").unwrap();
+            functools.delattr("partial").unwrap();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = std::panic::catch_unwind(
+                    closure_classification_requires_exact_functools_partial_type,
+                );
+                let _ = finished_tx.send(result.is_ok());
+                result
+            });
+            let observation = py.detach(move || {
+                let started = started_rx.recv_timeout(Duration::from_secs(5));
+                let finished = finished_rx.recv_timeout(Duration::from_millis(250));
+                (started, finished)
+            });
+            // Restore and release before inspecting the worker's result, including
+            // the intentionally failing pre-fix path. No poisoned stdlib escapes.
+            functools.setattr("partial", original).unwrap();
+            drop(permit);
+            (worker, observation)
+        });
+        let result = worker.join().unwrap();
+        assert!(observation.0.is_ok(), "fixture worker must start");
+        assert!(
+            matches!(observation.1, Err(mpsc::RecvTimeoutError::Timeout)),
+            "fixture must wait for the runtime permit before reading functools"
+        );
+        assert!(result.is_ok(), "fixture must succeed after restoration");
+    }
+
+    #[test]
     fn closure_classification_requires_exact_functools_partial_type() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             py.run(
                 pyo3::ffi::c_str!(

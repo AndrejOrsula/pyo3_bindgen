@@ -32,7 +32,7 @@ jobs:
         run: |
           cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
           cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+      - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
       - uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-deny

@@ -1,6 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+#[path = "support/owned_temp.rs"]
+mod owned_temp;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -354,40 +358,13 @@ fn pypy_ci_uses_only_the_supported_external_ir_lane() {
 
 #[cfg(unix)]
 mod unix {
+    use super::owned_temp::TempDir;
     use super::workspace_root;
     use std::env;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn create() -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock should be after the Unix epoch")
-                .as_nanos();
-            let path = env::temp_dir().join(format!(
-                "pyo3_bindgen_tooling_{}_{}",
-                std::process::id(),
-                unique
-            ));
-            fs::create_dir_all(&path).expect("temporary tooling directory should be created");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn executable(path: &Path, body: &str) {
         fs::write(path, body).expect("test executable should be written");
@@ -400,7 +377,7 @@ mod unix {
 
     #[test]
     fn installer_works_without_readlink_from_an_unrelated_working_directory() {
-        let temp = TempDir::create();
+        let temp = TempDir::create("tooling");
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).expect("test bin directory should be created");
         let log = temp.path().join("pre-commit.log");
@@ -447,7 +424,7 @@ mod unix {
 
     #[test]
     fn installer_enforces_the_pin_and_uses_python_module_over_wrong_path_executable() {
-        let temp = TempDir::create();
+        let temp = TempDir::create("tooling");
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).expect("test bin directory should be created");
         let python_log = temp.path().join("python.log");
@@ -503,7 +480,7 @@ mod unix {
 
     #[test]
     fn installer_uses_a_git_local_venv_when_environment_marker_does_not_match_python() {
-        let temp = TempDir::create();
+        let temp = TempDir::create("tooling");
         let bin = temp.path().join("bin");
         let git_dir = temp.path().join("git-dir");
         fs::create_dir(&bin).expect("test bin directory should be created");
@@ -550,7 +527,7 @@ mod unix {
 
     #[test]
     fn compile_sweep_rejects_unknown_and_zero_match_tiers() {
-        let temp = TempDir::create();
+        let temp = TempDir::create("tooling");
         let root = workspace_root();
         let script = root.join("scripts/compile-sweep.sh");
 

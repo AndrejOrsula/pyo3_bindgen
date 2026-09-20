@@ -10,6 +10,9 @@ use std::{
     },
 };
 
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 fn empty_module(name: &str) -> ModuleIr {
     ModuleIr {
         name: name.to_owned(),
@@ -28,6 +31,7 @@ fn empty_module(name: &str) -> ModuleIr {
 
 #[test]
 fn built_in_source_adapters_share_one_codegen_seam() {
+    let _fixture = python_fixture::isolate();
     let from_ir = Codegen::default()
         .source(SchemaIr {
             modules: vec![empty_module("source_ir")],
@@ -50,6 +54,7 @@ fn built_in_source_adapters_share_one_codegen_seam() {
 
 #[test]
 fn downstream_source_adapter_can_delegate_without_private_domain_access() {
+    let _fixture = python_fixture::isolate();
     struct AuthoredSchema(SchemaIr);
 
     impl BindingSource for AuthoredSchema {
@@ -69,6 +74,7 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
+    let _fixture = python_fixture::isolate();
     struct SideEffectingSource {
         loads: Arc<AtomicUsize>,
     }
@@ -99,6 +105,7 @@ fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
+    let _fixture = python_fixture::isolate();
     struct SideEffectingSource {
         loads: Arc<AtomicUsize>,
     }
@@ -129,6 +136,7 @@ fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
 
 #[test]
 fn codegen_rejects_external_ir_after_live_introspection() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::default()
         .module_from_str("value = 1", "live_module")
         .expect("live module should parse");
@@ -145,6 +153,7 @@ fn codegen_rejects_external_ir_after_live_introspection() {
 
 #[test]
 fn codegen_rejects_live_introspection_after_external_ir() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::default()
         .module_from_ir(empty_module("ir_module"))
         .expect("external IR should parse");
@@ -161,6 +170,7 @@ fn codegen_rejects_live_introspection_after_external_ir() {
 
 #[test]
 fn repeated_external_ir_calls_share_one_terminal_validation_scope() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::default()
         .module_from_ir(empty_module("pkg"))
         .expect("first external IR module should parse");
@@ -179,6 +189,7 @@ fn repeated_external_ir_calls_share_one_terminal_validation_scope() {
 
 #[test]
 fn repeated_live_source_name_is_rejected_before_execution() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::default()
         .module_from_str("value = 1", "duplicate_live")
         .expect("first live module should parse");
@@ -200,6 +211,7 @@ fn repeated_live_source_name_is_rejected_before_execution() {
 
 #[test]
 fn imported_python_module_alias_uses_its_resolved_name() {
+    let _fixture = python_fixture::isolate();
     Codegen::default()
         .module_name("os.path")
         .expect("Python module aliases such as os.path must remain supported");
@@ -207,6 +219,7 @@ fn imported_python_module_alias_uses_its_resolved_name() {
 
 #[test]
 fn embedded_source_nul_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     let result = catch_unwind(AssertUnwindSafe(|| {
         Codegen::default().module_from_str("value = '\0'", "nul_source")
     }));
@@ -219,6 +232,7 @@ fn embedded_source_nul_is_an_error_instead_of_a_panic() {
 
 #[test]
 fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     let result = catch_unwind(AssertUnwindSafe(|| {
         Codegen::default().module_from_str("value = 1", "nul\0name")
     }));
@@ -233,6 +247,7 @@ fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
 
 #[test]
 fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
@@ -253,7 +268,35 @@ fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
 }
 
 #[test]
+fn malformed_live_object_metadata_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
+    for (index, source) in [
+        "class Victim: pass\nVictim.__module__ = 'bad::path'",
+        "class Victim: pass\nVictim.__module__ = 'bad..path'",
+        "class Victim: pass\nVictim.__module__ = 'bad\\x00path'",
+        "def victim(): pass\nvictim.__module__ = 'foreign'\nvictim.__name__ = 'bad::name'",
+        "class Victim: pass\nVictim.__module__ = 'bad::path'\n__all__ = ['Victim', 'missing']",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = std::panic::catch_unwind(|| {
+            Codegen::default().module_from_str(source, &format!("bad_metadata_{index}"))
+        });
+        assert!(
+            result.is_ok(),
+            "malformed metadata must not panic: {source}"
+        );
+        assert!(
+            result.unwrap().is_err(),
+            "malformed metadata must fail: {source}"
+        );
+    }
+}
+
+#[test]
 fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     let codegen = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
@@ -274,6 +317,7 @@ fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
 
 #[test]
 fn failing_module_dir_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
@@ -313,6 +357,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
 
 #[test]
 fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
@@ -352,6 +397,7 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
 
 #[test]
 fn empty_name_from_module_all_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     let result = catch_unwind(AssertUnwindSafe(|| {
         Codegen::default().module_from_str("__all__ = ['']", "empty_all_name")
     }));
@@ -374,6 +420,7 @@ fn empty_name_from_module_all_is_an_error_instead_of_a_panic() {
 /// re-export group must nonetheless be sorted.
 #[test]
 fn prelude_reexport_order_is_canonical_not_all_declaration_order() {
+    let _fixture = python_fixture::isolate();
     let source = "def zeta():\n    pass\n\
                   def alpha():\n    pass\n\
                   def mu():\n    pass\n\
@@ -408,6 +455,7 @@ fn prelude_reexport_order_is_canonical_not_all_declaration_order() {
 
 #[test]
 fn empty_name_from_class_dir_is_an_error_instead_of_a_panic() {
+    let _fixture = python_fixture::isolate();
     let result = catch_unwind(AssertUnwindSafe(|| {
         Codegen::default().module_from_str(
             indoc::indoc! {r#"
@@ -433,6 +481,7 @@ fn empty_name_from_class_dir_is_an_error_instead_of_a_panic() {
 
 #[test]
 fn noncanonical_live_module_paths_are_rejected_without_panicking() {
+    let _fixture = python_fixture::isolate();
     for module_name in ["", ".relative", "trailing.", "double..dot", "rust::path"] {
         let result = catch_unwind(AssertUnwindSafe(|| {
             Codegen::default().module_from_str("value = 1", module_name)
@@ -449,6 +498,7 @@ fn noncanonical_live_module_paths_are_rejected_without_panicking() {
 
 #[test]
 fn embedded_source_cannot_change_registered_module_identity() {
+    let _fixture = python_fixture::isolate();
     let error = Codegen::default()
         .module_from_str("__name__ = 'renamed_by_source'", "expected_source_name")
         .expect_err("source-mutated module identity must be rejected");
@@ -460,6 +510,7 @@ fn embedded_source_cannot_change_registered_module_identity() {
 
 #[test]
 fn recursively_discovered_live_module_cannot_be_registered_again() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::new(Config {
         generate_dependencies: false,
         ..Config::default()
@@ -478,6 +529,7 @@ fn recursively_discovered_live_module_cannot_be_registered_again() {
 
 #[test]
 fn live_package_cannot_rediscover_an_already_registered_child() {
+    let _fixture = python_fixture::isolate();
     let codegen = Codegen::new(Config {
         generate_dependencies: false,
         ..Config::default()
@@ -496,6 +548,7 @@ fn live_package_cannot_rediscover_an_already_registered_child() {
 
 #[test]
 fn dotted_embedded_source_keeps_its_helper_and_report_identity() {
+    let _fixture = python_fixture::isolate();
     let generated = Codegen::default()
         .module_from_str("value = 1", "html.pyo3_bindgen_embedded")
         .unwrap()
@@ -519,6 +572,7 @@ fn dotted_embedded_source_keeps_its_helper_and_report_identity() {
 
 #[test]
 fn embedded_python_module_key_uses_python_not_rust_spelling() {
+    let _fixture = python_fixture::isolate();
     let tokens = Codegen::default()
         .module_from_str("value = 1", "struct")
         .unwrap()
@@ -575,6 +629,7 @@ fn generate_flag_fixture(module_name: &str) -> (String, pyo3_bindgen_engine::Gen
 
 #[test]
 fn closed_flag_enum_mirrors_as_value_newtype_struct() {
+    let _fixture = python_fixture::isolate();
     let (source, _report) = generate_flag_fixture("mod_flag_mirror_struct");
 
     assert!(
@@ -626,6 +681,7 @@ fn closed_flag_enum_mirrors_as_value_newtype_struct() {
 
 #[test]
 fn flag_enum_alias_member_becomes_a_const_with_its_target_bits() {
+    let _fixture = python_fixture::isolate();
     let (source, _report) = generate_flag_fixture("mod_flag_mirror_alias");
 
     assert!(
@@ -647,6 +703,7 @@ fn flag_enum_alias_member_becomes_a_const_with_its_target_bits() {
 /// Python-object wrapper and warn; the supported classes in the same fixture must not.
 #[test]
 fn unsupported_flag_enum_keeps_the_wrapper_fallback_and_warns() {
+    let _fixture = python_fixture::isolate();
     let (source, report) = generate_flag_fixture("mod_flag_mirror_unsupported");
 
     assert!(
@@ -685,6 +742,7 @@ fn unsupported_flag_enum_keeps_the_wrapper_fallback_and_warns() {
 
 #[test]
 fn flag_enum_report_records_the_flag_backing_kind() {
+    let _fixture = python_fixture::isolate();
     let (_source, report) = generate_flag_fixture("mod_flag_mirror_report");
 
     let module = report
