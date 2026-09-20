@@ -25,3 +25,6 @@ path = "os_sys.rs"
 [[example]]
 name = "random"
 path = "random.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,90 @@
+[
+  {
+    "name": "envelope_minimal",
+    "raw": "{\"schema\":{\"modules\":[{\"name\":\"mymod\",\"is_package\":false}]},\"extensions\":{}}",
+    "schema_valid": true,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": false,
+    "schema_dto_accepts": true,
+    "generation_expectation": "accepted",
+    "warning_paths": []
+  },
+  {
+    "name": "current_nested_unknown",
+    "raw": "{\"schema\":{\"modules\":[{\"name\":\"mymod\",\"is_package\":false,\"nested_typo\":true}]},\"extensions\":{}}",
+    "schema_valid": false,
+    "cli_accepts": false,
+    "cli_error_code": "ir_unknown_field",
+    "dto_accepts": false,
+    "schema_dto_accepts": true,
+    "generation_expectation": "not_reached",
+    "warning_paths": []
+  },
+  {
+    "name": "envelope_root_unknown",
+    "raw": "{\"schema\":{\"modules\":[]},\"future_root\":true}",
+    "schema_valid": false,
+    "cli_accepts": false,
+    "cli_error_code": "ir_unknown_field",
+    "dto_accepts": false,
+    "schema_dto_accepts": true,
+    "generation_expectation": "not_reached",
+    "warning_paths": []
+  },
+  {
+    "name": "bare_minimal",
+    "raw": "{\"modules\":[{\"name\":\"mymod\",\"is_package\":false}]}",
+    "schema_valid": false,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": true,
+    "schema_dto_accepts": true,
+    "generation_expectation": "accepted",
+    "warning_paths": []
+  },
+  {
+    "name": "bare_nested_unknown",
+    "raw": "{\"modules\":[{\"name\":\"mymod\",\"is_package\":false,\"classes\":[{\"name\":\"mymod.MyClass\",\"bare_typo\":true}]}]}",
+    "schema_valid": false,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": true,
+    "schema_dto_accepts": true,
+    "generation_expectation": "accepted",
+    "warning_paths": ["modules.0.classes.0.bare_typo"]
+  },
+  {
+    "name": "bare_root_unknown",
+    "raw": "{\"modules\":[{\"name\":\"mymod\",\"is_package\":false}],\"bare_metadata\":{\"enabled\":true}}",
+    "schema_valid": false,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": true,
+    "schema_dto_accepts": true,
+    "generation_expectation": "accepted",
+    "warning_paths": ["bare_metadata"]
+  },
+  {
+    "name": "envelope_root_extension",
+    "raw": "{\"schema\":{\"modules\":[{\"name\":\"mymod\",\"is_package\":false}]},\"extensions\":{\"producer\":{\"revision\":2}}}",
+    "schema_valid": true,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": false,
+    "schema_dto_accepts": true,
+    "generation_expectation": "accepted",
+    "warning_paths": []
+  },
+  {
+    "name": "envelope_missing_base_semantic_invalid",
+    "raw": "{\"schema\":{\"modules\":[{\"name\":\"mymod\",\"is_package\":false,\"classes\":[{\"name\":\"mymod.Child\",\"base_classes\":[\"mymod.Missing\"]}]}]},\"extensions\":{}}",
+    "schema_valid": true,
+    "cli_accepts": true,
+    "cli_error_code": null,
+    "dto_accepts": false,
+    "schema_dto_accepts": true,
+    "generation_expectation": "typed_codegen_error",
+    "warning_paths": []
+  }
+]

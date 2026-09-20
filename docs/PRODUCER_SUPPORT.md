@@ -1,6 +1,7 @@
 # Producer naming and provenance support
 
-
+Pure naming and report utilities let producers share generator rules without importing
+downstream package policy into the engine.
 
 ## Enum naming producers
 
@@ -28,13 +29,13 @@ stdout:
 {"variants":[{"python_name":"AL_PHA","rust_name":"AlPha"},{"python_name":"3GAMMA","rust_name":"V3gamma"}]}
 ```
 
-
+Requests allow 8 MiB and 100,000 names. Unknown fields, malformed JSON, and extra arguments
+fail without partial stdout. Producers choose ownership conventions.
 
 ## Report/provenance consumers
 
 `stable_hash(bytes)` is the canonical `fnv1a64:<16 lowercase hex>` digest already used by generated
-provenance. Hashing the concatenated dirty diff/status bytes removes Gymnasium's hand-written FNV
-loop without changing its dirty-revision spelling.
+provenance. Consumers can hash their own revision metadata using the same digest spelling.
 
 `GenerationReportDocument` flattens typed `GenerationReport` fields and an ordered map of
 consumer-owned root extensions. Consumers can deserialize diagnostics with

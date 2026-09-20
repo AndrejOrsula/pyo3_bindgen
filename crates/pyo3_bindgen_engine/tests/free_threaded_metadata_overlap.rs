@@ -7,14 +7,19 @@ use std::{
     env, fs,
     fs::File,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+use bounded_consumer::OwnedTempDir as ChildOutputDir;
+
 const CHILD_ENV: &str = "PYO3_BINDGEN_OVERLAP_FREE_THREADED_CHILD";
+const CHILD_ROLE: &str = "pyo3-bindgen-overlap-free-threaded-child-v1";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(45);
 const REAP_TIMEOUT: Duration = Duration::from_secs(3);
 const ITERATIONS: usize = 24;
@@ -25,22 +30,6 @@ const ORIGINAL_STDOUT: &str = "_pyo3_bindgen_overlap_original_stdout";
 const ORIGINAL_STDERR: &str = "_pyo3_bindgen_overlap_original_stderr";
 const CAPTURE_STDOUT: &str = "_pyo3_bindgen_overlap_capture_stdout";
 const CAPTURE_STDERR: &str = "_pyo3_bindgen_overlap_capture_stderr";
-
-struct ChildOutputDir(PathBuf);
-
-impl Drop for ChildOutputDir {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            if error.kind() != io::ErrorKind::NotFound {
-                let _ = writeln!(
-                    io::stderr(),
-                    "failed to remove child output directory {:?}: {error}",
-                    self.0
-                );
-            }
-        }
-    }
-}
 
 struct ChildObservation {
     status: Option<ExitStatus>,
@@ -981,15 +970,25 @@ fn runtime_is_supported(runtime: &RuntimeInfo) -> bool {
 }
 
 fn unique_child_output_dir() -> ChildOutputDir {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after the Unix epoch")
-        .as_nanos();
-    ChildOutputDir(env::temp_dir().join(format!(
-        "pyo3_bindgen_overlap_child_{}_{}",
-        std::process::id(),
-        nanos
-    )))
+    ChildOutputDir::allocate("overlap-child")
+        .expect("child output directory must be allocated exclusively")
+}
+
+#[test]
+fn metadata_child_directory_is_owned_before_use() {
+    let directory = unique_child_output_dir();
+    let path = directory.path().to_owned();
+    assert!(
+        path.is_dir(),
+        "child directory must already be allocated exclusively"
+    );
+    let other = unique_child_output_dir();
+    assert_ne!(path, other.path());
+    drop(directory);
+    assert!(
+        !path.exists(),
+        "owned child directory must be cleaned after use"
+    );
 }
 
 fn wait_for_child(mut child: ChildMonitor, output_dir: &Path) -> ChildObservation {
@@ -1034,10 +1033,9 @@ fn wait_for_child(mut child: ChildMonitor, output_dir: &Path) -> ChildObservatio
 }
 
 fn run_parent_case() {
-    let output_dir = unique_child_output_dir();
-    fs::create_dir_all(&output_dir.0).expect("child output directory must be creatable");
-    let stdout = File::create(output_dir.0.join("stdout")).expect("child stdout file");
-    let stderr = File::create(output_dir.0.join("stderr")).expect("child stderr file");
+    let mut output_dir = unique_child_output_dir();
+    let stdout = File::create(output_dir.path().join("stdout")).expect("child stdout file");
+    let stderr = File::create(output_dir.path().join("stderr")).expect("child stderr file");
     let child = ChildMonitor::new(
         Command::new(env::current_exe().expect("current test executable must exist"))
             .args([
@@ -1046,19 +1044,27 @@ fn run_parent_case() {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, CHILD_ROLE)
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("overlap child process must spawn"),
     );
-    let observation = wait_for_child(child, &output_dir.0);
+    let observation = wait_for_child(child, output_dir.path());
+    if observation.timed_out
+        || observation.status.is_none()
+        || observation.kill_error.is_some()
+        || observation.reap_error.is_some()
+    {
+        // A hard reaper may still own the child. Preserve its files and diagnostics.
+        output_dir.retain();
+    }
     assert!(
         !observation.timed_out
             && observation.kill_error.is_none()
             && observation.reap_error.is_none()
             && observation.status.is_some_and(|status| status.success())
-            && observation.stdout.contains("OVERLAP_CHILD_RESULT=success"),
+            && observation.stdout.matches("OVERLAP_CHILD_RESULT=success").count() == 1,
         "overlap child failed: status={:?}; timed_out={}; kill_error={:?}; reap_error={:?}; stdout:\n{}\nstderr:\n{}",
         observation.status,
         observation.timed_out,
@@ -1101,7 +1107,7 @@ fn free_threaded_metadata_overlap_preserves_streams_and_report() {
         );
         return;
     }
-    if env::var_os(CHILD_ENV).is_some() {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         run_child_case(&runtime);
     } else {
         run_parent_case();

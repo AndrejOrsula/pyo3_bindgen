@@ -284,12 +284,19 @@ impl<'py> LiveSession<'py> {
             }
         };
 
-        let module_origin = Path::from_py(
-            &last_module
-                .getattr(pyo3::intern!(self.py, "__module__"))
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-        );
+        // Dependency policy follows the resolved module's dotted `__name__`. A module object
+        // normally has no `__module__`, and a class reachable through a public alias can spoof
+        // that field anyway; neither is a reliable identity for the module we are about to
+        // parse. Segment-wise filtering of `module_name` preserves the ordinary name/blocklist
+        // check while rejecting private module segments unless explicitly enabled.
+        let module_origin = match Path::from_live_module(&module_name) {
+            Ok(path) => path,
+            Err(error) => {
+                return DependencyResolution::Skipped(format!(
+                    "Resolved dependency module '{module_name}' has invalid module name: {error}"
+                ));
+            }
+        };
         if !config.is_attr_allowed(
             &Ident::from_py(&module_name),
             &module_origin,

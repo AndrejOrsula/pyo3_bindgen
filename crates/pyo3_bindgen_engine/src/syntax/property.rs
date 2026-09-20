@@ -410,7 +410,7 @@ impl Property {
         _cfg: &Config,
         ir: &crate::schema::PropertyIr,
         owner: PropertyOwner,
-        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+        local_annotation_types: &super::IrAnnotationTypes,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let is_mutable = !ir.readonly;

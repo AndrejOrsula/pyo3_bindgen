@@ -12,10 +12,15 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+use bounded_consumer::OwnedTempDir as ChildOutputDir;
+
 const CHILD_ENV: &str = "PYO3_BINDGEN_RUNTIME_SENTINEL_REENTRANCY_CHILD";
+const CHILD_ROLE: &str = "pyo3-bindgen-runtime-sentinel-reentrancy-child-v1";
 const HOOK_MARKER_ENV: &str = "PYO3_BINDGEN_RUNTIME_SENTINEL_REENTRANCY_HOOK_MARKER";
 const CHILD_ERROR_EXIT: i32 = 73;
 const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,22 +40,6 @@ class ReentrantFinder:
             raise RuntimeError(self.nested_result)
         return None
 "#;
-
-struct ChildOutputDir(PathBuf);
-
-impl Drop for ChildOutputDir {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            if error.kind() != io::ErrorKind::NotFound {
-                let _ = writeln!(
-                    io::stderr(),
-                    "failed to remove child output directory {:?}: {error}",
-                    self.0
-                );
-            }
-        }
-    }
-}
 
 #[derive(Default)]
 struct ChildCleanup {
@@ -250,28 +239,44 @@ type ChildRunResult = (
 
 #[test]
 fn runtime_sentinel_reentrancy() {
-    if env::var_os(CHILD_ENV).is_some() {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         run_child_case();
     } else {
         run_parent_case();
     }
 }
 
+#[test]
+fn child_output_directory_is_owned_before_use() {
+    let directory = unique_output_dir();
+    let path = directory.path().to_owned();
+    assert!(
+        path.is_dir(),
+        "child directory must already be allocated exclusively"
+    );
+    let other = unique_output_dir();
+    assert_ne!(path, other.path());
+    drop(directory);
+    assert!(
+        !path.exists(),
+        "owned child directory must be cleaned after use"
+    );
+}
+
 fn run_parent_case() {
-    let output_dir = unique_output_dir();
-    fs::create_dir_all(&output_dir.0).expect("child output directory must be creatable");
-    let stdout_path = output_dir.0.join("stdout");
-    let stderr_path = output_dir.0.join("stderr");
+    let mut output_dir = unique_output_dir();
+    let stdout_path = output_dir.path().join("stdout");
+    let stderr_path = output_dir.path().join("stderr");
     let stdout = File::create(&stdout_path).expect("child stdout file must be creatable");
     let stderr = File::create(&stderr_path).expect("child stderr file must be creatable");
 
     let mut child = ChildMonitor::new(
         Command::new(env::current_exe().expect("current test executable must exist"))
             .args(["--exact", "runtime_sentinel_reentrancy", "--nocapture"])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, CHILD_ROLE)
             .env(
                 HOOK_MARKER_ENV,
-                output_dir.0.join("hook-triggered").as_os_str(),
+                output_dir.path().join("hook-triggered").as_os_str(),
             )
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
@@ -309,12 +314,16 @@ fn run_parent_case() {
         }
     };
 
+    if timed_out || status.is_none() || kill_error.is_some() || reap_error.is_some() {
+        output_dir.retain();
+    }
+
     let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
     let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
     let observation = ChildObservation {
         status,
         timed_out,
-        hook_triggered: output_dir.0.join("hook-triggered").exists(),
+        hook_triggered: output_dir.path().join("hook-triggered").exists(),
         kill_error,
         reap_error,
         stdout,
@@ -410,7 +419,7 @@ fn run_child_case() {
     }
 }
 
-fn install_reentrant_import_hook<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+fn install_reentrant_import_hook(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     let sys = PyModule::import(py, "sys")?;
     let modules = sys.getattr("modules")?.cast_into::<PyDict>()?;
     if modules.get_item("inspect")?.is_some() {
@@ -460,7 +469,11 @@ fn classify(observation: &ChildObservation) -> ChildOutcome {
     if observation.status.is_some_and(|status| status.success())
         && observation.kill_error.is_none()
         && observation.reap_error.is_none()
-        && observation.stdout.contains("SENTINEL_CHILD_RESULT=success")
+        && observation
+            .stdout
+            .matches("SENTINEL_CHILD_RESULT=success")
+            .count()
+            == 1
         && observation.hook_triggered
     {
         return ChildOutcome::Completed;
@@ -491,13 +504,6 @@ fn format_observation(observation: &ChildObservation) -> String {
 }
 
 fn unique_output_dir() -> ChildOutputDir {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after the Unix epoch")
-        .as_nanos();
-    ChildOutputDir(env::temp_dir().join(format!(
-        "pyo3_bindgen_runtime_sentinel_reentrancy_{}_{}",
-        std::process::id(),
-        nanos
-    )))
+    ChildOutputDir::allocate("sentinel-child")
+        .expect("child output directory must be allocated exclusively")
 }

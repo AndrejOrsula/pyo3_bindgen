@@ -1,34 +1,76 @@
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::Codegen;
+use std::{process::Command, time::Duration};
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 const CHILD_ENV: &str = "PYO3_BINDGEN_PRELOADED_RUNTIME_CHILD";
+const CHILD_ROLE: &str = "pyo3-bindgen-preloaded-runtime-child-v1";
+const CHILD_SUCCESS_MARKER: &str = "PYO3_BINDGEN_PRELOADED_RUNTIME_CHILD_SUCCESS";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[test]
 fn preloaded_module_contract_is_enforced_in_a_fresh_process() {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return;
-    }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("preloaded_module_contract_child")
-        .arg("--nocapture")
-        .env(CHILD_ENV, "1")
-        .output()
-        .expect("fresh-process contract probe must start");
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("preloaded-runtime-contract")
+            .expect("preloaded runtime contract directory must be allocated exclusively");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "preloaded_module_contract_child",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, CHILD_ROLE);
+    let output = match working_directory.run(&mut command, CHILD_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => panic!(
+            "fresh-process contract probe failed before completion: {error}\n\
+             working directory: {}\n\
+             timeout: {}\n\
+             termination_succeeded: {}\n\
+             stdout report: {}\n\
+             stderr report: {}\n\
+             stdout:\n{}\n\
+             stderr:\n{}",
+            working_directory.path().display(),
+            error.is_timeout(),
+            error.termination_succeeded(),
+            error.stdout_path().display(),
+            error.stderr_path().display(),
+            error.stdout(),
+            error.stderr(),
+        ),
+    };
+    let stdout = &output.stdout;
+    let success_markers = stdout
+        .split_whitespace()
+        .filter(|token| *token == CHILD_SUCCESS_MARKER)
+        .count();
     assert!(
-        output.status.success(),
-        "fresh-process contract probe failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.status.success()
+            && success_markers == 1,
+        "fresh-process contract probe failed:\nstatus: {}\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        working_directory.path().display(),
+        output.stdout_path.display(),
+        output.stderr_path.display(),
+        stdout,
+        output.stderr,
     );
 }
 
 #[test]
+#[ignore = "internal child; invoked by preloaded_module_contract_is_enforced_in_a_fresh_process"]
 fn preloaded_module_contract_child() {
-    if std::env::var_os(CHILD_ENV).is_none() {
-        return;
-    }
+    let role = std::env::var(CHILD_ENV)
+        .unwrap_or_else(|_| panic!("internal child requires {CHILD_ENV}={CHILD_ROLE}"));
+    assert_eq!(
+        role, CHILD_ROLE,
+        "internal child received an unexpected {CHILD_ENV} value"
+    );
 
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
@@ -58,4 +100,5 @@ fn preloaded_module_contract_child() {
             .module(&primed)
             .expect("explicitly primed preloaded module must be accepted");
     });
+    println!("{CHILD_SUCCESS_MARKER}");
 }

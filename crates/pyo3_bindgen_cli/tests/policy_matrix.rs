@@ -230,6 +230,21 @@ fn output_text(output: &Output) -> String {
     )
 }
 
+fn expected_file_publication_exit_code() -> i32 {
+    if cfg!(unix) {
+        0
+    } else {
+        3
+    }
+}
+
+fn expected_applicability_exit_code(control: &str) -> i32 {
+    match control {
+        "--output" | "--output-dir" | "--report" => expected_file_publication_exit_code(),
+        _ => 0,
+    }
+}
+
 fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<String> {
     let artifact = |suffix| {
         temp.artifact(control, mode, suffix)
@@ -300,8 +315,9 @@ fn run_applicability_case(control: &str, mode: SourceMode, temp: &PolicyTempDir)
             output_path.to_string_lossy().into_owned(),
         ]);
         let baseline_output = run_cli(&baseline);
-        assert!(
-            baseline_output.status.success(),
+        assert_eq!(
+            baseline_output.status.code(),
+            Some(expected_file_publication_exit_code()),
             "--check baseline should generate for {} mode:\n{}",
             mode.label(),
             output_text(&baseline_output)
@@ -866,8 +882,9 @@ fn indexed_cli_source_applicability_is_exercised_at_the_public_interface() {
 
         for mode in modes {
             let output = run_applicability_case(control, mode, &temp);
-            assert!(
-                output.status.success(),
+            assert_eq!(
+                output.status.code(),
+                Some(expected_applicability_exit_code(control)),
                 "{control} should be executable in {} mode:\n{}",
                 mode.label(),
                 output_text(&output)

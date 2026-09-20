@@ -35,18 +35,21 @@ use input::external_ir_open_failure;
 #[cfg(test)]
 use locking::{artifact_lock_keys, artifact_lock_path, open_artifact_lock, LOCK_OWNER_COUNTER};
 use pyo3_bindgen::{
-    DiagnosticSeverity, GenerationReport, OutputMetadata, PublicationPlan, PublicationPolicy,
-    PublicationSession, RustArtifact,
+    publication::{Outcome, Request, Session},
+    DiagnosticSeverity, GenerationReport, OutputMetadata,
 };
+#[cfg(test)]
+use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
 #[cfg(all(test, unix))]
 use reports::revalidate_ir_artifacts_for_read;
 use reports::{
     apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warnings, check_output,
-    write_report_detailed, write_report_recovery_detailed, ReportWriteAttempt,
 };
 #[cfg(test)]
-use reports::{inject_report_directory_sync_failure_once, inject_report_write_failure_once};
-use std::io::Write;
+use reports::{
+    inject_report_directory_sync_failure_once, inject_report_platform_unsupported_once,
+    inject_report_write_failure_once,
+};
 
 #[cfg(test)]
 use clap::Parser;
@@ -70,14 +73,10 @@ pub fn run_cli(args: CliArgs) -> Result<(), String> {
 #[doc(hidden)]
 pub fn run_cli_detailed(args: CliArgs) -> RunOutcome {
     let (args, max_ir_bytes, strict_completeness) = args.into_parts();
-    run_with_process_policy(args, max_ir_bytes, strict_completeness)
+    run_with_process_policy(args, max_ir_bytes, strict_completeness).into()
 }
 
-fn run_with_process_policy(
-    args: Args,
-    max_ir_bytes: usize,
-    strict_completeness: bool,
-) -> RunOutcome {
+fn run_with_process_policy(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outcome {
     let source = if args.ir.is_some() {
         "external_ir"
     } else {
@@ -115,57 +114,17 @@ fn run_with_process_policy(
     outcome
 }
 
-fn pending_state(
-    output: Option<std::path::PathBuf>,
-    report: Option<std::path::PathBuf>,
-    check: bool,
-) -> RunState {
-    let output = match output {
-        Some(path) => DeliveryState::pending(DeliveryKind::OutputFile, Some(path)),
-        None if check => DeliveryState::NotRequested,
-        None => DeliveryState::pending(DeliveryKind::StandardOutput, None),
-    };
-    let report = report.map_or(DeliveryState::NotRequested, |path| {
-        DeliveryState::pending(DeliveryKind::Report, Some(path))
-    });
-    RunState::new(output, report)
-}
-
-fn frozen_state_from_plan(plan: &PublicationPlan, check: bool) -> RunState {
-    let targets = plan.targets();
-    pending_state(
-        targets.output().map(|target| target.path().to_owned()),
-        targets.report().map(|target| target.path().to_owned()),
-        check,
-    )
-}
-
-fn failed_outcome(primary: OperationFailure, state: RunState) -> RunOutcome {
-    RunOutcome::failed(RunFailure::new(primary), state)
-}
-
-fn apply_report_attempt(
-    state: &mut RunState,
-    attempt: ReportWriteAttempt,
-) -> Option<OperationFailure> {
-    state.report = attempt.delivery;
-    attempt.failure
-}
-
 fn finish_failure_report(
-    mut state: RunState,
-    publication: &PublicationSession,
+    publication: Session,
     mut report: GenerationReport,
     primary: OperationFailure,
     diagnostic_code: &'static str,
     path: Option<String>,
-) -> RunOutcome {
+) -> Outcome {
     let operation_id = report.operation_id.clone();
     report.outputs.clear();
     report.push_error(diagnostic_code, path, primary.message.clone());
-    let attempt = write_report_recovery_detailed(publication, &report);
-    let related = apply_report_attempt(&mut state, attempt);
-    let outcome = RunOutcome::failed(RunFailure::new(primary).with_related(related), state);
+    let outcome = publication.finish_failure(primary, report);
     tracing::error!(
         operation_id = operation_id.as_deref().unwrap_or("unavailable"),
         exit_class = outcome.exit_class().code(),
@@ -181,21 +140,7 @@ fn finish_failure_report(
 enum InjectedOutputWrite {
     NotPublished,
     DirectorySyncFailed,
-}
-
-fn output_delivery_receipt(
-    artifact: &RustArtifact,
-    kind: DeliveryKind,
-    path: Option<std::path::PathBuf>,
-    durability: DeliveryDurability,
-) -> DeliveryReceipt {
-    DeliveryReceipt {
-        kind,
-        path,
-        hash: artifact.hash(),
-        bytes: artifact.len(),
-        durability,
-    }
+    PlatformUnsupported,
 }
 
 #[cfg(test)]
@@ -205,82 +150,40 @@ fn inject_output_write_once(failure: InjectedOutputWrite) {
         InjectedOutputWrite::DirectorySyncFailed => {
             pyo3_bindgen::TestPublicationFailure::DirectorySyncFailed
         }
+        InjectedOutputWrite::PlatformUnsupported => {
+            pyo3_bindgen::TestPublicationFailure::PlatformUnsupported
+        }
     };
     pyo3_bindgen::inject_output_publication_failure_once(failure);
 }
 
-fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunOutcome {
-    let provisional_report = args.report.clone();
+fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outcome {
     let requested_output = match args.output_target() {
         Ok(output) => output,
         Err(message) => {
-            return failed_outcome(
+            return Request::new(args.ir.clone(), None, args.report.clone(), args.check).reject(
                 OperationFailure::new(OperationCode::InvalidArguments, message),
-                pending_state(None, provisional_report, args.check),
             );
         }
     };
-    let provisional_state = pending_state(requested_output.clone(), provisional_report, args.check);
+    let request = Request::new(
+        args.ir.clone(),
+        requested_output.clone(),
+        args.report.clone(),
+        args.check,
+    );
     if args.check && requested_output.is_none() {
         let primary = OperationFailure::new(
             OperationCode::InvalidArguments,
             "--check requires --output or --output-dir",
         );
-        if args.report.is_some() {
-            if let Ok(plan) = PublicationPlan::snapshot(
-                PublicationPolicy::cli(),
-                args.ir.as_deref(),
-                None,
-                args.report.as_deref(),
-            ) {
-                let state = frozen_state_from_plan(&plan, true);
-                match plan.acquire() {
-                    Ok(publication) => {
-                        return finish_failure_report(
-                            state,
-                            &publication,
-                            GenerationReport::empty(),
-                            primary,
-                            "invalid_arguments",
-                            None,
-                        );
-                    }
-                    Err(message) => {
-                        let related =
-                            OperationFailure::new(OperationCode::ArtifactLockFailed, message);
-                        return RunOutcome::failed(
-                            RunFailure::new(primary).with_related(Some(related)),
-                            state,
-                        );
-                    }
-                }
-            }
-        }
-        return failed_outcome(primary, provisional_state);
+        let mut report = GenerationReport::empty();
+        report.push_error("invalid_arguments", None, primary.message.clone());
+        return request.reject_with_report(primary, report);
     }
-    let plan = match PublicationPlan::snapshot(
-        PublicationPolicy::cli(),
-        args.ir.as_deref(),
-        requested_output.as_deref(),
-        args.report.as_deref(),
-    ) {
-        Ok(paths) => paths,
-        Err(message) => {
-            return failed_outcome(
-                OperationFailure::new(OperationCode::UnsafeArtifactPath, message),
-                provisional_state,
-            );
-        }
-    };
-    let mut state = frozen_state_from_plan(&plan, args.check);
-    let mut publication = match plan.acquire() {
+    let mut publication = match request.start() {
         Ok(publication) => publication,
-        Err(message) => {
-            return failed_outcome(
-                OperationFailure::new(OperationCode::ArtifactLockFailed, message),
-                state,
-            );
-        }
+        Err(outcome) => return outcome,
     };
     tracing::debug!("artifact locks acquired");
     // The reusable engine policy returns an error before exposing its successful candidate
@@ -292,21 +195,17 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     // Generate the bindings either from a pre-built IR file (`--ir`) or by live
     // introspection of the modules specified by `--module-name`.
     let mut codegen = pyo3_bindgen::Codegen::new(cfg);
-    if let Some(ir_target) = publication.targets().ir() {
+    if let Some(ir_target) = publication.ir_target() {
         let input::ExternalIrSnapshot {
             schema,
             raw_bytes,
             sha256,
             byte_limit,
             compatibility_warnings,
-        } = match input::load_external_schema_snapshot(&publication, max_ir_bytes) {
+        } = match input::load_external_schema_snapshot(&mut publication, max_ir_bytes) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
-                let related = apply_report_attempt(&mut state, *failure.report);
-                return RunOutcome::failed(
-                    RunFailure::new(failure.operation).with_related(related),
-                    state,
-                );
+                return publication.finish(vec![failure.operation]);
             }
         };
         tracing::debug!(
@@ -348,8 +247,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
                 return finish_failure_report(
-                    state,
-                    &publication,
+                    publication,
                     failure_report,
                     OperationFailure::new(OperationCode::GenerationFailed, message),
                     "ir_build_failed",
@@ -366,8 +264,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                         "Failed to parse the content of '{module_name}' Python module:\n{err}"
                     );
                     return finish_failure_report(
-                        state,
-                        &publication,
+                        publication,
                         GenerationReport::empty(),
                         OperationFailure::new(OperationCode::ModuleParseFailed, message),
                         "module_parse_failed",
@@ -393,11 +290,9 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
             }
-            state.set_operation_id(failure_report.operation_id.as_deref());
-            publication.set_operation_id(failure_report.operation_id.as_deref());
+            publication.observe_report(&failure_report);
             return finish_failure_report(
-                state,
-                &publication,
+                publication,
                 failure_report,
                 OperationFailure::new(OperationCode::GenerationFailed, message),
                 "generation_failed",
@@ -405,8 +300,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
     };
-    state.set_operation_id(generated.report.operation_id.as_deref());
-    publication.set_operation_id(generated.report.operation_id.as_deref());
+    publication.observe_report(&generated.report);
     tracing::info!(
         operation_id = generated
             .report
@@ -457,8 +351,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                 summary("discovery_dependency_summary"),
             );
             return finish_failure_report(
-                state,
-                &publication,
+                publication,
                 report,
                 OperationFailure::new(OperationCode::StrictCompletenessFailed, message),
                 "strict_completeness_failed",
@@ -467,7 +360,8 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
     }
     let artifact = generated.artifact;
-    let output_target = publication.targets().output().map(|target| target.path());
+    let output_path = publication.output_path();
+    let output_target = output_path.as_deref();
     let delivered_output = || {
         OutputMetadata::from_path_bytes(
             output_target.map(|_| "file").unwrap_or("stdout"),
@@ -503,8 +397,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         if let Err(error) = publication.revalidate() {
             let message = format!("Artifact revalidation failed before output check: {error}");
             return finish_failure_report(
-                state,
-                &publication,
+                publication,
                 report,
                 OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
                 "artifact_revalidation_failed",
@@ -512,7 +405,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             );
         }
         let diagnostics_before_check = report.diagnostics.len();
-        check_output(&publication, &artifact, &mut report, &mut failed);
+        check_output(&mut publication, &artifact, &mut report, &mut failed);
         if report.diagnostics.len() > diagnostics_before_check {
             let message = report.diagnostics[diagnostics_before_check..]
                 .iter()
@@ -527,12 +420,6 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
         if !failed {
             report.outputs.push(delivered_output());
-            state.output = DeliveryState::Verified(output_delivery_receipt(
-                &artifact,
-                DeliveryKind::OutputFile,
-                output_target.map(std::path::Path::to_owned),
-                DeliveryDurability::NotApplicable,
-            ));
         }
     }
 
@@ -541,8 +428,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
             let message =
                 format!("Artifact revalidation failed before output publication: {error}");
             return finish_failure_report(
-                state,
-                &publication,
+                publication,
                 report,
                 OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
                 "artifact_revalidation_failed",
@@ -551,9 +437,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
         }
         // Write the bindings to a file if the `--output` argument is provided
         if let Some(output) = output_target {
-            let attempt = publication.publish_output(&artifact);
-            state.output = attempt.delivery;
-            if let Some(failure) = attempt.failure {
+            if let Err(failure) = publication.publish_output(&artifact) {
                 match failure.code {
                     OperationCode::OutputDurabilityFailed => {
                         report.push_error(
@@ -566,8 +450,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     }
                     OperationCode::ArtifactRevalidationFailed => {
                         return finish_failure_report(
-                            state,
-                            &publication,
+                            publication,
                             report,
                             failure,
                             "artifact_revalidation_failed",
@@ -576,8 +459,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     }
                     OperationCode::OutputWriteFailed => {
                         return finish_failure_report(
-                            state,
-                            &publication,
+                            publication,
                             report,
                             failure,
                             "output_write_failed",
@@ -586,8 +468,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     }
                     OperationCode::OutputPublicationUncertain => {
                         return finish_failure_report(
-                            state,
-                            &publication,
+                            publication,
                             report,
                             failure,
                             "output_publication_uncertain",
@@ -596,8 +477,7 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     }
                     _ => {
                         return finish_failure_report(
-                            state,
-                            &publication,
+                            publication,
                             report,
                             failure,
                             "output_write_failed",
@@ -606,36 +486,18 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
                     }
                 }
             }
-            if matches!(state.output, DeliveryState::Published(_)) {
+            if publication.output_published() {
                 report.outputs.push(delivered_output());
             }
         } else {
-            // Otherwise, print the bindings to STDOUT
-            if let Err(error) = std::io::stdout().write_all(artifact.bytes()) {
-                let message = format!(
-                    "Failed to write generated bindings to stdout; a prefix may have been delivered: {error}"
-                );
-                state.output = DeliveryState::PossiblyPublished {
-                    kind: DeliveryKind::StandardOutput,
-                    path: None,
-                    staged_path: None,
-                    message: message.clone(),
+            if let Err(failure) = publication.write_stdout(&artifact, &mut std::io::stdout()) {
+                let diagnostic = if failure.code == OperationCode::ArtifactRevalidationFailed {
+                    "artifact_revalidation_failed"
+                } else {
+                    "output_publication_uncertain"
                 };
-                return finish_failure_report(
-                    state,
-                    &publication,
-                    report,
-                    OperationFailure::new(OperationCode::OutputPublicationUncertain, message),
-                    "output_publication_uncertain",
-                    None,
-                );
+                return finish_failure_report(publication, report, failure, diagnostic, None);
             }
-            state.output = DeliveryState::Published(output_delivery_receipt(
-                &artifact,
-                DeliveryKind::StandardOutput,
-                None,
-                DeliveryDurability::NotApplicable,
-            ));
             report.outputs.push(delivered_output());
         }
         tracing::info!(
@@ -651,44 +513,27 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> RunO
     }
 
     debug_assert_eq!(failed, !operation_failures.is_empty());
-    let mut report_attempt = if operation_failures.is_empty() {
-        write_report_detailed(&publication, &report)
+    let report_failure = if operation_failures.is_empty() {
+        publication.publish_report(&report)
     } else {
-        write_report_recovery_detailed(&publication, &report)
+        publication.publish_report_recovery(&report)
     };
-    if operation_failures.is_empty()
-        && report_attempt
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.code == OperationCode::ArtifactRevalidationFailed)
-    {
-        let revalidation_failure = report_attempt
-            .failure
-            .take()
-            .expect("revalidation failure was just matched");
-        report.push_error(
-            "artifact_revalidation_failed",
-            None,
-            revalidation_failure.message.clone(),
-        );
-        operation_failures.push(revalidation_failure);
-        report_attempt = write_report_recovery_detailed(&publication, &report);
+    if operation_failures.is_empty() {
+        if let Some(failure) = report_failure
+            .filter(|failure| failure.code == OperationCode::ArtifactRevalidationFailed)
+        {
+            report.push_error(
+                "artifact_revalidation_failed",
+                None,
+                failure.message.clone(),
+            );
+            operation_failures.push(failure);
+            publication.publish_report_recovery(&report);
+        }
     }
-    let report_failure = apply_report_attempt(&mut state, report_attempt);
 
     let operation_id = report.operation_id.clone();
-    let outcome = if operation_failures.is_empty() {
-        match report_failure {
-            Some(failure) => failed_outcome(failure, state),
-            None => RunOutcome::success(state),
-        }
-    } else {
-        let primary = operation_failures.remove(0);
-        let mut failure = RunFailure::new(primary);
-        failure.related.extend(operation_failures);
-        failure.related.extend(report_failure);
-        RunOutcome::failed(failure, state)
-    };
+    let outcome = publication.finish(operation_failures);
     tracing::info!(
         operation_id = operation_id.as_deref().unwrap_or("unavailable"),
         exit_class = outcome.exit_class().code(),
@@ -723,6 +568,22 @@ mod tests {
         std::fs::canonicalize(&directory).unwrap_or(directory)
     }
 
+    fn expected_file_publication_exit_class() -> ExitClass {
+        if cfg!(unix) {
+            ExitClass::Success
+        } else {
+            ExitClass::PartialPublication
+        }
+    }
+
+    fn expected_failure_report_exit_class() -> ExitClass {
+        if cfg!(unix) {
+            ExitClass::Failure
+        } else {
+            ExitClass::PartialPublication
+        }
+    }
+
     fn external_ir_cli_args(output: &Path, report: &Path) -> CliArgs {
         let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
         CliArgs::try_parse_from(vec![
@@ -731,6 +592,33 @@ mod tests {
             ir.display().to_string(),
             "--output".to_owned(),
             output.display().to_string(),
+            "--report".to_owned(),
+            report.display().to_string(),
+        ])
+        .unwrap()
+    }
+
+    fn external_ir_report_only_cli_args(report: &Path) -> CliArgs {
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        CliArgs::try_parse_from(vec![
+            "pyo3_bindgen".to_owned(),
+            "--ir".to_owned(),
+            ir.display().to_string(),
+            "--report".to_owned(),
+            report.display().to_string(),
+        ])
+        .unwrap()
+    }
+
+    fn external_ir_check_cli_args(output: &Path, report: &Path) -> CliArgs {
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        CliArgs::try_parse_from(vec![
+            "pyo3_bindgen".to_owned(),
+            "--ir".to_owned(),
+            ir.display().to_string(),
+            "--output".to_owned(),
+            output.display().to_string(),
+            "--check".to_owned(),
             "--report".to_owned(),
             report.display().to_string(),
         ])
@@ -767,7 +655,7 @@ mod tests {
 
         let outcome = run_cli_detailed(args);
 
-        assert_eq!(outcome.exit_class(), ExitClass::Failure);
+        assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
         assert_eq!(
             outcome.failure().unwrap().primary.code,
             OperationCode::InvalidArguments
@@ -794,8 +682,15 @@ mod tests {
 
         let outcome = run_cli_detailed(external_ir_cli_args(&output, &report));
 
-        assert_eq!(outcome.exit_class(), ExitClass::Success);
-        assert!(outcome.failure().is_none());
+        assert_eq!(outcome.exit_class(), expected_file_publication_exit_class());
+        if cfg!(unix) {
+            assert!(outcome.failure().is_none());
+        } else {
+            assert_eq!(
+                outcome.failure().unwrap().primary.code,
+                OperationCode::OutputDurabilityFailed
+            );
+        }
         assert!(matches!(
             outcome.state().output,
             DeliveryState::Published(DeliveryReceipt {
@@ -835,7 +730,7 @@ mod tests {
 
         let outcome = run_cli_detailed(args);
 
-        assert_eq!(outcome.exit_class(), ExitClass::Failure);
+        assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
         assert_eq!(
             outcome.failure().unwrap().primary.code,
             OperationCode::InputParseFailed
@@ -922,7 +817,7 @@ mod tests {
 
         let outcome = run_cli_detailed(args);
 
-        assert_eq!(outcome.exit_class(), ExitClass::Failure);
+        assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
         assert_eq!(
             outcome.failure().unwrap().primary.code,
             OperationCode::WarningPolicyFailed
@@ -945,7 +840,7 @@ mod tests {
 
         let outcome = run_cli_detailed(external_ir_cli_args(&output, &report_path));
 
-        assert_eq!(outcome.exit_class(), ExitClass::Failure);
+        assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
         assert_eq!(
             outcome.failure().unwrap().primary.code,
             OperationCode::OutputWriteFailed
@@ -986,18 +881,35 @@ mod tests {
         let outcome = run_cli_detailed(external_ir_cli_args(&output, &report));
 
         assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
-        assert_eq!(
-            outcome.failure().unwrap().primary.code,
-            OperationCode::ReportWriteFailed
-        );
+        let failure = outcome.failure().unwrap();
+        if cfg!(unix) {
+            assert_eq!(failure.primary.code, OperationCode::ReportWriteFailed);
+            assert!(failure.related.is_empty());
+        } else {
+            assert_eq!(failure.primary.code, OperationCode::OutputDurabilityFailed);
+            assert_eq!(failure.related.len(), 1);
+            assert_eq!(failure.related[0].code, OperationCode::ReportWriteFailed);
+        }
         let DeliveryState::Published(receipt) = &outcome.state().output else {
             panic!("published output identity must survive report failure")
         };
         let output_bytes = std::fs::read(&output).unwrap();
+        let expected_output_path = std::fs::canonicalize(&output).unwrap();
         assert_eq!(receipt.kind, DeliveryKind::OutputFile);
-        assert_eq!(receipt.path.as_deref(), Some(output.as_path()));
+        assert_eq!(
+            receipt.path.as_deref(),
+            Some(expected_output_path.as_path())
+        );
         assert_eq!(receipt.bytes, output_bytes.len());
         assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&output_bytes));
+        assert_eq!(
+            receipt.durability,
+            if cfg!(unix) {
+                DeliveryDurability::DirectorySynchronized
+            } else {
+                DeliveryDurability::PlatformUnsupported
+            }
+        );
         assert!(matches!(
             outcome.state().report,
             DeliveryState::NotPublished {
@@ -1059,10 +971,18 @@ mod tests {
         let outcome = run_cli_detailed(external_ir_cli_args(&output, &report));
 
         assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
-        assert_eq!(
-            outcome.failure().unwrap().primary.code,
-            OperationCode::ReportDurabilityFailed
-        );
+        let failure = outcome.failure().unwrap();
+        if cfg!(unix) {
+            assert_eq!(failure.primary.code, OperationCode::ReportDurabilityFailed);
+            assert!(failure.related.is_empty());
+        } else {
+            assert_eq!(failure.primary.code, OperationCode::OutputDurabilityFailed);
+            assert_eq!(failure.related.len(), 1);
+            assert_eq!(
+                failure.related[0].code,
+                OperationCode::ReportDurabilityFailed
+            );
+        }
         assert!(matches!(
             outcome.state().output,
             DeliveryState::Published(DeliveryReceipt {
@@ -1070,6 +990,17 @@ mod tests {
                 ..
             })
         ));
+        let DeliveryState::Published(output_receipt) = &outcome.state().output else {
+            panic!("published output identity must survive report durability failure")
+        };
+        assert_eq!(
+            output_receipt.durability,
+            if cfg!(unix) {
+                DeliveryDurability::DirectorySynchronized
+            } else {
+                DeliveryDurability::PlatformUnsupported
+            }
+        );
         assert!(matches!(
             outcome.state().report,
             DeliveryState::Published(DeliveryReceipt {
@@ -1080,6 +1011,116 @@ mod tests {
         ));
         assert!(output.exists());
         assert!(report.exists());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn visible_output_with_platform_unsupported_is_typed_partial_success() {
+        let directory = artifact_test_directory("typed_output_platform_unsupported");
+        let output = directory.join("bindings.rs");
+        let report = directory.join("report.json");
+        inject_output_write_once(InjectedOutputWrite::PlatformUnsupported);
+
+        let outcome = run_cli_detailed(external_ir_cli_args(&output, &report));
+
+        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(
+            outcome.failure().unwrap().primary.code,
+            OperationCode::OutputDurabilityFailed
+        );
+        let output_bytes = std::fs::read(&output).unwrap();
+        let DeliveryState::Published(receipt) = &outcome.state().output else {
+            panic!("published output identity must survive unsupported durability")
+        };
+        assert_eq!(receipt.kind, DeliveryKind::OutputFile);
+        assert_eq!(receipt.path.as_deref(), Some(output.as_path()));
+        assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&output_bytes));
+        assert_eq!(receipt.bytes, output_bytes.len());
+        assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
+        assert!(report.exists());
+        let report_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert!(report_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "output_durability_failed"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn visible_report_with_platform_unsupported_is_typed_partial_success() {
+        let directory = artifact_test_directory("typed_report_platform_unsupported");
+        let report = directory.join("report.json");
+        inject_report_platform_unsupported_once();
+
+        let outcome = run_cli_detailed(external_ir_report_only_cli_args(&report));
+
+        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(
+            outcome.failure().unwrap().primary.code,
+            OperationCode::ReportDurabilityFailed
+        );
+        assert!(matches!(
+            outcome.state().output,
+            DeliveryState::Published(DeliveryReceipt {
+                kind: DeliveryKind::StandardOutput,
+                ..
+            })
+        ));
+        let DeliveryState::Published(receipt) = &outcome.state().report else {
+            panic!("published report identity must survive unsupported durability")
+        };
+        assert_eq!(receipt.kind, DeliveryKind::Report);
+        assert_eq!(receipt.path.as_deref(), Some(report.as_path()));
+        assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
+        assert!(report.exists());
+        let report_bytes = std::fs::read(&report).unwrap();
+        assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&report_bytes));
+        assert_eq!(receipt.bytes, report_bytes.len());
+        let report_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(report_json["outputs"][0]["kind"], "stdout");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn check_mode_report_only_platform_unsupported_is_typed_partial_success() {
+        let directory = artifact_test_directory("typed_check_report_platform_unsupported");
+        let output = directory.join("bindings.rs");
+        let initial_report = directory.join("initial-report.json");
+        let initial = run_cli_detailed(external_ir_cli_args(&output, &initial_report));
+        assert!(output.exists());
+        drop(initial);
+
+        let report = directory.join("check-report.json");
+        inject_report_platform_unsupported_once();
+        let outcome = run_cli_detailed(external_ir_check_cli_args(&output, &report));
+
+        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(
+            outcome.failure().unwrap().primary.code,
+            OperationCode::ReportDurabilityFailed
+        );
+        assert!(matches!(
+            outcome.state().output,
+            DeliveryState::Verified(DeliveryReceipt {
+                kind: DeliveryKind::OutputFile,
+                durability: DeliveryDurability::NotApplicable,
+                ..
+            })
+        ));
+        let DeliveryState::Published(receipt) = &outcome.state().report else {
+            panic!("published report identity must survive unsupported durability")
+        };
+        assert_eq!(receipt.kind, DeliveryKind::Report);
+        assert_eq!(receipt.path.as_deref(), Some(report.as_path()));
+        assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
+        assert!(output.exists());
+        assert!(report.exists());
+        let report_bytes = std::fs::read(&report).unwrap();
+        assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&report_bytes));
+        assert_eq!(receipt.bytes, report_bytes.len());
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1149,16 +1190,15 @@ mod tests {
         let report_path = directory.join("report.json");
         std::fs::write(&ir_path, "original").unwrap();
         std::fs::write(&replacement, "replacement").unwrap();
-        let publication = PublicationPlan::snapshot(
-            PublicationPolicy::cli(),
-            Some(&ir_path),
+        let mut publication = Request::new(
+            Some(ir_path.clone()),
             None,
-            Some(&report_path),
+            Some(report_path.clone()),
+            false,
         )
-        .unwrap()
-        .acquire()
+        .start()
         .unwrap();
-        let ir_target = publication.targets().ir().unwrap();
+        let ir_target = publication.ir_target().unwrap();
         publication.revalidate().unwrap();
 
         replace_existing_test_file(&replacement, ir_target.requested_path());
@@ -1173,7 +1213,7 @@ mod tests {
             "unexpected error: {open_error}"
         );
 
-        let failure = external_ir_open_failure(&publication, open_error);
+        let failure = external_ir_open_failure(&mut publication, open_error);
         assert_eq!(
             failure.operation.code,
             OperationCode::ArtifactRevalidationFailed

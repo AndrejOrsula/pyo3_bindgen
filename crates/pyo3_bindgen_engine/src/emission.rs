@@ -268,8 +268,11 @@ pub(crate) fn emit_plan(
     let mut generation_diagnostics = Vec::new();
     let mut generation_stats = GenerationStats::with_input_hashes(graph.input_hashes().clone());
     let module_tokens: proc_macro2::TokenStream = {
-        let mut generation_state =
-            GenerationState::new(&mut generation_diagnostics, &mut generation_stats);
+        let mut generation_state = GenerationState::new(
+            &mut generation_diagnostics,
+            &mut generation_stats,
+            plan.inherited_members(),
+        );
         graph
             .modules()
             .iter()
@@ -453,6 +456,143 @@ mod tests {
     };
     use pyo3::types::{PyAnyMethods, PyModule};
     use rustc_hash::FxHashMap as HashMap;
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Write},
+        path::{Path as FsPath, PathBuf},
+        process::{Child, Command, ExitStatus, Stdio},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    const LIVE_EMISSION_CHILD_ENV: &str = "PYO3_BINDGEN_LIVE_EMISSION_NO_HOST_IMPORTS_CHILD";
+    const LIVE_EMISSION_CHILD_ROLE: &str = "pyo3-bindgen-live-emission-no-host-imports-child-v1";
+    const LIVE_EMISSION_CHILD_MARKER_ENV: &str =
+        "PYO3_BINDGEN_LIVE_EMISSION_NO_HOST_IMPORTS_MARKER";
+    const LIVE_EMISSION_CHILD_MARKER: &[u8] =
+        b"pyo3-bindgen-live-emission-no-host-imports-success-v1\n";
+    const LIVE_EMISSION_TEST_NAME: &str = "emission::tests::live_emission_performs_no_host_imports";
+    const LIVE_EMISSION_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+    const LIVE_EMISSION_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    struct LiveEmissionMarker {
+        directory: PathBuf,
+        path: PathBuf,
+    }
+
+    impl LiveEmissionMarker {
+        fn allocate() -> io::Result<Self> {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            for attempt in 0..128_u32 {
+                let directory = std::env::temp_dir().join(format!(
+                    "pyo3_bindgen_live_emission_{}_{}_{}",
+                    std::process::id(),
+                    timestamp,
+                    attempt,
+                ));
+                match fs::create_dir(&directory) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            path: directory.join("completed"),
+                            directory,
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate an exclusive live-emission marker directory",
+            ))
+        }
+
+        fn path(&self) -> &FsPath {
+            &self.path
+        }
+
+        fn verify(&self) -> io::Result<()> {
+            let marker = fs::read(&self.path)?;
+            if marker == LIVE_EMISSION_CHILD_MARKER {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "live-emission child completion marker has unexpected contents",
+                ))
+            }
+        }
+    }
+
+    impl Drop for LiveEmissionMarker {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.directory) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "failed to remove live-emission marker directory {}: {error}",
+                        self.directory.display()
+                    );
+                }
+            }
+        }
+    }
+
+    struct LiveEmissionChild {
+        child: Option<Child>,
+    }
+
+    impl LiveEmissionChild {
+        fn new(child: Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            self.child
+                .as_mut()
+                .expect("live-emission child ownership must be present")
+                .try_wait()
+        }
+
+        fn release_reaped(&mut self) {
+            self.child.take();
+        }
+
+        fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
+            let Some(child) = self.child.as_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "live-emission child ownership was already released",
+                ));
+            };
+            let kill_error = child.kill().err();
+            let wait_result = child.wait();
+            if wait_result.is_ok() {
+                self.child.take();
+            }
+            match (kill_error, wait_result) {
+                (None, result) => result,
+                (Some(kill_error), Ok(status)) => Err(io::Error::other(format!(
+                    "live-emission child kill failed after wait reaped status {status}: {kill_error}"
+                ))),
+                (Some(kill_error), Err(wait_error)) => Err(io::Error::other(format!(
+                    "live-emission child kill failed: {kill_error}; wait failed: {wait_error}"
+                ))),
+            }
+        }
+    }
+
+    impl Drop for LiveEmissionChild {
+        fn drop(&mut self) {
+            let Some(mut child) = self.child.take() else {
+                return;
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     fn selection_error(message: &str) -> crate::PyBindgenError {
         crate::PyBindgenError::CodegenError(message.to_owned())
@@ -514,6 +654,73 @@ mod tests {
 
     #[test]
     fn live_emission_performs_no_host_imports() {
+        if std::env::var(LIVE_EMISSION_CHILD_ENV).as_deref() == Ok(LIVE_EMISSION_CHILD_ROLE) {
+            run_live_emission_no_host_imports();
+            let marker_path = PathBuf::from(
+                std::env::var_os(LIVE_EMISSION_CHILD_MARKER_ENV)
+                    .expect("live-emission child marker path must be provided"),
+            );
+            let mut marker = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(marker_path)
+                .expect("live-emission child completion marker must be created exclusively");
+            marker
+                .write_all(LIVE_EMISSION_CHILD_MARKER)
+                .expect("live-emission child completion marker must be written");
+            marker
+                .sync_all()
+                .expect("live-emission child completion marker must be synchronized");
+            return;
+        }
+
+        let marker = LiveEmissionMarker::allocate()
+            .expect("live-emission marker directory must be allocated exclusively");
+        let mut child = LiveEmissionChild::new(
+            Command::new(std::env::current_exe().expect("current test executable must exist"))
+                .args(["--exact", LIVE_EMISSION_TEST_NAME, "--nocapture"])
+                .env(LIVE_EMISSION_CHILD_ENV, LIVE_EMISSION_CHILD_ROLE)
+                .env(LIVE_EMISSION_CHILD_MARKER_ENV, marker.path())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("live-emission child process must spawn"),
+        );
+        let deadline = Instant::now() + LIVE_EMISSION_CHILD_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    child.release_reaped();
+                    break status;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(LIVE_EMISSION_CHILD_POLL_INTERVAL);
+                }
+                Ok(None) => {
+                    let cleanup = child.kill_and_wait();
+                    panic!(
+                        "live-emission child exceeded {:?}; cleanup: {cleanup:?}",
+                        LIVE_EMISSION_CHILD_TIMEOUT
+                    );
+                }
+                Err(error) => {
+                    let cleanup = child.kill_and_wait();
+                    panic!(
+                        "live-emission child status check failed: {error}; cleanup: {cleanup:?}"
+                    );
+                }
+            }
+        };
+        assert!(
+            status.success(),
+            "live-emission child failed with status {status}"
+        );
+        marker
+            .verify()
+            .expect("live-emission child must prove the exact test completed");
+    }
+
+    fn run_live_emission_no_host_imports() {
         let config = Config::default();
         let module = crate::live_operation::with_attached(
             crate::live_operation::LivePolicy::from_config(&config),
@@ -560,13 +767,27 @@ mod tests {
             .unwrap();
             let builtins = py.import(pyo3::intern!(py, "builtins")).unwrap();
             let tracker = tracker_module.getattr("tracker").unwrap();
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let _restore =
+                crate::runtime_sentinels::TestAttributeRestore::new(py, &builtins, "__import__")
+                    .unwrap();
             builtins.setattr("__import__", &tracker).unwrap();
+            py.import(pyo3::intern!(py, "typing")).unwrap();
+            let positive_control_calls: Vec<String> =
+                tracker.getattr("calls").unwrap().extract().unwrap();
+            assert!(
+                !positive_control_calls.is_empty(),
+                "the import observer must see the deliberate positive-control import"
+            );
+            tracker
+                .getattr("calls")
+                .unwrap()
+                .call_method0(pyo3::intern!(py, "clear"))
+                .unwrap();
             let result = emit_plan(
                 &plan,
                 &EmissionPolicy::new(true).with_operation_id("op:test"),
             );
-            let restore = builtins.setattr("__import__", tracker.getattr("original").unwrap());
-            restore.expect("import hook restores");
             result.expect("pure emission succeeds");
             // Report the offending module names, not just a count: this invariant has held on
             // GIL builds while failing on free-threaded ones, and a bare count says nothing

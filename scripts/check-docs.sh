@@ -12,6 +12,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 "$PYTHON_BIN" - "$REPOSITORY_ROOT" <<'PY'
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 root = Path(sys.argv[1]).resolve()
@@ -32,16 +33,28 @@ def local_markdown_targets(source: Path):
 
 
 indexed = {target for _, target in local_markdown_targets(index)}
-active = {path.resolve() for path in docs.glob("*.md") if path.name != "README.md"}
+# Include nested and new documentation, but not ignored build/tool output.
+paths = subprocess.check_output(
+    ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.md"]
+).decode("utf-8").split("\0")
+documents = {
+    (root / path).resolve() for path in paths if path and (root / path).is_file()
+}
+active = documents - {index.resolve()}
 missing_from_index = sorted(active - indexed)
 if missing_from_index:
     names = ", ".join(path.relative_to(root).as_posix() for path in missing_from_index)
-    raise SystemExit(f"active Markdown documents missing from docs/README.md: {names}")
+    raise SystemExit(f"Markdown documents missing from docs/README.md: {names}")
 
 
 
 errors = []
-for source in sorted({index.resolve(), *indexed}):
+for source in sorted({index.resolve(), *documents, *indexed}):
+    try:
+        source.relative_to(root)
+    except ValueError:
+        errors.append(f"indexed document escapes repository: {source}")
+        continue
     if not source.is_file():
         errors.append(f"indexed document does not exist: {source.relative_to(root)}")
         continue
@@ -57,5 +70,5 @@ for source in sorted({index.resolve(), *indexed}):
 if errors:
     raise SystemExit("\n".join(errors))
 
-print(f"documentation contract OK: {len(active)} active documents indexed")
+print(f"documentation contract OK: {len(active)} documents indexed; local Markdown links valid")
 PY

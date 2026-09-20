@@ -49,6 +49,39 @@ broken.present = 42
 broken.__all__ = BrokenAllIteration()
 "#;
 
+const BROKEN_DIR_SOURCE: &str = r#"
+import types
+
+class BrokenDir(types.ModuleType):
+    def __dir__(self):
+        raise RuntimeError("intentional hostile __dir__ failure")
+
+broken = BrokenDir("pyo3_bindgen_broken_dir")
+broken.value = 42
+"#;
+
+const DUPLICATE_DIR_SOURCE: &str = r#"
+import types
+
+class DuplicateDir(types.ModuleType):
+    def __dir__(self):
+        return ["value", "value", "value"]
+
+duplicate = DuplicateDir("pyo3_bindgen_duplicate_dir")
+duplicate.value = 42
+"#;
+
+const MALFORMED_DIR_SOURCE: &str = r#"
+import types
+
+class MalformedDir(types.ModuleType):
+    def __dir__(self):
+        return ["", "value"]
+
+malformed = MalformedDir("pyo3_bindgen_malformed_dir")
+malformed.value = 42
+"#;
+
 fn module_from_factory<'py>(
     py: pyo3::Python<'py>,
     source: &str,
@@ -64,7 +97,7 @@ fn module_from_factory<'py>(
         .map_err(Into::into)
 }
 
-fn hostile_module<'py>(py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, PyModule>> {
+fn hostile_module(py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Bound<'_, PyModule>> {
     module_from_factory(
         py,
         HOSTILE_MODULE_SOURCE,
@@ -288,6 +321,97 @@ fn all_iteration_failure_is_reported_once() {
                 .count(),
             1,
         );
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn hostile_module_dir_exception_remains_a_public_python_error() {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let module = module_from_factory(
+            py,
+            BROKEN_DIR_SOURCE,
+            pyo3::ffi::c_str!("broken_dir.py"),
+            pyo3::ffi::c_str!("broken_dir_factory"),
+            "broken",
+        )?;
+        let error = Codegen::default()
+            .module(&module)
+            .expect_err("a failing module __dir__ must reject module registration");
+
+        match error {
+            pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
+                error
+                    .to_string()
+                    .contains("intentional hostile __dir__ failure"),
+                "the public Python error must retain the __dir__ exception: {error}"
+            ),
+            error => panic!("a hostile __dir__ must remain a Python error: {error}"),
+        }
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn duplicate_module_dir_names_are_emitted_once() {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let module = module_from_factory(
+            py,
+            DUPLICATE_DIR_SOURCE,
+            pyo3::ffi::c_str!("duplicate_dir.py"),
+            pyo3::ffi::c_str!("duplicate_dir_factory"),
+            "duplicate",
+        )?;
+        let generated = Codegen::default()
+            .module(&module)
+            .expect("duplicate __dir__ names should remain parseable")
+            .generate_with_report()
+            .expect("duplicate __dir__ names should not fail generation");
+
+        let module_report = generated
+            .report
+            .modules
+            .iter()
+            .find(|module| module.name == "pyo3_bindgen_duplicate_dir")
+            .expect("the duplicate-name module should be reported");
+        assert_eq!(
+            module_report.counts.properties, 1,
+            "duplicate __dir__ names must not duplicate emitted members"
+        );
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn empty_module_dir_name_keeps_the_public_codegen_error() {
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let module = module_from_factory(
+            py,
+            MALFORMED_DIR_SOURCE,
+            pyo3::ffi::c_str!("malformed_dir.py"),
+            pyo3::ffi::c_str!("malformed_dir_factory"),
+            "malformed",
+        )?;
+        let error = Codegen::default()
+            .module(&module)
+            .expect_err("an empty __dir__ name must reject module registration");
+
+        match error {
+            pyo3_bindgen_engine::PyBindgenError::CodegenError(detail) => assert_eq!(
+                detail,
+                "module 'pyo3_bindgen_malformed_dir' __dir__ returned an empty attribute name"
+            ),
+            error => panic!("an empty __dir__ name must remain a codegen error: {error}"),
+        }
         Ok::<_, pyo3::PyErr>(())
     })
     .unwrap();

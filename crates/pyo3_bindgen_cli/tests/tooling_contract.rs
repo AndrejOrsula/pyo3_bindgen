@@ -12,6 +12,90 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// A source-responsibility gate, not a restriction on public direct-writer capabilities.
+#[test]
+fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
+    let root = workspace_root();
+    let values = fs::read_to_string(root.join("crates/pyo3_bindgen_engine/src/artifact/value.rs"))
+        .expect("the private artifact value module must exist");
+    let compact_values: String = values.chars().filter(|c| !c.is_whitespace()).collect();
+    for forbidden in [
+        "std::fs",
+        "std::path",
+        "std::io",
+        "write_atomically",
+        "write_detailed",
+        "PublicationSession",
+        "PublicationPlan",
+    ] {
+        assert!(
+            !compact_values.contains(forbidden),
+            "pure artifact methods gained publication mechanics: {forbidden}"
+        );
+    }
+
+    for relative in [
+        "crates/pyo3_bindgen_engine/src/codegen.rs",
+        "crates/pyo3_bindgen_cli/src/lib.rs",
+    ] {
+        let source = fs::read_to_string(root.join(relative)).unwrap();
+        let (production, _) = source
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the checked production prefix must end at the explicit test module");
+        let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+        for forbidden in [
+            "write_atomically",
+            "write_detailed",
+            "fs::write(",
+            "artifact.write(",
+        ] {
+            assert!(
+                !compact.contains(forbidden),
+                "{relative} regained direct artifact publication: {forbidden}"
+            );
+        }
+        assert!(
+            compact.contains(".publish_output("),
+            "{relative} must delegate file output through the publication session"
+        );
+    }
+}
+
+#[test]
+fn production_cli_leaves_delivery_state_inside_the_facade_session() {
+    let root = workspace_root();
+    let source = fs::read_to_string(root.join("crates/pyo3_bindgen_cli/src/lib.rs")).unwrap();
+    // Compatibility root reexports remain public. Check actual command orchestration instead.
+    let operations = source.split_once("pub fn run(").unwrap().1;
+    let production = operations.split_once("#[cfg(test)]\nmod tests").unwrap().0;
+    for forbidden in [
+        "PublicationPlan",
+        "PublicationPolicy",
+        "RunState",
+        "DeliveryState",
+        "DeliveryReceipt",
+        "ReportWriteAttempt",
+        ".delivery",
+        "set_operation_id",
+        "output_delivery_receipt",
+    ] {
+        assert!(
+            !production.contains(forbidden),
+            "CLI regained delivery ownership: {forbidden}"
+        );
+    }
+    for required in [
+        "Request::new",
+        "publication.finish(",
+        "publication.write_stdout(",
+    ] {
+        assert!(
+            production.contains(required),
+            "CLI lost facade delegation: {required}"
+        );
+    }
+}
+
 fn pre_commit_ci_version(workflow: &str) -> &str {
     workflow
         .lines()
@@ -32,6 +116,133 @@ fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
     body.match_indices("\n  ")
         .find(|(index, _)| body.as_bytes().get(index + 3) != Some(&b' '))
         .map_or(body, |(end, _)| &body[..end])
+}
+
+const HOSTED_LINUX_RUNNER: &str = "ubuntu-24.04";
+const DENY_ADMISSION: &str = "${{ always() }}";
+
+#[test]
+fn all_linux_ci_jobs_use_supported_hosted_runners() {
+    let root = workspace_root();
+    let rust_workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
+        .expect("Rust workflow should exist");
+    let pre_commit_workflow = fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
+        .expect("pre-commit workflow should exist");
+    let cargo_deny_workflow = fs::read_to_string(root.join(".github/workflows/cargo-deny.yml"))
+        .expect("cargo-deny workflow should exist");
+    let rust_jobs = [
+        "rustfmt",
+        "cargo",
+        "platform-runtime",
+        "compile-sweep",
+        "native-platforms",
+        "windows-msrv-cross-check",
+        "windows-msvc-cross-check",
+        "apple-cross-check",
+        "python-compatibility",
+        "abi3",
+        "pypy-external-ir",
+        "graalpy-cross-check",
+        "deny",
+    ];
+    for job_name in rust_jobs {
+        let job = workflow_job(&rust_workflow, job_name);
+        if job_name == "deny" {
+            assert!(
+                job.contains("runs-on: "),
+                "deny aggregate should execute its success assertion"
+            );
+        }
+        assert!(
+            job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+            "Rust {job_name} must use the GitHub-hosted Linux runner"
+        );
+    }
+    let dependency_policy = workflow_job(&rust_workflow, "dependency-policy");
+    assert!(
+        dependency_policy.contains("uses: ./.github/workflows/cargo-deny.yml"),
+        "dependency-policy must remain the reusable cargo-deny caller"
+    );
+    assert!(
+        !dependency_policy.contains("runs-on: "),
+        "reusable dependency-policy caller must not claim a runner"
+    );
+
+    let pre_commit_job = workflow_job(&pre_commit_workflow, "pre-commit");
+    assert!(
+        pre_commit_job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+        "pre-commit must use the GitHub-hosted Linux runner"
+    );
+    let cargo_deny_job = workflow_job(&cargo_deny_workflow, "cargo-deny");
+    assert!(
+        cargo_deny_job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+        "reusable cargo-deny must use the GitHub-hosted Linux runner"
+    );
+
+    let aggregate = workflow_job(&rust_workflow, "deny");
+    assert!(
+        aggregate.contains(&format!("if: {DENY_ADMISSION}"))
+            && aggregate.contains("timeout-minutes: 5"),
+        "deny aggregate must retain the workflow condition and bounded timeout"
+    );
+    for job in [
+        workflow_job(&rust_workflow, "cargo"),
+        dependency_policy,
+        aggregate,
+        cargo_deny_job,
+    ] {
+        assert!(
+            !job.contains("continue-on-error"),
+            "CI matrix, reusable caller, and deny aggregate must not mask failures"
+        );
+    }
+    for workflow in [&rust_workflow, &pre_commit_workflow, &cargo_deny_workflow] {
+        assert!(
+            workflow.contains("runs-on: ubuntu-24.04"),
+            "Linux hosted runner behavior must require hosted runner coverage"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deny_aggregate_preserves_required_context_and_rejects_non_success_results() {
+    use std::process::Command;
+
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
+        .expect("Rust workflow should exist");
+    let dependency_policy = workflow_job(&workflow, "dependency-policy");
+    let aggregate = workflow_job(&workflow, "deny");
+
+    assert!(
+        dependency_policy.contains("uses: ./.github/workflows/cargo-deny.yml")
+            && aggregate.contains("name: deny")
+            && aggregate.contains("needs: dependency-policy")
+            && aggregate.contains(&format!("if: {DENY_ADMISSION}")),
+        "deny must remain a public aggregate over the reusable dependency-policy job"
+    );
+    assert!(
+        aggregate.contains("DEPENDENCY_POLICY_RESULT: ${{ needs['dependency-policy'].result }}"),
+        "deny aggregate must pass the reusable result through an environment variable"
+    );
+    let run_command = aggregate
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("run:").map(str::trim))
+        .expect("deny aggregate should contain a run assertion");
+    assert_eq!(run_command, r#"test "$DEPENDENCY_POLICY_RESULT" = success"#);
+    for result in ["success", "failure", "skipped", "cancelled", ""] {
+        let output = Command::new("sh")
+            .args(["-c", run_command])
+            .env("DEPENDENCY_POLICY_RESULT", result)
+            .output()
+            .expect("deny aggregate assertion shell should start");
+        assert_eq!(
+            output.status.success(),
+            result == "success",
+            "deny aggregate must reject dependency-policy result {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -104,11 +315,27 @@ fn pypy_ci_uses_only_the_supported_external_ir_lane() {
     let pypy_external_ir = workflow_job(&workflow, "pypy-external-ir");
 
     assert!(
-        platform_runtime.contains("label: windows-cpython")
-            && platform_runtime.contains("label: macos-cpython")
-            && platform_runtime.contains("label: linux-free-threaded"),
-        "platform/runtime should retain its native CPython and free-threaded lanes"
+        platform_runtime.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}"))
+            && platform_runtime.contains("label: linux-free-threaded")
+            && !platform_runtime.contains("label: windows-cpython")
+            && !platform_runtime.contains("label: macos-cpython"),
+        "platform/runtime should describe the available GitHub-hosted runner runtime lane"
     );
+    for job_name in [
+        "windows-msrv-cross-check",
+        "windows-msvc-cross-check",
+        "apple-cross-check",
+    ] {
+        let cross_check = workflow_job(&workflow, job_name);
+        assert!(
+            cross_check.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}"))
+                && cross_check.contains("PYO3_CROSS: \"1\"")
+                && cross_check.contains("cargo check ")
+                && !cross_check.contains("cargo test ")
+                && !cross_check.contains("continue-on-error"),
+            "{job_name} should retain required compile-only target coverage, not claim native execution"
+        );
+    }
     assert!(
         !platform_runtime.contains("pypy"),
         "platform/runtime must not claim unsupported full-workspace PyPy coverage"
@@ -417,8 +644,8 @@ fn excluded_package_names_exist_in_the_workspace() {
 }
 
 /// Collect the names re-exported by `#[doc(hidden)] pub use` blocks in one crate root, skipping
-/// blocks gated behind `internal-test-hooks`.
-fn unconditional_hidden_exports(source: &str) -> Vec<String> {
+/// blocks gated behind `internal-test-hooks`. Platform-gated source blocks remain in the inventory.
+fn non_test_hidden_exports(source: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = source;
     while let Some(offset) = rest.find("#[doc(hidden)]") {
@@ -457,6 +684,86 @@ fn unconditional_hidden_exports(source: &str) -> Vec<String> {
 /// published consumer enables.
 #[test]
 fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
+    const ENGINE_EXPECTED: [&str; 39] = [
+        "ArtifactLockSet",
+        "ArtifactPath",
+        "ArtifactPathKind",
+        "ArtifactPaths",
+        "CurrentArtifactIdentity",
+        "DeliveryDurability",
+        "DeliveryKind",
+        "DeliveryReceipt",
+        "DeliveryState",
+        "ExitClass",
+        "ExternalIrSourceContext",
+        "IrArtifactOpenError",
+        "OperationCode",
+        "OperationFailure",
+        "PublicationAttempt",
+        "PublicationPlan",
+        "PublicationPolicy",
+        "PublicationSession",
+        "PublicationTarget",
+        "PublicationTargets",
+        "ReportWriteAttempt",
+        "RunFailure",
+        "RunOutcome",
+        "RunState",
+        "artifact_identity_key",
+        "artifact_identity_path",
+        "artifact_lock_keys",
+        "artifact_lock_path",
+        "artifact_revalidation_identity_matches",
+        "conservative_casefold_identity_key",
+        "existing_file_identity",
+        "open_artifact_lock",
+        "open_ir_artifact_file",
+        "publish_report",
+        "validate_windows_artifact_component",
+        "validate_windows_artifact_path",
+        "windows_file_id_identity",
+        "windows_legacy_file_identity_is_sound",
+        "windows_lexically_normalized_absolute_path",
+    ];
+    const FACADE_EXPECTED: [&str; 37] = [
+        "ArtifactLockSet",
+        "ArtifactPath",
+        "ArtifactPathKind",
+        "ArtifactPaths",
+        "CurrentArtifactIdentity",
+        "DeliveryDurability",
+        "DeliveryKind",
+        "DeliveryReceipt",
+        "DeliveryState",
+        "ExitClass",
+        "ExternalIrSourceContext",
+        "IrArtifactOpenError",
+        "OperationCode",
+        "OperationFailure",
+        "PublicationAttempt",
+        "PublicationPlan",
+        "PublicationPolicy",
+        "PublicationSession",
+        "ReportWriteAttempt",
+        "RunFailure",
+        "RunOutcome",
+        "RunState",
+        "artifact_identity_key",
+        "artifact_identity_path",
+        "artifact_lock_keys",
+        "artifact_lock_path",
+        "artifact_revalidation_identity_matches",
+        "conservative_casefold_identity_key",
+        "existing_file_identity",
+        "open_artifact_lock",
+        "open_ir_artifact_file",
+        "publish_report",
+        "validate_windows_artifact_component",
+        "validate_windows_artifact_path",
+        "windows_file_id_identity",
+        "windows_legacy_file_identity_is_sound",
+        "windows_lexically_normalized_absolute_path",
+    ];
     const TEST_ONLY: [&str; 4] = [
         "LOCK_OWNER_COUNTER",
         "TestPublicationFailure",
@@ -469,16 +776,14 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
     let facade = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("facade crate root should exist");
 
-    let engine_hidden = unconditional_hidden_exports(&engine);
-    let facade_hidden = unconditional_hidden_exports(&facade);
+    let engine_hidden = non_test_hidden_exports(&engine);
+    let facade_hidden = non_test_hidden_exports(&facade);
     assert_eq!(
-        engine_hidden.len(),
-        39,
+        engine_hidden, ENGINE_EXPECTED,
         "engine hidden surface changed; review it as a public-API change: {engine_hidden:?}"
     );
     assert_eq!(
-        facade_hidden.len(),
-        37,
+        facade_hidden, FACADE_EXPECTED,
         "facade hidden surface changed; review it as a public-API change: {facade_hidden:?}"
     );
 

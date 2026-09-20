@@ -1,3 +1,6 @@
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
 fn generate_bindings(code_py: &str, module_name: &str) -> String {
     generate_bindings_with_config(code_py, module_name, pyo3_bindgen_engine::Config::default())
 }
@@ -1387,13 +1390,10 @@ fn generated_fixture_compiles_and_runs() {
     let generated_code = generate_bindings(code_py, "mod_bindgen_runtime");
     assert!(!generated_code.contains("set_read_only"));
 
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_runtime_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_runtime")
+        .expect("generated runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1483,22 +1483,30 @@ mod tests {{
     )
     .unwrap();
 
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("test")
         .arg("--quiet")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded generated runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -1536,13 +1544,10 @@ fn generated_enum_fixture_compiles_and_runs() {
     "# };
     let generated_code = generate_bindings(code_py, "mod_bindgen_enum_runtime");
 
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_enum_runtime_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_enum_runtime")
+        .expect("generated enum runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1620,22 +1625,30 @@ mod tests {{
     )
     .unwrap();
 
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("test")
         .arg("--quiet")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded generated enum runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated enum runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 /// Runtime oracle for the closed-`Flag`/`IntFlag` value-newtype mirror: the generated
@@ -1667,13 +1680,10 @@ fn generated_flag_enum_fixture_compiles_and_runs() {
     "# };
     let generated_code = generate_bindings(code_py, "mod_flag_runtime");
 
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_flag_runtime_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_flag_runtime")
+        .expect("generated flag runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1770,22 +1780,30 @@ mod tests {{
     )
     .unwrap();
 
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("test")
         .arg("--quiet")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded generated flag runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated flag runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 fn config_without_dedup() -> pyo3_bindgen_engine::Config {
@@ -2032,17 +2050,11 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
          spelling their Rust paths relative to C:\n{c_impl}"
     );
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_live_owner_local_forwarder_{}_{}",
-        std::process::id(),
-        unique,
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("live_owner_local_forwarder")
+            .expect("generated forwarder consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
@@ -2062,22 +2074,30 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
     )
     .unwrap();
     std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("check")
         .arg("--quiet")
         .arg("--offline")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_dir_all(&crate_dir);
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded cross-module live inherited forwarder check failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
 
     assert!(
         output.status.success(),
         "cross-module live inherited forwarders failed to compile\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
     );
 }
 
@@ -2577,13 +2597,10 @@ fn dedup_wrapper_api_compiles_and_runs_with_into_py_object_ext_in_scope() {
         "the oracle hierarchy must actually deduplicate:\n{generated_code}"
     );
 
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_dedup_oracle_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_oracle")
+        .expect("generated dedup consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -2681,22 +2698,30 @@ mod tests {{
     )
     .unwrap();
 
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("test")
         .arg("--quiet")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded dedup wrapper-API check failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
 
     assert!(
         output.status.success(),
         "dedup wrapper-API oracle failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -2768,13 +2793,10 @@ fn live_dedup_hierarchy_compiles_and_runs() {
         "Leaf must inherit BaseMethods for this test to be meaningful:\n{generated_code}"
     );
 
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_dedup_rt_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_runtime")
+        .expect("generated dedup runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
@@ -2830,21 +2852,29 @@ mod tests {{
     )
     .unwrap();
 
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()))
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
         .arg("test")
         .arg("--quiet")
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-        .output()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded deduplicated hierarchy runtime check failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
     assert!(
         output.status.success(),
         "deduplicated hierarchy runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 /// Python source with enough shape variety (classes, inheritance, enums, defaults,

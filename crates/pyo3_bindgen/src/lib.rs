@@ -24,6 +24,20 @@
 //! introspect trusted environments; use reviewed external `SchemaIr` input when code
 //! execution is not acceptable.
 //!
+//! Live APIs support one main CPython interpreter identity for the lifetime of a process. Do not
+//! finalize or reinitialize that interpreter, switch interpreter identities, or use subinterpreters
+//! with live generation. Use a fresh process when interpreter-lifecycle isolation is required.
+//! Multiple callers and threads are supported only while attached to that same interpreter
+//! identity. Process-static `Py<T>` caches are not keyed by interpreter identity. Process-wide
+//! coordination protects known engine-managed globals, including output streams and restored
+//! standard-library sentinels; it is not a transaction or sandbox for arbitrary Python imports,
+//! descriptors, callbacks, finalizers, or other Python effects.
+//!
+//! The built-in external-IR path accepts a materialized [`SchemaIr`] without initializing,
+//! attaching to, importing from, or executing a Python interpreter. Custom [`BindingSource`]
+//! adapters acquire and materialize input outside that execution-free guarantee; their transport,
+//! parser, trust, and side-effect behavior remains the adapter's responsibility.
+//!
 //! ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 //!
 //! First, add `pyo3_bindgen` as a **build dependency** to your [`Cargo.toml`](https://doc.rust-lang.org/cargo/reference/manifest.html) manifest. To compile the generated bindings, you must also add `pyo3` as a regular dependency because generated paths refer to the `pyo3` crate directly.
@@ -87,6 +101,12 @@
 //!
 //! > As opposed to using build scripts, this approach does not offer the same level of customization via `pyo3_bindgen::Config`. Furthermore, the procedural macro is quite experimental and might not work in all cases.
 //!
+//! > **Security:** `import_python!` imports and introspects Python during compile time. Module
+//! > initialization, descriptors, package hooks, and annotations can execute arbitrary code
+//! > with the compiler process's privileges. Use this macro only with trusted Python
+//! > environments; use a reviewed external `SchemaIr` when compile-time Python execution is
+//! > not acceptable.
+//!
 //! ```ignore
 //! use pyo3_bindgen::import_python;
 //! import_python!("math");
@@ -118,6 +138,8 @@
 
 // Public re-export of PyO3 for convenience
 pub use pyo3;
+
+pub mod publication;
 
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{

@@ -1,4 +1,7 @@
-use pyo3_bindgen_engine::{Codegen, ModuleIr, SchemaIr};
+use pyo3_bindgen_engine::{
+    Codegen, GenerationReport, GenerationReportDocument, ModuleIr, SchemaIr,
+};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 fn keys(value: &serde_json::Value) -> BTreeSet<&str> {
@@ -10,13 +13,17 @@ fn keys(value: &serde_json::Value) -> BTreeSet<&str> {
         .collect()
 }
 
-#[test]
-fn checked_report_schema_tracks_the_serialized_dto() {
-    let schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+fn checked_report_schema() -> Value {
+    serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../schemas/generation_report.json"
     )))
-    .expect("checked report schema is JSON");
+    .expect("checked report schema is JSON")
+}
+
+#[test]
+fn checked_report_schema_tracks_the_serialized_dto() {
+    let schema = checked_report_schema();
     assert_eq!(
         schema["$schema"],
         "https://json-schema.org/draft/2020-12/schema"
@@ -67,4 +74,53 @@ fn checked_report_schema_tracks_the_serialized_dto() {
         serde_json::to_value(pyo3_bindgen_engine::GenerationReport::empty()).unwrap()["complete"],
         false
     );
+}
+
+#[test]
+fn serialized_report_document_extensions_validate_with_draft_2020_12() {
+    let mut document = GenerationReportDocument::new(GenerationReport::empty());
+    document.extensions.insert(
+        "future_field".to_owned(),
+        serde_json::json!({"producer": "fixture", "revision": 2}),
+    );
+    let serialized = serde_json::to_value(document).expect("report document should serialize");
+    let validator = jsonschema::draft202012::new(&checked_report_schema())
+        .expect("checked report schema should compile independently");
+
+    assert!(
+        validator.is_valid(&serialized),
+        "serialized report extension must validate: {serialized}"
+    );
+}
+
+#[test]
+fn hand_authored_report_corpus_matches_the_checked_schema() {
+    let validator = jsonschema::draft202012::new(&checked_report_schema())
+        .expect("checked report schema should compile independently");
+    let cases = [
+        (
+            "valid_root_extension",
+            include_str!("fixtures/report_schema/valid_root_extension.json"),
+            true,
+        ),
+        (
+            "invalid_nested_generator_extension",
+            include_str!("fixtures/report_schema/invalid_nested_generator_extension.json"),
+            false,
+        ),
+        (
+            "invalid_nested_module_extension",
+            include_str!("fixtures/report_schema/invalid_nested_module_extension.json"),
+            false,
+        ),
+    ];
+
+    for (name, raw, expected_valid) in cases {
+        let instance: Value = serde_json::from_str(raw).expect("report fixture is JSON");
+        assert_eq!(
+            validator.is_valid(&instance),
+            expected_valid,
+            "report corpus case {name} has an unexpected schema result"
+        );
+    }
 }

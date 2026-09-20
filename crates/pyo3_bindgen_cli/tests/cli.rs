@@ -14,6 +14,22 @@ mod test_cli {
         cargo_bin_cmd!("pyo3_bindgen")
     }
 
+    fn expected_file_publication_exit_code() -> i32 {
+        if cfg!(unix) {
+            0
+        } else {
+            3
+        }
+    }
+
+    fn expected_failure_report_exit_code() -> i32 {
+        if cfg!(unix) {
+            1
+        } else {
+            3
+        }
+    }
+
     fn temp_dir(test_name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -27,6 +43,10 @@ mod test_cli {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn canonical_display_path(path: &std::path::Path) -> String {
+        path.canonicalize().unwrap().display().to_string()
     }
 
     fn wait_for_path(path: &std::path::Path) {
@@ -115,7 +135,7 @@ def ready():
         cmd.args(["--module-name", "math", "--check", "--report"])
             .arg(&report_path)
             .assert()
-            .code(1)
+            .code(expected_failure_report_exit_code())
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains("ERROR[invalid_arguments]"));
 
@@ -174,7 +194,7 @@ def ready():
             .arg("--report")
             .arg(&report)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
         for required in [
             "pyo3_bindgen.cli.run",
@@ -198,15 +218,26 @@ def ready():
         let operation_id = report["operation_id"].as_str().unwrap();
         let completion = stderr
             .lines()
-            .find(|line| line.contains("CLI run completed"))
+            .find(|line| {
+                line.contains(if cfg!(unix) {
+                    "CLI run completed"
+                } else {
+                    "CLI run failed"
+                })
+            })
             .expect("CLI completion event should be emitted");
         assert!(
             completion.contains(operation_id),
             "CLI completion and report must share one operation ID: {completion}"
         );
+        let expected_operation_code = if cfg!(unix) {
+            "ok"
+        } else {
+            "output_durability_failed"
+        };
         assert!(
-            completion.contains("operation_code=\"ok\""),
-            "CLI completion must carry a stable success operation code: {completion}"
+            completion.contains(&format!("operation_code=\"{expected_operation_code}\"")),
+            "CLI completion must carry a stable operation code: {completion}"
         );
     }
 
@@ -229,7 +260,7 @@ def ready():
             .assert();
 
         // Assert
-        generate_assert.success();
+        generate_assert.code(expected_file_publication_exit_code());
         let output_bytes = fs::read(&output).unwrap();
         assert!(String::from_utf8_lossy(&output_bytes).contains("pub mod sys"));
         let report_json: serde_json::Value =
@@ -237,7 +268,7 @@ def ready():
         assert_eq!(report_json["outputs"][0]["kind"], "file");
         assert_eq!(
             report_json["outputs"][0]["path"],
-            output.display().to_string()
+            canonical_display_path(&output)
         );
         assert_eq!(report_json["outputs"][0]["bytes"], output_bytes.len());
         assert_eq!(
@@ -254,13 +285,13 @@ def ready():
             .arg("--report")
             .arg(&check_report)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let check_report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&check_report).unwrap()).unwrap();
         assert_eq!(check_report_json["outputs"][0]["kind"], "file");
         assert_eq!(
             check_report_json["outputs"][0]["path"],
-            output.display().to_string()
+            canonical_display_path(&output)
         );
         assert_eq!(check_report_json["outputs"][0]["bytes"], output_bytes.len());
         assert_eq!(
@@ -288,6 +319,34 @@ def ready():
             .iter()
             .any(|diagnostic| diagnostic["code"] == "output_drift"));
         assert_eq!(drift_report_json["outputs"], serde_json::json!([]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_report_path_uses_canonical_symlinked_temp_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = temp_dir("canonical_report_path_symlinked_root");
+        let real_root = temp_dir.join("real-root");
+        let alias_root = temp_dir.join("alias-root");
+        fs::create_dir(&real_root).unwrap();
+        symlink(&real_root, &alias_root).unwrap();
+
+        let output = alias_root.join("bindings.rs");
+        let report = alias_root.join("report.json");
+        cli_command()
+            .args(["-m", "sys", "--output"])
+            .arg(&output)
+            .args(["--report"])
+            .arg(&report)
+            .assert()
+            .code(expected_file_publication_exit_code());
+
+        let report_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        let reported_path = report_json["outputs"][0]["path"].as_str().unwrap();
+        assert_eq!(reported_path, canonical_display_path(&output));
+        assert_ne!(reported_path, output.display().to_string());
     }
 
     #[test]
@@ -320,7 +379,7 @@ class Choice(Enum):
                 .args(["--report"])
                 .arg(&report)
                 .assert()
-                .success();
+                .code(expected_file_publication_exit_code());
 
             let report_json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
@@ -567,8 +626,9 @@ class Choice(Enum):
             .failure()
             .stderr(predicate::str::contains("locked by active process"));
         let first_output = first.wait_with_output().unwrap();
-        assert!(
-            first_output.status.success(),
+        assert_eq!(
+            first_output.status.code(),
+            Some(expected_file_publication_exit_code()),
             "first writer failed: {}",
             String::from_utf8_lossy(&first_output.stderr)
         );
@@ -837,7 +897,7 @@ def ready():
                 "report.json",
             ])
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
 
         let output = invocation_dir.join("bindings.rs");
         let report = invocation_dir.join("report.json");
@@ -848,7 +908,7 @@ def ready():
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
         assert_eq!(
             report_json["outputs"][0]["path"],
-            output.display().to_string()
+            canonical_display_path(&output)
         );
         assert!(!changed_dir.join("bindings.rs").exists());
         assert!(!changed_dir.join("report.json").exists());
@@ -889,8 +949,9 @@ def ready():
             .stderr(predicate::str::contains("locked by active process"));
 
         let first_output = first.wait_with_output().unwrap();
-        assert!(
-            first_output.status.success(),
+        assert_eq!(
+            first_output.status.code(),
+            Some(expected_file_publication_exit_code()),
             "first writer failed: {}",
             String::from_utf8_lossy(&first_output.stderr)
         );
@@ -941,7 +1002,7 @@ def ready():
             .assert();
 
         // Assert
-        replacement_assert.success();
+        replacement_assert.code(expected_file_publication_exit_code());
         assert!(fs::read_to_string(output).unwrap().contains("pub fn ready"));
         let _report_json: serde_json::Value =
             serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
@@ -1451,7 +1512,7 @@ def ready():
             .assert();
 
         // Assert
-        assert.success();
+        assert.code(expected_file_publication_exit_code());
         assert!(temp_dir.join("bindings.rs").exists());
     }
 
@@ -1626,7 +1687,7 @@ def child_visible():
             .args(["-m", "filterpkg", "--output"])
             .arg(&default_output)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let default_bindings = fs::read_to_string(&default_output).unwrap();
         assert!(default_bindings.contains("pub fn visible"));
         assert!(default_bindings.contains("pub fn blocked"));
@@ -1650,7 +1711,7 @@ def child_visible():
             .args(["--report"])
             .arg(&filtered_report)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let filtered_bindings = fs::read_to_string(&filtered_output).unwrap();
         assert!(filtered_bindings.contains("pub fn visible"));
         assert!(filtered_bindings.contains("pub fn _secret"));
@@ -1689,7 +1750,7 @@ def child_visible():
             .arg("--report")
             .arg(&best_effort_report)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(best_effort_report).unwrap()).unwrap();
         for code in [
@@ -1920,7 +1981,7 @@ class Permission(Flag):
             .arg("--output")
             .arg(&output_path)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
 
         // Assert: output file exists and contains expected Rust items
         let bindings = fs::read_to_string(&output_path).unwrap();
@@ -1957,14 +2018,14 @@ class Permission(Flag):
             .arg("--output")
             .arg(&bare_output)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         cli_command()
             .arg("--ir")
             .arg(&envelope_path)
             .arg("--output")
             .arg(&envelope_output)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
 
         assert_eq!(
             fs::read(bare_output).unwrap(),
@@ -1990,7 +2051,7 @@ class Permission(Flag):
             .arg("--report")
             .arg(&report_path)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
         let warning = report["diagnostics"]
@@ -2171,7 +2232,7 @@ class Permission(Flag):
             .arg("--report")
             .arg(&report_path)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
 
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
@@ -2312,7 +2373,7 @@ class Permission(Flag):
             .arg("--report")
             .arg(&report_path)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
         let stdout = &assert.get_output().stdout;
 
         // Assert: report JSON describes the exact bytes delivered to stdout.

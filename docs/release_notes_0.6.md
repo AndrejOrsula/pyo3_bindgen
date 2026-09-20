@@ -7,12 +7,20 @@ code checked in from an older release must be regenerated.
 ## Compatibility
 
 - Generated bindings target the PyO3 `0.29` API and the workspace pins
-  `pyo3 = 0.29.0`.
+  `pyo3 = 0.29.2`.
 - The Rust MSRV is 1.83. Release CI checks Rust 1.83, stable, and beta; package
-  publication is reproducibly pinned to Rust/Cargo 1.97.0 and CPython 3.10.20.
-- The live-introspection surface targets CPython 3.8 through 3.14. Release CI
-  exercises 3.8, 3.10, 3.14, the 3.14 free-threaded build, and native Linux,
-  Windows, and macOS jobs.
+  publication is reproducibly pinned to Rust/Cargo 1.97.0 and CPython 3.10.21.
+- The live-introspection surface targets CPython 3.8 through 3.14. Routine CI
+  configures 3.8, 3.10, 3.14, and free-threaded 3.14 on Linux. Windows GNU/MSVC
+  and Apple ARM64/x86_64 lanes compile only, so this release's
+  Windows/macOS assurance is limited to cross-compilation. Native Windows/macOS/UNC path,
+  ACL, locking, replacement, and durability behavior remains unverified; see the
+- Python 3.14 deferred annotations use public `annotationlib.Format.STRING`
+  introspection, preserving callable shape and typed lowering. Python may execute
+  annotation metadata even in STRING mode; live introspection requires trusted
+  inputs and is not side-effect-free. The generator does not evaluate captured
+  annotation strings. See the
+  [Python annotation security guidance](https://docs.python.org/3.14/library/annotationlib.html#security-implications-of-introspecting-annotations).
 - The `abi3-py310` configuration has its own test and warning-denying Clippy
   gate.
 - CI denies warnings across the complete workspace feature powerset. Optional
@@ -150,6 +158,13 @@ content retain their native `PyDict`/`PySet` fallback.
 `--report PATH` is present. Its schema-version-1 top level contains `generator`,
 optional `python`, `modules`, `diagnostics`, and `outputs`.
 
+The report allows non-reserved producer extensions at the root. Nested typed
+objects are closed.
+Modules contain source kind, input fingerprint, optional source hash, counts,
+and enum details. Diagnostics contain severity, code, optional Python path, and
+message. Outputs contain kind, display path, byte count, and stable hash
+(non-Unicode paths may be lossy).
+
 Each module records its source kind, stable input fingerprint, optional source
 hash, emitted item counts, and emitted enum details. Each diagnostic records
 severity, stable code, optional Python path, and message. Each output records
@@ -168,19 +183,26 @@ child hashes, preserving child changes and sibling reordering. See the
 Build-script and CLI output use the same canonical Rust formatting, stable hash,
 drift check, and atomic replacement implementation. Missing parent directories
 are created. Existing Unix permissions and Windows ACLs are retained; new Unix
-files use `0600`. Final symlink destinations are rejected. Windows artifact
-paths reject Win32 aliases, reserved device names, forbidden/control characters,
-leading/trailing spaces, trailing dots, and UTF-16 NUL before any filesystem
-call. The IR input, output, and report paths must resolve to three distinct
-artifacts. Per-artifact locks serialize cooperating writers using the same
-account on the same host and lock-root namespace, including hard-link and
-same-directory aliases. They do not coordinate across accounts, hosts, or
-separate Unix mount namespaces.
+files use `0600`. Final symlink destinations are rejected. Through these
+build-script and CLI publication paths, Windows artifact paths reject Win32
+aliases, reserved device names, forbidden/control characters, leading/trailing
+spaces, trailing dots, and UTF-16 NUL before any filesystem call. The IR input,
+output, and report paths must resolve to three distinct artifacts. Per-artifact
+locks serialize cooperating writers using the same account on the same host and
+lock-root namespace, including hard-link and same-directory aliases. They do
+not coordinate across accounts, hosts, or separate Unix mount namespaces.
 Path revalidation and atomic publication assume the IR, output, and report parent
 directories are trusted and are not concurrently replaced or renamed by an
 uncooperative process. If Windows reports that a partial replacement may have
 moved or removed the destination, the synchronized staged replacement is preserved
 and its recovery path is returned in the error.
+
+When the CLI publishes an output or report but the platform cannot prove parent-
+directory synchronization, it preserves the published receipt and returns exit
+class 3 for partial publication with the existing typed durability failure code.
+Direct `RustArtifact`/`TextArtifact` writes and `Codegen::build` retain their
+compatibility behavior; their detailed receipts still expose
+`PlatformUnsupported` to callers.
 
 ## Warning policy and known fallbacks
 
@@ -213,6 +235,18 @@ their resolved `__name__`, while embedded sources must retain their registered
 identity. Python stdout/stderr redirection is process-global: calls coordinate
 access, same-thread nesting is reentrant, and cross-thread contention returns a
 bounded error instead of racing or deadlocking.
+
+Dependency discovery applies access policy to the resolved module object's dotted
+`__name__`, not a class's caller-controlled `__module__`. A public-looking class
+alias that resolves to a module with a private path segment is skipped by default
+and is emitted only when `include_private` is enabled.
+
+Live generation supports one main CPython interpreter identity for the process
+lifetime. Finalization, reinitialization, interpreter switching, and
+subinterpreters are unsupported; use a fresh process for lifecycle isolation.
+Multiple live callers and threads are supported only while attached to that same
+interpreter. Process-global caches and coordination are not keyed by interpreter
+identity and do not sandbox arbitrary Python effects.
 
 On Unix CPython, `import_python!` caches one best-effort `RTLD_GLOBAL` preload of
 the interpreter library. The path comes from `sysconfig` and covers ordinary

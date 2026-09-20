@@ -4,13 +4,27 @@
 # release entrypoints after they have enabled strict Bash mode.
 
 readonly PINNED_RUST_TOOLCHAIN="1.97.0"
-readonly PINNED_PYTHON_VERSION="3.10.20"
+readonly PINNED_PYTHON_VERSION="3.10.21"
+readonly PINNED_PUBLIC_REPOSITORY_URL="https://github.com/AndrejOrsula/pyo3_bindgen"
 readonly -a RELEASE_PACKAGES=(
     pyo3_bindgen_engine
     pyo3_bindgen_macros
     pyo3_bindgen
     pyo3_bindgen_cli
 )
+
+release_common_validate_public_repository_url() {
+    local repository_url="$1"
+
+    # Preserve the manifest spellings accepted by the release scripts while
+    # comparing the resulting URL against the approved public identity.
+    repository_url="${repository_url%/}"
+    repository_url="${repository_url%.git}"
+    [[ "$repository_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "workspace repository must be a public HTTPS GitHub URL, got: ${repository_url}"
+    [[ "$repository_url" == "$PINNED_PUBLIC_REPOSITORY_URL" ]] || die "workspace repository must equal ${PINNED_PUBLIC_REPOSITORY_URL}, got: ${repository_url}"
+
+    printf '%s\n' "$repository_url"
+}
 
 release_common_resolve_executable() {
     local requested="$1"
@@ -20,7 +34,7 @@ release_common_resolve_executable() {
     if [[ "$requested" == */* ]]; then
         candidate="$requested"
     else
-        candidate="$(type -P -- "$requested")" || die "required executable not found in PATH: $requested"
+        candidate="$(builtin type -P -- "$requested")" || die "required executable not found in PATH: $requested"
     fi
     [[ -f "$candidate" && -x "$candidate" ]] || die "required command is not an executable file: $requested"
 
@@ -96,15 +110,239 @@ release_common_validate_python() {
     export PYO3_PYTHON="$python_bin"
 }
 
+release_common_require_privileged_mode() {
+    case "$-" in
+        *x*)
+            printf 'release scripts do not support xtrace (-x)\n' >&2
+            return 1
+            ;;
+        *p*) ;;
+        *)
+            printf 'release scripts must be invoked directly or with bash -p; plain bash, sh, and source are unsupported\n' >&2
+            return 1
+            ;;
+    esac
+}
+
+release_common_sanitize_environment() {
+    local script_path="$1"
+    shift
+    local entry name
+    local cargo_token=""
+    local cargo_token_present=false
+    local cargo_token_exported=false
+    local scrub_marker=false
+    local env_pid env_source_fd scan_fd token_fd token_length
+    local scan_failed=false
+    local -a function_names=()
+
+    [[ "${RELEASE_ENV_SANITIZED:-}" == 1 ]] && scrub_marker=true
+    unset RELEASE_ENV_SANITIZED
+    if [[ -v CARGO_REGISTRY_TOKEN ]]; then
+        cargo_token_present=true
+        cargo_token="${CARGO_REGISTRY_TOKEN}"
+        if [[ "$(declare -p CARGO_REGISTRY_TOKEN 2>/dev/null)" == "declare -x"* ]]; then
+            cargo_token_exported=true
+        fi
+    fi
+    # Keep credentials and release-internal state out of the environment scanner
+    # and out of the environment-removal command. The token is restored below
+    # before continuing, or transferred over a private descriptor to the
+    # sanitized Bash bootstrap.
+    unset CARGO_REGISTRY_TOKEN
+    unset BASH_ENV
+    unset RELEASE_REGISTRY_TOKEN
+    unset REGISTRY_TOKEN_WAS_PRESENT
+
+    [[ -x /usr/bin/env ]] || return 1
+
+    # Bash cannot represent the `%` suffix in BASH_FUNC_* names as shell
+    # variables. Read the NUL-delimited process environment so every such entry,
+    # including malformed function exports, can be removed before the re-exec.
+    coproc RELEASE_ENV_DUMP { /usr/bin/env -0; }
+    env_pid="$!"
+    env_source_fd="${RELEASE_ENV_DUMP[0]}"
+    if ! exec {scan_fd}<&"$env_source_fd"; then
+        wait "$env_pid" || true
+        return 1
+    fi
+    unset RELEASE_ENV_DUMP
+    while IFS= read -r -d '' -u "$scan_fd" entry; do
+        [[ "$entry" == *=* ]] || {
+            scan_failed=true
+            break
+        }
+        name="${entry%%=*}"
+        [[ "$name" == BASH_FUNC_* ]] && function_names+=("$name")
+    done
+    exec {scan_fd}<&-
+    if ! wait "$env_pid"; then
+        scan_failed=true
+    fi
+    [[ "$scan_failed" == false ]] || return 1
+
+    if [[ "${#function_names[@]}" == 0 ]]; then
+        if [[ "$cargo_token_present" == true ]]; then
+            CARGO_REGISTRY_TOKEN="$cargo_token"
+            if [[ "$cargo_token_exported" == true ]]; then
+                export CARGO_REGISTRY_TOKEN
+            else
+                export -n CARGO_REGISTRY_TOKEN
+            fi
+        fi
+        return 0
+    fi
+
+    [[ "$scrub_marker" == false ]] || return 1
+
+    if ! exec {token_fd}<<<"$cargo_token"; then
+        return 1
+    fi
+    token_length="${#cargo_token}"
+
+    # env(1) removes names that Bash cannot unset while preserving every other
+    # inherited variable natively. It is invoked by its fixed system path so a
+    # PATH override cannot replace the environment scrubber. The registry token
+    # remains unset here and is restored only by the privileged bootstrap.
+    local -a remove_args=()
+    for name in "${function_names[@]}"; do
+        remove_args+=(-u "$name")
+    done
+    # shellcheck disable=SC2016 # The single-quoted program expands in child Bash.
+    exec /usr/bin/env "${remove_args[@]}" RELEASE_ENV_SANITIZED=1 /bin/bash -p -c '
+        set -Eeuo pipefail
+        IFS= read -r -N "$1" cargo_registry_token <&"$2"
+        token_fd="$2"
+        exec {token_fd}<&-
+        export CARGO_REGISTRY_TOKEN="$cargo_registry_token"
+        exec /bin/bash -p "$3" "${@:4}"
+    ' release-environment-sanitizer "$token_length" "$token_fd" "$script_path" "$@"
+}
+
+release_common_validate_local_rust_toolchain() {
+    local rustup_bin="$1"
+    local rust_toolchain="$2"
+    local listing line toolchain_name remainder toolchain_root rustc_version
+
+    # `rustup toolchain list --verbose` reads the local inventory only. Resolve and
+    # inspect the toolchain binaries before invoking the rustup Cargo proxy; a
+    # missing exact toolchain must fail before rustup can offer a network install.
+    listing="$("$rustup_bin" toolchain list --verbose)" || die "could not inspect the local Rust toolchain inventory"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        toolchain_name="${line%% *}"
+        [[ "$toolchain_name" == "$rust_toolchain" || "$toolchain_name" == "${rust_toolchain}-"* ]] || continue
+        remainder="${line#"$toolchain_name"}"
+        remainder="${remainder# }"
+        if [[ "$remainder" == *") "* ]]; then
+            toolchain_root="${remainder#*) }"
+        else
+            toolchain_root="$remainder"
+        fi
+        [[ -x "$toolchain_root/bin/cargo" && -x "$toolchain_root/bin/rustc" ]] || continue
+        rustc_version="$("$toolchain_root/bin/rustc" --version)" || continue
+        rustc_version="${rustc_version#rustc }"
+        rustc_version="${rustc_version%% *}"
+        [[ "$rustc_version" == "$rust_toolchain" ]] || continue
+        return 0
+    done <<<"$listing"
+
+    die "Rust toolchain ${rust_toolchain} is not installed locally; refusing Cargo before network access"
+}
+
+release_common_resolve_remote_tag_commit() {
+    local git_bin="$1"
+    local remote="$2"
+    local tag="$3"
+    local context="${4:-remote tag}"
+    local direct_ref="refs/tags/${tag}"
+    local peeled_ref="refs/tags/${tag}^{}"
+    local refs line sha ref direct="" peeled=""
+    local git_pid refs_fd git_status=0
+    local saw_nul=false
+    local direct_count=0
+    local peeled_count=0
+
+    coproc RELEASE_REMOTE_REFS {
+        "$git_bin" ls-remote --exit-code "$remote" "$direct_ref" "$peeled_ref"
+    }
+    git_pid="$!"
+    refs_fd="${RELEASE_REMOTE_REFS[0]}"
+    unset RELEASE_REMOTE_REFS RELEASE_REMOTE_REFS_PID
+    if IFS= read -r -d '' -u "$refs_fd" refs; then
+        saw_nul=true
+    fi
+    exec {refs_fd}<&-
+    if wait "$git_pid"; then
+        git_status=0
+    else
+        git_status=$?
+    fi
+    [[ "$saw_nul" == false ]] || die "${context}: tag ${tag} returned a NUL byte in its ref response at ${remote}"
+    if [[ "$git_status" != 0 ]]; then
+        die "${context}: tag ${tag} is missing or unreadable at ${remote}"
+    fi
+    # The here-string below appends one newline. Remove only the one normal
+    # terminal newline emitted by `git ls-remote`; a second newline remains
+    # visible to the row parser and is rejected as a blank row.
+    if [[ "$refs" == *$'\n' ]]; then
+        refs="${refs%$'\n'}"
+    fi
+
+    # `git ls-remote` is a two-column protocol. Parse each row ourselves so a
+    # malformed or unrelated row cannot be silently ignored by a field filter.
+    # Git emits a direct row for both lightweight and annotated tags; annotated
+    # tags additionally emit exactly one peeled `^{}` row.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || die "${context}: tag ${tag} returned a blank ref row at ${remote}"
+        [[ "$line" == *$'\t'* ]] || die "${context}: tag ${tag} returned a malformed ref row at ${remote}"
+        sha="${line%%$'\t'*}"
+        ref="${line#*$'\t'}"
+        [[ "$ref" != *$'\t'* && -n "$sha" && -n "$ref" ]] || die "${context}: tag ${tag} returned a malformed ref row at ${remote}"
+        [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]] || die "${context}: tag ${tag} returned an invalid SHA row at ${remote}"
+        case "$ref" in
+            "$direct_ref")
+                direct_count=$((direct_count + 1))
+                [[ "$direct_count" == 1 ]] || die "${context}: tag ${tag} returned duplicate direct refs at ${remote}"
+                direct="${sha,,}"
+                ;;
+            "$peeled_ref")
+                peeled_count=$((peeled_count + 1))
+                [[ "$peeled_count" == 1 ]] || die "${context}: tag ${tag} returned duplicate peeled refs at ${remote}"
+                peeled="${sha,,}"
+                ;;
+            *)
+                die "${context}: tag ${tag} returned an unexpected ref row at ${remote}"
+                ;;
+        esac
+    done <<<"$refs"
+
+    [[ "$direct_count" == 1 ]] || die "${context}: tag ${tag} did not return exactly one direct ref at ${remote}"
+    case "$peeled_count" in
+        0)
+            # A direct-only result is a lightweight tag: its direct SHA is the
+            # commit. Annotated tags must include the peeled ^{} result below.
+            printf '%s\n' "$direct"
+            ;;
+        1)
+            printf '%s\n' "$peeled"
+            ;;
+        *) die "${context}: tag ${tag} returned multiple peeled refs at ${remote}" ;;
+    esac
+}
+
 release_common_workspace_metadata() {
     local cargo_bin="$1"
     local python_bin="$2"
     local rust_toolchain="$3"
     local package_order="${4:-release}"
+    local rustup_bin="${5:-rustup}"
 
+    release_common_validate_local_rust_toolchain "$rustup_bin" "$rust_toolchain"
     {
-        "$cargo_bin" "+${rust_toolchain}" metadata --format-version 1 --no-deps --locked
-    } | "$python_bin" -c '
+        "$cargo_bin" "+${rust_toolchain}" metadata --format-version 1 --no-deps --locked --offline
+    } |
+    "$python_bin" -c '
 import json
 import sys
 

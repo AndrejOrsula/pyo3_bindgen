@@ -229,9 +229,13 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
     let mut module_paths = rustc_hash::FxHashSet::default();
     let mut definition_paths = rustc_hash::FxHashMap::default();
     let mut class_paths = rustc_hash::FxHashSet::default();
+    // Schema-wide annotation mappings are prepared once here and reused by every module
+    // scan below; rebuilding them per module made validation quadratic in module count.
+    let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
     validate_modules(
         &schema.modules,
         &schema.modules,
+        &schema_annotations,
         None,
         cfg,
         true,
@@ -297,7 +301,7 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
     }
 
     let mut root_type_symbols = crate::syntax::naming::SymbolTable::new("type");
-    if schema_requires_root_support(&schema.modules, cfg) {
+    if schema_requires_root_support(&schema.modules, &schema_annotations, cfg) {
         for generated_name in [
             crate::syntax::class::ROOT_TRAIT_NAME,
             crate::syntax::class::PY_TYPE_MARKER_NAME,
@@ -313,7 +317,7 @@ pub(crate) fn validate_schema(schema: SchemaIr, cfg: &crate::Config) -> Result<V
         // and the conditional `generate_collection_wrapper` emission. Reserving it for
         // every class-bearing schema would falsely reject a class-only IR that defines a
         // user type literally named `PyCollection`.
-        if schema_mentions_collection(&schema.modules, cfg) {
+        if schema_mentions_collection(&schema.modules, &schema_annotations, cfg) {
             register_rust_type_symbol(
                 &mut root_type_symbols,
                 crate::syntax::class::COLLECTION_WRAPPER_NAME,
@@ -396,7 +400,7 @@ fn validate_canonical_module_import_collisions(
 
 fn function_mentions_collection(
     function: &crate::schema::FunctionIr,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> bool {
     annotation_mentions_collection(&function.return_type, local_annotation_types)
         || function.params.iter().any(|parameter| {
@@ -406,7 +410,7 @@ fn function_mentions_collection(
 
 fn property_mentions_collection(
     property: &crate::schema::PropertyIr,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> bool {
     annotation_mentions_collection(&property.py_type, local_annotation_types)
         || property.setter_type.as_deref().is_some_and(|annotation| {
@@ -416,7 +420,7 @@ fn property_mentions_collection(
 
 fn annotation_mentions_collection(
     annotation: &str,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> bool {
     crate::syntax::Function::parse_ir_annotation(annotation, local_annotation_types)
         .is_ok_and(|annotation| annotation.mentions_collection())
@@ -429,7 +433,7 @@ fn annotation_mentions_collection(
 /// inside a class's own methods/properties always counts regardless.
 fn scan_root_support(
     modules: &[crate::schema::ModuleIr],
-    all_modules: &[crate::schema::ModuleIr],
+    schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     cfg: &crate::Config,
     parent_emitted: bool,
     top_level: bool,
@@ -438,8 +442,9 @@ fn scan_root_support(
     modules.iter().any(|module| {
         let emits_namespace = !top_level || !module.name.contains('.') || cfg.traverse_submodules;
         let emitted = parent_emitted && emits_namespace;
-        let local_annotation_types =
-            crate::syntax::Module::ir_annotation_types(module, all_modules);
+        let local_annotation_types = crate::syntax::IrAnnotationTypes::new(
+            crate::syntax::Module::ir_annotation_types(module, schema_annotations),
+        );
         (emitted
             && ((count_classes && cfg.generate_classes && !module.classes.is_empty())
                 || (cfg.generate_functions
@@ -463,7 +468,7 @@ fn scan_root_support(
                     }))))
             || scan_root_support(
                 &module.submodules,
-                all_modules,
+                schema_annotations,
                 cfg,
                 emitted && cfg.traverse_submodules,
                 false,
@@ -474,20 +479,29 @@ fn scan_root_support(
 
 /// Whether the crate needs the root trait + type marker: any emitted class or any used
 /// collection. Matches `Codegen`'s `has_any_class() || has_any_collection()` gate.
-fn schema_requires_root_support(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
-    scan_root_support(modules, modules, cfg, true, true, true)
+fn schema_requires_root_support(
+    modules: &[crate::schema::ModuleIr],
+    schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
+    cfg: &crate::Config,
+) -> bool {
+    scan_root_support(modules, schema_annotations, cfg, true, true, true)
 }
 
 /// Whether the crate actually uses a collection type (so the `PyCollection` wrapper is
 /// emitted). Matches `Codegen::has_any_collection`.
-fn schema_mentions_collection(modules: &[crate::schema::ModuleIr], cfg: &crate::Config) -> bool {
-    scan_root_support(modules, modules, cfg, true, true, false)
+fn schema_mentions_collection(
+    modules: &[crate::schema::ModuleIr],
+    schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
+    cfg: &crate::Config,
+) -> bool {
+    scan_root_support(modules, schema_annotations, cfg, true, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_modules(
     modules: &[crate::schema::ModuleIr],
     all_modules: &[crate::schema::ModuleIr],
+    schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     parent_module: Option<&str>,
     cfg: &crate::Config,
     namespace_emitted: bool,
@@ -525,8 +539,9 @@ fn validate_modules(
             )));
         }
         register_definition(definition_paths, &module.name, "module")?;
-        let local_annotation_types =
-            crate::syntax::Module::ir_annotation_types(module, all_modules);
+        let local_annotation_types = crate::syntax::IrAnnotationTypes::new(
+            crate::syntax::Module::ir_annotation_types(module, schema_annotations),
+        );
         for class in &module.classes {
             let mut rust_value_symbols = crate::syntax::naming::SymbolTable::new("value");
             validate_dotted_path("class", &class.name)?;
@@ -839,6 +854,7 @@ fn validate_modules(
         validate_modules(
             &module.submodules,
             all_modules,
+            schema_annotations,
             Some(&module.name),
             cfg,
             namespace_emitted && cfg.traverse_submodules,
@@ -1110,7 +1126,7 @@ fn validate_function_annotations(
     function: &str,
     parameters: &[crate::schema::ParameterIr],
     return_type: &str,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> Result<()> {
     validate_function_parameters(function, parameters)?;
     for parameter in parameters {
@@ -1134,7 +1150,7 @@ fn validate_property_annotations(
     property: &str,
     getter_type: &str,
     setter_type: Option<&str>,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> Result<()> {
     validate_external_callable_annotations(
         &format!("external IR property '{property}' getter annotation"),
@@ -1156,7 +1172,7 @@ const CALLABLE_FORM: &str = "expected `Callable[[...], result]` or `Callable[...
 fn validate_external_callable_annotations(
     location: &str,
     annotation: &str,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> Result<()> {
     let bytes = annotation.as_bytes();
     let mut index = 0;
@@ -1233,7 +1249,7 @@ fn validate_external_callable_annotations(
 
 fn is_standard_callable_path(
     path: &str,
-    local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+    local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> bool {
     let path = local_annotation_types
         .get(path)

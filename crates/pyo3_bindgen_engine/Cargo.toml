@@ -29,6 +29,7 @@ unicode-normalization = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 indoc = { workspace = true }
+jsonschema = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [build-dependencies]
@@ -63,3 +64,6 @@ harness = false
 [[bench]]
 name = "scale"
 harness = false
+
+[lints]
+workspace = true

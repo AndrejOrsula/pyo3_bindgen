@@ -11,6 +11,14 @@ mod utils;
 /// macro expands to a `compile_error!` spanned at the call site (rather than panicking
 /// the compiler), so the failure surfaces as an ordinary, located compile error.
 ///
+/// # Security
+///
+/// `import_python!` imports and introspects Python during compile time. Module
+/// initialization, descriptors, package hooks, and annotations can execute arbitrary
+/// code with the compiler process's privileges. Use this macro only with trusted
+/// Python environments; use a reviewed external `SchemaIr` when compile-time Python
+/// execution is not acceptable. The macro has no external-IR mode.
+///
 /// # Examples
 ///
 /// Here is a simple example of how to use the macro to generate bindings for the `sys` module.

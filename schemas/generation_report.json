@@ -3,7 +3,7 @@
   "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/generation_report.json",
   "title": "pyo3_bindgen generation report",
   "type": "object",
-  "additionalProperties": false,
+  "additionalProperties": true,
   "required": ["generator", "python", "modules", "diagnostics", "outputs"],
   "properties": {
     "operation_id": { "type": "string", "pattern": "^(op:fnv1a64:[0-9a-f]{16}|unavailable)$" },

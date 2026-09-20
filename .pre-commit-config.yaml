@@ -59,7 +59,7 @@ repos:
       - id: cargo-check
         args: ["--workspace", "--all-targets", "--all-features", "--locked"]
       - id: cargo-test
-        args: ["--workspace", "--all-targets", "--all-features", "--locked"]
+        args: ["--workspace", "--lib", "--bins", "--tests", "--examples", "--all-features", "--locked"]
       - id: cargo-test-doc
         args: ["--workspace", "--all-features", "--locked"]
       - id: cargo-doc

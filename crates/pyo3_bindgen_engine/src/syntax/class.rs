@@ -445,6 +445,92 @@ struct GeneratedMembers {
     resolved_members: Vec<(String, String)>,
 }
 
+/// Candidate-local, token-free selection facts for inherited callable names.
+/// Name allocation and fallible signature lowering remain at their emission sites.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InheritedMemberPlan {
+    collisions: Vec<InheritedMemberCollision>,
+    winners: rustc_hash::FxHashMap<Path, rustc_hash::FxHashSet<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InheritedMemberCollision {
+    name: String,
+    winner: Path,
+    declarer_count: usize,
+}
+
+impl InheritedMemberPlan {
+    pub(crate) fn build(class: &Class, all_classes: &rustc_hash::FxHashMap<Path, &Class>) -> Self {
+        let own_names: rustc_hash::FxHashSet<&str> = class
+            .methods
+            .iter()
+            .map(|method| method.name.name().as_py())
+            .chain(
+                class
+                    .properties
+                    .iter()
+                    .map(|property| property.name.name().as_py()),
+            )
+            .collect();
+        let mut indices = rustc_hash::FxHashMap::default();
+        let mut collisions: Vec<InheritedMemberCollision> = Vec::new();
+        for base in &class.base_classes {
+            let Some(ancestor) = all_classes.get(base) else {
+                continue;
+            };
+            for name in ancestor
+                .methods
+                .iter()
+                .map(|method| method.name.name().as_py())
+                .chain(
+                    ancestor
+                        .properties
+                        .iter()
+                        .map(|property| property.name.name().as_py()),
+                )
+            {
+                let index = *indices.entry(name).or_insert_with(|| {
+                    collisions.push(InheritedMemberCollision {
+                        name: name.to_owned(),
+                        winner: base.clone(),
+                        declarer_count: 0,
+                    });
+                    collisions.len() - 1
+                });
+                collisions[index].declarer_count += 1;
+            }
+        }
+        collisions
+            .retain(|entry| entry.declarer_count >= 2 && !own_names.contains(entry.name.as_str()));
+        let mut winners: rustc_hash::FxHashMap<Path, rustc_hash::FxHashSet<String>> =
+            rustc_hash::FxHashMap::default();
+        for entry in &collisions {
+            winners
+                .entry(entry.winner.clone())
+                .or_default()
+                .insert(entry.name.clone());
+        }
+        Self {
+            collisions,
+            winners,
+        }
+    }
+}
+
+/// Forwarder signatures already lowered by ordered ancestor collision validation.
+/// This immutable emission value is local to one descendant's namespace. It is
+/// deliberately separate from the token-free normalized plan and drops unused bodies.
+#[derive(Default)]
+struct ValidatedAncestorForwarders {
+    members: rustc_hash::FxHashMap<Path, Vec<(String, Vec<super::Forwarder>)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MEMBER_GENERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct LiveClassAnnotation {
     name: Ident,
     annotation: Type,
@@ -997,11 +1083,13 @@ impl Class {
             let is_dataclass = class_dict
                 .get_item(pyo3::intern!(py, "__dataclass_fields__"))
                 .is_ok();
-            // Under PEP 649 the deferred path must be tried *first*. Reading `__annotations__`
-            // succeeds on 3.14 precisely by running `__annotate__`, which executes the annotation
-            // expressions; guarding the `annotationlib` call behind that read failing meant the
-            // safe path was never taken and generation evaluated user code. `Function::signature`
-            // already orders this correctly for callables.
+            // Under PEP 649 the public STRING path must be tried *first*. Reading
+            // `__annotations__` on 3.14 requests VALUE format and may execute annotation
+            // metadata before the generator can inspect it; guarding `annotationlib` behind
+            // that read failing would make the requested path unreachable. STRING preserves
+            // textual annotations, but public introspection may still execute metadata while
+            // producing those strings. `Function::inspect_signature` already requests STRING
+            // for callables.
             let raw_annotations = if py.version_info() >= (3, 14) {
                 let lazy_annotations = (|| {
                     let kwargs = pyo3::types::PyDict::new(py);
@@ -1769,6 +1857,12 @@ impl Class {
         self.is_dedup_participant
     }
 
+    /// Whether this candidate emits the deduplicated model for this class.
+    pub(crate) fn uses_dedup_model(&self, import_mode: &ImportMode) -> bool {
+        import_mode.uses_dedup_model()
+            && (!import_mode.is_live_deduplicated() || self.is_dedup_participant)
+    }
+
     /// Construct a [`Class`] from the generic IR with zero `pyo3` usage.
     ///
     /// Builds the same struct as [`Self::parse`] but from strings: no `dir()`,
@@ -1777,7 +1871,7 @@ impl Class {
         cfg: &Config,
         ir: &crate::schema::ClassIr,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+        local_annotation_types: &super::IrAnnotationTypes,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let base_classes: Vec<Path> = ir
@@ -1842,6 +1936,8 @@ impl Class {
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
     ) -> Result<GeneratedMembers> {
+        #[cfg(test)]
+        MEMBER_GENERATION_CALLS.with(|calls| calls.set(calls.get() + 1));
         // Get the names of all methods to avoid name clashes
         let mut scoped_function_names = if cfg.generate_functions {
             super::naming::NameAllocator::from_python_names(
@@ -1933,6 +2029,7 @@ impl Class {
     /// inherent/forwarding members are deliberately excluded: inherent lookup can
     /// resolve those, and existing constructor-vs-inherited-method surfaces rely on
     /// explicit UFCS for the shadowed trait method.
+    #[allow(clippy::too_many_arguments)]
     fn validate_forwarder_ident_collisions(
         &self,
         local_types: &super::LocalTypes,
@@ -1940,7 +2037,9 @@ impl Class {
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
         cfg: &Config,
         import_mode: &ImportMode,
-    ) -> Result<()> {
+        inherited_members: &InheritedMemberPlan,
+    ) -> Result<ValidatedAncestorForwarders> {
+        let mut validated = ValidatedAncestorForwarders::default();
         // canonical Rust ident -> (Python name, defining class)
         let mut emitted: rustc_hash::FxHashMap<String, (String, String)> =
             rustc_hash::FxHashMap::default();
@@ -1974,7 +2073,7 @@ impl Class {
                 continue;
             };
             // Replay each trait in the same owner-module annotation namespace used by
-            // its real emission. Even though this pass consumes only Rust identifiers,
+            // its real emission. Besides identifiers, retain selected winner signatures;
             // member generation still lowers complete signatures; using the descendant's
             // short aliases could rebind a type or make validation fail before rule (b)
             // gets a chance to synthesize the forwarder.
@@ -1987,14 +2086,29 @@ impl Class {
                 import_mode,
             )?;
             let owner = base.to_py();
-            for (python_name, forwarders) in ancestor_members.forwarders {
+            for (python_name, forwarders) in &ancestor_members.forwarders {
                 for forwarder in forwarders {
                     register(python_name.as_str(), &forwarder.ident.to_string(), &owner)?;
                 }
             }
+            // Validation must still run in ancestor order, including when forwarders
+            // are suppressed. Retain only signatures needed by enabled emission;
+            // the generated trait bodies can be dropped immediately.
+            if cfg.generate_inherent_forwarders {
+                if let Some(names) = inherited_members.winners.get(base) {
+                    validated.members.insert(
+                        base.clone(),
+                        ancestor_members
+                            .forwarders
+                            .into_iter()
+                            .filter(|(name, _)| names.contains(name))
+                            .collect(),
+                    );
+                }
+            }
         }
 
-        Ok(())
+        Ok(validated)
     }
 
     /// Build the inherent `pub fn` forwarders emitted on this newtype's own inherent
@@ -2035,9 +2149,8 @@ impl Class {
         own_resolved_members: &[(String, String)],
         local_types: &super::LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
-        all_classes: &rustc_hash::FxHashMap<Path, &Class>,
-        cfg: &Config,
-        import_mode: &ImportMode,
+        inherited_members: &InheritedMemberPlan,
+        validated: &ValidatedAncestorForwarders,
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         // Every inherent identifier already present on the newtype, so a synthesized
@@ -2091,53 +2204,10 @@ impl Class {
             }
         }
 
-        // Rule (b): names inherited from two or more ancestors (in ANY module, resolved
-        // through the global `all_classes` registry) that this class does not itself
-        // declare.
-        let owns_name = |name: &str| {
-            self.methods
-                .iter()
-                .any(|method| method.name.name().as_py() == name)
-                || self
-                    .properties
-                    .iter()
-                    .any(|property| property.name.name().as_py() == name)
-        };
-        // `name -> ancestors declaring it`, ancestors kept in nearest-first order.
-        let mut declarers: rustc_hash::FxHashMap<String, Vec<&Path>> =
-            rustc_hash::FxHashMap::default();
-        // Preserve first-seen (nearest-first) order for deterministic emission.
-        let mut collision_order: Vec<String> = Vec::new();
-        for base in &self.base_classes {
-            let Some(ancestor) = all_classes.get(base) else {
-                continue;
-            };
-            let member_names = ancestor
-                .methods
-                .iter()
-                .map(|method| method.name.name().as_py())
-                .chain(
-                    ancestor
-                        .properties
-                        .iter()
-                        .map(|property| property.name.name().as_py()),
-                );
-            for member_name in member_names {
-                let entry = declarers.entry(member_name.to_owned()).or_insert_with(|| {
-                    collision_order.push(member_name.to_owned());
-                    Vec::new()
-                });
-                entry.push(base);
-            }
-        }
-
-        for name in &collision_order {
-            let bases = &declarers[name];
-            if bases.len() < 2 || owns_name(name) {
-                continue;
-            }
-            // Nearest-first winner. `bases` is in `base_classes` order.
-            let winner_base = bases[0];
+        // Rule (b): consume candidate-local, nearest-first collision facts.
+        for collision in &inherited_members.collisions {
+            let name = &collision.name;
+            let winner_base = &collision.winner;
             let Some(winner_trait_path) = methods_trait_path(winner_base, local_types, enum_types)
             else {
                 // A genuine multi-ancestor collision whose MRO-nearest declarer
@@ -2153,33 +2223,24 @@ impl Class {
                     format!(
                         "Inherited member '{name}' of '{}' is declared by {} ancestors, but its MRO-nearest declarer '{}' is not a resolvable class trait (out of scope, an enum, or a type-var); no inherent forwarder is emitted, so calling `.{name}(...)` may be ambiguous across the other ancestors' `*Methods` traits.",
                         self.name,
-                        bases.len(),
+                        collision.declarer_count,
                         winner_base,
                     ),
                 );
                 continue;
             };
             let winner_trait_tokens = quote::quote! { #winner_trait_path };
-            let Some(winner_class) = all_classes.get(winner_base) else {
-                continue;
-            };
-            // Replay the winner's member generation to recover the exact emitted
-            // forwarder (ident and signature) for this name -- its Rust ident may have
-            // been renamed by the winner's own collision handling, so it cannot be
-            // reconstructed by hand. Resolve annotations in the winner's owner-module
-            // namespace while keeping Rust paths relative to this descendant module;
-            // using the descendant's short aliases can change the nominal signature
-            // and make the UFCS delegation ill-typed.
-            let winner_local_types =
-                local_types.scoped_to(winner_class.name.parent().unwrap_or_default());
-            let winner_members = winner_class.generate_members(
-                cfg,
-                &winner_local_types,
-                &mut Vec::new(),
-                import_mode,
-            )?;
+            let winner_members = validated.members.get(winner_base).ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "inherited-member planning invariant violated: no validated signatures for winner '{}' of class '{}'",
+                    winner_base, self.name
+                ))
+            })?;
+            // Ordered ancestor validation already lowered these exact signatures in
+            // the winner's owner-module annotation scope with descendant-relative
+            // Rust paths. Reusing them preserves renames and avoids regenerating all
+            // of the winner's members once for every colliding Python name.
             let Some((_, fwds)) = winner_members
-                .forwarders
                 .iter()
                 .find(|(member_name, _)| member_name == name)
             else {
@@ -2243,47 +2304,12 @@ impl Class {
     /// pure diagnostic pass, keeping the suppressed-forwarder output byte-identical.
     fn detect_ambiguous_without_forwarders(
         &self,
-        all_classes: &rustc_hash::FxHashMap<Path, &Class>,
+        inherited_members: &InheritedMemberPlan,
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) {
-        let owns_name = |name: &str| {
-            self.methods
-                .iter()
-                .any(|method| method.name.name().as_py() == name)
-                || self
-                    .properties
-                    .iter()
-                    .any(|property| property.name.name().as_py() == name)
-        };
-        // `name -> number of ancestors declaring it`, first-seen order for deterministic
-        // diagnostics.
-        let mut declarers: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
-        let mut collision_order: Vec<String> = Vec::new();
-        for base in &self.base_classes {
-            let Some(ancestor) = all_classes.get(base) else {
-                continue;
-            };
-            let member_names = ancestor
-                .methods
-                .iter()
-                .map(|method| method.name.name().as_py())
-                .chain(
-                    ancestor
-                        .properties
-                        .iter()
-                        .map(|property| property.name.name().as_py()),
-                );
-            for member_name in member_names {
-                let count = declarers.entry(member_name.to_owned()).or_insert_with(|| {
-                    collision_order.push(member_name.to_owned());
-                    0
-                });
-                *count += 1;
-            }
-        }
-        for name in &collision_order {
-            if declarers[name] >= 2 && !owns_name(name) {
-                crate::report::warn(
+        for collision in &inherited_members.collisions {
+            let name = &collision.name;
+            crate::report::warn(
                     diagnostics,
                     "class_ambiguous_without_forwarders",
                     self.name.to_py(),
@@ -2294,7 +2320,6 @@ impl Class {
                         self.name.name(),
                     ),
                 );
-            }
         }
     }
 
@@ -2307,6 +2332,7 @@ impl Class {
     /// whose colliding ancestors span different modules is resolved exactly like a
     /// same-module one. When inherent forwarders are suppressed, it still drives a
     /// detection-only ambiguity diagnostic (no tokens emitted).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate(
         &self,
         cfg: &Config,
@@ -2315,6 +2341,7 @@ impl Class {
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
+        inherited_members: &InheritedMemberPlan,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -2325,10 +2352,10 @@ impl Class {
         // and the external-IR path keep the deduplicated model. Both live model choices use
         // the same pre-resolved prefixes, so this only changes emitted object-model tokens.
         let flat_mode = import_mode.with_flat_live_model();
-        let import_mode = if import_mode.is_live_deduplicated() && !self.is_dedup_participant {
-            &flat_mode
-        } else {
+        let import_mode = if self.uses_dedup_model(import_mode) {
             import_mode
+        } else {
+            &flat_mode
         };
 
         // Documentation
@@ -2510,9 +2537,8 @@ impl Class {
             }
         });
 
-        // Generate this class's own members (methods + properties). Factored out so
-        // the external-IR diamond handling below can replay a DIFFERENT class's member
-        // generation to recover the exact emitted forwarder for an inherited name.
+        // Generate this class's own members (methods + properties). Ordered ancestor
+        // validation below uses the same lowering and retains its forwarder signatures.
         let GeneratedMembers {
             struct_impl,
             method_defs,
@@ -2535,12 +2561,13 @@ impl Class {
         let struct_ident_str = struct_ident.to_string();
 
         if import_mode.uses_dedup_model() {
-            self.validate_forwarder_ident_collisions(
+            let validated = self.validate_forwarder_ident_collisions(
                 local_types,
                 enum_types,
                 all_classes,
                 cfg,
                 import_mode,
+                inherited_members,
             )?;
 
             // External-IR path: emit a supertrait hierarchy so a descendant newtype
@@ -2676,9 +2703,8 @@ impl Class {
                     &member_resolved_members,
                     local_types,
                     enum_types,
-                    all_classes,
-                    cfg,
-                    import_mode,
+                    inherited_members,
+                    &validated,
                     diagnostics,
                 )?;
                 quote::quote! {
@@ -2695,7 +2721,7 @@ impl Class {
                 // `*Methods` trait. Run a detection-only pass that warns per such name.
                 // Byte-neutral by construction: it emits no tokens (the branch's value is
                 // the empty stream below), only appends diagnostics.
-                self.detect_ambiguous_without_forwarders(all_classes, diagnostics);
+                self.detect_ambiguous_without_forwarders(inherited_members, diagnostics);
                 proc_macro2::TokenStream::new()
             };
 
@@ -2787,5 +2813,303 @@ impl Class {
         }
 
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod forwarder_planning_tests {
+    use super::*;
+    use crate::{
+        ClassIr, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr,
+        SchemaIr,
+    };
+
+    fn fixture(method_count: usize) -> ModuleIr {
+        let classes = ["A", "B", "C"]
+            .into_iter()
+            .map(|name| {
+                let qualified = format!("forwarder_work.{name}");
+                ClassIr {
+                    name: qualified.clone(),
+                    base_classes: if name == "C" {
+                        vec!["forwarder_work.A".into(), "forwarder_work.B".into()]
+                    } else {
+                        vec![]
+                    },
+                    docstring: None,
+                    methods: if name == "C" {
+                        vec![]
+                    } else {
+                        (0..method_count)
+                            .map(|index| FunctionIr {
+                                name: format!("{qualified}.member_{index}"),
+                                kind: FunctionKindIr::Method {
+                                    method_type: MethodKindIr::Instance,
+                                },
+                                params: vec![ParameterIr {
+                                    name: "self".into(),
+                                    kind: ParameterKindIr::PositionalOrKeyword,
+                                    annotation: String::new(),
+                                    has_default: false,
+                                }],
+                                return_type: if index % 2 == 0 { "int" } else { "str" }.into(),
+                                docstring: None,
+                            })
+                            .collect()
+                    },
+                    properties: vec![],
+                }
+            })
+            .collect();
+        ModuleIr {
+            name: "forwarder_work".into(),
+            docstring: None,
+            is_package: false,
+            classes,
+            enums: vec![],
+            functions: vec![],
+            properties: vec![],
+            submodules: vec![],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        }
+    }
+
+    #[test]
+    fn additional_collisions_do_not_regenerate_winner_members() {
+        for method_count in [1, 2, 8] {
+            for enabled in [true, false] {
+                let codegen = crate::Codegen::new(
+                    Config::builder()
+                        .generate_inherent_forwarders(enabled)
+                        .build(),
+                )
+                .modules_from_ir(SchemaIr {
+                    modules: vec![fixture(method_count)],
+                })
+                .unwrap();
+                MEMBER_GENERATION_CALLS.with(|calls| calls.set(0));
+                let generated = codegen.generate_with_report().unwrap();
+                assert_eq!(MEMBER_GENERATION_CALLS.with(std::cell::Cell::get), 5,
+                    "three own-member generations plus two ordered ancestor validations; {method_count} collisions, forwarders={enabled}");
+                assert_eq!(generated.report.diagnostics.iter().filter(|diagnostic| diagnostic.code == "class_ambiguous_without_forwarders").count(),
+                    if enabled { 0 } else { method_count });
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_plan_preserves_reference_scan_order_and_overrides() {
+        let mut ir = fixture(3);
+        // An own declaration suppresses the inherited name without reordering others.
+        let overridden = ir.classes[0].methods[1].clone();
+        ir.classes[2].methods.push(FunctionIr {
+            name: "forwarder_work.C.member_1".into(),
+            ..overridden
+        });
+        let module = super::super::Module::from_ir(&Config::default(), &ir).unwrap();
+        let all_classes = module
+            .classes
+            .iter()
+            .map(|class| (class.name.clone(), class))
+            .collect();
+        let class = &module.classes[2];
+        let plan = InheritedMemberPlan::build(class, &all_classes);
+        assert_eq!(
+            plan.collisions,
+            vec![
+                InheritedMemberCollision {
+                    name: "member_0".into(),
+                    winner: Path::from_py("forwarder_work.A"),
+                    declarer_count: 2
+                },
+                InheritedMemberCollision {
+                    name: "member_2".into(),
+                    winner: Path::from_py("forwarder_work.A"),
+                    declarer_count: 2
+                },
+            ]
+        );
+
+        // Reference implementation of the removed production scan. Include duplicate
+        // and missing raw ancestor entries to pin its private-input multiplicity rule.
+        let reference = |class: &Class| {
+            let mut names = Vec::new();
+            let mut declarers: rustc_hash::FxHashMap<String, Vec<Path>> =
+                rustc_hash::FxHashMap::default();
+            for base in &class.base_classes {
+                let Some(ancestor) = all_classes.get(base) else {
+                    continue;
+                };
+                for name in ancestor
+                    .methods
+                    .iter()
+                    .map(|method| method.name.name().as_py())
+                    .chain(
+                        ancestor
+                            .properties
+                            .iter()
+                            .map(|property| property.name.name().as_py()),
+                    )
+                {
+                    declarers
+                        .entry(name.to_owned())
+                        .or_insert_with(|| {
+                            names.push(name.to_owned());
+                            Vec::new()
+                        })
+                        .push(base.clone());
+                }
+            }
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    let bases = &declarers[&name];
+                    let owns = class
+                        .methods
+                        .iter()
+                        .any(|method| method.name.name().as_py() == name)
+                        || class
+                            .properties
+                            .iter()
+                            .any(|property| property.name.name().as_py() == name);
+                    (bases.len() >= 2 && !owns).then(|| InheritedMemberCollision {
+                        name,
+                        winner: bases[0].clone(),
+                        declarer_count: bases.len(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        for bases in [
+            vec!["A", "B"],
+            vec!["B", "A"],
+            vec!["A", "Missing", "B", "A"],
+            vec!["A"],
+        ] {
+            let mut class = class.clone();
+            class.base_classes = bases
+                .iter()
+                .map(|name| Path::from_py(&format!("forwarder_work.{name}")))
+                .collect();
+            assert_eq!(
+                InheritedMemberPlan::build(&class, &all_classes).collisions,
+                reference(&class)
+            );
+        }
+    }
+
+    #[test]
+    fn validated_signatures_match_legacy_winner_replay() {
+        let cfg = Config::default();
+        let mut ir = fixture(3);
+        let mut unselected = ir.classes[0].methods[0].clone();
+        unselected.name = "forwarder_work.A.unique_member".into();
+        ir.classes[0].methods.push(unselected);
+        let module = super::super::Module::from_ir(&cfg, &ir).unwrap();
+        let all_classes = module
+            .classes
+            .iter()
+            .map(|class| (class.name.clone(), class))
+            .collect();
+        let class = &module.classes[2];
+        let plan = InheritedMemberPlan::build(class, &all_classes);
+        let global = std::rc::Rc::new(
+            module
+                .classes
+                .iter()
+                .map(|class| {
+                    (
+                        class.name.clone(),
+                        crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                            .unwrap(),
+                    )
+                })
+                .collect(),
+        );
+        let local_types =
+            super::super::LocalTypes::from_maps(std::rc::Rc::clone(&global), global, None);
+        let mode = ImportMode::Static([module.name.clone()].into_iter().collect());
+        let enum_types = rustc_hash::FxHashSet::default();
+        let mut validated = class
+            .validate_forwarder_ident_collisions(
+                &local_types,
+                &enum_types,
+                &all_classes,
+                &cfg,
+                &mode,
+                &plan,
+            )
+            .unwrap();
+        assert_eq!(
+            validated.members.len(),
+            1,
+            "only the selected winner needs retained signatures"
+        );
+        assert_eq!(
+            validated.members[&Path::from_py("forwarder_work.A")].len(),
+            3,
+            "a winner's unrelated signatures must not be retained"
+        );
+        let render = |members: &[(String, Vec<super::super::Forwarder>)]| {
+            members
+                .iter()
+                .map(|(name, forwarders)| {
+                    (
+                        name.clone(),
+                        forwarders
+                            .iter()
+                            .map(|forwarder| {
+                                let super::super::Forwarder {
+                                    ident,
+                                    params,
+                                    args,
+                                    ret,
+                                } = forwarder;
+                                quote::quote! { #ident (#params) (#args) -> #ret }.to_string()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for winner in plan.winners.keys() {
+            let ancestor = all_classes[winner];
+            let scope = local_types.scoped_to(ancestor.name.parent().unwrap_or_default());
+            let mut legacy = ancestor
+                .generate_members(&cfg, &scope, &mut Vec::new(), &mode)
+                .unwrap();
+            legacy.forwarders.retain(|(name, _)| {
+                plan.collisions
+                    .iter()
+                    .any(|collision| &collision.winner == winner && &collision.name == name)
+            });
+            assert_eq!(
+                render(&validated.members[winner]),
+                render(&legacy.forwarders)
+            );
+        }
+
+        validated.members.clear();
+        let error = class
+            .inherent_forwarders(
+                &quote::format_ident!("C"),
+                &quote::format_ident!("CMethods"),
+                &[],
+                &[],
+                &local_types,
+                &enum_types,
+                &plan,
+                &validated,
+                &mut Vec::new(),
+            )
+            .expect_err("a lost validated winner must not silently erase forwarders");
+        assert!(
+            error.to_string().contains(
+                "no validated signatures for winner 'forwarder_work.A' of class 'forwarder_work.C'"
+            ),
+            "{error}"
+        );
     }
 }

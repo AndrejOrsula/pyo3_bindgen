@@ -32,9 +32,14 @@ jobs:
         run: |
           cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
           cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1; cargo-deny 0.20.2
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
         with:
-          manifest-path: ${{ matrix.manifest }}
-          arguments: --all-features --config deny.toml
-          command: check
-          command-arguments: --allow license-exception-not-encountered advisories bans licenses sources
+          toolchain: stable
+      - uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-deny
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny checks
+        run: >-
+          cargo deny --manifest-path "${{ matrix.manifest }}"
+          --all-features --config deny.toml
+          check --allow license-exception-not-encountered advisories bans licenses sources

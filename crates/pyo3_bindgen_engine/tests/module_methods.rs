@@ -1,3 +1,6 @@
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
 #[test]
 fn module_level_bound_method_generates_function_binding() {
     let generated = pyo3_bindgen_engine::Codegen::default()
@@ -22,10 +25,6 @@ fn module_level_bound_method_generates_function_binding() {
         generated_code.contains("pub fn bound_increment"),
         "generated bindings did not expose the bound method:\n{generated_code}"
     );
-    assert!(!generated.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "module_method_skipped"
-            && diagnostic.path.as_deref() == Some("mod_bindgen_bound_method.bound_increment")
-    }));
 }
 
 #[test]
@@ -161,17 +160,11 @@ fn generated_module_bound_methods_compile_and_run() {
         .unwrap();
     let generated_code = prettyplease::unparse(&syn::parse2(generated).unwrap());
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_module_methods_runtime_{}_{}",
-        std::process::id(),
-        unique
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("module-methods-bound-method-runtime")
+            .expect("runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -222,24 +215,30 @@ mod tests {{
     )
     .unwrap();
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("test")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .unwrap();
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["test", "--quiet", "--offline"])
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, std::time::Duration::from_secs(900))
+        .unwrap_or_else(|error| {
+            panic!(
+                "generated module-method runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                error.stdout(),
+                error.stderr(),
+                generated_code,
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated module-method runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -284,17 +283,11 @@ fn partial_callables_use_annotation_source_globals() {
          {partial_signature}",
     );
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_partial_annotations_runtime_{}_{}",
-        std::process::id(),
-        unique
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("module-methods-partial-annotations-runtime")
+            .expect("runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -350,25 +343,31 @@ mod tests {{
     )
     .unwrap();
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("test")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .unwrap();
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["test", "--quiet", "--offline"])
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, std::time::Duration::from_secs(900))
+        .unwrap_or_else(|error| {
+            panic!(
+                "generated partial-annotation runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                error.stdout(),
+                error.stderr(),
+                generated_code,
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated partial-annotation runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\
          generated:\n{generated_code}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -612,17 +611,11 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         );
     }
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_async_signatureless_runtime_{}_{}",
-        std::process::id(),
-        unique
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("module-methods-async-signatureless-runtime")
+            .expect("runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -986,25 +979,31 @@ mod tests {{
     )
     .unwrap();
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("test")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .unwrap();
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["test", "--quiet", "--offline"])
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, std::time::Duration::from_secs(900))
+        .unwrap_or_else(|error| {
+            panic!(
+                "generated async/signature-less runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                error.stdout(),
+                error.stderr(),
+                generated_code,
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated async/signature-less runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
         generated_code,
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }
 
 #[test]
@@ -1151,17 +1150,11 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         "a globals binding to the exact builtin must remain builtin: {alias_control_signature}"
     );
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_postponed_shadow_runtime_{}_{}",
-        std::process::id(),
-        unique
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate("module-methods-postponed-shadow-runtime")
+            .expect("runtime consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1301,23 +1294,29 @@ mod tests {{
     )
     .unwrap();
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("test")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .unwrap();
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["test", "--quiet", "--offline"])
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, std::time::Duration::from_secs(900))
+        .unwrap_or_else(|error| {
+            panic!(
+                "generated postponed-shadow runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                error.stdout(),
+                error.stderr(),
+                generated_code,
+            )
+        });
 
     assert!(
         output.status.success(),
         "generated postponed-shadow runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
         generated_code,
     );
-    let _ = std::fs::remove_dir_all(&crate_dir);
 }

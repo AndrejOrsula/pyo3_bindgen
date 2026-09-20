@@ -35,6 +35,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
+jsonschema = { workspace = true }
 predicates = { workspace = true }
 # The publication-guarantee tests inject write failures. Requesting the feature here keeps it out
 # of the binary this crate publishes while still enabling it whenever these tests are built.
@@ -49,3 +50,6 @@ num-complex = ["pyo3_bindgen/num-complex"]
 name = "pyo3_bindgen"
 path = "src/main.rs"
 doc = false
+
+[lints]
+workspace = true

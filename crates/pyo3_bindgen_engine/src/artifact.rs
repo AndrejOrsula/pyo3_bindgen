@@ -1,7 +1,17 @@
 //! Canonical formatting, comparison, atomic publication, and durability reporting.
+//!
+//! [`TextArtifact`] and [`RustArtifact`] expose direct, single-artifact operations. Their writers
+//! provide regular-file/symbolic-link safeguards and staged atomic replacement. The detailed
+//! writer exposes the platform durability result; ordinary `write` reports a Unix
+//! parent-directory synchronization failure after replacement but treats `PlatformUnsupported`
+//! as success. The direct APIs intentionally do not provide the command-facing Windows policy
+//! for namespaces, reserved DOS device names, drive-relative paths, or trailing-dot/space
+//! components. Generic checks such as a missing final name and embedded NUL code units still
+//! apply. Callers that require the stricter policy should use the CLI or `Codegen::build`
+//! publication path.
 
-use crate::{stable_hash, PyBindgenResult};
-use proc_macro2::TokenStream;
+mod value;
+
 use std::fs::OpenOptions;
 use std::{
     fmt,
@@ -190,49 +200,26 @@ pub enum ArtifactStatus {
 }
 
 /// An immutable UTF-8 artifact with shared hashing, checking, and publication behavior.
+///
+/// Direct artifact operations are single-file operations. They enforce regular-file and
+/// symbolic-link safeguards and stage replacements atomically. They omit command-facing Windows
+/// policy for namespaces, reserved-device names, drive-relative paths, and trailing-dot/space
+/// components; generic checks such as a missing final name and embedded NUL code units still
+/// apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextArtifact {
     contents: String,
 }
 
 impl TextArtifact {
-    /// Construct an artifact from UTF-8 text.
-    pub fn new(contents: impl Into<String>) -> Self {
-        Self {
-            contents: contents.into(),
-        }
-    }
-
-    /// Return the artifact contents.
-    pub fn contents(&self) -> &str {
-        &self.contents
-    }
-
-    /// Return the artifact contents as bytes.
-    pub fn bytes(&self) -> &[u8] {
-        self.contents.as_bytes()
-    }
-
-    /// Return the artifact size in bytes.
-    pub fn len(&self) -> usize {
-        self.contents.len()
-    }
-
-    /// Return whether the artifact is empty.
-    pub fn is_empty(&self) -> bool {
-        self.contents.is_empty()
-    }
-
-    /// Return the stable content hash used by generation reports.
-    pub fn hash(&self) -> String {
-        stable_hash(self.bytes())
-    }
-
     /// Compare the artifact to an existing regular file.
     ///
     /// Symbolic links and other non-regular paths are rejected. The opened handle is
     /// revalidated before reading; Unix additionally uses no-follow and nonblocking
-    /// open flags so a concurrent path swap cannot redirect or block the check.
+    /// open flags so a concurrent path swap cannot redirect or block the check. This direct
+    /// operation does not apply the command-facing Windows policy for namespaces, reserved-device
+    /// names, drive-relative paths, or trailing-dot/space components; generic path checks still
+    /// apply.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         let path = path.as_ref();
         let mut file = open_regular_file_for_read(path)?;
@@ -259,23 +246,26 @@ impl TextArtifact {
     /// directory synchronization failure is returned after the replacement has
     /// already occurred; use [`Self::write_detailed`] to distinguish that
     /// durability outcome from pre-publication failures.
+    ///
+    /// This direct writer intentionally does not apply the command-facing Windows policy for
+    /// namespaces, reserved DOS device names, drive-relative paths, or trailing-dot/space
+    /// components. Generic checks such as a missing final name and embedded NUL code units still
+    /// apply. Use the CLI or `Codegen::build` when that stricter policy is required.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         write_atomically(path.as_ref(), self.bytes())
     }
 
-    /// Publish this artifact and report whether the parent directory was synchronized.
+    /// Publish this artifact and expose whether the parent directory was synchronized.
+    ///
+    /// Unlike [`Self::write`], this detailed result preserves the `PlatformUnsupported` and
+    /// `DirectorySyncFailed` durability distinctions. Its direct writer has the same intentionally
+    /// narrow Windows path boundary as [`Self::write`].
     #[doc(hidden)]
     pub fn write_detailed(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
         write_atomically_detailed(path.as_ref(), self.bytes())
-    }
-}
-
-impl AsRef<str> for TextArtifact {
-    fn as_ref(&self) -> &str {
-        self.contents()
     }
 }
 
@@ -337,79 +327,48 @@ fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
 }
 
 /// Canonically formatted Rust source generated from a token stream.
+///
+/// Its direct `check` and `write` methods inherit [`TextArtifact`]'s single-file safeguards. On
+/// Windows, they omit command-facing policy for namespaces, reserved-device names, drive-relative
+/// paths, and trailing-dot/space components; generic checks such as a missing final name and
+/// embedded NUL code units still apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustArtifact {
     text: TextArtifact,
 }
 
 impl RustArtifact {
-    /// Parse and canonically format generated Rust tokens.
-    ///
-    /// Deliberately single-threaded, and it must stay that way. Sharding the crate across
-    /// threads was measured and rejected on three independent grounds:
-    /// 1. Real targets carry 4-10 top-level items with essentially all mass inside one
-    ///    `pub mod`, so a depth-0 split is byte-identical but buys no parallelism at all.
-    /// 2. `prettyplease`'s line breaking is depth-sensitive (margin 89, indent 4), so
-    ///    formatting a *nested* item standalone and re-indenting it is **not**
-    ///    byte-identical -- any signature whose rendered width lands in the band
-    ///    `(89 - 4 * depth, 89]` wraps differently in place than it does in isolation.
-    /// 3. `proc_macro2::TokenStream` and `syn`'s AST types are `!Send`, so every shard
-    ///    boundary would additionally cost a full `String` round-trip.
-    pub fn from_tokens(tokens: TokenStream) -> PyBindgenResult<Self> {
-        let file = syn::parse2(tokens)?;
-        Ok(Self {
-            text: TextArtifact::new(prettyplease::unparse(&file)),
-        })
-    }
-
-    /// Return the formatted Rust source.
-    pub fn contents(&self) -> &str {
-        self.text.contents()
-    }
-
-    /// Return the formatted Rust source as bytes.
-    pub fn bytes(&self) -> &[u8] {
-        self.text.bytes()
-    }
-
-    /// Return the formatted source size in bytes.
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// Return whether the formatted source is empty.
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    /// Return the stable hash of the formatted source.
-    pub fn hash(&self) -> String {
-        self.text.hash()
-    }
-
     /// Compare the formatted source to an existing file.
+    ///
+    /// This direct operation does not apply command-facing Windows policy for namespaces,
+    /// reserved-device names, drive-relative paths, or trailing-dot/space components; generic
+    /// path checks still apply.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         self.text.check(path)
     }
 
     /// Atomically replace a file with the formatted source.
+    ///
+    /// This direct writer provides per-file atomic replacement and special-file safeguards, but
+    /// does not apply command-facing Windows policy for namespaces, reserved-device names,
+    /// drive-relative paths, or trailing-dot/space components. Generic checks such as a missing
+    /// final name and embedded NUL code units still apply; use the CLI or `Codegen::build` for the
+    /// stricter policy.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         self.text.write(path)
     }
 
-    /// Publish this artifact and report whether the parent directory was synchronized.
+    /// Publish this artifact and expose whether the parent directory was synchronized.
+    ///
+    /// Unlike [`Self::write`], this detailed result preserves the `PlatformUnsupported` and
+    /// `DirectorySyncFailed` durability distinctions. Its direct writer has the same intentionally
+    /// narrow Windows path boundary as [`Self::write`].
     #[doc(hidden)]
     pub fn write_detailed(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
         self.text.write_detailed(path)
-    }
-}
-
-impl AsRef<str> for RustArtifact {
-    fn as_ref(&self) -> &str {
-        self.contents()
     }
 }
 
@@ -569,6 +528,12 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
         .map_or(ptr::null(), |attributes| attributes as *const _);
     let path = windows_path(path)?;
     let handle = unsafe {
+        // SAFETY: `windows_path` rejects interior NULs and appends the required
+        // terminator; the path and optional security descriptor stay alive for
+        // this synchronous call. `security_attributes` is either null or points
+        // to an initialized structure whose descriptor buffer remains owned by
+        // `security_descriptor`. The returned value is checked against
+        // `INVALID_HANDLE_VALUE` below.
         CreateFileW(
             path.as_ptr(),
             GENERIC_WRITE,
@@ -582,7 +547,13 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
     if handle == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
-        Ok(unsafe { File::from_raw_handle(handle.cast()) })
+        Ok(unsafe {
+            // SAFETY: `handle` came from the successful `CreateFileW` call
+            // above, so it is an owned file handle and not
+            // `INVALID_HANDLE_VALUE`. `File` takes the sole responsibility for
+            // closing it when dropped; no other owner retains this handle.
+            File::from_raw_handle(handle.cast())
+        })
     }
 }
 
@@ -597,6 +568,11 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
     let path = windows_path(path)?;
     let mut bytes_needed = 0;
     unsafe {
+        // SAFETY: `path` is a live, NUL-terminated UTF-16 buffer. Passing a
+        // null descriptor pointer with length zero is the documented size
+        // probe, and `bytes_needed` is a valid writable DWORD for its output.
+        // The probe's result is handled through `bytes_needed` and
+        // `GetLastError` below.
         GetFileSecurityW(
             path.as_ptr(),
             DACL_SECURITY_INFORMATION,
@@ -620,6 +596,11 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
 
     let mut descriptor = vec![0usize; (bytes_needed as usize).div_ceil(size)];
     let loaded = unsafe {
+        // SAFETY: `descriptor` has an allocation of at least `bytes_needed`
+        // bytes and is properly aligned for the API's byte buffer; its pointer,
+        // `path`, and the writable `bytes_needed` output remain valid for this
+        // synchronous call. The BOOL result is checked before the descriptor
+        // is returned, and `Vec` owns cleanup of the buffer.
         GetFileSecurityW(
             path.as_ptr(),
             DACL_SECURITY_INFORMATION,
@@ -658,6 +639,11 @@ fn replace_file(
     let staged = windows_path(staged).map_err(ReplaceFailure::unchanged)?;
     let destination = windows_path(destination).map_err(ReplaceFailure::unchanged)?;
     let replaced = unsafe {
+        // SAFETY: both path vectors are live, NUL-terminated UTF-16 buffers for
+        // the duration of the synchronous call. The null arguments to
+        // `ReplaceFileW` are its documented optional/reserved parameters; the
+        // `MoveFileExW` destination is non-null. Both BOOL results are handled
+        // below before interpreting `GetLastError`.
         if destination_exists {
             // ReplaceFileW preserves ACLs and other destination attributes, but
             // its documented WRITE_THROUGH flag is unsupported. The staged file

@@ -1,8 +1,13 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
 };
 use std::time::Duration;
+
+#[path = "../test_support/combined_scale.rs"]
+mod combined_scale;
+
+const COMBINED_BENCH_SCALE: usize = 12;
 
 /// Whether the interpreter this bench binary embeds can import `module`.
 fn importable(module: &str) -> bool {
@@ -135,6 +140,40 @@ fn scale_benchmarks(criterion: &mut Criterion) {
     });
     group.bench_function("incremental_1000_calls", |bench| {
         bench.iter(|| incremental_codegen(black_box(1_000)).generate().unwrap());
+    });
+    // Both rows prepare the same larger schema outside the measured iteration. The batched row
+    // measures one registration plus validation, normalization, and emission. The incremental row
+    // measures each module registration plus the same terminal work.
+    let combined_schema = combined_scale::combined_external_schema(COMBINED_BENCH_SCALE);
+    group.bench_function("combined_external_batched", |bench| {
+        bench.iter_batched(
+            || combined_schema.clone(),
+            |schema| {
+                black_box(
+                    Codegen::default()
+                        .modules_from_ir(schema)
+                        .unwrap()
+                        .generate()
+                        .unwrap(),
+                )
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("combined_external_incremental", |bench| {
+        bench.iter_batched(
+            || combined_schema.clone(),
+            |schema| {
+                let codegen = schema
+                    .modules
+                    .into_iter()
+                    .fold(Codegen::default(), |codegen, module| {
+                        codegen.module_from_ir(module).unwrap()
+                    });
+                black_box(codegen.generate().unwrap())
+            },
+            BatchSize::SmallInput,
+        );
     });
     group.finish();
 

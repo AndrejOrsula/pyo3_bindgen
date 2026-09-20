@@ -152,9 +152,13 @@ impl SourceProvenance {
 
 /// Resource-limit ownership at the normalized source boundary.
 ///
-/// Live objects are not byte-addressed. External IR reaches the engine as an already materialized
-/// whole document, so its transport adapter owns byte limits (the CLI enforces and records one).
-/// Whole-graph model/output/time budgets deliberately remain future work.
+/// A `LiveModules` name list is a source descriptor, not a transport receipt: `Codegen` resolves
+/// and imports those names during registration, while configured dependency/context imports may
+/// occur later during terminal generation. Live objects are not byte-addressed here. External IR
+/// reaches the engine as an already materialized whole document; only a caller that supplies
+/// bounded transport facts (currently the CLI) has a byte limit represented at this boundary.
+/// Custom source acquisition remains outside this boundary. Whole-graph model/output/time budgets
+/// are enforced by [`crate::GenerationBudget`] during generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceLimitScope {
     NotByteAddressed,
@@ -267,13 +271,13 @@ impl Completeness {
 
 /// Immutable, owned graph passed from source normalization to canonical emission.
 ///
-/// The stored `Module` values are the existing private, Python-free domain values.  Their
-/// fields contain paths, names, typing values, hierarchy, and report facts only; PyO3 handles,
-/// wire DTOs, filesystem paths, and token streams remain outside this interface. Some values
+/// The stored `Module` values are the existing private, Python-free domain values. Their fields
+/// contain paths, names, typing values, hierarchy, and report facts only; PyO3 handles, wire DTOs,
+/// filesystem paths, and token streams remain outside this interface. Some values
 /// derive `Serialize` solely for deterministic fingerprints; no `SchemaIr` or report
-/// DTO is stored. The wrapper is
-/// intentionally narrow so individual syntax-owned member families can change
-/// without reopening source acquisition or report publication.
+/// DTO is stored. The wrapper is intentionally narrow so individual
+/// syntax-owned member families can change without reopening source acquisition or report
+/// publication.
 #[derive(Debug, Clone)]
 pub(crate) struct NormalizedGraph {
     modules: Vec<Module>,
@@ -419,7 +423,7 @@ fn structural_resources(modules: &[Module]) -> crate::resource::StructuralResour
     while let Some((module, module_depth)) = pending.pop() {
         let shape = module.direct_resource_shape();
         // Canonicalization wraps dotted top-level names in one synthetic module per path
-        // segment. Account for that future depth before `canonicalize` performs the recursive
+        // segment. Account for that projected depth before `canonicalize` performs the recursive
         // ordered merge; explicit nesting and dotted identity can each be the deeper shape.
         let canonical_module_depth = module_depth.max(module.name.len());
         resources.definitions += shape.definitions;
@@ -1305,6 +1309,7 @@ pub(crate) struct NormalizedPlan<'graph> {
     all_types: Vec<(Path, Path)>,
     non_newtype_paths: HashSet<Path>,
     all_classes: HashMap<Path, &'graph Class>,
+    inherited_members: HashMap<Path, crate::syntax::class::InheritedMemberPlan>,
     emit_collection_wrapper: bool,
     emit_root_support: bool,
 }
@@ -1349,6 +1354,16 @@ impl<'graph> NormalizedPlan<'graph> {
             non_newtype_paths,
         } = get_all_types_with_import_aliases(graph.modules(), &config, &import_mode)?;
         let all_classes = get_all_classes(graph.modules(), &config);
+        let inherited_members = all_classes
+            .iter()
+            .filter(|(_, class)| class.uses_dedup_model(&import_mode))
+            .map(|(path, class)| {
+                (
+                    path.clone(),
+                    crate::syntax::class::InheritedMemberPlan::build(class, &all_classes),
+                )
+            })
+            .collect();
         let emit_collection_wrapper = external_ir && any_collection;
         let emit_root_support =
             (external_ir && (any_class || emit_collection_wrapper)) || any_dedup_participant;
@@ -1359,6 +1374,7 @@ impl<'graph> NormalizedPlan<'graph> {
             all_types,
             non_newtype_paths,
             all_classes,
+            inherited_members,
             emit_collection_wrapper,
             emit_root_support,
         })
@@ -1399,6 +1415,12 @@ impl<'graph> NormalizedPlan<'graph> {
 
     pub(crate) const fn all_classes(&self) -> &HashMap<Path, &'graph Class> {
         &self.all_classes
+    }
+
+    pub(crate) const fn inherited_members(
+        &self,
+    ) -> &HashMap<Path, crate::syntax::class::InheritedMemberPlan> {
+        &self.inherited_members
     }
 
     pub(crate) const fn emit_collection_wrapper(&self) -> bool {
@@ -1796,6 +1818,11 @@ mod tests {
             );
             assert!(graph.completeness().is_complete());
             assert_eq!(plan.all_classes().len(), 2);
+            assert_eq!(
+                plan.inherited_members().len(),
+                if kind == SourceKind::ExternalIr { 2 } else { 0 },
+                "live nonparticipants must not allocate unused inherited-member plans"
+            );
             assert!(plan.all_types().len() >= 3);
             assert_eq!(plan.emit_root_support(), kind == SourceKind::ExternalIr);
             if kind == SourceKind::Live {

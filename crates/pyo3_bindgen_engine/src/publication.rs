@@ -219,6 +219,7 @@ impl DeliveryState {
                     || matches!(
                         receipt.durability,
                         DeliveryDurability::DirectorySyncFailed { .. }
+                            | DeliveryDurability::PlatformUnsupported
                     )
             }
             Self::NotRequested | Self::NotPublished { .. } | Self::Verified(_) => false,
@@ -492,6 +493,7 @@ impl PublicationSession {
         }
         let write_result = write_output_artifact(artifact, output.resolved());
         let attempt = output_attempt(
+            self.policy,
             output.resolved(),
             artifact,
             write_result,
@@ -532,7 +534,7 @@ impl PublicationSession {
         report: &GenerationReport,
         recovery: bool,
     ) -> ReportWriteAttempt {
-        let attempt = publish_report_inner(&self.paths, report, recovery);
+        let attempt = publish_report_inner(self.policy, &self.paths, report, recovery);
         tracing::info!(
             operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
             target_kind = "report",
@@ -1187,6 +1189,11 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
     let handle = file.as_raw_handle() as HANDLE;
     let mut information = FILE_ID_INFO::default();
     if unsafe {
+        // SAFETY: `handle` is borrowed from the live `File`, so it remains a
+        // valid non-owning handle for this synchronous call. `information` is
+        // a properly aligned writable `FILE_ID_INFO` buffer and its exact size
+        // is supplied for `FileIdInfo`. The BOOL result is checked before any
+        // output fields are read; the call does not transfer handle ownership.
         GetFileInformationByHandleEx(
             handle,
             FileIdInfo,
@@ -1222,6 +1229,11 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
 
     let mut file_system_name = [0_u16; 261];
     if unsafe {
+        // SAFETY: `handle` remains borrowed from the live `File`. The
+        // 261-element array is an initialized, aligned writable WCHAR buffer,
+        // and its element count is passed as the buffer size. The other output
+        // pointers are null with zero sizes, which this API permits. The BOOL
+        // result is checked before the array is used.
         GetVolumeInformationByHandleW(
             handle,
             ptr::null_mut(),
@@ -1254,8 +1266,21 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         ));
     }
 
-    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+    let mut information = unsafe {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a C-compatible structure of
+        // integer and `FILETIME` fields, for which the all-zero bit pattern is
+        // valid. It is used as a writable output buffer and is not read until
+        // the API below reports success.
+        std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>()
+    };
+    if unsafe {
+        // SAFETY: `handle` remains valid through the borrowed `File`, and
+        // `information` is an aligned, writable output structure. The BOOL
+        // result is checked before its fields are consumed; this call borrows
+        // rather than closes or otherwise takes ownership of the handle.
+        GetFileInformationByHandle(handle, &mut information)
+    } == 0
+    {
         return Err(format!(
             "Failed to inspect legacy NTFS artifact identity {} after 128-bit identity was \
              unavailable ({file_id_error}): {}",
@@ -1460,7 +1485,13 @@ pub fn windows_lexically_normalized_absolute_path(path: &Path) -> Result<PathBuf
         ));
     }
     input.push(0);
-    let required = unsafe { GetFullPathNameW(input.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
+    let required = unsafe {
+        // SAFETY: `input` is a live, NUL-terminated UTF-16 buffer. This
+        // zero-length call supplies the documented null output pointers to
+        // obtain the required capacity, so no output buffer is accessed. The
+        // returned size is checked before a writable buffer is allocated.
+        GetFullPathNameW(input.as_ptr(), 0, ptr::null_mut(), ptr::null_mut())
+    };
     if required == 0 {
         return Err(format!(
             "Failed to normalize Windows artifact path {}: {}",
@@ -1472,6 +1503,11 @@ pub fn windows_lexically_normalized_absolute_path(path: &Path) -> Result<PathBuf
     loop {
         let mut normalized = vec![0_u16; capacity as usize];
         let written = unsafe {
+            // SAFETY: `input` remains NUL-terminated and alive, while
+            // `normalized` owns `capacity` initialized WCHAR slots and stays
+            // mutable for the synchronous call. `lpFilePart` is the API's
+            // optional null output. The return value is checked before the
+            // buffer is truncated or converted.
             GetFullPathNameW(
                 input.as_ptr(),
                 capacity,
@@ -1864,7 +1900,11 @@ pub fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
 fn artifact_lock_directory() -> Result<PathBuf, String> {
     Ok(PathBuf::from(format!(
         "/tmp/pyo3-bindgen-artifact-locks-{}",
-        unsafe { libc::geteuid() }
+        unsafe {
+            // SAFETY: `geteuid` has no pointer, ownership, or lifetime
+            // preconditions, and this libc binding matches the Unix ABI.
+            libc::geteuid()
+        }
     )))
 }
 
@@ -1877,7 +1917,11 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
 fn secure_lock_directory(directory: &Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let effective_uid = unsafe { libc::geteuid() };
+    let effective_uid = unsafe {
+        // SAFETY: `geteuid` has no pointer, ownership, or lifetime
+        // preconditions, and this libc binding matches the Unix ABI.
+        libc::geteuid()
+    };
     let metadata = std::fs::symlink_metadata(directory).map_err(|err| {
         format!(
             "Failed to inspect artifact lock directory {}: {err}",
@@ -1932,7 +1976,13 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
 
     impl ComInitialization {
         fn initialize() -> Result<Self, String> {
-            let status = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            let status = unsafe {
+                // SAFETY: the reserved pointer is null as required, and
+                // `COINIT_APARTMENTTHREADED` is a valid single concurrency
+                // model. The HRESULT is matched below so only successful
+                // initializations are later balanced.
+                CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32)
+            };
             match status {
                 S_OK | S_FALSE => Ok(Self {
                     must_uninitialize: true,
@@ -1951,15 +2001,27 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
     impl Drop for ComInitialization {
         fn drop(&mut self) {
             if self.must_uninitialize {
-                unsafe { CoUninitialize() };
+                unsafe {
+                    // SAFETY: `must_uninitialize` is set only after this
+                    // thread's `CoInitializeEx` returned S_OK or S_FALSE, so
+                    // this synchronously dropped guard balances that success
+                    // on the same thread.
+                    CoUninitialize();
+                };
             }
         }
     }
 
     let _com = ComInitialization::initialize()?;
     let mut raw_path = ptr::null_mut();
-    let status =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw_path) };
+    let status = unsafe {
+        // SAFETY: the static `FOLDERID_LocalAppData` reference is valid, flags
+        // are zero, and the null token requests the current user. `raw_path`
+        // is a valid writable out-pointer initialized to null. The API's
+        // HRESULT is checked before dereferencing the result, and its task
+        // memory is freed below before normal control flow returns.
+        SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw_path)
+    };
     let result = if status != S_OK {
         Err(format!(
             "Failed to resolve the per-user LocalAppData lock root (HRESULT {:#010x})",
@@ -1969,18 +2031,34 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
         Err("Windows returned an empty LocalAppData lock root".to_owned())
     } else {
         let len = unsafe {
+            // SAFETY: successful `SHGetKnownFolderPath` returns a non-null,
+            // null-terminated UTF-16 string in one task-memory allocation.
+            // Each `add` stays within that allocation until its documented
+            // terminator, and the raw pointer does not escape this scan.
             let mut len = 0usize;
             while *raw_path.add(len) != 0 {
                 len += 1;
             }
             len
         };
-        let path = unsafe { slice::from_raw_parts(raw_path, len) };
+        let path = unsafe {
+            // SAFETY: `raw_path` is non-null and points to `len` initialized,
+            // aligned UTF-16 code units in the single allocation returned by
+            // the API; `len` excludes the terminator. `from_wide` copies the
+            // slice before `CoTaskMemFree` below invalidates that allocation.
+            slice::from_raw_parts(raw_path, len)
+        };
         Ok(PathBuf::from(OsString::from_wide(path))
             .join("pyo3-bindgen")
             .join("artifact-locks"))
     };
-    unsafe { CoTaskMemFree(raw_path.cast()) };
+    unsafe {
+        // SAFETY: `raw_path` is either still null or the task-memory pointer
+        // supplied by `SHGetKnownFolderPath`, whose contract requires
+        // `CoTaskMemFree` even when that call fails. The borrowed path was
+        // copied before this sole cleanup call.
+        CoTaskMemFree(raw_path.cast());
+    };
     result
 }
 
@@ -2015,7 +2093,14 @@ fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
         .truncate(false)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe {
+        // SAFETY: `file` is an open, live `File`; its raw descriptor remains
+        // valid for this non-owning call. The operation combines the valid
+        // `LOCK_EX` and `LOCK_NB` flags, and the return value is checked before
+        // reporting `last_os_error` below.
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+    } == 0
+    {
         Ok(file)
     } else {
         Err(io::Error::last_os_error())
@@ -2098,7 +2183,30 @@ fn delivery_receipt(
     }
 }
 
+fn unsupported_durability_failure(
+    policy: PublicationPolicy,
+    kind: DeliveryKind,
+    path: &Path,
+) -> Option<OperationFailure> {
+    if !matches!(policy, PublicationPolicy::Cli) {
+        return None;
+    }
+    let (code, label) = match kind {
+        DeliveryKind::OutputFile => (OperationCode::OutputDurabilityFailed, "Output"),
+        DeliveryKind::Report => (OperationCode::ReportDurabilityFailed, "Report"),
+        DeliveryKind::StandardOutput => return None,
+    };
+    Some(OperationFailure::new(
+        code,
+        format!(
+            "{label} {} was published, but parent directory synchronization is unsupported on this platform",
+            path.display()
+        ),
+    ))
+}
+
 fn output_attempt(
+    policy: PublicationPolicy,
     path: &Path,
     artifact: &RustArtifact,
     result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
@@ -2127,7 +2235,7 @@ fn output_attempt(
                     artifact.len(),
                     DeliveryDurability::PlatformUnsupported,
                 )),
-                failure: None,
+                failure: unsupported_durability_failure(policy, DeliveryKind::OutputFile, path),
             },
             ArtifactDurability::DirectorySyncFailed(error) => {
                 let message = format!(
@@ -2172,6 +2280,7 @@ fn output_attempt(
 
 #[doc(hidden)]
 fn publish_report_inner(
+    policy: PublicationPolicy,
     artifact_paths: &ArtifactPaths,
     report: &GenerationReport,
     recovery: bool,
@@ -2240,7 +2349,11 @@ fn publish_report_inner(
                 delivery: DeliveryState::Published(identity(
                     DeliveryDurability::PlatformUnsupported,
                 )),
-                failure: None,
+                failure: unsupported_durability_failure(
+                    policy,
+                    DeliveryKind::Report,
+                    path.resolved(),
+                ),
             },
             ArtifactDurability::DirectorySyncFailed(error) => {
                 let message = format!(
@@ -2298,7 +2411,7 @@ pub fn publish_report(
     report: &GenerationReport,
     recovery: bool,
 ) -> ReportWriteAttempt {
-    publish_report_inner(&publication.paths, report, recovery)
+    publish_report_inner(publication.policy, &publication.paths, report, recovery)
 }
 
 #[cfg(test)]
@@ -2427,24 +2540,55 @@ mod interface_tests {
         })
         .unwrap();
         let output_attempt = session.publish_output(&artifact);
-        assert!(output_attempt.failure.is_none());
-        assert!(matches!(
-            output_attempt.delivery,
-            DeliveryState::Published(_)
-        ));
+        if cfg!(unix) {
+            assert!(output_attempt.failure.is_none());
+        } else {
+            assert_eq!(
+                output_attempt.failure.as_ref().map(|failure| failure.code),
+                Some(OperationCode::OutputDurabilityFailed)
+            );
+        }
+        let DeliveryState::Published(output_receipt) = &output_attempt.delivery else {
+            panic!(
+                "output must retain a published receipt: {:?}",
+                output_attempt.delivery
+            );
+        };
+        assert_eq!(output_receipt.kind, DeliveryKind::OutputFile);
+        assert_eq!(output_receipt.hash, artifact.hash());
+        assert_eq!(output_receipt.bytes, artifact.len());
+        let expected_durability = if cfg!(unix) {
+            DeliveryDurability::DirectorySynchronized
+        } else {
+            DeliveryDurability::PlatformUnsupported
+        };
+        assert_eq!(output_receipt.durability, expected_durability);
 
         let report = GenerationReport::empty();
         let report_attempt = session.publish_report(&report);
-        assert!(report_attempt.failure.is_none());
-        assert!(matches!(
-            report_attempt.delivery,
-            DeliveryState::Published(_)
-        ));
+        if cfg!(unix) {
+            assert!(report_attempt.failure.is_none());
+        } else {
+            assert_eq!(
+                report_attempt.failure.as_ref().map(|failure| failure.code),
+                Some(OperationCode::ReportDurabilityFailed)
+            );
+        }
+        let DeliveryState::Published(report_receipt) = &report_attempt.delivery else {
+            panic!(
+                "report must retain a published receipt: {:?}",
+                report_attempt.delivery
+            );
+        };
+        assert_eq!(report_receipt.kind, DeliveryKind::Report);
+        assert_eq!(report_receipt.durability, expected_durability);
         drop(session);
 
         assert_eq!(std::fs::read(&output).unwrap(), artifact.bytes());
-        let decoded: GenerationReport =
-            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        let report_bytes = std::fs::read(&report_path).unwrap();
+        assert_eq!(report_receipt.bytes, report_bytes.len());
+        assert_eq!(report_receipt.hash, crate::stable_hash(&report_bytes));
+        let decoded: GenerationReport = serde_json::from_slice(&report_bytes).unwrap();
         assert_eq!(decoded, report);
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -2452,10 +2596,11 @@ mod interface_tests {
     #[test]
     fn artifact_lock_set_emits_aggregate_counts() {
         const CHILD_ENV: &str = "PYO3_BINDGEN_LOCK_SUMMARY_CHILD";
+        const CHILD_ROLE: &str = "pyo3-bindgen-lock-summary-child-v1";
         const TEST_NAME: &str =
             "publication::interface_tests::artifact_lock_set_emits_aggregate_counts";
 
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
                 .without_time()
@@ -2483,7 +2628,7 @@ mod interface_tests {
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, CHILD_ROLE)
             .output()
             .unwrap();
         assert!(
@@ -2493,10 +2638,16 @@ mod interface_tests {
             String::from_utf8_lossy(&output.stderr),
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let summary = stderr
+        let summaries = stderr
             .lines()
-            .find(|line| line.contains("artifact lock set acquired"))
-            .unwrap_or_else(|| panic!("lock summary missing: {stderr}"));
+            .filter(|line| line.contains("artifact lock set acquired"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summaries.len(),
+            1,
+            "lock child must emit exactly one summary: {stderr}"
+        );
+        let summary = summaries[0];
         for field in ["requested_targets=2", "lock_count="] {
             assert!(summary.contains(field), "missing {field:?}: {summary}");
         }
@@ -2538,6 +2689,129 @@ mod interface_tests {
 
         std::fs::remove_dir_all(&directory).unwrap();
     }
+
+    #[test]
+    fn cli_output_platform_unsupported_is_a_typed_durability_failure() {
+        let artifact = RustArtifact::from_tokens(quote::quote! {
+            pub fn generated() -> bool { true }
+        })
+        .unwrap();
+        let attempt = output_attempt(
+            PublicationPolicy::Cli,
+            Path::new("bindings.rs"),
+            &artifact,
+            Ok(crate::artifact::ArtifactWriteReceipt {
+                durability: ArtifactDurability::PlatformUnsupported,
+            }),
+            OperationCode::OutputWriteFailed,
+            OperationCode::OutputPublicationUncertain,
+            OperationCode::OutputDurabilityFailed,
+        );
+
+        assert!(matches!(
+            attempt.delivery,
+            DeliveryState::Published(DeliveryReceipt {
+                durability: DeliveryDurability::PlatformUnsupported,
+                ..
+            })
+        ));
+        assert_eq!(
+            attempt.failure.as_ref().map(|failure| failure.code),
+            Some(OperationCode::OutputDurabilityFailed)
+        );
+    }
+
+    #[test]
+    fn unsupported_durability_mapping_is_cli_only_and_typed_by_delivery_kind() {
+        let output_failure = unsupported_durability_failure(
+            PublicationPolicy::Cli,
+            DeliveryKind::OutputFile,
+            Path::new("bindings.rs"),
+        )
+        .unwrap();
+        assert_eq!(output_failure.code, OperationCode::OutputDurabilityFailed);
+
+        let report_failure = unsupported_durability_failure(
+            PublicationPolicy::Cli,
+            DeliveryKind::Report,
+            Path::new("report.json"),
+        )
+        .unwrap();
+        assert_eq!(report_failure.code, OperationCode::ReportDurabilityFailed);
+
+        assert!(unsupported_durability_failure(
+            PublicationPolicy::Codegen,
+            DeliveryKind::OutputFile,
+            Path::new("bindings.rs"),
+        )
+        .is_none());
+        assert!(unsupported_durability_failure(
+            PublicationPolicy::Codegen,
+            DeliveryKind::Report,
+            Path::new("report.json"),
+        )
+        .is_none());
+        assert!(unsupported_durability_failure(
+            PublicationPolicy::Cli,
+            DeliveryKind::StandardOutput,
+            Path::new("stdout"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn unsupported_report_durability_classifies_as_partial_publication() {
+        let state = RunState::new(
+            DeliveryState::NotRequested,
+            DeliveryState::Published(DeliveryReceipt {
+                kind: DeliveryKind::Report,
+                path: Some(PathBuf::from("report.json")),
+                hash: "fnv1a64:0000000000000000".to_owned(),
+                bytes: 0,
+                durability: DeliveryDurability::PlatformUnsupported,
+            }),
+        );
+        let outcome = RunOutcome::failed(
+            RunFailure::new(OperationFailure::new(
+                OperationCode::ReportDurabilityFailed,
+                "report durability unsupported",
+            )),
+            state,
+        );
+
+        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert!(matches!(outcome, RunOutcome::PartialSuccess { .. }));
+    }
+
+    #[cfg(feature = "internal-test-hooks")]
+    #[test]
+    fn codegen_policy_keeps_platform_unsupported_as_success() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        inject_output_publication_failure_once(TestPublicationFailure::PlatformUnsupported);
+        let publication =
+            PublicationPlan::snapshot(PublicationPolicy::Codegen, None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        let artifact = RustArtifact::from_tokens(quote::quote! {
+            pub fn generated() -> bool { true }
+        })
+        .unwrap();
+
+        let attempt = publication.publish_output(&artifact);
+
+        assert!(attempt.failure.is_none());
+        assert!(matches!(
+            attempt.delivery,
+            DeliveryState::Published(DeliveryReceipt {
+                durability: DeliveryDurability::PlatformUnsupported,
+                ..
+            })
+        ));
+        assert!(output.exists());
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }
 
 /// Write the generated artifact, honouring an injected failure when the test hooks are compiled in.
@@ -2573,6 +2847,7 @@ mod test_hooks {
     pub enum TestPublicationFailure {
         NotPublished,
         DirectorySyncFailed,
+        PlatformUnsupported,
     }
 
     thread_local! {
@@ -2605,6 +2880,9 @@ mod test_hooks {
                 durability: ArtifactDurability::DirectorySyncFailed(io::Error::other(format!(
                     "injected {what} directory sync failure"
                 ))),
+            }),
+            TestPublicationFailure::PlatformUnsupported => write().map(|_| ArtifactWriteReceipt {
+                durability: ArtifactDurability::PlatformUnsupported,
             }),
         }
     }

@@ -6,15 +6,9 @@ use pyo3_bindgen_engine::{
     Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ImportIr,
     MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
-use std::path::PathBuf;
 
-struct TempCrateDir(PathBuf);
-
-impl Drop for TempCrateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 fn generated_function(annotation: &str) -> String {
     let module = ModuleIr {
@@ -1466,44 +1460,11 @@ fn non_traversed_type_references_fall_back_dynamic_for_consumers() {
 }
 
 fn assert_generated_crate_checks(name: &str, fixture: &str, generated: &str) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_{name}_{}_{}",
-        std::process::id(),
-        unique,
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    let _crate_dir = TempCrateDir(crate_dir.clone());
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
-    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(fixture);
-    for (template, output) in [
-        ("Cargo.toml.fixture", "Cargo.toml"),
-        ("Cargo.lock.fixture", "Cargo.lock"),
-    ] {
-        std::fs::copy(fixture_dir.join(template), crate_dir.join(output)).unwrap();
-    }
-    std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
-
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("check")
-            .arg("--quiet")
-            .arg("--locked")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .unwrap();
-    assert!(
-        output.status.success(),
-        "generated feature fixture failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+    bounded_consumer::assert_consumer_compiles(
+        generated,
+        name,
+        bounded_consumer::ConsumerManifest::Fixture(fixture),
+        &["--quiet", "--locked"],
     );
 }
 

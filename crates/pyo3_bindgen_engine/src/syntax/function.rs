@@ -266,11 +266,13 @@ impl Function {
         }
     }
 
-    /// Inspect a callable without evaluating Python 3.14+ deferred annotations.
+    /// Inspect a callable with Python 3.14+ deferred annotations in public STRING format.
     ///
     /// PEP 649 makes `inspect.signature`'s default VALUE format execute annotation
-    /// expressions. STRING preserves the exact callable shape and lets our parser handle
-    /// annotations deterministically without running annotation-time user code.
+    /// expressions. STRING preserves the exact callable shape and gives our parser textual
+    /// annotations without evaluating the captured strings. The public API may still execute
+    /// annotation metadata while producing those strings, so STRING is not a no-evaluation
+    /// guarantee.
     pub(crate) fn inspect_signature<'py>(
         _inspect: &pyo3::Bound<'py, pyo3::types::PyModule>,
         callable: &pyo3::Bound<'py, pyo3::types::PyAny>,
@@ -1159,7 +1161,7 @@ impl Function {
         ir: &crate::schema::FunctionIr,
         mut typ: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+        local_annotation_types: &super::IrAnnotationTypes,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let docstring = ir.docstring.clone();
@@ -1319,7 +1321,7 @@ impl Function {
 
     pub(crate) fn parse_ir_annotation(
         annotation: &str,
-        local_annotation_types: &rustc_hash::FxHashMap<String, String>,
+        local_annotation_types: &super::IrAnnotationTypes,
     ) -> Result<Type> {
         let bytes = annotation.as_bytes();
         let mut rewritten = String::with_capacity(annotation.len());
@@ -1332,29 +1334,28 @@ impl Function {
         };
         let continues_qualified_path =
             |character: char| character == '.' || continues_identifier(character);
-        let mut mapped_paths = local_annotation_types
-            .iter()
-            .filter(|(path, replacement)| path.as_str() != replacement.as_str())
-            .collect::<Vec<_>>();
-        mapped_paths.sort_unstable_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-
         while index < bytes.len() {
-            let mapped = mapped_paths.iter().find(|(path, _)| {
-                if !annotation[index..].starts_with(path.as_str())
-                    || previous_character.is_some_and(continues_qualified_path)
-                {
-                    return false;
-                }
-                let remaining = &annotation[index + path.len()..];
-                if path.ends_with('.') {
-                    remaining.chars().next().is_some_and(continues_identifier)
-                } else {
-                    !remaining
-                        .chars()
-                        .next()
-                        .is_some_and(continues_qualified_path)
-                }
-            });
+            // Only candidates whose own first byte matches can apply here, so the
+            // prepared table hands back exactly that bucket, still longest-first.
+            let mapped = local_annotation_types
+                .candidates_starting_with(bytes[index])
+                .iter()
+                .find(|(path, _)| {
+                    if !annotation[index..].starts_with(path.as_str())
+                        || previous_character.is_some_and(continues_qualified_path)
+                    {
+                        return false;
+                    }
+                    let remaining = &annotation[index + path.len()..];
+                    if path.ends_with('.') {
+                        remaining.chars().next().is_some_and(continues_identifier)
+                    } else {
+                        !remaining
+                            .chars()
+                            .next()
+                            .is_some_and(continues_qualified_path)
+                    }
+                });
             if let Some((path, replacement)) = mapped {
                 rewritten.push_str(replacement);
                 changed = true;
@@ -1587,7 +1588,7 @@ impl Function {
                     }
                 }
             }
-        };
+        }
 
         // Hack: Reassign InstanceMethod with no parameter to StaticMethod
         // This should not be necessary as every InstanceMethod should have at least one parameter (self), but it does for certain complex Python modules
@@ -1611,7 +1612,7 @@ impl Function {
                     typ: MethodType::StaticMethod,
                 };
             }
-        };
+        }
 
         // Skip the first parameter if it's an instance method (or `__init__`/`__call__`)
         if let FunctionType::Method {
@@ -1625,7 +1626,7 @@ impl Function {
             if !parameters.is_empty() {
                 parameters.remove(0);
             }
-        };
+        }
 
         // A remaining `self` is ambiguous only after stripping a receiver. Static and
         // class methods may legally use that spelling for an ordinary argument; their
@@ -2562,6 +2563,7 @@ mod tests {
     fn transparent_wrappers_project_async_callable_objects_and_cap_fresh_chains() {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             let source = std::ffi::CString::new(indoc::indoc! {r#"
                 import functools

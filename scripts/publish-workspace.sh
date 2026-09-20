@@ -1,23 +1,60 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
+case $- in
+    *x*)
+        builtin printf 'crate publisher: xtrace (-x) is unsupported; invoke directly or with bash -p\n' >&2
+        builtin exit 1
+        ;;
+esac
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-# Never allow a caller's `bash -x` to expose CARGO_REGISTRY_TOKEN.
-case $- in
-    *x*) set +x ;;
-esac
+# A rustup proxy otherwise may install a missing active toolchain. Check the
+# local inventory first and keep every later Cargo invocation fail-closed.
+export RUSTUP_AUTO_INSTALL=0
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+SCRIPT_DIR="${SCRIPT_SOURCE%/*}"
+if [[ "$SCRIPT_DIR" == "$SCRIPT_SOURCE" ]]; then
+    SCRIPT_DIR="."
+fi
+SCRIPT_DIR="$(cd -- "$SCRIPT_DIR" && pwd -P)"
 readonly SCRIPT_DIR
 REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly REPOSITORY_ROOT
+
+die() {
+    printf 'crate publisher: %s\n' "$*" >&2
+    exit 1
+}
+
+note() {
+    printf 'crate publisher: %s\n' "$*"
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || die "release entrypoints must be executed, not sourced"
+
+# shellcheck disable=SC1091 # SCRIPT_DIR is resolved at runtime.
 source "${SCRIPT_DIR}/release-common.sh"
+release_common_require_privileged_mode || die "privileged Bash mode is required"
+release_common_sanitize_environment "${SCRIPT_DIR}/${SCRIPT_SOURCE##*/}" "$@" || die "could not sanitize inherited Bash environment"
+
+# Capture the credential without retaining its export attribute. An inherited
+# internal variable must be removed first; otherwise Bash preserves export on
+# assignment and leaks it to every child process.
+unset BASH_ENV
+unset RELEASE_REGISTRY_TOKEN
+RELEASE_REGISTRY_TOKEN="${CARGO_REGISTRY_TOKEN:-}"
+export -n RELEASE_REGISTRY_TOKEN
+readonly RELEASE_REGISTRY_TOKEN
+unset CARGO_REGISTRY_TOKEN
+
 readonly PREFLIGHT="${SCRIPT_DIR}/release-preflight.sh"
 CARGO_BIN="${CARGO_BIN:-cargo}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 GIT_BIN="${GIT_BIN:-git}"
+RUSTUP_BIN="${RUSTUP_BIN:-rustup}"
 CURL_BIN="${CURL_BIN:-curl}"
 readonly RUST_TOOLCHAIN="${RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}}"
 readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}}"
@@ -44,26 +81,18 @@ Publish the four pyo3_bindgen crates in dependency order. Normal mode runs the
 full release preflight first. Reruns are safe only when crates.io's checksum for
 an already-published exact version equals the locally packaged .crate checksum.
 
-  --check       Validate metadata and print the publish plan only. No token,
-                network access, build, or publication occurs.
+  --check       Validate metadata and print the publish plan only. The local
+                Rust toolchain is checked before Cargo; no token, network
+                access, build, or publication occurs.
   --tag TAG     Require TAG to equal v<workspace version> and pass it through to
                 the release preflight.
   -h, --help    Show this help.
 
 Polling can be tuned with PUBLISH_POLL_TIMEOUT_SECONDS,
 PUBLISH_POLL_INTERVAL_SECONDS, and PUBLISH_CURL_TIMEOUT_SECONDS.
-Normal releases require the checked-in Rust 1.97.0 and shared CPython 3.10.20
+Normal releases require the checked-in Rust 1.97.0 and shared CPython 3.10.21
 pins. --check accepts exact-version overrides for local structural validation.
 EOF
-}
-
-die() {
-    printf 'crate publisher: %s\n' "$*" >&2
-    exit 1
-}
-
-note() {
-    printf 'crate publisher: %s\n' "$*"
 }
 
 cleanup() {
@@ -105,9 +134,10 @@ is_positive_integer "$CURL_TIMEOUT_SECONDS" || die "PUBLISH_CURL_TIMEOUT_SECONDS
 release_common_resolve_executable "$CARGO_BIN" CARGO_BIN
 release_common_resolve_executable "$PYTHON_BIN" PYTHON_BIN
 release_common_resolve_executable "$GIT_BIN" GIT_BIN
+release_common_resolve_executable "$RUSTUP_BIN" RUSTUP_BIN
 release_common_resolve_executable "$CURL_BIN" CURL_BIN
-readonly CARGO_BIN PYTHON_BIN GIT_BIN CURL_BIN
-export CARGO_BIN PYTHON_BIN GIT_BIN
+readonly CARGO_BIN PYTHON_BIN GIT_BIN RUSTUP_BIN CURL_BIN
+export CARGO_BIN PYTHON_BIN GIT_BIN RUSTUP_BIN
 release_common_reject_pyo3_environment_overrides
 release_common_validate_release_versions "$CHECK_ONLY" "$RUST_TOOLCHAIN" "$PYTHON_VERSION"
 release_common_validate_python "$PYTHON_BIN" "$PYTHON_VERSION" false
@@ -123,7 +153,11 @@ fi
 if [[ "$CHECK_ONLY" == false ]]; then
     release_head="$("$GIT_BIN" -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD before preflight"
 fi
-"$PREFLIGHT" "${preflight_args[@]}"
+if [[ "$CHECK_ONLY" == false ]]; then
+    CARGO_REGISTRY_TOKEN="$RELEASE_REGISTRY_TOKEN" "$PREFLIGHT" "${preflight_args[@]}"
+else
+    "$PREFLIGHT" "${preflight_args[@]}"
+fi
 
 cd -- "$REPOSITORY_ROOT"
 if [[ "$CHECK_ONLY" == false ]]; then
@@ -131,7 +165,7 @@ if [[ "$CHECK_ONLY" == false ]]; then
     [[ "$post_preflight_head" == "$release_head" ]] || die "HEAD changed across preflight: started at ${release_head}, ended at ${post_preflight_head}"
 fi
 
-metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN")" || die "could not read release package metadata"
+metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN" release "$RUSTUP_BIN")" || die "could not read release package metadata"
 
 IFS=$'\t' read -r workspace_version target_directory repository_url <<<"$metadata_line"
 [[ -n "$workspace_version" && -n "$target_directory" && -n "$repository_url" ]] || die "incomplete package metadata"
@@ -141,22 +175,20 @@ if [[ -n "$REQUESTED_TAG" && "$REQUESTED_TAG" != "$expected_tag" ]]; then
     die "requested tag ${REQUESTED_TAG} does not equal workspace tag ${expected_tag}"
 fi
 
-repository_url="${repository_url%/}"
-repository_url="${repository_url%.git}"
-if [[ ! "$repository_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    die "workspace repository must be a public HTTPS GitHub URL, got: ${repository_url}"
-fi
+repository_url="$(release_common_validate_public_repository_url "$repository_url")"
 readonly public_remote="${repository_url}.git"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    readonly SHA256_TOOL=sha256sum
-elif command -v shasum >/dev/null 2>&1; then
-    readonly SHA256_TOOL=shasum
-elif command -v openssl >/dev/null 2>&1; then
-    readonly SHA256_TOOL=openssl
-else
-    die "required SHA-256 tool not found (sha256sum, shasum, or openssl)"
-fi
+SHA256_TOOL=""
+SHA256_BIN=""
+for checksum_tool in sha256sum shasum openssl; do
+    if checksum_candidate="$(builtin type -P -- "$checksum_tool")"; then
+        release_common_resolve_executable "$checksum_candidate" SHA256_BIN
+        SHA256_TOOL="$checksum_tool"
+        break
+    fi
+done
+[[ -n "$SHA256_TOOL" && -n "$SHA256_BIN" ]] || die "required SHA-256 tool not found (sha256sum, shasum, or openssl)"
+readonly SHA256_TOOL SHA256_BIN
 
 if [[ "$CHECK_ONLY" == true ]]; then
     note "check OK: would publish version ${workspace_version} with Rust ${RUST_TOOLCHAIN} and Python ${PYTHON_VERSION} in this order:"
@@ -170,15 +202,15 @@ sha256_file() {
 
     case "$SHA256_TOOL" in
         sha256sum)
-            checksum="$(sha256sum -- "$file")"
+            checksum="$("$SHA256_BIN" -- "$file")"
             checksum="${checksum%% *}"
             ;;
         shasum)
-            checksum="$(shasum -a 256 -- "$file")"
+            checksum="$("$SHA256_BIN" -a 256 -- "$file")"
             checksum="${checksum%% *}"
             ;;
         openssl)
-            checksum="$(openssl dgst -sha256 -r -- "$file")"
+            checksum="$("$SHA256_BIN" dgst -sha256 -r -- "$file")"
             checksum="${checksum%% *}"
             ;;
         *)
@@ -186,22 +218,18 @@ sha256_file() {
             ;;
     esac
     [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid local SHA-256 for ${file}"
-    printf '%s\n' "$checksum" | tr '[:upper:]' '[:lower:]'
+    printf '%s\n' "${checksum,,}"
 }
 
 verify_release_identity() {
     local context="$1"
-    local public_refs public_tag_commit current_head tree_status current_tag
+    local public_tag_commit current_head tree_status current_tag
 
-    public_refs="$(
+    public_tag_commit="$(
         unset CARGO_REGISTRY_TOKEN
-        "$GIT_BIN" ls-remote --exit-code "$public_remote" "refs/tags/${expected_tag}" "refs/tags/${expected_tag}^{}"
-    )" || die "${context}: advertised-public tag ${expected_tag} is missing or unreadable"
-    public_tag_commit="$(awk '$2 ~ /\^\{\}$/ { print $1; exit }' <<<"$public_refs")"
-    if [[ -z "$public_tag_commit" ]]; then
-        public_tag_commit="$(awk 'NR == 1 { print $1 }' <<<"$public_refs")"
-    fi
-    [[ -n "$public_tag_commit" ]] || die "${context}: advertised-public tag ${expected_tag} did not resolve to a commit"
+        release_common_resolve_remote_tag_commit \
+            "$GIT_BIN" "$public_remote" "$expected_tag" "${context}: advertised-public tag"
+    )"
     [[ "$public_tag_commit" == "$release_head" ]] || die "${context}: advertised-public tag ${expected_tag} changed to ${public_tag_commit}; expected ${release_head}"
 
     current_head="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "${context}: could not resolve HEAD"
@@ -342,7 +370,8 @@ for index in "${!PACKAGES[@]}"; do
     verify_release_identity "before publishing ${package} ${workspace_version}"
 
     note "publishing ${package} ${workspace_version}"
-    if ! "$CARGO_BIN" "+${RUST_TOOLCHAIN}" publish --package "$package" --registry crates-io --locked; then
+    if ! CARGO_REGISTRY_TOKEN="$RELEASE_REGISTRY_TOKEN" \
+        "$CARGO_BIN" "+${RUST_TOOLCHAIN}" publish --package "$package" --registry crates-io --locked; then
         note "cargo publish failed; checking whether an identical upload became visible"
         if wait_for_exact_checksum "$package" "$workspace_version" "$local_checksum"; then
             continue

@@ -218,7 +218,6 @@ known_diagnostic_codes! {
     MethodUnknownTypeSkipped => "method_unknown_type_skipped",
     ModuleInvalidIdentRenamed => "module_invalid_ident_renamed",
     ModuleInvalidIdentSkipped => "module_invalid_ident_skipped",
-    ModuleMethodSkipped => "module_method_skipped",
     ProtocolNonRuntimeCheckableFallback => "protocol_non_runtime_checkable_fallback",
     SignatureAnnotationSourceUntrusted => "signature_annotation_source_untrusted",
     SubmoduleShadowedByImport => "submodule_shadowed_by_import",

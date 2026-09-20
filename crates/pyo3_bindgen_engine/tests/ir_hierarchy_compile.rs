@@ -12,8 +12,11 @@
 
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
-    MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 /// One `self`-receiver instance method `name(self, <params>) -> ret`.
 fn instance_method(qualified_name: &str, params: &[&str], ret: &str) -> FunctionIr {
@@ -383,37 +386,14 @@ pub mod __consumer_probes {
 }
 "#;
 
-struct TempCrateDir(std::path::PathBuf);
-
-impl Drop for TempCrateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Write `source` into a throwaway crate that depends on the pinned pyo3 and run
 /// `cargo check --offline`, asserting it compiles. `tag` disambiguates the temp dir.
 fn assert_source_compiles(source: &str, tag: &str) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_ir_hierarchy_{tag}_{}_{}",
-        std::process::id(),
-        unique,
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    let _guard = TempCrateDir(crate_dir.clone());
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
-
     // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
     // `cargo check` reuses already-cached crate sources and can run offline.
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
-        crate_dir.join("Cargo.toml"),
-        format!(
-            r#"[package]
+    let manifest = format!(
+        r#"[package]
 name = "pyo3_bindgen_ir_hierarchy_fixture"
 version = "0.0.0"
 edition = "2021"
@@ -424,27 +404,19 @@ publish = false
 [dependencies]
 pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py-clone"] }}
 "#
-        ),
-    )
-    .unwrap();
-    std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+    );
+    bounded_consumer::assert_consumer_compiles(
+        source,
+        tag,
+        bounded_consumer::ConsumerManifest::Inline(&manifest),
+        &["--quiet", "--offline"],
+    );
+}
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("check")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", crate_dir.join("target"))
-            .output()
-            .expect("cargo check must spawn");
-
-    assert!(
-        output.status.success(),
-        "generated IR class hierarchy failed to compile\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+#[test]
+fn bounded_consumer_timeout_is_proven_by_exact_child_marker() {
+    bounded_consumer::assert_timeout_regression(
+        "bounded_consumer_timeout_is_proven_by_exact_child_marker",
     );
 }
 
@@ -1489,6 +1461,225 @@ fn external_ir_mixed_module_diamond_compiles() {
         .to_string();
 
     assert_source_compiles(&format!("{generated}\n{MIXED_CONSUMER}"), "mixed_module");
+}
+
+/// A cross-module multi-collision whose MRO-nearest owner contributes differently typed
+/// method/property forwarders through two owner-local aliases. The child deliberately binds
+/// the same short aliases to different classes; replaying the winner in the child's namespace
+/// therefore makes the UFCS body ill-typed. The second ancestor uses primitive types so the
+/// winner choice is also visible at the consumer boundary.
+fn multi_collision_owner_alias_package() -> ModuleIr {
+    let owner_payload = class_with("x.types_a.Payload", &[], vec![], vec![]);
+    let owner_state = class_with("x.types_a.State", &[], vec![], vec![]);
+    let child_payload = class_with("x.types_c.Payload", &[], vec![], vec![]);
+    let child_state = class_with("x.types_c.State", &[], vec![], vec![]);
+
+    let owner = class_with(
+        "x.a.A",
+        &[],
+        vec![method_with_params(
+            "x.a.A.shared_method",
+            &[("value", "Payload")],
+            "Payload",
+        )],
+        vec![PropertyIr {
+            name: "x.a.A.shared_property".to_owned(),
+            py_type: "State".to_owned(),
+            setter_type: Some("State".to_owned()),
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    );
+    let other = class_with(
+        "x.b.B",
+        &[],
+        vec![method_with_params(
+            "x.b.B.shared_method",
+            &[("value", "int")],
+            "int",
+        )],
+        vec![PropertyIr {
+            name: "x.b.B.shared_property".to_owned(),
+            py_type: "str".to_owned(),
+            setter_type: Some("str".to_owned()),
+            readonly: false,
+            docstring: None,
+            setter_docstring: None,
+        }],
+    );
+    let child = class_with("x.c.C", &["x.a.A", "x.b.B"], vec![], vec![]);
+
+    let mut owner_module = ir_submodule("x.a", vec![owner]);
+    owner_module.imports = vec![
+        ImportIr {
+            origin: "x.types_a.Payload".to_owned(),
+            target: "x.a.Payload".to_owned(),
+        },
+        ImportIr {
+            origin: "x.types_a.State".to_owned(),
+            target: "x.a.State".to_owned(),
+        },
+    ];
+    let mut child_module = ir_submodule("x.c", vec![child]);
+    child_module.imports = vec![
+        ImportIr {
+            origin: "x.types_c.Payload".to_owned(),
+            target: "x.c.Payload".to_owned(),
+        },
+        ImportIr {
+            origin: "x.types_c.State".to_owned(),
+            target: "x.c.State".to_owned(),
+        },
+    ];
+
+    ir_package(
+        "x",
+        vec![
+            ir_submodule("x.types_a", vec![owner_payload, owner_state]),
+            ir_submodule("x.types_c", vec![child_payload, child_state]),
+            owner_module,
+            ir_submodule("x.b", vec![other]),
+            child_module,
+        ],
+    )
+}
+
+const MULTI_COLLISION_CONSUMER: &str = r#"
+pub mod __multi_collision_probe {
+    use super::x;
+
+    pub fn method(
+        c: &x::c::C,
+        py: ::pyo3::marker::Python,
+        value: &x::types_a::Payload,
+    ) -> ::pyo3::PyResult<x::types_a::Payload> {
+        #[allow(unused_imports)]
+        use x::a::AMethods as _;
+        #[allow(unused_imports)]
+        use x::b::BMethods as _;
+        c.shared_method(py, value)
+    }
+
+    pub fn property(
+        c: &x::c::C,
+        py: ::pyo3::marker::Python,
+        value: &x::types_a::State,
+    ) -> ::pyo3::PyResult<()> {
+        #[allow(unused_imports)]
+        use x::a::AMethods as _;
+        #[allow(unused_imports)]
+        use x::b::BMethods as _;
+        let _: x::types_a::State = c.shared_property(py)?;
+        c.set_shared_property(py, value)
+    }
+}
+"#;
+
+const MULTI_COLLISION_NO_FORWARDER_CONSUMER: &str = r#"
+pub mod __multi_collision_ufcs_probe {
+    use super::x;
+
+    pub fn method(
+        c: &x::c::C,
+        py: ::pyo3::marker::Python,
+        value: &x::types_a::Payload,
+    ) -> ::pyo3::PyResult<x::types_a::Payload> {
+        <x::c::C as x::a::AMethods>::shared_method(c, py, value)
+    }
+
+    pub fn property(
+        c: &x::c::C,
+        py: ::pyo3::marker::Python,
+        value: &x::types_a::State,
+    ) -> ::pyo3::PyResult<()> {
+        let _: x::types_a::State = <x::c::C as x::a::AMethods>::shared_property(c, py)?;
+        <x::c::C as x::a::AMethods>::set_shared_property(c, py, value)
+    }
+}
+"#;
+
+#[test]
+fn external_ir_multi_collision_winner_reuses_owner_aliases_and_orders_suppressed_diagnostics() {
+    let build = |cfg: Config| {
+        Codegen::new(cfg)
+            .modules_from_ir(SchemaIr {
+                modules: vec![multi_collision_owner_alias_package()],
+            })
+            .expect("multi-collision IR must build")
+            .generate_with_report()
+            .expect("multi-collision IR must generate")
+    };
+
+    let enabled = build(Config::default());
+    let enabled_source = enabled.tokens.to_string();
+    assert!(
+        enabled_source.contains("< Self as super :: a :: AMethods > :: shared_method")
+            && enabled_source.contains("< Self as super :: a :: AMethods > :: shared_property")
+            && enabled_source.contains("< Self as super :: a :: AMethods > :: set_shared_property"),
+        "enabled multi-collision forwarders must target the nearest cross-module owner for every member: {enabled_source}"
+    );
+    assert!(
+        enabled.report.diagnostics.is_empty(),
+        "enabled forwarders must not emit suppressed-collision diagnostics: {:?}",
+        enabled.report.diagnostics,
+    );
+    assert_source_compiles(
+        &format!("{enabled_source}\n{MULTI_COLLISION_CONSUMER}"),
+        "multi_collision_enabled",
+    );
+
+    let suppressed = build(
+        Config::builder()
+            .generate_inherent_forwarders(false)
+            .build(),
+    );
+    let suppressed_source = suppressed.tokens.to_string();
+    assert!(
+        !suppressed_source.contains("pub fn shared_method")
+            && !suppressed_source.contains("pub fn shared_property")
+            && !suppressed_source.contains("pub fn set_shared_property"),
+        "suppressed forwarders must not emit inherent multi-collision methods: {suppressed_source}"
+    );
+    assert_eq!(
+        suppressed
+            .report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "class_ambiguous_without_forwarders",
+            "class_ambiguous_without_forwarders",
+        ],
+        "suppressed diagnostics must preserve collision order: {:?}",
+        suppressed.report.diagnostics,
+    );
+    assert_eq!(
+        suppressed
+            .report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.path.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("x.c.C"), Some("x.c.C")],
+        "suppressed diagnostics must identify the generated child: {:?}",
+        suppressed.report.diagnostics,
+    );
+    assert!(
+        suppressed.report.diagnostics[0]
+            .message
+            .contains("shared_method")
+            && suppressed.report.diagnostics[1]
+                .message
+                .contains("shared_property"),
+        "suppressed diagnostics must list method before property: {:?}",
+        suppressed.report.diagnostics,
+    );
+    assert_source_compiles(
+        &format!("{suppressed_source}\n{MULTI_COLLISION_NO_FORWARDER_CONSUMER}"),
+        "multi_collision_suppressed",
+    );
 }
 
 /// With `--no-inherent-forwarders`, the ambiguity is now DETECTED and warned even

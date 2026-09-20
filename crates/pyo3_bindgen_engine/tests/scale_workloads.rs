@@ -1,20 +1,41 @@
 //! Reproducible scale/resource matrix.
 //!
 //! Run with:
-//! `cargo test -p pyo3_bindgen_engine --test scale_workloads -- --ignored --nocapture`
+//! `cargo test -p pyo3_bindgen_engine --test scale_workloads -- --ignored --exact isolated_scale_resource_matrix --nocapture`
 
 use pyo3::{types::PyAnyMethods, Python};
 use pyo3_bindgen_engine::{
-    stable_hash, ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
+    stable_hash, ClassIr, Codegen, FunctionIr, FunctionKindIr, GeneratedArtifact, GenerationReport,
+    GenerationWork, ImportIr, ModuleIr, SchemaIr,
 };
 use std::{
     fmt::{self, Debug, Display},
+    process::Command,
     str::FromStr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
+#[path = "../test_support/combined_scale.rs"]
+mod combined_scale;
+
 const CHILD_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_CASE";
+const CHILD_ROLE_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_ROLE";
+const CHILD_ROLE: &str = "pyo3-bindgen-scale-child-v1";
+const CHILD_WORK_MARKER: &str = "PYO3_BINDGEN_SCALE_CHILD_WORK_STARTED";
+const CHILD_SUCCESS_MARKER: &str = "PYO3_BINDGEN_SCALE_CHILD_SUCCESS";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 const NUMPY_ORACLE_VERSION: &str = "2.2.4";
+const COMBINED_FUNCTIONAL_SCALE: usize = 3;
+
+fn marker_count(stdout: &str, marker: &str) -> usize {
+    stdout
+        .split_whitespace()
+        .filter(|token| *token == marker)
+        .count()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScaleCase {
@@ -211,10 +232,16 @@ fn parse_scale_case(value: &str) -> ScaleCase {
 }
 
 fn parse_scale_evidence(stdout: &str) -> ScaleEvidence {
-    let line = stdout
+    let evidence_lines = stdout
         .lines()
-        .find(|line| line.starts_with("scale case="))
-        .expect("scale child must print one evidence line");
+        .filter(|line| line.starts_with("scale case="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        evidence_lines.len(),
+        1,
+        "scale child must print exactly one evidence line: {stdout}"
+    );
+    let line = evidence_lines[0];
     let mut fields = line.split_whitespace();
     assert_eq!(fields.next(), Some("scale"));
 
@@ -329,6 +356,190 @@ fn dense_schema(width: usize) -> SchemaIr {
     }
 }
 
+fn combined_report_projection(report: &GenerationReport) -> serde_json::Value {
+    // Artifact generation has no publication path. Keep the deterministic source/generation
+    // report fields in the projection while comparing the operation identity separately.
+    serde_json::json!({
+        "complete": report.complete,
+        "generator": &report.generator,
+        "python": &report.python,
+        "modules": &report.modules,
+        "diagnostics": &report.diagnostics,
+        "outputs": &report.outputs,
+    })
+}
+
+fn combined_external_batched(schema: SchemaIr) -> GeneratedArtifact {
+    Codegen::default()
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap()
+}
+
+fn combined_external_incremental(schema: SchemaIr) -> GeneratedArtifact {
+    let codegen = schema
+        .modules
+        .into_iter()
+        .fold(Codegen::default(), |codegen, module| {
+            codegen.module_from_ir(module).unwrap()
+        });
+    codegen.generate_artifact_with_report().unwrap()
+}
+
+fn assert_combined_artifacts_equal(left: &GeneratedArtifact, right: &GeneratedArtifact) {
+    assert_eq!(left.artifact.bytes(), right.artifact.bytes());
+    assert_eq!(left.artifact.hash(), stable_hash(left.artifact.bytes()));
+    assert_eq!(right.artifact.hash(), stable_hash(right.artifact.bytes()));
+    assert_eq!(left.artifact.hash(), right.artifact.hash());
+    assert_eq!(
+        combined_report_projection(&left.report),
+        combined_report_projection(&right.report)
+    );
+    assert_eq!(left.report.operation_id, right.report.operation_id);
+    assert_eq!(left.work, right.work);
+}
+
+#[test]
+fn combined_external_ir_is_deterministic_and_registration_equivalent() {
+    let schema = combined_scale::combined_external_schema(COMBINED_FUNCTIONAL_SCALE);
+    let first = combined_external_batched(schema.clone());
+    let second = combined_external_batched(schema.clone());
+    let incremental = combined_external_incremental(schema);
+
+    assert_combined_artifacts_equal(&first, &second);
+    assert_combined_artifacts_equal(&first, &incremental);
+    assert_eq!(
+        first.work,
+        GenerationWork {
+            validation_lowering_passes: 1,
+            normalization_passes: 1,
+            module_tree_clones: 0,
+            canonical_renders: 1,
+        }
+    );
+    assert!(first.report.modules.iter().any(|module| {
+        module.name == "scale_combined.model"
+            && module.counts.classes == COMBINED_FUNCTIONAL_SCALE + 3
+    }));
+    assert!(first
+        .report
+        .modules
+        .iter()
+        .any(|module| { module.name == "scale_combined.entry" && module.counts.imports > 0 }));
+    // The imported alias must remain a typed dictionary value, not degrade to `PyDict`.
+    assert!(first
+        .artifact
+        .contents()
+        .contains("::std::collections::HashMap<::std::string::String, Vec<TypeAlias0>>"));
+}
+
+fn run_scale_child(
+    command: &mut Command,
+    tag: &str,
+) -> (
+    bounded_consumer::OwnedTempDir,
+    bounded_consumer::BoundedCommandOutput,
+) {
+    let mut working_directory =
+        bounded_consumer::OwnedTempDir::allocate(tag).unwrap_or_else(|error| {
+            panic!("scale child directory must be allocated exclusively: {error}")
+        });
+    let output = match working_directory.run(command, CHILD_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => panic!(
+            "scale child command failed before completion for {tag}: {error}\n\
+             working directory: {}\n\
+             timeout: {}\n\
+             termination_succeeded: {}\n\
+             stdout report: {}\n\
+             stderr report: {}\n\
+             stdout:\n{}\n\
+             stderr:\n{}",
+            working_directory.path().display(),
+            error.is_timeout(),
+            error.termination_succeeded(),
+            error.stdout_path().display(),
+            error.stderr_path().display(),
+            error.stdout(),
+            error.stderr(),
+        ),
+    };
+    (working_directory, output)
+}
+
+#[test]
+fn isolated_scale_child_rejects_invalid_invocation_without_work() {
+    for (role, case, expected_error) in [
+        (None, Some("wide"), CHILD_ROLE_ENV),
+        (Some("wrong-role"), Some("wide"), CHILD_ROLE_ENV),
+        (Some(CHILD_ROLE), None, CHILD_ENV),
+        (
+            Some(CHILD_ROLE),
+            Some("not-a-scale-case"),
+            "unknown scale case",
+        ),
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "isolated_scale_child",
+                "--nocapture",
+            ])
+            .env_remove(CHILD_ROLE_ENV)
+            .env_remove(CHILD_ENV);
+        if let Some(role) = role {
+            command.env(CHILD_ROLE_ENV, role);
+        }
+        if let Some(case) = case {
+            command.env(CHILD_ENV, case);
+        }
+        let (working_directory, output) = run_scale_child(&mut command, "scale-invalid-invocation");
+        let stdout = &output.stdout;
+        let stderr = &output.stderr;
+        assert!(
+            !output.status.success(),
+            "invalid scale child invocation did not fail cleanly for {expected_error}:\nstatus: {}\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+        );
+        assert_eq!(
+            marker_count(stdout, CHILD_WORK_MARKER),
+            0,
+            "invalid scale child invocation reached scale/RSS work for {expected_error}:\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+        );
+        assert_eq!(
+            marker_count(stdout, CHILD_SUCCESS_MARKER),
+            0,
+            "invalid scale child invocation reported success for {expected_error}:\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+        );
+        assert!(
+            !stdout.contains("scale case="),
+            "invalid scale child invocation emitted scale evidence for {expected_error}:\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+        );
+        assert!(
+            stderr.contains(expected_error),
+            "invalid scale child invocation did not report {expected_error}:\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+        );
+    }
+}
+
 fn adaptive_source(methods: usize) -> String {
     let methods = (0..methods)
         .map(|index| {
@@ -390,11 +601,18 @@ fn peak_rss_bytes() -> u64 {
 }
 
 #[test]
+#[ignore = "internal child; invoked by isolated_scale_resource_matrix"]
 fn isolated_scale_child() {
-    let Ok(case) = std::env::var(CHILD_ENV) else {
-        return;
-    };
-    let case = parse_scale_case(&case);
+    let role = std::env::var(CHILD_ROLE_ENV)
+        .unwrap_or_else(|_| panic!("internal child requires {CHILD_ROLE_ENV}={CHILD_ROLE}"));
+    assert_eq!(
+        role, CHILD_ROLE,
+        "internal child received an unexpected {CHILD_ROLE_ENV} value"
+    );
+    let case_name = std::env::var(CHILD_ENV)
+        .unwrap_or_else(|_| panic!("internal child requires {CHILD_ENV}=<scale case>"));
+    let case = parse_scale_case(&case_name);
+    println!("{CHILD_WORK_MARKER}");
     let baseline_rss = peak_rss_bytes();
     let started = Instant::now();
     let generated = case.codegen().generate_artifact_with_report().unwrap();
@@ -411,6 +629,7 @@ fn isolated_scale_child() {
         generated.work.module_tree_clones,
         generated.work.canonical_renders,
     );
+    println!("{CHILD_SUCCESS_MARKER}");
 }
 
 #[test]
@@ -418,19 +637,33 @@ fn isolated_scale_child() {
 fn isolated_scale_resource_matrix() {
     const CHILD_TEST: &str = "isolated_scale_child";
     for case in ScaleCase::ALL {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CHILD_TEST, "--nocapture"])
-            .env(CHILD_ENV, case.to_string())
-            .output()
-            .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD_ROLE_ENV, CHILD_ROLE)
+            .env(CHILD_ENV, case.to_string());
+        let (working_directory, output) = run_scale_child(&mut command, "scale-resource-matrix");
+        let stdout = &output.stdout;
         assert!(
             output.status.success(),
-            "scale case {case} failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+            "scale case {case} failed\nstatus: {}\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            working_directory.path().display(),
+            output.stdout_path.display(),
+            output.stderr_path.display(),
+            output.stderr,
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let evidence = parse_scale_evidence(&stdout);
+        assert_eq!(
+            marker_count(stdout, CHILD_WORK_MARKER),
+            1,
+            "scale case {case} must prove exactly one work start marker:\n{stdout}"
+        );
+        assert_eq!(
+            marker_count(stdout, CHILD_SUCCESS_MARKER),
+            1,
+            "scale case {case} must prove exactly one success marker:\n{stdout}"
+        );
+        let evidence = parse_scale_evidence(stdout);
         print!("{stdout}");
         assert_eq!(evidence.case, case);
         assert_eq!(

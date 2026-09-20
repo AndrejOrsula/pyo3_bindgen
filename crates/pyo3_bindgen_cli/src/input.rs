@@ -3,11 +3,8 @@
 //! Publication owns path identity and revalidation; this module owns the JSON transport
 //! edge and returns the engine's transport-neutral `SchemaIr` value.
 
-use crate::{
-    outcome::{OperationCode, OperationFailure},
-    reports::{write_report_recovery_detailed, ReportWriteAttempt},
-};
-use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, PublicationSession};
+use crate::outcome::{OperationCode, OperationFailure};
+use pyo3_bindgen::{publication, GenerationReport, IrArtifactOpenError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -409,11 +406,10 @@ fn validate_import(value: &Value, path: &str) -> Result<(), ExternalIrInputError
 
 pub(crate) struct ExternalIrLoadFailure {
     pub(crate) operation: OperationFailure,
-    pub(crate) report: Box<ReportWriteAttempt>,
 }
 
 fn external_ir_failure(
-    publication: &PublicationSession,
+    publication: &mut publication::Session,
     operation_code: OperationCode,
     diagnostic_code: &'static str,
     path: Option<String>,
@@ -421,15 +417,14 @@ fn external_ir_failure(
 ) -> ExternalIrLoadFailure {
     let mut report = GenerationReport::empty();
     report.push_error(diagnostic_code, path, message.clone());
-    let report = write_report_recovery_detailed(publication, &report);
+    let _ = publication.publish_report_recovery(&report);
     ExternalIrLoadFailure {
         operation: OperationFailure::new(operation_code, message),
-        report: Box::new(report),
     }
 }
 
 pub(crate) fn external_ir_open_failure(
-    publication: &PublicationSession,
+    publication: &mut publication::Session,
     error: IrArtifactOpenError,
 ) -> ExternalIrLoadFailure {
     let (operation_code, diagnostic_code) = match &error {
@@ -448,8 +443,7 @@ pub(crate) fn external_ir_open_failure(
         format!(
             "Failed to read IR file {}: {error}",
             publication
-                .targets()
-                .ir()
+                .ir_target()
                 .map(|target| target.requested_path().display().to_string())
                 .unwrap_or_else(|| "<unspecified>".to_owned())
         ),
@@ -457,10 +451,10 @@ pub(crate) fn external_ir_open_failure(
 }
 
 pub(crate) fn load_external_schema_snapshot(
-    publication: &PublicationSession,
+    publication: &mut publication::Session,
     limit: usize,
 ) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
-    let Some(ir_target) = publication.targets().ir() else {
+    let Some(ir_target) = publication.ir_target() else {
         let message = "publication request has no IR path".to_owned();
         return Err(external_ir_failure(
             publication,
@@ -470,7 +464,8 @@ pub(crate) fn load_external_schema_snapshot(
             message,
         ));
     };
-    let ir_path = ir_target.requested_path();
+    let ir_path = ir_target.requested_path().to_owned();
+    let was_present_at_snapshot = ir_target.was_present_at_snapshot();
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.ir.read",
         path = %ir_path.display(),
@@ -478,9 +473,9 @@ pub(crate) fn load_external_schema_snapshot(
     let _entered = span.enter();
 
     if let Err(error) = publication.revalidate() {
-        let operation_code = match std::fs::metadata(ir_path) {
+        let operation_code = match std::fs::metadata(&ir_path) {
             Err(error)
-                if !ir_target.was_present_at_snapshot()
+                if !was_present_at_snapshot
                     && matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -699,6 +694,148 @@ mod tests {
             read_external_ir_snapshot(Cursor::new(envelope_bytes), usize::MAX).unwrap();
 
         assert_eq!(bare_snapshot.schema, envelope_snapshot.schema);
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum GenerationExpectation {
+        Accepted,
+        TypedCodegenError,
+        NotReached,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct ExternalIrConformanceCase {
+        name: String,
+        raw: String,
+        schema_valid: bool,
+        cli_accepts: bool,
+        cli_error_code: Option<String>,
+        dto_accepts: bool,
+        schema_dto_accepts: bool,
+        generation_expectation: GenerationExpectation,
+        warning_paths: Vec<String>,
+    }
+
+    #[test]
+    fn external_ir_hand_authored_corpus_cross_checks_schema_cli_and_dto() {
+        let checked_schema: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/schema_ir.json"
+        )))
+        .expect("checked external IR schema is JSON");
+        let validator = jsonschema::draft202012::new(&checked_schema)
+            .expect("checked external IR schema should compile independently");
+        let cases: Vec<ExternalIrConformanceCase> = serde_json::from_str(include_str!(
+            "../tests/fixtures/external_ir_conformance.json"
+        ))
+        .expect("external IR conformance fixture is JSON");
+        assert!(
+            cases.len() >= 8,
+            "the conformance corpus should cover envelope, bare, and DTO boundaries"
+        );
+        assert!(
+            cases.iter().any(|case| {
+                case.cli_accepts
+                    && matches!(
+                        &case.generation_expectation,
+                        GenerationExpectation::TypedCodegenError
+                    )
+            }),
+            "the conformance corpus must exercise a CLI-accepted semantic generation rejection"
+        );
+
+        for case in cases {
+            let raw_value: Value = serde_json::from_str(&case.raw)
+                .unwrap_or_else(|error| panic!("{} is not valid JSON: {error}", case.name));
+            assert_eq!(
+                validator.is_valid(&raw_value),
+                case.schema_valid,
+                "checked schema result differs for {}",
+                case.name
+            );
+
+            let cli_result =
+                read_external_ir_snapshot(Cursor::new(case.raw.as_bytes()), case.raw.len());
+            let decoded_schema = match (case.cli_accepts, case.cli_error_code.as_deref()) {
+                (true, None) => {
+                    let snapshot = cli_result
+                        .unwrap_or_else(|error| panic!("{} should decode: {error}", case.name));
+                    assert_eq!(snapshot.raw_bytes, case.raw.as_bytes(), "{}", case.name);
+                    assert_eq!(snapshot.warnings(), case.warning_paths, "{}", case.name);
+                    Some(snapshot.schema)
+                }
+                (false, Some(expected_code)) => {
+                    let error = cli_result
+                        .expect_err("a rejected corpus case must fail in the CLI decoder");
+                    assert_eq!(error.code(), expected_code, "{}", case.name);
+                    assert!(case.warning_paths.is_empty(), "{}", case.name);
+                    None
+                }
+                (true, Some(_)) | (false, None) => {
+                    panic!("{} has an inconsistent CLI expectation", case.name)
+                }
+            };
+
+            // Envelope documents wrap `schema`; bare documents are bare SchemaIr values.
+            // Keep this full-document DTO result distinct from the inner schema payload below.
+            let dto_result = serde_json::from_str::<pyo3_bindgen::SchemaIr>(&case.raw);
+            assert_eq!(
+                dto_result.is_ok(),
+                case.dto_accepts,
+                "public SchemaIr DTO result differs for {}",
+                case.name
+            );
+
+            let schema_dto_result = raw_value.get("schema").map_or_else(
+                || serde_json::from_str::<pyo3_bindgen::SchemaIr>(&case.raw),
+                |schema| serde_json::from_value::<pyo3_bindgen::SchemaIr>(schema.clone()),
+            );
+            assert_eq!(
+                schema_dto_result.is_ok(),
+                case.schema_dto_accepts,
+                "inner SchemaIr DTO result differs for {}",
+                case.name
+            );
+
+            match (decoded_schema, case.generation_expectation) {
+                (Some(schema), GenerationExpectation::Accepted) => {
+                    let generation_result = pyo3_bindgen::Codegen::default()
+                        .modules_from_ir(schema)
+                        .expect("CLI-accepted SchemaIr must register with Codegen")
+                        .generate();
+                    assert!(
+                        generation_result.is_ok(),
+                        "CLI-accepted semantically valid SchemaIr must generate for {}: {:?}",
+                        case.name,
+                        generation_result
+                    );
+                }
+                (Some(schema), GenerationExpectation::TypedCodegenError) => {
+                    let error = pyo3_bindgen::Codegen::default()
+                        .modules_from_ir(schema)
+                        .expect("CLI-accepted SchemaIr must register with Codegen")
+                        .generate()
+                        .expect_err("the semantic-invalid case must fail at terminal generation");
+                    assert!(
+                        matches!(
+                            &error,
+                            pyo3_bindgen::PyBindgenError::CodegenError(message)
+                                if message.contains("does not resolve to a class in external IR")
+                        ),
+                        "semantic-invalid case must preserve the typed CodegenError: {error:?}"
+                    );
+                }
+                (None, GenerationExpectation::NotReached) => {}
+                (Some(_), GenerationExpectation::NotReached)
+                | (
+                    None,
+                    GenerationExpectation::Accepted | GenerationExpectation::TypedCodegenError,
+                ) => {
+                    panic!("{} has an inconsistent generation expectation", case.name)
+                }
+            }
+        }
     }
 
     #[test]

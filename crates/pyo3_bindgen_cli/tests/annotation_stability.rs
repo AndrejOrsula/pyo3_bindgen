@@ -18,6 +18,14 @@ fn temp_dir() -> std::path::PathBuf {
     path
 }
 
+fn expected_file_publication_exit_code() -> i32 {
+    if cfg!(unix) {
+        0
+    } else {
+        3
+    }
+}
+
 #[test]
 fn opaque_annotations_are_reproducible_across_processes() {
     let temp_dir = temp_dir();
@@ -44,7 +52,7 @@ def transform(value: _opaque) -> _opaque:
             .args(["--report"])
             .arg(&report)
             .assert()
-            .success();
+            .code(expected_file_publication_exit_code());
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();

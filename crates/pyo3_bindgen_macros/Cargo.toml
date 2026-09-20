@@ -30,3 +30,6 @@ num-complex = ["pyo3_bindgen_engine/num-complex"]
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true

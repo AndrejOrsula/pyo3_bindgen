@@ -80,18 +80,32 @@ impl ExternalIrSourceContext {
 /// A source that can acquire one input for the binding-generation pipeline.
 ///
 /// Implementations consume themselves because source adapters may own files, network
-/// responses, interpreter handles, or other one-shot acquisition state. It returns only
-/// the neutral [`SchemaSource`] discriminator; the engine remains solely responsible for
-/// applying source-mode invariants and lowering into its private model.
+/// responses, interpreter handles, or other one-shot acquisition state. [`BindingSource::load`]
+/// is a synchronous, whole-document seam: it returns a complete, materialized
+/// [`SchemaSource`], not a stream or transport handle. The result carries no transport receipt
+/// such as raw byte count, acquisition limit, digest, or retained raw bytes. An adapter that
+/// needs those facts must bound and materialize its transport outside this trait before returning
+/// the source.
+///
+/// The engine remains solely responsible for applying source-mode invariants and lowering the
+/// materialized source into its private model.
 ///
 /// The engine ships two adapters at this seam: [`LiveModules`] and [`SchemaIr`]. Custom
-/// adapters can acquire data however they need without receiving a [`crate::Codegen`].
+/// adapters can acquire data through another transport, but must complete acquisition and
+/// materialization before returning and do so without receiving a [`crate::Codegen`]. Their
+/// acquisition, parsing, trust, resource, and side-effect behavior is outside the engine's
+/// built-in external-IR execution-free guarantee.
 pub trait BindingSource {
-    /// Acquire this input and classify it for the engine.
+    /// Acquire and classify one complete, materialized input for the engine.
+    ///
+    /// No transport receipt or raw-input provenance crosses this method. Adapters that need
+    /// those facts must enforce their own transport bound and retain the required provenance
+    /// before returning the [`SchemaSource`]. The built-in [`SchemaIr`] adapter is execution-free;
+    /// a custom adapter may perform arbitrary acquisition before this method returns.
     fn load(self) -> PyBindgenResult<SchemaSource>;
 }
 
-/// Live-introspection source adapter backed by Python module names.
+/// Live-introspection source adapter backed by Python module-name descriptors.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct LiveModules {
     names: Vec<String>,
@@ -135,9 +149,13 @@ impl BindingSource for SchemaIr {
 /// participate without extending this enum.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchemaSource {
-    /// Live introspection of the named modules.
+    /// Live source descriptors; `Codegen` resolves and imports the named modules during
+    /// registration.
     Live(Vec<String>),
-    /// A pre-built external schema.
+    /// A pre-built, materialized external schema.
+    ///
+    /// Transport bytes, acquisition limits, and raw transport provenance are not represented by
+    /// this discriminator.
     Ir(SchemaIr),
 }
 

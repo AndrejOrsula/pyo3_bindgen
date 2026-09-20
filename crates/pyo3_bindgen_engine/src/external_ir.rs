@@ -230,10 +230,13 @@ impl ExternalIrState {
     pub(crate) fn finish(self, cfg: &Config) -> Result<ExternalIrFinish> {
         let schema = validate_schema(self.schema, cfg)?.into_schema();
 
+        // Prepared once for the whole schema: the mappings it holds are schema-wide, and
+        // rebuilding them per module made lowering quadratic in module count.
+        let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
         let modules = schema
             .modules
             .iter()
-            .map(|module_ir| Module::from_ir_in_schema(cfg, module_ir, &schema.modules))
+            .map(|module_ir| Module::from_ir_in_schema(cfg, module_ir, &schema_annotations))
             .collect::<Result<Vec<_>>>()?;
 
         Ok(ExternalIrFinish {

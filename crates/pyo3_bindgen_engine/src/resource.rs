@@ -2,6 +2,7 @@
 //!
 //! [`GenerationBudget`] is deliberately independent of [`crate::Config`].  The former bounds
 //! the cost of one generation operation; the latter controls the shape of the generated API.
+//! Codegen selects and drives this foundation across the generation phases.
 
 use std::{fmt, time::Duration};
 
@@ -140,8 +141,8 @@ const RSS_MEASUREMENT_SUPPORTED: bool = cfg!(any(
 /// type/parser hard ceiling of 64. Peak RSS is bounded to two GiB where the target adapter
 /// is available; it is `None` on targets where it cannot measure process RSS.
 ///
-/// This type is not part of [`crate::Config`] because resource policy is selected independently
-/// through the programmatic Codegen API.
+/// This type is not part of [`crate::Config`] because resource policy is selected independently by
+/// the programmatic Codegen API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GenerationBudget {
     /// Maximum number of definitions in one generation operation.
@@ -205,7 +206,7 @@ impl BudgetTracker {
         }
     }
 
-    /// Check a whole-operation resource before proceeding to a later phase.
+    /// Check a whole-operation resource at a generation phase boundary.
     pub(crate) fn check_whole_resource(
         &self,
         kind: ResourceKind,
@@ -362,11 +363,22 @@ fn rss_bytes_from_raw(raw: libc::c_long) -> Option<u64> {
 ))]
 fn peak_rss_bytes() -> Option<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    let status = unsafe {
+        // SAFETY: `usage.as_mut_ptr()` is aligned and valid for one
+        // `libc::rusage` result, and the storage remains live for the call.
+        // `RUSAGE_SELF` is a valid selector; the return status is checked
+        // before the possibly uninitialized value is assumed initialized.
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr())
+    };
     if status != 0 {
         return None;
     }
-    let usage = unsafe { usage.assume_init() };
+    let usage = unsafe {
+        // SAFETY: the preceding `getrusage` call returned zero, so its output
+        // pointer was populated with a complete `rusage` value before it is
+        // read here.
+        usage.assume_init()
+    };
     rss_bytes_from_raw(usage.ru_maxrss)
 }
 
@@ -381,8 +393,14 @@ fn peak_rss_bytes() -> Option<u64> {
         cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
         ..PROCESS_MEMORY_COUNTERS::default()
     };
-    let status =
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let status = unsafe {
+        // SAFETY: `GetCurrentProcess` supplies the current process's valid
+        // pseudo-handle and does not transfer ownership. `counters` is an
+        // aligned writable `PROCESS_MEMORY_COUNTERS` buffer, and `cb` is its
+        // exact byte size. The BOOL result is checked before reading the
+        // returned peak-working-set field.
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+    };
     (status != 0).then(|| u64::try_from(counters.PeakWorkingSetSize).ok())?
 }
 

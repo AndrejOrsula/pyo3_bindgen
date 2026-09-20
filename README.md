@@ -82,13 +82,12 @@ On its own, the generated Rust code does not provide any performance benefits ov
 Publishable packages live under [`crates/`](crates/README.md); runnable,
 non-publishable usage examples live under [`examples/`](examples/):
 
-- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
-- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
-- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
-- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/dev/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
+- **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
+- **[pyo3_bindgen_cli](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen_cli):** CLI tool for generation of bindings via `pyo3_bindgen` executable
+- **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
+- **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
 
-The external-IR contract and public guides are indexed under
-[`docs/`](docs/README.md).
+Public contracts and user guides are indexed under [`docs/`](docs/README.md).
 
 Features of `pyo3_bindgen`:
 
@@ -113,12 +112,28 @@ Without these generator features, `complex` remains a `Bound<PyComplex>` and an
 
 > [!WARNING]
 > Live generation imports and introspects the requested Python modules. Imports,
-> descriptors, and package initialization can execute arbitrary code with the
+> descriptors, annotations, and package initialization can execute arbitrary code with the
 > generator process's privileges. Only introspect trusted Python environments;
 > use a reviewed external `SchemaIr` for untrusted or isolated inputs. Temporary
 > restoration of known standard-library sentinels handles synchronous callbacks,
 > but is not a transaction: cyclic or deferred finalizers can run later and retain
 > their ordinary Python side effects.
+
+Python 3.14 deferred annotations are requested through public
+`annotationlib.Format.STRING` introspection. This preserves callable shape and
+typed lowering but does not guarantee side-effect-free metadata access: Python
+may execute annotation expressions while producing strings. The generator does
+not evaluate captured strings. See Python's
+[annotationlib security guidance](https://docs.python.org/3.14/library/annotationlib.html#security-implications-of-introspecting-annotations).
+
+Live APIs support one main CPython interpreter identity for the lifetime of a process. Do not
+finalize or reinitialize that interpreter, switch interpreter identities, or use subinterpreters
+with live generation. Use a fresh process when interpreter-lifecycle isolation is required.
+Multiple callers and threads are supported only while attached to that same interpreter identity.
+Process-static `Py<T>` caches are not keyed by interpreter identity.
+The engine's process-wide coordination protects known engine-managed globals such as output streams
+and restored standard-library sentinels; it is not a transaction or sandbox for arbitrary Python
+imports, descriptors, callbacks, finalizers, or other Python effects.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
@@ -185,6 +200,13 @@ Subsequently, the `import_python!` macro can be used to generate Rust bindings f
 > [!NOTE]
 > As opposed to using build scripts, this approach does not offer the same level of customization via `pyo3_bindgen::Config`. Furthermore, the procedural macro is quite experimental and might not work in all cases.
 
+> [!WARNING]
+> `import_python!` imports and introspects Python during compile time. Module
+> initialization, descriptors, package hooks, and annotations can execute arbitrary
+> code with the compiler process's privileges. Use this macro only with trusted
+> Python environments; use a reviewed external `SchemaIr` when compile-time Python
+> execution is not acceptable.
+
 ```rs
 use pyo3_bindgen::import_python;
 import_python!("math");
@@ -234,14 +256,23 @@ contract. When a distinct report target is independently safe, its version-1 dia
 stable report-level codes; those finer diagnostic categories are not required to equal the stderr
 operation code.
 
+Reusable command integrations can use the facade's `publication::{Request, Session, Outcome}`
+API. It owns command delivery state while the engine retains path identity, locks, atomic writes,
+and CLI durability policy. Callers supply generation, diagnostics, and any standard-output writer.
+Each session permits one primary output/check attempt; report recovery remains repeatable.
+Finalization rejects unfinished requested deliveries. Check errors retain typed operation codes;
+report publication and rejection adopt caller-provided operation identifiers.
+This does not change the direct artifact writers or the `Codegen::build` compatibility policy.
+
 > [!TIP]
 > Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
 
-The IR path does not initialize, attach to, or execute a Python interpreter. The
-generator itself still builds on PyO3 and may retain the platform's normal
-`libpython` link/load requirement. Release packaging uses a shared, linkable
-CPython because static-only interpreters can fail while linking the procedural
-macro before generation begins.
+The built-in external-IR path does not initialize, attach to, or execute a Python interpreter. The
+generator itself still builds on PyO3 and may retain the platform's normal `libpython` link/load
+requirement. Custom `BindingSource` adapters acquire and materialize their input outside this
+execution-free guarantee; their transport, parser, trust, and side effects remain the adapter's
+responsibility. Release packaging uses a shared, linkable CPython because static-only interpreters
+can fail while linking the procedural macro before generation begins.
 
 The CLI emits structured lifecycle, source, generation, lock, report, and artifact
 events through `tracing`. Engine warnings remain visible by default. Set `RUST_LOG`
@@ -256,12 +287,10 @@ installation and formatting.
 
 ## Status
 
-This project is in early development, and as such, the API of the generated bindings is not yet stable.
+This project is a mature pre-1.0 generator. The API of the generated bindings is not yet stable.
 
-- The binding generation is primarily designed to be used inside build scripts or via procedural macros. Therefore, the performance of the codegen process is [benchmarked](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/crates/pyo3_bindgen_engine/benches/bindgen.rs) to understand the potential impact on build times. Here are some measured results for version `0.6` with the default configuration (measured: parsing IO & codegen | not measured: compilation of the generated bindings, which takes much longer). `sys` and `os` are criterion medians from the linked benchmark; `numpy` is not part of the criterion suite and is instead a single CLI wall-clock run (`pyo3_bindgen -m numpy -o ...`), so it is not directly comparable to the criterion numbers. `torch` did not finish generating within a reasonable time on the machine used for this measurement and was dropped rather than guessed:
-  - `sys`: 6.81 ms (1.50k total LoC)
-  - `os`: 46.60 ms (9.72k total LoC)
-  - `numpy`: 8.53 s, CLI wall-clock (289k total LoC)
+- Generation runs during builds; generated-code compilation can dominate build time.
+  Benchmark sources live in [the engine](crates/pyo3_bindgen_engine/benches/).
 - The generation of bindings should never panic as long as the target Python module can be successfully imported. If it does, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
 - The generated bindings should always be compilable and usable in Rust. If you encounter any issues, consider manually fixing the problematic parts of the bindings and please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
 - However, the generated bindings are based on the introspection of the target Python module. Therefore, the completeness and correctness of the generated bindings are directly dependent on the quality of the module structure, type annotations and docstrings in the target Python module. Ideally, the generated bindings should be considered unsafe and serve as a starting point for safe and idiomatic Rust APIs. If you find that something in the generated bindings is incorrect or missing, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as well.

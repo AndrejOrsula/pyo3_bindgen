@@ -26,8 +26,15 @@ but unknown envelope fields are rejected. A bare root reports up to
 `--warning-budget` checks that count. `--deny-warnings` rejects the first unknown field before
 normalization.
 
-The CLI reads at most 64 MiB by default; `--max-ir-bytes <BYTES>` selects another raw-byte limit.
-The limit applies before UTF-8/JSON decoding. One owned byte snapshot is parsed and remains
+A hand-authored conformance corpus exercises the same raw documents through the checked schema,
+the CLI envelope decoder/recursive allowlist, and the public `SchemaIr` DTO. The corpus records
+intentional differences rather than claiming false parity: the public DTO alone ignores unknown
+serde fields, the current CLI envelope and schema reject them, and bare CLI input accepts them
+with path-qualified warnings. Schema-semantic errors remain a later generation boundary.
+
+The CLI accepts at most 64 MiB by default; `--max-ir-bytes <BYTES>` selects another raw-byte limit.
+The reader probes at most one sentinel byte beyond that accepted limit and rejects an oversized
+snapshot before UTF-8/JSON decoding. One owned accepted-byte snapshot is parsed and remains
 authoritative even if the path is rewritten afterward. Reports retain both identities:
 
 - `external_ir_input` diagnostic path and external module `source_hash`: SHA-256 of the exact raw
@@ -46,6 +53,12 @@ terminal. Batch and incremental registration of the same ordered modules produce
 canonical bytes. See [`RESOURCE_BUDGETS.md`](RESOURCE_BUDGETS.md) for the pre-validation graph
 limits and migration details.
 
+The built-in external-IR path is Python-execution-free: registration, validation, lowering,
+emission, and report generation do not initialize, attach to, import from, or execute Python and do
+not populate Python runtime metadata. PyO3/libpython may still be a build or link requirement. A
+custom `BindingSource` adapter's acquisition work is outside this guarantee until it returns its
+materialized external schema.
+
 ## Type lowering
 
 `T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are
@@ -61,10 +74,10 @@ produced from one Python annotation string.
 | `bytearray` | `Bound<'py, PyByteArray>` | `&Bound<'py, PyByteArray>` |
 | `Optional[T]` | `Option<T_owned>` | `Option<T_owned>` |
 | `list[T]` | `Vec<T_owned>` | `&[T_owned]` |
-| `set[T]` where `T` is a **mirror enum** | `HashSet<T>` | `&HashSet<T>` |
+| `set[T]` where `T` is hashable, including `bytes` and a **mirror enum** | `HashSet<T>` | `&HashSet<T>` |
 | `set[T]` where `T` is a class / non-hashable | `Bound<'py, PySet>` | `&Bound<'py, PySet>` |
-| `dict[K, V]`, `K` hashable or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
-| `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `&Bound<'py, PyDict>` |
+| `dict[K, V]`, `K` hashable (including `bytes`) or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
+| `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `impl IntoPyDict<'py>` |
 | `tuple[...]` (≥2 non-`...`) | `(T0, T1, …)` | ditto |
 | `Collection[T]` (IR-only) | lazy opaque `PyCollection<T>` view | `&PyCollection<T>` |
 | `Array[T; d1, d2, …]` (IR-only) | `[T; d1]` / nested `[[T; d2]; d1]` | ditto |
@@ -81,8 +94,10 @@ do not break the build. (Note: the owned type is `Bound<'py, PyAny>`, not `Py<Py
 **Container elements never borrow.** In parameter position only the *outermost* type borrows; a
 container's element type stays the owned `T_owned`. So an `Optional[str]` parameter is `Option<String>`
 (not `Option<&str>`), a `list[str]` parameter is `&[String]` (not `&[&str]`), and a `dict[str, int]`
-parameter is `&HashMap<String, i64>`. The `T_param` column is the *top-level* borrow; nested elements
-read from the `T_owned` column.
+parameter is `&HashMap<String, i64>`. The `T_param` column is the top-level call-facing form (a
+borrow or conversion trait where shown); nested elements read from the `T_owned` column.
+Consequently, byte keys and set items are owned `Vec<u8>` values, not borrowed slices. `bytearray`
+remains unhashable for typed container lowering.
 
 `Collection[T]` lowers to a lazy, opaque typed view. `PyCollection<T>` extraction only retains the
 Python object handle; it performs no collection-protocol or element validation. `len`, `get`,
@@ -161,10 +176,8 @@ keeps working with or without `plain_mirror` set). Absence of the field (or an e
 preserves the historical strict-rejection behavior byte-for-byte — this field's addition is
 byte-neutral for every pre-existing IR document.
 
-Use `plain_mirror` instead of `--lenient-ir` when only some enums in a document are flag/open and you
-want strict validation to keep catching everything else `--lenient-ir` would silently relax (see
-"Parameter grammar" below — as of this contract, that other `--lenient-ir` relaxation is now
-unconditional and no longer needs opting into at all).
+Use `plain_mirror` when only selected flag/open enums should opt into lossy mirrors;
+strict validation continues to reject other flag/open enums in the same document.
 
 For producers migrating from document-wide policy, the legacy invocation
 `pyo3_bindgen --ir schema.json --lenient-ir --enum-string-backed` is equivalent to

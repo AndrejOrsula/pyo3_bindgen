@@ -37,3 +37,6 @@ internal-test-hooks = ["pyo3_bindgen_engine/internal-test-hooks"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[lints]
+workspace = true

@@ -528,6 +528,59 @@ class OneShotHostileSys(type(sys)):
     }
 
     #[test]
+    fn callback_and_one_cleanup_failure_preserve_public_error_precedence() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let state = SysStateGuard::new(py.import("sys").unwrap());
+            let hostile = state.install_one_shot_failure("stdout");
+
+            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+                hostile.setattr("armed", true)?;
+                Err(crate::PyBindgenError::CodegenError(
+                    "callback failure precedence sentinel".to_owned(),
+                ))
+            });
+
+            let error = match result {
+                Err(crate::PyBindgenError::CodegenError(error)) => error,
+                Err(error) => panic!("unexpected public error variant: {error}"),
+                Ok(()) => panic!("callback failure must be returned"),
+            };
+            let callback_position = error
+                .find("callback failure precedence sentinel")
+                .expect("callback error must be retained");
+            let cleanup_position = error
+                .find("hostile sys.__setattr__ failed for stdout")
+                .expect("stream cleanup error must be retained");
+            assert!(
+                callback_position < cleanup_position,
+                "public error precedence changed: {error}"
+            );
+            assert!(
+                error.starts_with(
+                    "Python output callback failed: Failed to generate Rust code: \
+                     callback failure precedence sentinel; \
+                     stream restoration failed:"
+                ),
+                "unexpected combined public error: {error}"
+            );
+            assert!(
+                !state.stream_is_original("stdout", &state.original_stdout),
+                "Drop must not retry completed stdout cleanup"
+            );
+            assert!(
+                state.stream_is_original("stderr", &state.original_stderr),
+                "the other selected stream must still be restored"
+            );
+        });
+    }
+
+    #[test]
     fn partial_setup_failure_restores_an_already_replaced_stream() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()

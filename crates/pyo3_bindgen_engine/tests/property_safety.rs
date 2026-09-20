@@ -1,5 +1,8 @@
 use pyo3::types::PyAnyMethods;
 
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
 #[test]
 fn malformed_property_setter_signature_falls_back_to_unknown_annotation() {
     let generated = pyo3_bindgen_engine::Codegen::default()
@@ -1150,16 +1153,7 @@ fn mutable_member_descriptor_alias_does_not_drop_slot_setter() {
     );
 }
 
-#[test]
-fn pep649_annotations_preserve_shape_and_types_without_evaluation() {
-    pyo3::Python::initialize();
-    if !pyo3::Python::attach(|py| py.version_info() >= (3, 14)) {
-        return;
-    }
-
-    let generated = pyo3_bindgen_engine::Codegen::default()
-        .module_from_str(
-            indoc::indoc! { r#"
+const PEP649_ANNOTATION_SOURCE: &str = indoc::indoc! { r#"
                 import typing
 
                 evaluations = 0
@@ -1194,10 +1188,46 @@ fn pep649_annotations_preserve_shape_and_types_without_evaluation() {
 
                 def unresolved(value: Missing) -> Missing:
                     return value
-            "# },
-            "mod_pep649_annotations",
-        )
-        .expect("Python 3.14 deferred annotations must be inspectable without evaluation")
+            "# };
+
+const PEP649_STRING_ORACLE_SUFFIX: &str = indoc::indoc! { r#"
+                import annotationlib
+                import inspect
+
+                _string_format = annotationlib.Format.STRING
+                annotationlib.get_annotations(Lazy, format=_string_format)
+                _property = Lazy.value
+                inspect.signature(_property.fget, annotation_format=_string_format)
+                inspect.signature(_property.fset, annotation_format=_string_format)
+                inspect.signature(lazy_function, annotation_format=_string_format)
+                inspect.signature(unresolved, annotation_format=_string_format)
+                oracle_evaluations = evaluations
+            "# };
+
+#[test]
+fn pep649_annotations_preserve_shape_and_types_with_string_introspection() {
+    pyo3::Python::initialize();
+    if !pyo3::Python::attach(|py| py.version_info() >= (3, 14)) {
+        return;
+    }
+
+    let oracle_module = "mod_pep649_annotations_string_oracle";
+    let oracle_source = format!("{PEP649_ANNOTATION_SOURCE}\n{PEP649_STRING_ORACLE_SUFFIX}");
+    pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(&oracle_source, oracle_module)
+        .expect("the independent public STRING oracle fixture must import");
+    let expected_evaluations = pyo3::Python::attach(|py| {
+        py.import(oracle_module)
+            .expect("the independent public STRING oracle fixture must remain importable")
+            .getattr(pyo3::intern!(py, "oracle_evaluations"))
+            .expect("the public STRING oracle must record its evaluation count")
+            .extract::<usize>()
+            .expect("the public STRING oracle evaluation count must be an integer")
+    });
+
+    let generated = pyo3_bindgen_engine::Codegen::default()
+        .module_from_str(PEP649_ANNOTATION_SOURCE, "mod_pep649_annotations")
+        .expect("Python 3.14 deferred annotations must be inspectable in STRING format")
         .generate()
         .expect("deferred annotations must generate");
     let source = prettyplease::unparse(
@@ -1248,7 +1278,7 @@ fn pep649_annotations_preserve_shape_and_types_without_evaluation() {
             .import(pyo3::intern!(py, "mod_pep649_annotations"))
             .unwrap();
         assert_eq!(
-            pyo3::types::PyAnyMethods::extract::<i64>(
+            pyo3::types::PyAnyMethods::extract::<usize>(
                 &pyo3::types::PyAnyMethods::getattr(
                     module.as_any(),
                     pyo3::intern!(py, "evaluations"),
@@ -1256,8 +1286,8 @@ fn pep649_annotations_preserve_shape_and_types_without_evaluation() {
                 .unwrap(),
             )
             .unwrap(),
-            0,
-            "annotation metadata expressions must not execute during generation",
+            expected_evaluations,
+            "annotation metadata effects must match independent public STRING introspection",
         );
     });
 }
@@ -1523,27 +1553,11 @@ const LIVE_ANNOTATED_FIELDS_SOURCE: &str = indoc::indoc! { r#"
     HostileAnnotations.__annotations__ = _ExplodingAnnotations()
 "# };
 
-struct TempCrate(std::path::PathBuf);
-
-impl Drop for TempCrate {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn assert_generated_annotation_bindings_run(generated: &str) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock must follow Unix epoch")
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_property_safety_{}_{}",
-        std::process::id(),
-        unique,
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    let _guard = TempCrate(crate_dir.clone());
-    std::fs::create_dir_all(crate_dir.join("src")).expect("temporary crate must be creatable");
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("property-safety")
+        .expect("temporary crate directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).expect("temporary crate must be creatable");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
@@ -1720,28 +1734,33 @@ mod tests {{
     )
     .expect("temporary Rust source must be writable");
 
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("test")
-            .arg("--quiet")
-            .arg("--offline")
-            .current_dir(&crate_dir)
-            .env(
-                "CARGO_TARGET_DIR",
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .ancestors()
-                    .find(|directory| directory.join("Cargo.lock").is_file())
-                    .expect("engine crate must belong to a locked workspace")
-                    .join("target/property-safety-runtime"),
+    let shared_target_directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|directory| directory.join("Cargo.lock").is_file())
+        .expect("engine crate must belong to a locked workspace")
+        .join("target/property-safety-runtime");
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["test", "--quiet", "--offline"])
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", shared_target_directory);
+    let output = working_directory
+        .run(&mut command, std::time::Duration::from_secs(900))
+        .unwrap_or_else(|error| {
+            panic!(
+                "generated annotation bindings command failed: {error}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{}",
+                error.stdout(),
+                error.stderr(),
+                generated,
             )
-            .output()
-            .expect("cargo test must spawn");
+        });
     assert!(
         output.status.success(),
         "generated annotation bindings failed compile/runtime smoke\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{generated}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
     );
 }
 

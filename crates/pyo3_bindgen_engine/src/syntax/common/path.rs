@@ -262,4 +262,117 @@ mod tests {
         assert!(!Path::default().is_syn_parseable());
         assert!(syn::parse_str::<syn::Path>(&Path::default().to_rs()).is_err());
     }
+
+    /// The tokenizer-free conversion is an optimization, so it must be
+    /// indistinguishable from the parser it replaces: same acceptance decision and,
+    /// when accepted, the same rendered tokens. Spans are deliberately excluded
+    /// because generation only ever renders these values.
+    #[test]
+    fn syn_conversions_match_the_parser_they_replace() {
+        use quote::ToTokens as _;
+
+        let spellings = [
+            "a",
+            "_a",
+            "A9",
+            "value",
+            "Value",
+            "super",
+            "self",
+            "Self",
+            "crate",
+            "fn",
+            "type",
+            "match",
+            "true",
+            "async",
+            "union",
+            "macro_rules",
+            "_",
+            "r#type",
+            "r#fn",
+            "r#union",
+            "r#_",
+            "r#crate",
+            "r#self",
+            "café",
+            "中文",
+            "9bad",
+            "a-b",
+        ];
+
+        let mut converted_idents = 0_usize;
+        let mut converted_paths = 0_usize;
+
+        for spelling in spellings {
+            let ident = Ident::from_rs(spelling);
+            let converted = syn::Ident::try_from(&ident);
+            let parsed = syn::parse_str::<syn::Ident>(ident.as_rs());
+            match (&converted, &parsed) {
+                (Ok(converted), Ok(parsed)) => {
+                    assert_eq!(
+                        converted.to_token_stream().to_string(),
+                        parsed.to_token_stream().to_string(),
+                        "ident conversion diverged from the parser for {spelling:?}",
+                    );
+                    converted_idents += 1;
+                }
+                (Err(_), Err(_)) => {}
+                _ => panic!(
+                    "ident conversion and the parser disagreed on {spelling:?}: \
+                     converted ok = {}, parsed ok = {}",
+                    converted.is_ok(),
+                    parsed.is_ok(),
+                ),
+            }
+            // Owned and borrowed conversions must agree with each other too.
+            assert_eq!(
+                syn::Ident::try_from(ident.clone()).is_ok(),
+                converted.is_ok(),
+                "owned and borrowed ident conversions disagreed on {spelling:?}",
+            );
+
+            for leading_colon in [false, true] {
+                for parts in [
+                    vec![spelling],
+                    vec!["super", spelling],
+                    vec![spelling, "modx"],
+                ] {
+                    let segments: Vec<Ident> = parts.iter().map(|s| Ident::from_rs(s)).collect();
+                    let mut path = Path::from(segments.as_slice());
+                    path.leading_colon = leading_colon;
+
+                    let converted = syn::Path::try_from(&path);
+                    let parsed = syn::parse_str::<syn::Path>(&path.to_rs());
+                    match (&converted, &parsed) {
+                        (Ok(converted), Ok(parsed)) => {
+                            assert_eq!(
+                                converted.to_token_stream().to_string(),
+                                parsed.to_token_stream().to_string(),
+                                "path conversion diverged from the parser for {:?}",
+                                path.to_rs(),
+                            );
+                            converted_paths += 1;
+                        }
+                        (Err(_), Err(_)) => {}
+                        _ => panic!(
+                            "path conversion and the parser disagreed on {:?}: \
+                             converted ok = {}, parsed ok = {}",
+                            path.to_rs(),
+                            converted.is_ok(),
+                            parsed.is_ok(),
+                        ),
+                    }
+                    assert_eq!(
+                        syn::Path::try_from(path.clone()).is_ok(),
+                        converted.is_ok(),
+                        "owned and borrowed path conversions disagreed on {:?}",
+                        path.to_rs(),
+                    );
+                }
+            }
+        }
+
+        assert!(converted_idents > 0 && converted_paths > 0);
+    }
 }

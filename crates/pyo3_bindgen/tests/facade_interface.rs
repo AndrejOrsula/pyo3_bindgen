@@ -1,10 +1,9 @@
-use std::{
-    any::TypeId,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{any::TypeId, path::Path};
 
 use pyo3_bindgen::{Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, SchemaIr};
+
+#[path = "test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 macro_rules! assert_engine_reexport {
     ($facade:ty, $engine:ty) => {
@@ -206,6 +205,30 @@ fn facade_reexports_preserve_public_type_identities() {
 }
 
 #[test]
+fn facade_artifact_values_keep_construction_and_access_without_delivery() {
+    let text = pyo3_bindgen::TextArtifact::new("héllo");
+    assert_eq!(text.contents(), "héllo");
+    assert_eq!(text.bytes(), "héllo".as_bytes());
+    assert_eq!(text.len(), 6);
+    assert!(!text.is_empty());
+    assert_eq!(AsRef::<str>::as_ref(&text), text.contents());
+    assert_eq!(text.hash(), pyo3_bindgen::stable_hash(text.bytes()));
+
+    let rust = pyo3_bindgen::RustArtifact::from_tokens("pub fn answer()->i32{42}".parse().unwrap())
+        .unwrap();
+    assert_eq!(rust.contents(), "pub fn answer() -> i32 {\n    42\n}\n");
+    assert_eq!(rust.bytes(), rust.contents().as_bytes());
+    assert_eq!(rust.len(), rust.contents().len());
+    assert!(!rust.is_empty());
+    assert_eq!(AsRef::<str>::as_ref(&rust), rust.contents());
+    assert_eq!(rust.hash(), pyo3_bindgen::stable_hash(rust.bytes()));
+    assert!(pyo3_bindgen::TextArtifact::new("").is_empty());
+    assert!(pyo3_bindgen::RustArtifact::from_tokens("".parse().unwrap())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn facade_generates_external_ir_for_a_direct_consumer() {
     let generated = Codegen::default()
         .modules_from_ir(SchemaIr {
@@ -242,20 +265,19 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
     assert!(generated.contains("facade_smoke"));
     assert!(generated.contains("answer"));
 
-    let Some(root) = workspace_root() else {
-        // A packaged library archive is intentionally a standalone crate rather than
-        // the source workspace. Its regular package build remains covered without
-        // attempting to point a temporary consumer back into the source tree.
+    let Some(root) =
+        bounded_consumer::workspace_root("facade_generates_external_ir_for_a_direct_consumer")
+    else {
         return;
     };
-    let consumer = TempDir::new("facade_external_ir");
+    let mut consumer = bounded_consumer::ConsumerWorkspace::new("facade_external_ir");
     std::fs::write(
-        consumer.path.join("Cargo.toml"),
+        consumer.path().join("Cargo.toml"),
         consumer_manifest(&root, "facade_external_ir_consumer"),
     )
     .expect("consumer manifest should be writable");
     std::fs::write(
-        consumer.path.join("src/lib.rs"),
+        consumer.path().join("src/lib.rs"),
         format!(
             "{generated}\n\
              pub fn probe(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<i64> {{\n\
@@ -265,61 +287,33 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
     )
     .expect("consumer source should be writable");
 
-    let output = Command::new(env!("CARGO"))
-        .args(["check", "--offline", "--quiet"])
-        .current_dir(&consumer.path)
-        .env("CARGO_TARGET_DIR", consumer.path.join("target"))
-        .output()
-        .expect("facade consumer cargo check should spawn");
+    let output = bounded_consumer::cargo_check(&mut consumer).unwrap_or_else(|error| {
+        panic!(
+            "facade consumer cargo check did not finish cleanly: {error}\nstdout:\n{}\nstderr:\n{}",
+            error.stdout(),
+            error.stderr()
+        )
+    });
     assert!(
         output.status.success(),
         "generated facade consumer should compile\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated source ---\n{generated}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
     );
-}
-
-fn workspace_root() -> Option<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|directory| {
-            std::fs::read_to_string(directory.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.contains("[workspace]"))
-        })
-        .map(Path::to_path_buf)
 }
 
 fn consumer_manifest(root: &Path, name: &str) -> String {
     let facade_path = root.join("crates/pyo3_bindgen");
     format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.0\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?} }}\n",
+        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?} }}\n",
         facade_path.to_string_lossy().to_string(),
     )
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock should be after the Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "pyo3_bindgen_{name}_{}_{}",
-            std::process::id(),
-            unique,
-        ));
-        std::fs::create_dir_all(path.join("src")).expect("temporary consumer should be created");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+#[test]
+fn bounded_consumer_timeout_is_proven_by_exact_child_marker() {
+    bounded_consumer::assert_timeout_regression(
+        "bounded_consumer_timeout_is_proven_by_exact_child_marker",
+    );
 }

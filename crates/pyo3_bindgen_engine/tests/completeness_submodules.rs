@@ -1,6 +1,7 @@
 use pyo3::types::PyAnyMethods;
-use pyo3_bindgen_engine::{Codegen, DiagnosticSeverity};
+use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
 use std::{
+    cell::Cell,
     fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -11,9 +12,27 @@ static TEMP_PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct TempPackage {
     name: String,
     root: PathBuf,
+    path_registered: Cell<bool>,
 }
 
 impl TempPackage {
+    fn import_marker() -> Self {
+        Self::with_files(
+            "import_marker",
+            &[
+                ("__init__.py", ""),
+                (
+                    "test.py",
+                    "with open(__file__[:-3] + '.marker', 'w', encoding='utf-8') as marker:\n    marker.write('imported')\n\nvalue = 42\n",
+                ),
+            ],
+        )
+    }
+
+    fn import_marker_path(&self) -> PathBuf {
+        self.root.join(&self.name).join("test.marker")
+    }
+
     fn incomplete() -> Self {
         Self::with_files(
             "incomplete",
@@ -54,16 +73,29 @@ impl TempPackage {
     }
 
     fn with_files(label: &str, files: &[(&str, &str)]) -> Self {
-        let id = TEMP_PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!("pyo3_bindgen_discovery_fixture_{label}_{id}");
-        let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
-        let package = root.join(&name);
-        fs::create_dir_all(&package).unwrap();
+        let fixture = loop {
+            let id = TEMP_PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!("pyo3_bindgen_discovery_fixture_{label}_{id}");
+            let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => {
+                    break Self {
+                        name,
+                        root,
+                        path_registered: Cell::new(false),
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot allocate exclusive Python fixture: {error}"),
+            }
+        };
+        let package = fixture.root.join(&fixture.name);
+        fs::create_dir(&package).unwrap();
         for (file_name, contents) in files {
             fs::write(package.join(file_name), contents).unwrap();
         }
 
-        Self { name, root }
+        fixture
     }
 
     fn add_to_sys_path(&self) {
@@ -75,12 +107,45 @@ impl TempPackage {
             Ok(())
         })
         .unwrap();
+        self.path_registered.set(true);
     }
 }
 
 impl Drop for TempPackage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if self.path_registered.get() {
+            let result = pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
+                let sys = py.import("sys")?;
+                sys.getattr("path")?
+                    .call_method1("remove", (self.root.to_string_lossy().into_owned(),))?;
+                let modules = sys.getattr("modules")?;
+                let prefix = format!("{}.", self.name);
+                for key in modules
+                    .call_method0("copy")?
+                    .call_method0("keys")?
+                    .try_iter()?
+                {
+                    let key = key?;
+                    if let Ok(name) = key.extract::<String>() {
+                        if name == self.name || name.starts_with(&prefix) {
+                            modules.del_item(key)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!(
+                    "Python fixture import cleanup failed for {}: {error}",
+                    self.name
+                );
+            }
+        }
+        if let Err(error) = fs::remove_dir_all(&self.root) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Python fixture directory cleanup failed: {error}");
+            }
+        }
     }
 }
 
@@ -198,6 +263,90 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
         summary.message,
         "attempted=3;emitted=1;skipped=2;failed=1;truncated=0"
     );
+}
+
+#[test]
+fn excluded_discovered_submodule_code_is_not_imported() {
+    let package = TempPackage::import_marker();
+    let marker = package.import_marker_path();
+    package.add_to_sys_path();
+    assert!(
+        !marker.exists(),
+        "the fixture must not execute during setup"
+    );
+
+    let codegen = Codegen::default()
+        .module_name(&package.name)
+        .expect("the package should remain importable");
+    assert!(
+        !marker.exists(),
+        "generator-initiated discovery must filter an excluded child before importing it"
+    );
+
+    let generated = codegen
+        .generate_with_report()
+        .expect("excluding the child should not fail generation");
+    assert!(
+        !marker.exists(),
+        "later generation phases must not import the excluded child"
+    );
+
+    let child_path = format!("{}.test", package.name);
+    let skipped = generated
+        .report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code == "discovery_submodule_skipped"
+                && diagnostic.path.as_deref() == Some(child_path.as_str())
+        })
+        .expect("the excluded child must have a path-qualified skip diagnostic");
+    assert_eq!(skipped.severity, DiagnosticSeverity::Warning);
+    assert!(
+        !generated
+            .report
+            .modules
+            .iter()
+            .any(|module| module.name == child_path),
+        "the excluded child must not appear in the generated module report"
+    );
+}
+
+#[test]
+fn explicitly_included_discovered_submodule_code_is_imported() {
+    let package = TempPackage::import_marker();
+    let marker = package.import_marker_path();
+    package.add_to_sys_path();
+
+    let codegen = Codegen::new(
+        Config::builder()
+            .blocklist_names(Vec::<String>::new())
+            .build(),
+    )
+    .module_name(&package.name)
+    .expect("the package should remain importable");
+    assert!(
+        marker.exists(),
+        "explicitly removing the blocklist must allow generator-initiated import"
+    );
+
+    let generated = codegen
+        .generate_with_report()
+        .expect("the explicitly included child should generate");
+    let child_path = format!("{}.test", package.name);
+    assert!(generated
+        .report
+        .modules
+        .iter()
+        .any(|module| module.name == child_path));
+    assert!(generated.report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "discovery_submodule_emitted"
+            && diagnostic.path.as_deref() == Some(child_path.as_str())
+    }));
+    assert!(!generated.report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "discovery_submodule_skipped"
+            && diagnostic.path.as_deref() == Some(child_path.as_str())
+    }));
 }
 
 #[test]

@@ -7,8 +7,9 @@
 //! toggles that have no CLI flag (`Config::generate_docs`,
 //! `Config::generate_inherent_forwarders`) and the heavy third-party targets.
 //!
-//! Every test here is `#[ignore]`d so that `cargo test --workspace --all-targets` keeps its
-//! current cost. Run the sweep explicitly:
+//! The matrix tests below are `#[ignore]`d so that `cargo test --workspace --all-targets` keeps
+//! its current cost; the bounded consumer ownership regressions run normally. Run the sweep
+//! explicitly:
 //!
 //! ```text
 //! scripts/compile-sweep.sh                 # or, equivalently:
@@ -20,6 +21,10 @@
 //! stacking peak rustc memory.
 
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::{fs, process::Command};
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 /// One row of the sweep matrix: a Python module plus the emission toggles it exercises.
 #[derive(Clone, Copy)]
@@ -188,14 +193,6 @@ fn sanitize(module: &str) -> String {
     module.replace('.', "_")
 }
 
-struct TempCrateDir(std::path::PathBuf);
-
-impl Drop for TempCrateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Target directory shared by every throwaway crate of a run, so the pinned pyo3 is built
 /// exactly once instead of once per batch. Overridable so CI can place it on the runner's
 /// temp volume and `scripts/compile-sweep.sh` can keep it warm between runs.
@@ -211,25 +208,20 @@ fn sweep_target_dir() -> std::path::PathBuf {
 /// One file per unit keeps each target's prelude and `PyObjectBase` in its own namespace, so
 /// N targets cost ONE rustc invocation. `units` is `(module file stem, generated source)`.
 fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let crate_dir = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_sweep_{batch}_{}_{}",
-        std::process::id(),
-        unique,
-    ));
-    let _ = std::fs::remove_dir_all(&crate_dir);
-    let _guard = TempCrateDir(crate_dir.clone());
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    let mut crate_guard =
+        bounded_consumer::OwnedTempDir::allocate(&format!("pyo3_bindgen_sweep_{batch}"))
+            .unwrap_or_else(|error| {
+                panic!("temporary compile-sweep crate must be allocated: {error}")
+            });
+    let crate_dir = crate_guard.path().to_owned();
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
 
     // Minimal consumer manifest. The pyo3 requirement is taken from the workspace pin that
     // `build.rs` exposes (never hardcoded) so the consumer can never drift to a different
     // pyo3 than the one the emitted code targets; the feature set matches for the same
     // reason, and so the shared target directory is reused across every batch.
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -250,23 +242,30 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
     let mut lib = String::new();
     for (name, source) in units {
         let file = format!("{name}.rs");
-        std::fs::write(crate_dir.join("src").join(&file), source).unwrap();
+        fs::write(crate_dir.join("src").join(&file), source).unwrap();
         // NOTE: never build this list by globbing `src/*.rs` -- that self-includes `lib.rs`
         // and yields `error: circular modules`.
         lib.push_str(&format!("#[path = \"{file}\"] pub mod unit_{name};\n"));
     }
-    std::fs::write(crate_dir.join("src/lib.rs"), lib).unwrap();
+    fs::write(crate_dir.join("src/lib.rs"), lib).unwrap();
 
     // Deliberately NOT `--offline`: the shared target directory may be cold on a developer
     // machine, and a cold sweep must not fail on a registry that was simply never warmed.
-    let output =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-            .arg("check")
-            .arg("--quiet")
-            .current_dir(&crate_dir)
-            .env("CARGO_TARGET_DIR", sweep_target_dir())
-            .output()
-            .expect("cargo check must spawn");
+    // The shared target directory is deliberately not task-owned and is never cleaned here.
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .arg("check")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", sweep_target_dir());
+    let output = match crate_guard.run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => panic!(
+            "compile sweep batch `{batch}` could not complete: {error}\nstdout:\n{}\nstderr:\n{}",
+            error.stdout(),
+            error.stderr(),
+        ),
+    };
 
     assert!(
         output.status.success(),
@@ -278,8 +277,15 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
             .collect::<Vec<_>>()
             .join(", "),
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        output.stdout,
+        output.stderr,
+    );
+}
+
+#[test]
+fn bounded_consumer_timeout_reaps_direct_child_and_retains_directory() {
+    bounded_consumer::assert_timeout_regression(
+        "bounded_consumer_timeout_reaps_direct_child_and_retains_directory",
     );
 }
 

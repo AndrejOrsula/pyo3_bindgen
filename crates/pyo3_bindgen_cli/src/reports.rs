@@ -1,11 +1,10 @@
 use crate::args::Args;
-pub(crate) use pyo3_bindgen::ReportWriteAttempt;
+use pyo3_bindgen::publication::Session;
 use pyo3_bindgen::{
-    ArtifactStatus, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, PublicationSession,
-    RustArtifact,
+    ArtifactStatus, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, RustArtifact,
 };
 #[cfg(test)]
-use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
+use pyo3_bindgen::{PublicationPlan, PublicationPolicy, PublicationSession};
 
 pub(crate) fn attach_external_ir_provenance(
     report: &mut GenerationReport,
@@ -87,6 +86,13 @@ pub(crate) fn inject_report_directory_sync_failure_once() {
 }
 
 #[cfg(test)]
+pub(crate) fn inject_report_platform_unsupported_once() {
+    pyo3_bindgen::inject_report_publication_failure_once(
+        pyo3_bindgen::TestPublicationFailure::PlatformUnsupported,
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn failure_with_ir_read_report(
     publication: &PublicationSession,
     message: String,
@@ -122,17 +128,17 @@ pub(crate) fn revalidate_ir_artifacts_for_read(
 }
 
 pub(crate) fn check_output(
-    publication: &PublicationSession,
+    publication: &mut Session,
     artifact: &RustArtifact,
     report: &mut GenerationReport,
     failed: &mut bool,
 ) {
-    let output = publication.targets().output().map(|target| target.path());
+    let output = publication.output_path();
     let output_display = output.map_or_else(
         || "<unspecified>".to_owned(),
         |path| path.display().to_string(),
     );
-    match publication.check_output(artifact) {
+    match publication.check_output(artifact, !*failed) {
         Ok(ArtifactStatus::Current) => {
             tracing::info!(path = %output_display, "generated output is current");
         }
@@ -146,6 +152,7 @@ pub(crate) fn check_output(
             *failed = true;
         }
         Err(err) => {
+            let err = err.message;
             tracing::error!(
                 path = %output_display,
                 error = %err,
@@ -170,20 +177,6 @@ pub(crate) fn write_report_recovery(
     attempt
         .failure
         .map_or(Ok(()), |failure| Err(failure.message))
-}
-
-pub(crate) fn write_report_detailed(
-    publication: &PublicationSession,
-    report: &GenerationReport,
-) -> ReportWriteAttempt {
-    publication.publish_report(report)
-}
-
-pub(crate) fn write_report_recovery_detailed(
-    publication: &PublicationSession,
-    report: &GenerationReport,
-) -> ReportWriteAttempt {
-    publication.publish_report_recovery(report)
 }
 
 #[cfg(test)]
@@ -238,8 +231,25 @@ mod tests {
         .acquire()
         .unwrap();
 
+        let resolved_report_path = publication
+            .targets()
+            .report()
+            .unwrap()
+            .path()
+            .display()
+            .to_string();
         let message = failure_with_ir_read_report(&publication, "failed to read schema".to_owned());
-        assert_eq!(message, "failed to read schema");
+        if cfg!(unix) {
+            assert_eq!(message, "failed to read schema");
+        } else {
+            assert_eq!(
+                message,
+                format!(
+                    "failed to read schema\nAdditionally, Report {} was published, but parent directory synchronization is unsupported on this platform",
+                    resolved_report_path
+                )
+            );
+        }
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
         assert_eq!(report["outputs"], serde_json::json!([]));

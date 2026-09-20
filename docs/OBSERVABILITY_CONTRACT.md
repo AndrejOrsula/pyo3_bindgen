@@ -19,6 +19,11 @@ the additive `GenerationReport.operation_id`, CLI lifecycle events, and publicat
 before normalized source identity exists use `operation_id="unavailable"`; no second random ID is
 invented. Generated Rust bytes and provenance constants never contain the operation ID.
 
+For the built-in external-IR route, source events describe an already-materialized `SchemaIr`; the
+route does not initialize, attach to, import from, or execute Python. Any custom `BindingSource`
+acquisition happens outside this engine execution-free guarantee and may occur before a normalized
+source identity or stable operation ID exists.
+
 `Codegen::generate_artifact_with_report_detailed` returns `GeneratedArtifactFailure` so failures
 after identity derivation retain that ID in a failure report. The CLI uses this detailed boundary;
 the compatibility `generate_artifact_with_report` method continues to return only

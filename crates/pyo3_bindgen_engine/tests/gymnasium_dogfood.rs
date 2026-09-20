@@ -1,28 +1,11 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, process::Command};
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 
 fn gymnasium_available() -> bool {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| py.import("gymnasium.envs.registration").is_ok())
-}
-
-fn temp_dir(test_name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_{test_name}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
 }
 
 fn formatted_gymnasium_registration_bindings() -> pyo3_bindgen_engine::GeneratedBindings {
@@ -135,19 +118,37 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     assert!(registration_report.counts.functions >= 2);
     assert!(generated.report.outputs[0].hash.starts_with("fnv1a64:"));
 
-    let crate_root = temp_dir("gymnasium_registration_dogfood");
+    let mut crate_guard =
+        bounded_consumer::OwnedTempDir::allocate("pyo3_bindgen_gymnasium_registration_dogfood")
+            .unwrap_or_else(|error| {
+                panic!("temporary directory must be allocated exclusively: {error}")
+            });
+    let crate_root = crate_guard.path().to_owned();
     write_temp_crate(&crate_root, &bindings);
-    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .arg("test")
-        .arg("-q")
-        .current_dir(&crate_root)
-        .output()
-        .unwrap();
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command.arg("test").arg("-q").current_dir(&crate_root);
+    let output = match crate_guard.run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => {
+            panic!(
+                "generated Gymnasium dogfood crate could not complete: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr(),
+            );
+        }
+    };
     assert!(
         output.status.success(),
         "generated Gymnasium dogfood crate failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
+    );
+}
+
+#[test]
+fn bounded_consumer_timeout_reaps_direct_child_and_retains_directory() {
+    bounded_consumer::assert_timeout_regression(
+        "bounded_consumer_timeout_reaps_direct_child_and_retains_directory",
     );
 }

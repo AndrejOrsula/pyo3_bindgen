@@ -97,6 +97,39 @@ impl Ident {
         }
     }
 
+    /// Build the `syn::Ident` this identifier denotes without running the tokenizer.
+    ///
+    /// `None` means the spelling is not one `syn::parse_str::<syn::Ident>` accepts (a
+    /// keyword, `_`, or a non-ASCII spelling), so the caller must fall back to the parser
+    /// and keep the existing error behaviour. Spans are irrelevant here: every consumer
+    /// renders these idents, and rendering ignores span provenance.
+    fn syn_ident_fast(&self) -> Option<syn::Ident> {
+        let span = proc_macro2::Span::call_site();
+        match self.rs.strip_prefix("r#") {
+            Some(rest) => (is_plain_ascii_ident(rest)
+                && !matches!(rest, "_" | "crate" | "self" | "Self" | "super"))
+            .then(|| syn::Ident::new_raw(rest, span)),
+            None => {
+                (self.rs != "_" && is_plain_ascii_ident(&self.rs) && !is_rust_keyword(&self.rs))
+                    .then(|| syn::Ident::new(&self.rs, span))
+            }
+        }
+    }
+
+    /// Build this identifier as one `syn` path segment without running the tokenizer.
+    ///
+    /// Only valid when [`Self::is_syn_parseable_segment`] holds, which is exactly the set
+    /// `proc_macro2::Ident` accepts for the chosen (raw or plain) form. Unlike
+    /// [`Self::syn_ident_fast`] a bare keyword is legal here, because `self`, `Self`,
+    /// `crate`, and `super` are ordinary path segments.
+    fn syn_segment_ident(&self) -> syn::Ident {
+        let span = proc_macro2::Span::call_site();
+        match self.rs.strip_prefix("r#") {
+            Some(rest) => syn::Ident::new_raw(rest, span),
+            None => syn::Ident::new(&self.rs, span),
+        }
+    }
+
     /// Whether this identifier's Rust spelling is guaranteed to parse as one `syn` path
     /// segment.  A `false` result is conservative and requires the caller to parse eagerly.
     pub(crate) fn is_syn_parseable_segment(&self) -> bool {
@@ -185,7 +218,10 @@ impl TryFrom<Ident> for syn::Ident {
     type Error = syn::Error;
 
     fn try_from(value: Ident) -> Result<Self, Self::Error> {
-        syn::parse_str::<syn::Ident>(&value.into_rs())
+        match value.syn_ident_fast() {
+            Some(ident) => Ok(ident),
+            None => syn::parse_str::<syn::Ident>(&value.into_rs()),
+        }
     }
 }
 
@@ -193,7 +229,10 @@ impl TryFrom<&Ident> for syn::Ident {
     type Error = syn::Error;
 
     fn try_from(value: &Ident) -> Result<Self, Self::Error> {
-        syn::parse_str::<syn::Ident>(value.as_rs())
+        match value.syn_ident_fast() {
+            Some(ident) => Ok(ident),
+            None => syn::parse_str::<syn::Ident>(value.as_rs()),
+        }
     }
 }
 
@@ -287,6 +326,27 @@ impl Path {
             .chain(self.segments.iter().map(Ident::as_rs))
             .collect_vec()
             .join("::")
+    }
+
+    /// Build this path as a `syn::Path` without running the tokenizer.
+    ///
+    /// `None` falls back to the parser, so an unrepresentable path keeps its current
+    /// error. Every accepted segment is one `proc_macro2::Ident` accepts, which
+    /// [`Ident::is_syn_parseable_segment`] already guarantees is a strict subset of what
+    /// `syn` parses.
+    fn syn_path_fast(&self) -> Option<syn::Path> {
+        if !self.is_syn_parseable() {
+            return None;
+        }
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| syn::PathSegment::from(segment.syn_segment_ident()))
+            .collect();
+        Some(syn::Path {
+            leading_colon: self.leading_colon.then(<syn::Token![::]>::default),
+            segments,
+        })
     }
 
     /// Whether [`Self::to_rs`] is guaranteed to be accepted by `syn::Path` without invoking
@@ -461,7 +521,10 @@ impl TryFrom<Path> for syn::Path {
     type Error = syn::Error;
 
     fn try_from(value: Path) -> Result<Self, Self::Error> {
-        syn::parse_str::<syn::Path>(&value.into_rs())
+        match value.syn_path_fast() {
+            Some(path) => Ok(path),
+            None => syn::parse_str::<syn::Path>(&value.into_rs()),
+        }
     }
 }
 
@@ -469,7 +532,10 @@ impl TryFrom<&Path> for syn::Path {
     type Error = syn::Error;
 
     fn try_from(value: &Path) -> Result<Self, Self::Error> {
-        syn::parse_str::<syn::Path>(&value.to_rs())
+        match value.syn_path_fast() {
+            Some(path) => Ok(path),
+            None => syn::parse_str::<syn::Path>(&value.to_rs()),
+        }
     }
 }
 
@@ -677,6 +743,7 @@ impl Type {
         matches!(
             self,
             Self::PyBool
+                | Self::PyBytes
                 | Self::IpV4Addr
                 | Self::IpV6Addr
                 | Self::Path

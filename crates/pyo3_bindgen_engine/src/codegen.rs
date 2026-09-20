@@ -949,9 +949,10 @@ mod tests {
     #[test]
     fn adaptive_generation_emits_selected_warning_once() {
         const CHILD_ENV: &str = "PYO3_BINDGEN_WARNING_EMISSION_CHILD";
+        const CHILD_ROLE: &str = "pyo3-bindgen-warning-emission-child-v1";
         const TEST_NAME: &str = "codegen::tests::adaptive_generation_emits_selected_warning_once";
 
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
                 .without_time()
@@ -998,7 +999,7 @@ mod tests {
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, CHILD_ROLE)
             .output()
             .unwrap();
         assert!(
@@ -1066,10 +1067,11 @@ mod tests {
     #[test]
     fn single_candidate_generation_emits_selection_summary() {
         const CHILD_ENV: &str = "PYO3_BINDGEN_SELECTION_SUMMARY_CHILD";
+        const CHILD_ROLE: &str = "pyo3-bindgen-selection-summary-child-v1";
         const TEST_NAME: &str =
             "codegen::tests::single_candidate_generation_emits_selection_summary";
 
-        if std::env::var_os(CHILD_ENV).is_some() {
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
                 .without_time()
@@ -1104,7 +1106,7 @@ mod tests {
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, CHILD_ROLE)
             .output()
             .unwrap();
         assert!(
@@ -1114,10 +1116,16 @@ mod tests {
             String::from_utf8_lossy(&output.stderr),
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let summary = stderr
+        let summaries = stderr
             .lines()
-            .find(|line| line.contains("generation candidate selected"))
-            .unwrap_or_else(|| panic!("selection summary missing: {stderr}"));
+            .filter(|line| line.contains("generation candidate selected"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summaries.len(),
+            1,
+            "selection child must emit exactly one summary: {stderr}"
+        );
+        let summary = summaries[0];
         for field in [
             "operation_id=\"op:fnv1a64:",
             "selected_candidate=\"single\"",

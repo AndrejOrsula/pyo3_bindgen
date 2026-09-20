@@ -294,9 +294,11 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
 #[test]
 fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
     const CHILD_ENV: &str = "PYO3_BINDGEN_RSS_BUDGET_CHILD";
+    const CHILD_ROLE: &str = "pyo3-bindgen-rss-budget-child-v1";
     const TEST_NAME: &str = "finite_peak_rss_budget_fails_end_to_end_with_typed_error";
+    const CHILD_SUCCESS_MARKER: &str = "PYO3_BINDGEN_RSS_BUDGET_CHILD_SUCCESS";
 
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         let mut input = schema();
         input.modules[0].functions = (0..5_000)
             .map(|index| FunctionIr {
@@ -322,18 +324,24 @@ fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
         assert_eq!(error.kind, ResourceKind::PeakRssDeltaBytes);
         assert!(error.observed > 0);
         assert_eq!(error.limit, 0);
+        println!("{CHILD_SUCCESS_MARKER}");
         return;
     }
 
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture"])
-        .env(CHILD_ENV, "1")
+        .env(CHILD_ENV, CHILD_ROLE)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let success_markers = stdout
+        .split_whitespace()
+        .filter(|token| *token == CHILD_SUCCESS_MARKER)
+        .count();
     assert!(
-        output.status.success(),
+        output.status.success() && success_markers == 1,
         "RSS-budget child failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        stdout,
         String::from_utf8_lossy(&output.stderr),
     );
 }
