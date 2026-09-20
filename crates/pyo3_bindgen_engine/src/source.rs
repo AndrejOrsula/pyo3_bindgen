@@ -172,20 +172,14 @@ mod tests {
     #[test]
     fn bounded_external_context_rejects_unproven_transport_facts() {
         assert!(ExternalIrSourceContext::bounded("fnv1a64:deadbeef", 1, 1, "test").is_err());
-        assert!(ExternalIrSourceContext::bounded(
-            format!("sha256:{}", "A".repeat(64)),
-            1,
-            1,
-            "test"
-        )
-        .is_err());
-        assert!(ExternalIrSourceContext::bounded(
-            format!("sha256:{}", "a".repeat(64)),
-            2,
-            1,
-            "test"
-        )
-        .is_err());
+        assert!(
+            ExternalIrSourceContext::bounded(format!("sha256:{}", "A".repeat(64)), 1, 1, "test")
+                .is_err()
+        );
+        assert!(
+            ExternalIrSourceContext::bounded(format!("sha256:{}", "a".repeat(64)), 2, 1, "test")
+                .is_err()
+        );
         assert!(
             ExternalIrSourceContext::bounded(format!("sha256:{}", "a".repeat(64)), 1, 1, "")
                 .is_err()

@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
 };

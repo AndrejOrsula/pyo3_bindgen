@@ -1,4 +1,4 @@
-use crate::{schema::SchemaIr, PyBindgenError, Result};
+use crate::{PyBindgenError, Result, schema::SchemaIr};
 
 #[derive(Clone, Copy)]
 enum DefinitionKind {
@@ -814,14 +814,16 @@ fn validate_modules(
                     &mut Vec::new(),
                     &mut Vec::new(),
                 )? {
-                    let alias =
-                        crate::syntax::naming::rust_ident(parsed.target.name(), kind.symbol_kind())
-                            .ok_or_else(|| {
-                                PyBindgenError::CodegenError(format!(
+                    let alias = crate::syntax::naming::rust_ident(
+                        parsed.target.name(),
+                        kind.symbol_kind(),
+                    )
+                    .ok_or_else(|| {
+                        PyBindgenError::CodegenError(format!(
                             "external IR import target '{}' cannot be represented as a Rust symbol",
                             import.target
                         ))
-                            })?;
+                    })?;
                     let origin = format!("import '{}' as '{}'", import.origin, import.target);
                     if kind.is_value() {
                         register_rust_value_symbol(

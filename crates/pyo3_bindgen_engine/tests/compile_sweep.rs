@@ -227,7 +227,7 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
             r#"[package]
 name = "pyo3_bindgen_compile_sweep_{batch}"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]

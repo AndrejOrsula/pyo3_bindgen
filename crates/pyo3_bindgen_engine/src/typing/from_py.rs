@@ -1,7 +1,7 @@
 use super::Type;
 use crate::{
-    runtime_sentinels::{self, StdlibModule},
     PyBindgenError, Result,
+    runtime_sentinels::{self, StdlibModule},
 };
 use pyo3::prelude::*;
 use std::str::FromStr;

@@ -469,9 +469,11 @@ mod tests {
             max_wall_time: Duration::from_secs(5),
             ..GenerationBudget::default()
         });
-        assert!(tracker
-            .checkpoint_wall_elapsed(ResourcePhase::Validation, Duration::from_secs(5))
-            .is_ok());
+        assert!(
+            tracker
+                .checkpoint_wall_elapsed(ResourcePhase::Validation, Duration::from_secs(5))
+                .is_ok()
+        );
         let error = tracker
             .checkpoint_wall_elapsed(
                 ResourcePhase::Validation,

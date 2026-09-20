@@ -7,6 +7,7 @@
 //! boundary.
 
 use crate::{
+    Result,
     codegen::GeneratedBindings,
     normalized::{NormalizedCandidate, NormalizedCandidates, NormalizedPlan},
     planning::ImportPrefixes,
@@ -16,7 +17,6 @@ use crate::{
     },
     resource::{BudgetTracker, ResourceKind, ResourcePhase},
     syntax::{GenerationState, GenerationStats},
-    Result,
 };
 
 pub(crate) struct EmittedBindings {
@@ -449,10 +449,10 @@ fn report_for_tokens(
 mod tests {
     use super::*;
     use crate::{
+        Config,
         normalized::NormalizedGraph,
         planning::ImportPrefixes,
         syntax::{Module, Path},
-        Config,
     };
     use pyo3::types::{PyAnyMethods, PyModule};
     use rustc_hash::FxHashMap as HashMap;
@@ -634,22 +634,26 @@ mod tests {
             select_live_candidate(Ok("bad_candidate_artifact"), Ok("flat"), measure).unwrap(),
             "flat",
         );
-        assert!(select_live_candidate(
-            Err::<&str, _>(selection_error("candidate")),
-            Err(selection_error("flat")),
-            measure,
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("flat"));
-        assert!(select_live_candidate(
-            Ok("bad_candidate_artifact"),
-            Ok("bad_flat_artifact"),
-            measure,
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("flat artifact"));
+        assert!(
+            select_live_candidate(
+                Err::<&str, _>(selection_error("candidate")),
+                Err(selection_error("flat")),
+                measure,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("flat")
+        );
+        assert!(
+            select_live_candidate(
+                Ok("bad_candidate_artifact"),
+                Ok("bad_flat_artifact"),
+                measure,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("flat artifact")
+        );
     }
 
     #[test]

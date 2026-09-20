@@ -1,5 +1,5 @@
 use std::io::IsTerminal;
-use tracing_subscriber::{fmt::format::FmtSpan, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt::format::FmtSpan};
 
 fn ansi_enabled(stderr_is_terminal: bool, no_color: bool) -> bool {
     stderr_is_terminal && !no_color

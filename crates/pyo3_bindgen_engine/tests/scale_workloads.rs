@@ -3,10 +3,10 @@
 //! Run with:
 //! `cargo test -p pyo3_bindgen_engine --test scale_workloads -- --ignored --exact isolated_scale_resource_matrix --nocapture`
 
-use pyo3::{types::PyAnyMethods, Python};
+use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
-    stable_hash, ClassIr, Codegen, FunctionIr, FunctionKindIr, GeneratedArtifact, GenerationReport,
-    GenerationWork, ImportIr, ModuleIr, SchemaIr,
+    ClassIr, Codegen, FunctionIr, FunctionKindIr, GeneratedArtifact, GenerationReport,
+    GenerationWork, ImportIr, ModuleIr, SchemaIr, stable_hash,
 };
 use std::{
     fmt::{self, Debug, Display},
@@ -422,16 +422,20 @@ fn combined_external_ir_is_deterministic_and_registration_equivalent() {
         module.name == "scale_combined.model"
             && module.counts.classes == COMBINED_FUNCTIONAL_SCALE + 3
     }));
-    assert!(first
-        .report
-        .modules
-        .iter()
-        .any(|module| { module.name == "scale_combined.entry" && module.counts.imports > 0 }));
+    assert!(
+        first
+            .report
+            .modules
+            .iter()
+            .any(|module| { module.name == "scale_combined.entry" && module.counts.imports > 0 })
+    );
     // The imported alias must remain a typed dictionary value, not degrade to `PyDict`.
-    assert!(first
-        .artifact
-        .contents()
-        .contains("::std::collections::HashMap<::std::string::String, Vec<TypeAlias0>>"));
+    assert!(
+        first
+            .artifact
+            .contents()
+            .contains("::std::collections::HashMap<::std::string::String, Vec<TypeAlias0>>")
+    );
 }
 
 fn run_scale_child(

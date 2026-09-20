@@ -1182,8 +1182,8 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
     };
 
     let handle = file.as_raw_handle() as HANDLE;
@@ -1966,7 +1966,7 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr, slice};
     use windows_sys::Win32::{
         Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
-        System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
     };
 
@@ -2510,13 +2510,15 @@ mod interface_tests {
         let output = Path::new("bindings.rs");
         let report = Path::new("report.json");
         assert!(PublicationPlan::snapshot(PublicationPolicy::codegen(), None, None, None).is_err());
-        assert!(PublicationPlan::snapshot(
-            PublicationPolicy::codegen(),
-            None,
-            Some(output),
-            Some(report),
-        )
-        .is_err());
+        assert!(
+            PublicationPlan::snapshot(
+                PublicationPolicy::codegen(),
+                None,
+                Some(output),
+                Some(report),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2739,24 +2741,30 @@ mod interface_tests {
         .unwrap();
         assert_eq!(report_failure.code, OperationCode::ReportDurabilityFailed);
 
-        assert!(unsupported_durability_failure(
-            PublicationPolicy::Codegen,
-            DeliveryKind::OutputFile,
-            Path::new("bindings.rs"),
-        )
-        .is_none());
-        assert!(unsupported_durability_failure(
-            PublicationPolicy::Codegen,
-            DeliveryKind::Report,
-            Path::new("report.json"),
-        )
-        .is_none());
-        assert!(unsupported_durability_failure(
-            PublicationPolicy::Cli,
-            DeliveryKind::StandardOutput,
-            Path::new("stdout"),
-        )
-        .is_none());
+        assert!(
+            unsupported_durability_failure(
+                PublicationPolicy::Codegen,
+                DeliveryKind::OutputFile,
+                Path::new("bindings.rs"),
+            )
+            .is_none()
+        );
+        assert!(
+            unsupported_durability_failure(
+                PublicationPolicy::Codegen,
+                DeliveryKind::Report,
+                Path::new("report.json"),
+            )
+            .is_none()
+        );
+        assert!(
+            unsupported_durability_failure(
+                PublicationPolicy::Cli,
+                DeliveryKind::StandardOutput,
+                Path::new("stdout"),
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2914,8 +2922,8 @@ mod test_hooks {
 
 #[cfg(feature = "internal-test-hooks")]
 pub use test_hooks::{
-    inject_output_publication_failure_once, inject_report_publication_failure_once,
-    TestPublicationFailure,
+    TestPublicationFailure, inject_output_publication_failure_once,
+    inject_report_publication_failure_once,
 };
 
 #[cfg(feature = "internal-test-hooks")]

@@ -769,9 +769,9 @@ pub(crate) fn python_metadata(py: pyo3::Python<'_>) -> Option<PythonMetadata> {
 #[cfg(test)]
 mod tests {
     use super::{
-        stable_hash, stable_hash_display, DiagnosticCode, DiscoveryOutcome, DiscoverySubject,
-        GenerationDiagnostic, GenerationReport, GenerationReportDocument, KnownDiagnosticCode,
-        OutputMetadata,
+        DiagnosticCode, DiscoveryOutcome, DiscoverySubject, GenerationDiagnostic, GenerationReport,
+        GenerationReportDocument, KnownDiagnosticCode, OutputMetadata, stable_hash,
+        stable_hash_display,
     };
     use serde_json::json;
 

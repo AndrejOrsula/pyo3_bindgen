@@ -1,8 +1,8 @@
 use std::{fs, io, io::Write, path::PathBuf};
 
 use pyo3_bindgen::{
-    publication::Request, ArtifactStatus, DeliveryDurability, DeliveryKind, DeliveryState,
-    ExitClass, GenerationReport, OperationCode, OperationFailure, RunOutcome, RustArtifact,
+    ArtifactStatus, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass, GenerationReport,
+    OperationCode, OperationFailure, RunOutcome, RustArtifact, publication::Request,
 };
 
 #[path = "test_support/bounded_consumer.rs"]

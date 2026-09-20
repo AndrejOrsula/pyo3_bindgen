@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MSRV: "1.83"
+  MSRV: "1.85"
   PYTHON_VERSION: "3.10"
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -207,7 +207,7 @@ jobs:
           if [ -z "${pyo3_requirement}" ]; then echo "could not parse pyo3 pin from Cargo.toml" >&2; exit 1; fi
           mkdir -p "${PYO3_BINDGEN_SWEEP_TARGET_DIR}" "${RUNNER_TEMP}/sweep-warm/src"
           cd "${RUNNER_TEMP}/sweep-warm"
-          printf '[package]\nname = "sweep_warm"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n[workspace]\n[dependencies]\npyo3 = { version = "%s", default-features = false, features = ["py-clone"] }\n' "${pyo3_requirement}" > Cargo.toml
+          printf '[package]\nname = "sweep_warm"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n[workspace]\n[dependencies]\npyo3 = { version = "%s", default-features = false, features = ["py-clone"] }\n' "${pyo3_requirement}" > Cargo.toml
           : > src/lib.rs
           CARGO_TARGET_DIR="${PYO3_BINDGEN_SWEEP_TARGET_DIR}" cargo check --quiet
       - name: Compile sweep

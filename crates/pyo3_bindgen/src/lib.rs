@@ -143,16 +143,16 @@ pub mod publication;
 
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
-    enum_variant_ident, plan_enum_variants, stable_hash, ArtifactDurability, ArtifactStatus,
-    ArtifactWriteFailure, ArtifactWriteReceipt, BindingSource, ClassIr, Codegen, Config,
-    DiagnosticSeverity, EnumAliasIr, EnumAliasReport, EnumIr, EnumKindIr, EnumReport,
-    EnumVariantIr, EnumVariantPlan, EnumVariantReport, FunctionIr, FunctionKindIr,
+    ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, BindingSource,
+    ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr, EnumAliasReport, EnumIr, EnumKindIr,
+    EnumReport, EnumVariantIr, EnumVariantPlan, EnumVariantReport, FunctionIr, FunctionKindIr,
     GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, GeneratedCounts,
     GenerationBudget, GenerationDiagnostic, GenerationReport, GenerationReportDocument,
     GenerationWork, GeneratorMetadata, ImportIr, LiveModules, MethodKindIr, ModuleIr, ModuleReport,
     OutputMetadata, ParameterIr, ParameterKindIr, PropertyIr, PyBindgenError, PyBindgenResult,
     PythonMetadata, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
-    ResourcePhase, RustArtifact, SchemaIr, SchemaSource, TextArtifact,
+    ResourcePhase, RustArtifact, SchemaIr, SchemaSource, TextArtifact, enum_variant_ident,
+    plan_enum_variants, stable_hash,
 };
 
 #[doc(hidden)]
@@ -160,22 +160,22 @@ pub use pyo3_bindgen_engine::ExternalIrSourceContext;
 
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{
+    ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass,
+    IrArtifactOpenError, OperationCode, OperationFailure, PublicationAttempt, PublicationPlan,
+    PublicationPolicy, PublicationSession, ReportWriteAttempt, RunFailure, RunOutcome, RunState,
     artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
     artifact_revalidation_identity_matches, conservative_casefold_identity_key,
     existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
-    validate_windows_artifact_component, ArtifactLockSet, ArtifactPath, ArtifactPathKind,
-    ArtifactPaths, CurrentArtifactIdentity, DeliveryDurability, DeliveryKind, DeliveryReceipt,
-    DeliveryState, ExitClass, IrArtifactOpenError, OperationCode, OperationFailure,
-    PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession, ReportWriteAttempt,
-    RunFailure, RunOutcome, RunState,
+    validate_windows_artifact_component,
 };
 
 /// Re-exported only for this workspace's own tests; see the engine's `internal-test-hooks` feature.
 #[cfg(feature = "internal-test-hooks")]
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{
-    inject_output_publication_failure_once, inject_report_publication_failure_once,
-    TestPublicationFailure, LOCK_OWNER_COUNTER,
+    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_output_publication_failure_once,
+    inject_report_publication_failure_once,
 };
 
 #[cfg(windows)]

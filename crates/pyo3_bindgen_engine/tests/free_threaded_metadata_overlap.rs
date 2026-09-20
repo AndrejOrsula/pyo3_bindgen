@@ -1064,7 +1064,11 @@ fn run_parent_case() {
             && observation.kill_error.is_none()
             && observation.reap_error.is_none()
             && observation.status.is_some_and(|status| status.success())
-            && observation.stdout.matches("OVERLAP_CHILD_RESULT=success").count() == 1,
+            && observation
+                .stdout
+                .matches("OVERLAP_CHILD_RESULT=success")
+                .count()
+                == 1,
         "overlap child failed: status={:?}; timed_out={}; kill_error={:?}; reap_error={:?}; stdout:\n{}\nstderr:\n{}",
         observation.status,
         observation.timed_out,

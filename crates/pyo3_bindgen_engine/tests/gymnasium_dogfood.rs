@@ -28,7 +28,7 @@ fn write_temp_crate(root: &Path, bindings: &str) {
             r#"[package]
 name = "pyo3_bindgen_gymnasium_dogfood"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["auto-initialize"] }}
@@ -110,10 +110,12 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
         .iter()
         .find(|module| module.name == "gymnasium.envs.registration")
         .unwrap();
-    assert!(registration_report
-        .enums
-        .iter()
-        .any(|py_enum| py_enum.name == "gymnasium.envs.registration.VectorizeMode"));
+    assert!(
+        registration_report
+            .enums
+            .iter()
+            .any(|py_enum| py_enum.name == "gymnasium.envs.registration.VectorizeMode")
+    );
     assert!(registration_report.counts.classes >= 2);
     assert!(registration_report.counts.functions >= 2);
     assert!(generated.report.outputs[0].hash.starts_with("fnv1a64:"));

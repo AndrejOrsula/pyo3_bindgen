@@ -21,19 +21,11 @@ mod test_cli {
     }
 
     fn expected_file_publication_exit_code() -> i32 {
-        if cfg!(unix) {
-            0
-        } else {
-            3
-        }
+        if cfg!(unix) { 0 } else { 3 }
     }
 
     fn expected_failure_report_exit_code() -> i32 {
-        if cfg!(unix) {
-            1
-        } else {
-            3
-        }
+        if cfg!(unix) { 1 } else { 3 }
     }
 
     fn temp_dir(test_name: &str) -> super::owned_temp::TempDir {
@@ -308,11 +300,13 @@ def ready():
             .stderr(predicate::str::contains("generated output drift detected"));
         let drift_report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&drift_report).unwrap()).unwrap();
-        assert!(drift_report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_drift"));
+        assert!(
+            drift_report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_drift")
+        );
         assert_eq!(drift_report_json["outputs"], serde_json::json!([]));
     }
 
@@ -440,11 +434,13 @@ class Choice(Enum):
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_missing"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_missing")
+        );
         assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 
@@ -472,11 +468,13 @@ class Choice(Enum):
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "ir_parse_failed"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "ir_parse_failed")
+        );
         assert_eq!(report_json["python"], serde_json::Value::Null);
     }
 
@@ -501,11 +499,13 @@ class Choice(Enum):
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "ir_read_failed"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "ir_read_failed")
+        );
         assert_eq!(report_json["python"], serde_json::Value::Null);
     }
 
@@ -563,10 +563,12 @@ class Choice(Enum):
             );
 
         assert_eq!(fs::read_to_string(&ir_path).unwrap(), original);
-        assert!(fs::symlink_metadata(ir_alias)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(ir_alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]
@@ -735,11 +737,13 @@ class Choice(Enum):
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
         assert_eq!(report["outputs"], serde_json::json!([]));
-        assert!(report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed"));
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed")
+        );
     }
 
     #[cfg(unix)]
@@ -896,9 +900,11 @@ def ready():
 
         let output = invocation_dir.join("bindings.rs");
         let report = invocation_dir.join("report.json");
-        assert!(fs::read_to_string(&output)
-            .unwrap()
-            .contains("pub fn ready"));
+        assert!(
+            fs::read_to_string(&output)
+                .unwrap()
+                .contains("pub fn ready")
+        );
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
         assert_eq!(
@@ -1487,10 +1493,12 @@ def ready():
         assert
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
-        assert!(fs::symlink_metadata(&output)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(!target.exists());
     }
 
@@ -1559,10 +1567,12 @@ def ready():
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
         assert_eq!(fs::read_to_string(target).unwrap(), original);
-        assert!(fs::symlink_metadata(output)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(output)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[cfg(unix)]
@@ -1587,10 +1597,12 @@ def ready():
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
         assert_eq!(fs::read_to_string(target).unwrap(), original);
-        assert!(fs::symlink_metadata(report)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(report)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]
@@ -1627,16 +1639,20 @@ class Permission(Flag):
             .stderr(predicate::str::contains("--deny-warnings is set"));
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "enum_flag_fallback"));
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "warning_policy"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "enum_flag_fallback")
+        );
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "warning_policy")
+        );
         assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 
@@ -1912,11 +1928,13 @@ class Permission(Flag):
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed")
+        );
     }
 
     #[cfg(unix)]
@@ -2072,11 +2090,13 @@ class Permission(Flag):
         assert!(!denied_output.exists());
         let denied: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(denied_report).unwrap()).unwrap();
-        assert!(denied["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "warning_policy"));
+        assert!(
+            denied["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "warning_policy")
+        );
     }
 
     #[test]
@@ -2207,11 +2227,13 @@ class Permission(Flag):
         );
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
-        assert!(report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "ir_input_too_large"));
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "ir_input_too_large")
+        );
     }
 
     #[test]
@@ -2345,11 +2367,13 @@ class Permission(Flag):
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
         assert_eq!(report["outputs"], serde_json::json!([]));
-        assert!(report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_publication_uncertain"));
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_publication_uncertain")
+        );
     }
 
     #[test]
@@ -2402,12 +2426,14 @@ class Permission(Flag):
             .stderr(predicate::str::contains("Failed to parse the content"));
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "module_parse_failed"
-                && diagnostic["path"] == "definitely_missing_bindgen_module"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "module_parse_failed"
+                    && diagnostic["path"] == "definitely_missing_bindgen_module")
+        );
     }
 
     #[test]

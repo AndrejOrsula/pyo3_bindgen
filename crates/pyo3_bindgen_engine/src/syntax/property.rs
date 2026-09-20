@@ -1,5 +1,5 @@
 use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
-use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
+use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
 use pyo3::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -207,40 +207,43 @@ impl Property {
                             super::Function::property_accessor_returns_async_handle(
                                 &inspect, &getter,
                             )?;
-                        if let Ok(function_signature) =
-                            super::Function::inspect_signature(&inspect, &getter)
-                        {
-                            annotation = if returns_async_handle {
-                                Type::PyAny
-                            } else {
-                                let return_annotation = function_signature
-                                    .getattr(pyo3::intern!(py, "return_annotation"))?;
-                                if return_annotation
-                                    .is(&function_signature.getattr(pyo3::intern!(py, "empty"))?)
-                                {
-                                    declared_or_unknown(
-                                        declared_annotation,
-                                        &mut used_declared_annotation,
-                                    )
+                        // Keep failed introspection alive through fallback metadata access.
+                        match super::Function::inspect_signature(&inspect, &getter) {
+                            Ok(function_signature) => {
+                                annotation = if returns_async_handle {
+                                    Type::PyAny
                                 } else {
-                                    super::Function::parse_signature_annotation_or_unknown(
-                                        return_annotation,
-                                        signature_chain.as_deref(),
-                                        diagnostics,
-                                        &name,
-                                        format!("Getter annotation of property '{name}'"),
-                                    )
-                                }
-                            };
-                        } else {
-                            annotation = if returns_async_handle {
-                                Type::PyAny
-                            } else if let Some(annotation) = declared_annotation {
-                                used_declared_annotation = true;
-                                annotation.clone()
-                            } else {
-                                Type::try_from(typ.clone())?
-                            };
+                                    let return_annotation = function_signature
+                                        .getattr(pyo3::intern!(py, "return_annotation"))?;
+                                    if return_annotation
+                                        .is(&function_signature
+                                            .getattr(pyo3::intern!(py, "empty"))?)
+                                    {
+                                        declared_or_unknown(
+                                            declared_annotation,
+                                            &mut used_declared_annotation,
+                                        )
+                                    } else {
+                                        super::Function::parse_signature_annotation_or_unknown(
+                                            return_annotation,
+                                            signature_chain.as_deref(),
+                                            diagnostics,
+                                            &name,
+                                            format!("Getter annotation of property '{name}'"),
+                                        )
+                                    }
+                                };
+                            }
+                            Err(_) => {
+                                annotation = if returns_async_handle {
+                                    Type::PyAny
+                                } else if let Some(annotation) = declared_annotation {
+                                    used_declared_annotation = true;
+                                    annotation.clone()
+                                } else {
+                                    Type::try_from(typ.clone())?
+                                };
+                            }
                         }
 
                         // Update the docstring if it is empty
@@ -302,50 +305,52 @@ impl Property {
                             is_mutable = true;
 
                             // Extract the annotation from the parameter of the function (if available)
-                            if let Ok(function_signature) =
-                                super::Function::inspect_signature(&inspect, &setter)
-                            {
-                                let signature_chain = super::Function::signature_annotation_chain(
-                                    &inspect, &setter, true,
-                                );
-                                setter_annotation = {
-                                    let param = function_signature
-                                        .getattr(pyo3::intern!(py, "parameters"))?
-                                        .call_method0(pyo3::intern!(py, "values"))?
-                                        .try_iter()?
-                                        .nth(1)
-                                        .transpose()?;
-                                    if let Some(param) = param {
-                                        let annotation =
-                                            param.getattr(pyo3::intern!(py, "annotation"))?;
-                                        if annotation
-                                            .is(&param.getattr(pyo3::intern!(py, "empty"))?)
-                                        {
-                                            declared_or_unknown(
-                                                declared_annotation,
-                                                &mut used_declared_annotation,
-                                            )
-                                        } else {
-                                            super::Function::parse_signature_annotation_or_unknown(
+                            match super::Function::inspect_signature(&inspect, &setter) {
+                                Ok(function_signature) => {
+                                    let signature_chain =
+                                        super::Function::signature_annotation_chain(
+                                            &inspect, &setter, true,
+                                        );
+                                    setter_annotation = {
+                                        let param = function_signature
+                                            .getattr(pyo3::intern!(py, "parameters"))?
+                                            .call_method0(pyo3::intern!(py, "values"))?
+                                            .try_iter()?
+                                            .nth(1)
+                                            .transpose()?;
+                                        if let Some(param) = param {
+                                            let annotation =
+                                                param.getattr(pyo3::intern!(py, "annotation"))?;
+                                            if annotation
+                                                .is(&param.getattr(pyo3::intern!(py, "empty"))?)
+                                            {
+                                                declared_or_unknown(
+                                                    declared_annotation,
+                                                    &mut used_declared_annotation,
+                                                )
+                                            } else {
+                                                super::Function::parse_signature_annotation_or_unknown(
                                                 annotation,
                                                 signature_chain.as_deref(),
                                                 diagnostics,
                                                 &name,
                                                 format!("Setter annotation of property '{name}'"),
                                             )
+                                            }
+                                        } else {
+                                            declared_or_unknown(
+                                                declared_annotation,
+                                                &mut used_declared_annotation,
+                                            )
                                         }
-                                    } else {
-                                        declared_or_unknown(
-                                            declared_annotation,
-                                            &mut used_declared_annotation,
-                                        )
-                                    }
-                                };
-                            } else {
-                                setter_annotation = declared_or_unknown(
-                                    declared_annotation,
-                                    &mut used_declared_annotation,
-                                );
+                                    };
+                                }
+                                Err(_) => {
+                                    setter_annotation = declared_or_unknown(
+                                        declared_annotation,
+                                        &mut used_declared_annotation,
+                                    );
+                                }
                             }
 
                             setter_docstring = {

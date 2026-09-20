@@ -6,7 +6,7 @@
 //! parent module.
 
 use super::{RustArtifact, TextArtifact};
-use crate::{stable_hash, PyBindgenResult};
+use crate::{PyBindgenResult, stable_hash};
 use proc_macro2::TokenStream;
 
 impl TextArtifact {

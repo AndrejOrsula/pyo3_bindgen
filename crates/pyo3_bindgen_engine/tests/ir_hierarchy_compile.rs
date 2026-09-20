@@ -396,7 +396,7 @@ fn assert_source_compiles(source: &str, tag: &str) {
         r#"[package]
 name = "pyo3_bindgen_ir_hierarchy_fixture"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]

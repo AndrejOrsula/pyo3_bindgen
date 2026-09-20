@@ -760,7 +760,7 @@ fn write_consumer(
 ) {
     std::fs::create_dir_all(temp.path().join("src")).expect("consumer source directory writable");
     let manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\n{}\n{}\n{}",
+        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\n{}\n{}\n{}",
         dependency_spec(dependency, dependency_features),
         extra_dependencies,
         cargo_patch_section(archives),
@@ -874,8 +874,7 @@ fn assert_packaged_macro_contract(archives: &[PackagedArchive]) {
         .iter()
         .find(|archive| archive.name == "pyo3_bindgen_macros")
         .expect("packaged macro archive must be available");
-    let extra_dependencies =
-        "pyo3 = { version = \"=0.29.2\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n";
+    let extra_dependencies = "pyo3 = { version = \"=0.29.2\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n";
     let mut pass = TempDir::create("packaged_macro_pass");
     write_consumer(
         &pass,
@@ -1227,12 +1226,12 @@ fn packaged_engine_feature_consumers_are_self_contained() {
     let extracted_manifest = extracted_package.join("Cargo.toml");
     let extracted_lock = extracted_package.join("Cargo.lock");
     if !extracted_lock.exists() {
-        // Cargo 1.83 does not include a lockfile in library crate archives. Seed
-        // its standalone graph from the checked-in workspace lock, then let the
+        // Older Cargo versions may omit a lockfile in library crate archives. Seed
+        // the standalone graph from the checked-in workspace lock, then let the
         // same Cargo prune unrelated workspace packages before the locked test. The standalone
         // package has no workspace resolver metadata, so this preparatory pass necessarily
         // rewrites the seed. Restrict it to the actual host target; otherwise Cargo loads unused
-        // target-only manifests such as `wit-bindgen` 0.57.1, which Cargo 1.83 cannot parse.
+        // target-only manifests that may require a newer Cargo than the MSRV.
         std::fs::copy(root.join("Cargo.lock"), &extracted_lock)
             .expect("workspace lockfile should seed legacy Cargo package tests");
         let target = host_target(&mut temp);

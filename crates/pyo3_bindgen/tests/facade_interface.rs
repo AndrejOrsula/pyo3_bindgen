@@ -223,13 +223,24 @@ fn facade_artifact_values_keep_construction_and_access_without_delivery() {
     assert_eq!(AsRef::<str>::as_ref(&rust), rust.contents());
     assert_eq!(rust.hash(), pyo3_bindgen::stable_hash(rust.bytes()));
     assert!(pyo3_bindgen::TextArtifact::new("").is_empty());
-    assert!(pyo3_bindgen::RustArtifact::from_tokens("".parse().unwrap())
-        .unwrap()
-        .is_empty());
+    assert!(
+        pyo3_bindgen::RustArtifact::from_tokens("".parse().unwrap())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
 fn facade_generates_external_ir_for_a_direct_consumer() {
+    check_external_ir_consumer("2021");
+}
+
+#[test]
+fn facade_generates_external_ir_for_an_edition_2024_consumer() {
+    check_external_ir_consumer("2024");
+}
+
+fn check_external_ir_consumer(edition: &str) {
     let generated = Codegen::default()
         .modules_from_ir(SchemaIr {
             modules: vec![ModuleIr {
@@ -239,10 +250,10 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
                 classes: vec![],
                 enums: vec![],
                 functions: vec![FunctionIr {
-                    name: "facade_smoke.answer".to_owned(),
+                    name: "facade_smoke.gen".to_owned(),
                     kind: FunctionKindIr::Function,
                     params: vec![ParameterIr {
-                        name: "value".to_owned(),
+                        name: "gen".to_owned(),
                         kind: pyo3_bindgen::ParameterKindIr::PositionalOrKeyword,
                         annotation: "int".to_owned(),
                         has_default: false,
@@ -263,7 +274,9 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
         .to_string();
 
     assert!(generated.contains("facade_smoke"));
-    assert!(generated.contains("answer"));
+    assert!(generated.contains("pub fn r#gen"));
+    let compact: String = generated.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("p_gen:i64"), "{generated}");
 
     let Some(root) =
         bounded_consumer::workspace_root("facade_generates_external_ir_for_a_direct_consumer")
@@ -273,7 +286,8 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
     let mut consumer = bounded_consumer::ConsumerWorkspace::new("facade_external_ir");
     std::fs::write(
         consumer.path().join("Cargo.toml"),
-        consumer_manifest(&root, "facade_external_ir_consumer"),
+        consumer_manifest(&root, "facade_external_ir_consumer")
+            .replace("edition = \"2021\"", &format!("edition = \"{edition}\"")),
     )
     .expect("consumer manifest should be writable");
     std::fs::write(
@@ -281,7 +295,7 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
         format!(
             "{generated}\n\
              pub fn probe(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<i64> {{\n\
-                 facade_smoke::answer(py, 7)\n\
+                 facade_smoke::r#gen(py, 7)\n\
              }}\n"
         ),
     )
@@ -304,6 +318,7 @@ fn facade_generates_external_ir_for_a_direct_consumer() {
 }
 
 fn consumer_manifest(root: &Path, name: &str) -> String {
+    // Deliberate backward-edition coverage; external IR is also compiled with edition 2024.
     let facade_path = root.join("crates/pyo3_bindgen");
     format!(
         "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?} }}\n",

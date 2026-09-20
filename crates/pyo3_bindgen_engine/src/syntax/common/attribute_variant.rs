@@ -1,7 +1,7 @@
 use crate::{
+    Result,
     runtime_sentinels::{self, StdlibModule},
     syntax::Path,
-    Result,
 };
 use pyo3::prelude::*;
 

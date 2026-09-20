@@ -110,6 +110,9 @@ Without these generator features, `complex` remains a `Bound<PyComplex>` and an
 
 ## Instructions
 
+Requires Rust 1.85 or newer. Workspace crates use Rust edition 2024; generated
+bindings can be compiled by consumers using either edition 2021 or 2024.
+
 > [!WARNING]
 > Live generation imports and introspects the requested Python modules. Imports,
 > descriptors, annotations, and package initialization can execute arbitrary code with the

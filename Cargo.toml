@@ -14,17 +14,17 @@ default-members = [
     "crates/pyo3_bindgen_engine",
     "crates/pyo3_bindgen_macros",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
 categories = ["development-tools::ffi"]
-edition = "2021"
+edition = "2024"
 keywords = ["bindgen", "ffi", "pyo3", "python"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/AndrejOrsula/pyo3_bindgen"
-rust-version = "1.83"
+rust-version = "1.85"
 version = "0.6.0"
 
 [workspace.dependencies]

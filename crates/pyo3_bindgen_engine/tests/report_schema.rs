@@ -66,10 +66,12 @@ fn checked_report_schema_tracks_the_serialized_dto() {
         required,
         BTreeSet::from(["diagnostics", "generator", "modules", "outputs", "python",])
     );
-    assert!(schema["properties"]["operation_id"]["pattern"]
-        .as_str()
-        .unwrap()
-        .contains("unavailable"));
+    assert!(
+        schema["properties"]["operation_id"]["pattern"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable")
+    );
     assert_eq!(
         serde_json::to_value(pyo3_bindgen_engine::GenerationReport::empty()).unwrap()["complete"],
         false

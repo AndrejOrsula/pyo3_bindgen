@@ -6,11 +6,11 @@ use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
 use std::{
     fs,
     io::{self, Write},
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 

@@ -16,6 +16,38 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+#[test]
+fn rust_2024_edition_and_msrv_are_consistent() {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    for required in [
+        "edition = \"2024\"",
+        "rust-version = \"1.85\"",
+        "resolver = \"3\"",
+    ] {
+        assert!(
+            manifest.contains(required),
+            "workspace must declare {required}"
+        );
+    }
+    for package in [
+        "crates/pyo3_bindgen",
+        "crates/pyo3_bindgen_engine",
+        "crates/pyo3_bindgen_cli",
+        "crates/pyo3_bindgen_macros",
+        "examples",
+    ] {
+        let manifest = fs::read_to_string(root.join(package).join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("edition.workspace = true"), "{package}");
+        assert!(
+            manifest.contains("rust-version.workspace = true"),
+            "{package}"
+        );
+    }
+    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml")).unwrap();
+    assert!(workflow.contains("MSRV: \"1.85\""));
+}
+
 /// A source-responsibility gate, not a restriction on public direct-writer capabilities.
 #[test]
 fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
@@ -274,7 +306,8 @@ fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
         "hook installer should enforce the pinned version without a user-site assumption"
     );
     assert!(
-        installer.contains("\"${PRE_COMMIT_PYTHON}\" -m pre_commit install --install-hooks --config"),
+        installer
+            .contains("\"${PRE_COMMIT_PYTHON}\" -m pre_commit install --install-hooks --config"),
         "hook installer should invoke the installed pre-commit module through its selected environment"
     );
     assert!(

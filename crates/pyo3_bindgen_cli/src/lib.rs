@@ -21,9 +21,9 @@ pub use outcome::{
 
 #[cfg(test)]
 use artifacts::{
-    artifact_identity_key, artifact_identity_path, artifact_revalidation_identity_matches,
-    conservative_casefold_identity_key, validate_windows_artifact_component, ArtifactPath,
-    ArtifactPathKind, IrArtifactOpenError,
+    ArtifactPath, ArtifactPathKind, IrArtifactOpenError, artifact_identity_key,
+    artifact_identity_path, artifact_revalidation_identity_matches,
+    conservative_casefold_identity_key, validate_windows_artifact_component,
 };
 #[cfg(all(test, windows))]
 use artifacts::{
@@ -33,10 +33,10 @@ use artifacts::{
 #[cfg(test)]
 use input::external_ir_open_failure;
 #[cfg(test)]
-use locking::{artifact_lock_keys, artifact_lock_path, open_artifact_lock, LOCK_OWNER_COUNTER};
+use locking::{LOCK_OWNER_COUNTER, artifact_lock_keys, artifact_lock_path, open_artifact_lock};
 use pyo3_bindgen::{
-    publication::{Outcome, Request, Session},
     DiagnosticSeverity, GenerationReport, OutputMetadata,
+    publication::{Outcome, Request, Session},
 };
 #[cfg(test)]
 use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
@@ -863,11 +863,13 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
         assert_eq!(report["outputs"], serde_json::json!([]));
-        assert!(report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_write_failed"));
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_write_failed")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -953,11 +955,13 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
         assert_eq!(report["outputs"].as_array().unwrap().len(), 1);
-        assert!(report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_durability_failed"));
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_durability_failed")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1040,11 +1044,13 @@ mod tests {
         assert!(report.exists());
         let report_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(report_json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "output_durability_failed"));
+        assert!(
+            report_json["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "output_durability_failed")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 

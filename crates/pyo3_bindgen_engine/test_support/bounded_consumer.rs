@@ -377,7 +377,7 @@ fn terminate_direct_child(mut child: Child) -> (io::Result<()>, io::Result<ExitS
                             format!(
                                 "direct child did not reap within {DIRECT_CHILD_REAP_TIMEOUT:?}"
                             ),
-                        ))
+                        ));
                     }
                     Err(error) => break Err(error),
                 }

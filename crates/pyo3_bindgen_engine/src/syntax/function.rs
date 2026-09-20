@@ -1,16 +1,16 @@
 use super::{
     AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
 };
-use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
+use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{
+    PyTypeInfo,
     exceptions::PyAttributeError,
     prelude::*,
     types::{
         PyDict, PyDictMethods, PyFunction, PyModule, PyModuleMethods, PyString, PyTuple, PyType,
     },
-    PyTypeInfo,
 };
 use std::str::FromStr;
 
@@ -132,137 +132,143 @@ impl Function {
         // caller can hand it to an event loop or iterate it asynchronously.
         let returns_async_handle = Self::signature_returns_async_handle(&inspect, function)?;
 
-        // Extract the signature of the function
-        if let Ok(function_signature) = Self::inspect_signature(&inspect, function) {
-            // Extract the parameters of the function
-            let mut parameters = function_signature
-                .getattr(pyo3::intern!(py, "parameters"))?
-                .call_method0(pyo3::intern!(py, "values"))?
-                .try_iter()?
-                .map(|param| {
-                    let param = param?;
+        // Retain an inspection error through fallback construction. In edition 2024,
+        // an `if let` scrutinee would be dropped before entering the fallback branch.
+        match Self::inspect_signature(&inspect, function) {
+            Ok(function_signature) => {
+                // Extract the parameters of the function
+                let mut parameters = function_signature
+                    .getattr(pyo3::intern!(py, "parameters"))?
+                    .call_method0(pyo3::intern!(py, "values"))?
+                    .try_iter()?
+                    .map(|param| {
+                        let param = param?;
 
-                    // The parameter name is taken verbatim, with no normalization and no
-                    // duplicate check, because `inspect` is only NEARLY a guarantee of
-                    // both: a source-defined parameter is NFKC by construction (CPython
-                    // normalizes identifiers at compile time, PEP 3131), so two source
-                    // parameters can never differ by normalization alone -- but a
-                    // hand-assigned `__signature__` can carry such a pair, since
-                    // `inspect.Parameter` validates its name with `str.isidentifier()`
-                    // alone, which does not normalize. The canonical-binding pass at the
-                    // end of `finalize_parameters` is the backstop for that case.
-                    let parameter_name = Ident::try_from_py(
-                        &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
-                        || format!("function '{name}' has a parameter with an empty name"),
-                    )?;
-                    let kind = ParameterKind::try_from(
-                        param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
-                    )?;
-                    let annotation = match kind {
-                        ParameterKind::VarPositional => Type::PyTuple(vec![Type::Unknown]),
-                        ParameterKind::VarKeyword => Type::Optional(Box::new(Type::PyDict {
-                            key_type: Box::new(Type::Unknown),
-                            value_type: Box::new(Type::Unknown),
-                        })),
-                        _ => {
-                            let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
-                            if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
-                                Type::Unknown
-                            } else {
-                                Self::parse_signature_annotation_or_unknown(
-                                    annotation,
-                                    signature_chain.as_deref(),
-                                    diagnostics,
-                                    &name,
-                                    format!(
-                                        "Parameter '{}' annotation of function '{}'",
-                                        parameter_name.as_py(),
-                                        name
-                                    ),
-                                )
+                        // The parameter name is taken verbatim, with no normalization and no
+                        // duplicate check, because `inspect` is only NEARLY a guarantee of
+                        // both: a source-defined parameter is NFKC by construction (CPython
+                        // normalizes identifiers at compile time, PEP 3131), so two source
+                        // parameters can never differ by normalization alone -- but a
+                        // hand-assigned `__signature__` can carry such a pair, since
+                        // `inspect.Parameter` validates its name with `str.isidentifier()`
+                        // alone, which does not normalize. The canonical-binding pass at the
+                        // end of `finalize_parameters` is the backstop for that case.
+                        let parameter_name = Ident::try_from_py(
+                            &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
+                            || format!("function '{name}' has a parameter with an empty name"),
+                        )?;
+                        let kind = ParameterKind::try_from(
+                            param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
+                        )?;
+                        let annotation = match kind {
+                            ParameterKind::VarPositional => Type::PyTuple(vec![Type::Unknown]),
+                            ParameterKind::VarKeyword => Type::Optional(Box::new(Type::PyDict {
+                                key_type: Box::new(Type::Unknown),
+                                value_type: Box::new(Type::Unknown),
+                            })),
+                            _ => {
+                                let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
+                                if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
+                                    Type::Unknown
+                                } else {
+                                    Self::parse_signature_annotation_or_unknown(
+                                        annotation,
+                                        signature_chain.as_deref(),
+                                        diagnostics,
+                                        &name,
+                                        format!(
+                                            "Parameter '{}' annotation of function '{}'",
+                                            parameter_name.as_py(),
+                                            name
+                                        ),
+                                    )
+                                }
                             }
-                        }
-                    };
+                        };
 
-                    let has_default = {
-                        let default = param.getattr(pyo3::intern!(py, "default"))?;
-                        !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
-                    };
+                        let has_default = {
+                            let default = param.getattr(pyo3::intern!(py, "default"))?;
+                            !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
+                        };
 
-                    Result::Ok(Parameter {
-                        name: parameter_name,
-                        kind,
-                        annotation,
-                        has_default,
+                        Result::Ok(Parameter {
+                            name: parameter_name,
+                            kind,
+                            annotation,
+                            has_default,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>>>()?;
 
-            // Extract the return annotation of the function
-            let return_annotation = if returns_async_handle {
-                Type::PyAny
-            } else {
-                let return_annotation =
-                    function_signature.getattr(pyo3::intern!(py, "return_annotation"))?;
-                if return_annotation.is(&function_signature.getattr(pyo3::intern!(py, "empty"))?) {
-                    Type::Unknown
+                // Extract the return annotation of the function
+                let return_annotation = if returns_async_handle {
+                    Type::PyAny
                 } else {
-                    Self::parse_signature_annotation_or_unknown(
-                        return_annotation,
-                        signature_chain.as_deref(),
-                        diagnostics,
-                        &name,
-                        format!("Return annotation of function '{name}'"),
-                    )
+                    let return_annotation =
+                        function_signature.getattr(pyo3::intern!(py, "return_annotation"))?;
+                    if return_annotation
+                        .is(&function_signature.getattr(pyo3::intern!(py, "empty"))?)
+                    {
+                        Type::Unknown
+                    } else {
+                        Self::parse_signature_annotation_or_unknown(
+                            return_annotation,
+                            signature_chain.as_deref(),
+                            diagnostics,
+                            &name,
+                            format!("Return annotation of function '{name}'"),
+                        )
+                    }
+                };
+
+                // A raw ordinary-function descriptor normally proves an instance method, but a
+                // non-positional first parameter cannot be stripped as its receiver: `*self`
+                // and `**self` are caller-visible variadics. Fall back to the same static shape
+                // used by unresolved external IR so finalization preserves the whole parameter.
+                if inferred_live_instance_method
+                    && parameters.first().is_some_and(|parameter| {
+                        !matches!(
+                            parameter.kind,
+                            ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword
+                        )
+                    })
+                {
+                    let class_path = match &typ {
+                        FunctionType::Method { class_path, .. } => class_path.clone(),
+                        _ => unreachable!("live instance inference always produces a method"),
+                    };
+                    typ = FunctionType::Method {
+                        class_path,
+                        typ: MethodType::StaticMethod,
+                    };
                 }
-            };
 
-            // A raw ordinary-function descriptor normally proves an instance method, but a
-            // non-positional first parameter cannot be stripped as its receiver: `*self`
-            // and `**self` are caller-visible variadics. Fall back to the same static shape
-            // used by unresolved external IR so finalization preserves the whole parameter.
-            if inferred_live_instance_method
-                && parameters.first().is_some_and(|parameter| {
-                    !matches!(
-                        parameter.kind,
-                        ParameterKind::PositionalOnly | ParameterKind::PositionalOrKeyword
-                    )
+                // Run the shared post-extraction parameter finalize/validate logic
+                // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
+                // factored so the IR path (`from_ir`) produces byte-identical output.
+                Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
+
+                Ok(Self {
+                    name,
+                    typ,
+                    parameters,
+                    return_annotation,
+                    docstring,
                 })
-            {
-                let class_path = match &typ {
-                    FunctionType::Method { class_path, .. } => class_path.clone(),
-                    _ => unreachable!("live instance inference always produces a method"),
-                };
-                typ = FunctionType::Method {
-                    class_path,
-                    typ: MethodType::StaticMethod,
-                };
             }
-
-            // Run the shared post-extraction parameter finalize/validate logic
-            // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
-            // factored so the IR path (`from_ir`) produces byte-identical output.
-            Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
-
-            Ok(Self {
-                name,
-                typ,
-                parameters,
-                return_annotation,
-                docstring,
-            })
-        } else {
-            Ok(Self {
-                name,
-                typ,
-                // The generated fallback invokes a receiver/class-bound dispatcher.
-                // These synthetic wildcards therefore model only caller-visible
-                // arguments, after any implicit `self`/`cls`; do not run
-                // receiver-stripping finalization over them.
-                parameters: Self::variadic_fallback_parameters(),
-                return_annotation: Type::Unknown,
-                docstring,
-            })
+            Err(_) => {
+                Ok(Self {
+                    name,
+                    typ,
+                    // The generated fallback invokes a receiver/class-bound dispatcher.
+                    // These synthetic wildcards therefore model only caller-visible
+                    // arguments, after any implicit `self`/`cls`; do not run
+                    // receiver-stripping finalization over them.
+                    parameters: Self::variadic_fallback_parameters(),
+                    return_annotation: Type::Unknown,
+                    docstring,
+                })
+            }
         }
     }
 

@@ -872,11 +872,13 @@ mod tests {
         let object = Path::from_py("pkg.mod.Widget");
         let prefixes = ImportPrefixes::new([(object.clone(), Path::from_py("pkg.mod"))]).unwrap();
         assert_eq!(prefixes.package_for(&object).unwrap().to_py(), "pkg.mod");
-        assert!(prefixes
-            .package_for(&Path::from_py("pkg.mod.Other"))
-            .unwrap_err()
-            .to_string()
-            .contains("no live import prefix"));
+        assert!(
+            prefixes
+                .package_for(&Path::from_py("pkg.mod.Other"))
+                .unwrap_err()
+                .to_string()
+                .contains("no live import prefix")
+        );
 
         let error = ImportPrefixes::new([
             (object.clone(), Path::from_py("pkg")),

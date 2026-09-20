@@ -4,7 +4,7 @@
 //! the private [`Module`] domain model, so wire compatibility can evolve without leaking
 //! serde concerns into orchestration and emission.
 
-use crate::{schema::SchemaIr, schema_validation::validate_schema, syntax::Module, Config, Result};
+use crate::{Config, Result, schema::SchemaIr, schema_validation::validate_schema, syntax::Module};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Private acquisition state for incremental external-IR registration.

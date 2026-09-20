@@ -1,8 +1,8 @@
 #[cfg(windows)]
 use pyo3_bindgen_engine::TextArtifact;
 use pyo3_bindgen_engine::{
-    stable_hash, ArtifactDurability, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata,
-    RustArtifact, SchemaIr,
+    ArtifactDurability, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata, RustArtifact,
+    SchemaIr, stable_hash,
 };
 use quote::quote;
 use std::{
@@ -367,8 +367,8 @@ struct FileDacl {
 fn file_dacl(path: &Path) -> FileDacl {
     use std::{mem::size_of, ptr, slice};
     use windows_sys::Win32::Security::{
-        GetAce, GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACE_HEADER,
-        ACL, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SE_DACL_PROTECTED,
     };
 
     let mut descriptor = file_security_descriptor(path, DACL_SECURITY_INFORMATION);
@@ -482,9 +482,9 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
     use std::mem::size_of;
     use windows_sys::Win32::{
         Security::{
-            AddAccessAllowedAce, GetLengthSid, InitializeAcl, InitializeSecurityDescriptor,
-            SetFileSecurityW, SetSecurityDescriptorDacl, ACL, ACL_REVISION,
-            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_DESCRIPTOR,
+            ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetLengthSid,
+            InitializeAcl, InitializeSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
+            SECURITY_DESCRIPTOR, SetFileSecurityW, SetSecurityDescriptorDacl,
         },
         Storage::FileSystem::FILE_ALL_ACCESS,
     };
@@ -769,10 +769,12 @@ fn text_check_rejects_a_symlink_without_following_it() {
 
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("symbolic link"));
-    assert!(std::fs::symlink_metadata(&output)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 
@@ -793,10 +795,12 @@ fn text_check_rejects_a_unix_socket_without_opening_it() {
 
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("not a regular file"));
-    assert!(std::fs::symlink_metadata(&output)
-        .unwrap()
-        .file_type()
-        .is_socket());
+    assert!(
+        std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
     drop(listener);
     let _ = std::fs::remove_dir_all(directory);
 }
@@ -938,10 +942,12 @@ fn rust_artifact_refuses_a_symlink_destination() {
         std::fs::read_to_string(&target).unwrap(),
         "must stay unchanged"
     );
-    assert!(std::fs::symlink_metadata(&output)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 

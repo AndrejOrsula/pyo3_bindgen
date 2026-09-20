@@ -19,11 +19,7 @@ fn temp_dir() -> std::path::PathBuf {
 }
 
 fn expected_file_publication_exit_code() -> i32 {
-    if cfg!(unix) {
-        0
-    } else {
-        3
-    }
+    if cfg!(unix) { 0 } else { 3 }
 }
 
 #[test]

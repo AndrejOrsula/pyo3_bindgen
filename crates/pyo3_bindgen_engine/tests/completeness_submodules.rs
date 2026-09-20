@@ -172,11 +172,13 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
             .any(|module| module.name == good_path),
         "the importable discovered child must still be emitted"
     );
-    assert!(!generated
-        .report
-        .modules
-        .iter()
-        .any(|module| module.name == broken_path));
+    assert!(
+        !generated
+            .report
+            .modules
+            .iter()
+            .any(|module| module.name == broken_path)
+    );
 
     let attempted_paths = generated
         .report
@@ -334,11 +336,13 @@ fn explicitly_included_discovered_submodule_code_is_imported() {
         .generate_with_report()
         .expect("the explicitly included child should generate");
     let child_path = format!("{}.test", package.name);
-    assert!(generated
-        .report
-        .modules
-        .iter()
-        .any(|module| module.name == child_path));
+    assert!(
+        generated
+            .report
+            .modules
+            .iter()
+            .any(|module| module.name == child_path)
+    );
     assert!(generated.report.diagnostics.iter().any(|diagnostic| {
         diagnostic.code == "discovery_submodule_emitted"
             && diagnostic.path.as_deref() == Some(child_path.as_str())
@@ -409,7 +413,9 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
     assert_eq!(failed_outcomes.len(), 1);
     assert_eq!(failed_outcomes[0].code, "discovery_submodule_failed");
     assert_eq!(failed_outcomes[0].severity, DiagnosticSeverity::Warning);
-    assert!(failed_outcomes[0]
-        .message
-        .contains("intentional shadowed recovery failure"));
+    assert!(
+        failed_outcomes[0]
+            .message
+            .contains("intentional shadowed recovery failure")
+    );
 }

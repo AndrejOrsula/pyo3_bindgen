@@ -6,10 +6,10 @@
 //! methods are deliberately kept out of this module; they are consumed by `emission`.
 
 use crate::{
+    Config, Result,
     planning::ImportPrefixes,
     report::{DiagnosticCode, DiscoveryOutcome, DomainDiagnostic},
     syntax::{Class, Import, ImportMode, Module, Path},
-    Config, Result,
 };
 use itertools::Itertools;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1672,11 +1672,11 @@ fn collect_module_diagnostics(modules: &[Module], diagnostics: &mut Vec<DomainDi
 mod tests {
     use super::*;
     use crate::{
+        Config,
         schema::{
             ClassIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ModuleIr,
             ParameterIr, ParameterKindIr,
         },
-        Config,
     };
 
     fn representative_external_module() -> Module {
@@ -1826,10 +1826,12 @@ mod tests {
             assert!(plan.all_types().len() >= 3);
             assert_eq!(plan.emit_root_support(), kind == SourceKind::ExternalIr);
             if kind == SourceKind::Live {
-                assert!(graph.modules()[0]
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.code.as_str() == "attribute_access_failed"));
+                assert!(
+                    graph.modules()[0]
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.code.as_str() == "attribute_access_failed")
+                );
             }
         }
     }

@@ -8,7 +8,8 @@ code checked in from an older release must be regenerated.
 
 - Generated bindings target the PyO3 `0.29` API and the workspace pins
   `pyo3 = 0.29.2`.
-- The Rust MSRV is 1.83. Release CI checks Rust 1.83, stable, and beta; package
+- All workspace crates use Rust edition 2024. The Rust MSRV is 1.85 (raised from
+  1.83). Release CI checks Rust 1.85, stable, and beta; package
   publication is reproducibly pinned to Rust/Cargo 1.97.0 and CPython 3.10.21.
 - The live-introspection surface targets CPython 3.8 through 3.14. Routine CI
   configures 3.8, 3.10, 3.14, and free-threaded 3.14 on Linux. Windows GNU/MSVC

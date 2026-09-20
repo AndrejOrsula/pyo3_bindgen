@@ -2,7 +2,7 @@ use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
     MethodType, Path, Property, PropertyOwner,
 };
-use crate::{planning::Type, report::DomainDiagnostic, Config, Result};
+use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
 use itertools::Itertools;
 use pyo3::prelude::*;
 
@@ -2224,9 +2224,7 @@ impl Class {
                     self.name.to_py(),
                     format!(
                         "Inherited member '{name}' of '{}' is declared by {} ancestors, but its MRO-nearest declarer '{}' is not a resolvable class trait (out of scope, an enum, or a type-var); no inherent forwarder is emitted, so calling `.{name}(...)` may be ambiguous across the other ancestors' `*Methods` traits.",
-                        self.name,
-                        collision.declarer_count,
-                        winner_base,
+                        self.name, collision.declarer_count, winner_base,
                     ),
                 );
                 continue;
@@ -2312,16 +2310,16 @@ impl Class {
         for collision in &inherited_members.collisions {
             let name = &collision.name;
             crate::report::warn(
-                    diagnostics,
-                    "class_ambiguous_without_forwarders",
-                    self.name.to_py(),
-                    format!(
-                        "Inherited member '{name}' of '{}' is declared by multiple ancestors, but inherent forwarders are disabled, so calling `.{name}(...)` on a '{}' is ambiguous (E0034) for a consumer importing more than one ancestor `*Methods` trait. Call it through a specific trait, e.g. `<{} as ...Methods>::{name}(...)`.",
-                        self.name,
-                        self.name.name(),
-                        self.name.name(),
-                    ),
-                );
+                diagnostics,
+                "class_ambiguous_without_forwarders",
+                self.name.to_py(),
+                format!(
+                    "Inherited member '{name}' of '{}' is declared by multiple ancestors, but inherent forwarders are disabled, so calling `.{name}(...)` on a '{}' is ambiguous (E0034) for a consumer importing more than one ancestor `*Methods` trait. Call it through a specific trait, e.g. `<{} as ...Methods>::{name}(...)`.",
+                    self.name,
+                    self.name.name(),
+                    self.name.name(),
+                ),
+            );
         }
     }
 
@@ -2893,8 +2891,11 @@ mod forwarder_planning_tests {
                 .unwrap();
                 MEMBER_GENERATION_CALLS.with(|calls| calls.set(0));
                 let generated = codegen.generate_with_report().unwrap();
-                assert_eq!(MEMBER_GENERATION_CALLS.with(std::cell::Cell::get), 5,
-                    "three own-member generations plus two ordered ancestor validations; {method_count} collisions, forwarders={enabled}");
+                assert_eq!(
+                    MEMBER_GENERATION_CALLS.with(std::cell::Cell::get),
+                    5,
+                    "three own-member generations plus two ordered ancestor validations; {method_count} collisions, forwarders={enabled}"
+                );
                 assert_eq!(generated.report.diagnostics.iter().filter(|diagnostic| diagnostic.code == "class_ambiguous_without_forwarders").count(),
                     if enabled { 0 } else { method_count });
             }

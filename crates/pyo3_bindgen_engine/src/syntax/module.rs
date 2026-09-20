@@ -1,11 +1,11 @@
-use super::naming::{rust_ident, NameAllocator, SymbolKind, SymbolTable};
+use super::naming::{NameAllocator, SymbolKind, SymbolTable, rust_ident};
 use super::{
     AttributeVariant, Class, Function, FunctionImplementation, FunctionType, Ident, Import,
     ImportMode, Path, Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
 use crate::{
-    report::{DomainDiagnostic, GeneratedCounts, ModuleReport},
     Config, Result,
+    report::{DomainDiagnostic, GeneratedCounts, ModuleReport},
 };
 use itertools::Itertools;
 use pyo3::prelude::*;

@@ -174,13 +174,15 @@ mod tests {
         .expect("strict live arguments parse");
         assert!(strict.strict_completeness);
 
-        assert!(CliArgs::try_parse_from([
-            "pyo3_bindgen",
-            "--ir",
-            "schema.json",
-            "--strict-completeness",
-        ])
-        .is_err());
+        assert!(
+            CliArgs::try_parse_from([
+                "pyo3_bindgen",
+                "--ir",
+                "schema.json",
+                "--strict-completeness",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

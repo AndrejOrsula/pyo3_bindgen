@@ -6,9 +6,9 @@
 
 #[cfg(test)]
 pub(crate) use pyo3_bindgen::{
-    artifact_identity_key, artifact_identity_path, artifact_revalidation_identity_matches,
-    conservative_casefold_identity_key, validate_windows_artifact_component, ArtifactPath,
-    ArtifactPathKind, IrArtifactOpenError,
+    ArtifactPath, ArtifactPathKind, IrArtifactOpenError, artifact_identity_key,
+    artifact_identity_path, artifact_revalidation_identity_matches,
+    conservative_casefold_identity_key, validate_windows_artifact_component,
 };
 
 #[cfg(all(test, windows))]

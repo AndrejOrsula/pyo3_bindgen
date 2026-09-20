@@ -212,11 +212,11 @@ pub fn with_suppressed_python_output<T>(
             drop(value);
             Err(error.into())
         }
-        (Err(callback_error), Err(cleanup_error)) => Err(crate::PyBindgenError::CodegenError(
-            format!(
+        (Err(callback_error), Err(cleanup_error)) => {
+            Err(crate::PyBindgenError::CodegenError(format!(
                 "Python output callback failed: {callback_error}; stream restoration failed: {cleanup_error}"
-            ),
-        )),
+            )))
+        }
     }
 }
 
@@ -330,8 +330,9 @@ mod tests {
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule};
     use std::{
         sync::{
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
-            mpsc, Arc, Mutex,
+            mpsc,
         },
         time::Duration,
     };

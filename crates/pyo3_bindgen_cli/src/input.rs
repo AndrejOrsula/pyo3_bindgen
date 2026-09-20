@@ -4,7 +4,7 @@
 //! edge and returns the engine's transport-neutral `SchemaIr` value.
 
 use crate::outcome::{OperationCode, OperationFailure};
-use pyo3_bindgen::{publication, GenerationReport, IrArtifactOpenError};
+use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, publication};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -883,9 +883,11 @@ mod tests {
             serde_json::from_slice(&snapshot.raw_bytes).unwrap()
         );
         assert_eq!(snapshot.sha256.len(), "sha256:".len() + 64);
-        assert!(snapshot.sha256[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit()));
+        assert!(
+            snapshot.sha256[7..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
         assert_eq!(
             snapshot.sha256,
             "sha256:4489b472b977b07cbc2d63195abc8d4842e592bdeeac2aadb2ddf59805a19ce0"

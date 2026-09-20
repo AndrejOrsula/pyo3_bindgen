@@ -3,10 +3,10 @@ use pyo3_bindgen_engine::{
     BindingSource, Codegen, Config, LiveModules, ModuleIr, PyBindgenResult, SchemaIr,
 };
 use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -240,9 +240,11 @@ fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
     let error = result
         .expect("interior NUL must not panic")
         .expect_err("interior NUL must be rejected");
-    assert!(error
-        .to_string()
-        .contains("module name contains a NUL byte"));
+    assert!(
+        error
+            .to_string()
+            .contains("module name contains a NUL byte")
+    );
 }
 
 #[test]
@@ -503,9 +505,11 @@ fn embedded_source_cannot_change_registered_module_identity() {
         .module_from_str("__name__ = 'renamed_by_source'", "expected_source_name")
         .expect_err("source-mutated module identity must be rejected");
 
-    assert!(error
-        .to_string()
-        .contains("live module resolved to 'renamed_by_source', expected 'expected_source_name'"));
+    assert!(
+        error.to_string().contains(
+            "live module resolved to 'renamed_by_source', expected 'expected_source_name'"
+        )
+    );
 }
 
 #[test]
@@ -522,9 +526,11 @@ fn recursively_discovered_live_module_cannot_be_registered_again() {
         .module_name("html.entities")
         .expect_err("discovered submodule must count as registered");
 
-    assert!(error
-        .to_string()
-        .contains("duplicate live module path 'html.entities'"));
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate live module path 'html.entities'")
+    );
 }
 
 #[test]
@@ -541,9 +547,11 @@ fn live_package_cannot_rediscover_an_already_registered_child() {
         .module_name("html")
         .expect_err("package must not silently merge a registered child");
 
-    assert!(error
-        .to_string()
-        .contains("duplicate live module path 'html.entities'"));
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate live module path 'html.entities'")
+    );
 }
 
 #[test]

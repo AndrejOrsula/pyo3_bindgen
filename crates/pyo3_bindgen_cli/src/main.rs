@@ -1,6 +1,6 @@
-use clap::{error::ErrorKind, Parser};
+use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen_cli::{
-    init_observability, run_cli_detailed, run_name_plan_detailed, CliArgs, ExitClass, OperationCode,
+    CliArgs, ExitClass, OperationCode, init_observability, run_cli_detailed, run_name_plan_detailed,
 };
 use std::process::ExitCode;
 

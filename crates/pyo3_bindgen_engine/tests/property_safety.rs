@@ -1601,7 +1601,7 @@ fn assert_generated_annotation_bindings_run(generated: &str) {
             r#"[package]
 name = "pyo3_bindgen_property_safety_fixture"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]

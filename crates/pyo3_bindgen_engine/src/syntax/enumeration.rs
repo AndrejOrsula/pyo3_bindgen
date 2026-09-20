@@ -1,8 +1,8 @@
 use super::{Ident, ImportMode, Path};
 use crate::{
+    Config, Result,
     report::{DomainDiagnostic, EnumAliasReport, EnumReport, EnumVariantReport},
     runtime_sentinels::{self, StdlibModule},
-    Config, Result,
 };
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -432,7 +432,7 @@ impl PyEnum {
                 values.iter().all(|value| seen.insert(*value))
             })
             .filter(|values| {
-                // Rust 1.83 does not support `repr(i128)`/`repr(u128)` on enums.
+                // Rust 1.85 does not support `repr(i128)`/`repr(u128)` on enums.
                 // Preserve explicit value ordering whenever one stable 64-bit repr can
                 // represent the complete set; mixed negative + above-i64 values degrade
                 // rather than violating the workspace MSRV.

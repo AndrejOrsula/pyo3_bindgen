@@ -17,12 +17,12 @@
 //! retained only as the best-effort partial-setup or panic/unwind fallback.
 
 use crate::{
+    Config, PyBindgenError, Result,
     planning::{ImportPrefixes, Path},
     report::{
         DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, PythonMetadata,
     },
     syntax::{Ident, Module},
-    Config, PyBindgenError, Result,
 };
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap as HashMap;

@@ -1,5 +1,5 @@
 use super::{Ident, Path};
-use crate::{report::DomainDiagnostic, Config, Result};
+use crate::{Config, Result, report::DomainDiagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct TypeVar {
@@ -37,21 +37,24 @@ impl TypeVar {
                         format!(
                             "Type variable '{}' is an invalid Rust ident for a type alias name. Renamed to '{}'.",
                             self.name,
-                            self.name.parent().unwrap_or_default().join(&new_name.into())
+                            self.name
+                                .parent()
+                                .unwrap_or_default()
+                                .join(&new_name.into())
                         ),
                     );
                     ident
                 }
             } else {
                 crate::report::warn(
-                        diagnostics,
-                        "type_var_invalid_ident_skipped",
-                        self.name.to_py(),
-                        format!(
-                            "Type variable '{}' is an invalid Rust ident for a type alias name. Renaming failed. Bindings will not be generated.",
-                            self.name
-                        ),
-                    );
+                    diagnostics,
+                    "type_var_invalid_ident_skipped",
+                    self.name.to_py(),
+                    format!(
+                        "Type variable '{}' is an invalid Rust ident for a type alias name. Renaming failed. Bindings will not be generated.",
+                        self.name
+                    ),
+                );
                 return Ok(proc_macro2::TokenStream::new());
             }
         };

@@ -50,8 +50,7 @@ fn preloaded_module_contract_is_enforced_in_a_fresh_process() {
         .filter(|token| *token == CHILD_SUCCESS_MARKER)
         .count();
     assert!(
-        output.status.success()
-            && success_markers == 1,
+        output.status.success() && success_markers == 1,
         "fresh-process contract probe failed:\nstatus: {}\nworking directory: {}\nstdout report: {}\nstderr report: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         working_directory.path().display(),

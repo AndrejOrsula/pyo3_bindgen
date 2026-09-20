@@ -231,11 +231,7 @@ fn output_text(output: &Output) -> String {
 }
 
 fn expected_file_publication_exit_code() -> i32 {
-    if cfg!(unix) {
-        0
-    } else {
-        3
-    }
+    if cfg!(unix) { 0 } else { 3 }
 }
 
 fn expected_applicability_exit_code(control: &str) -> i32 {

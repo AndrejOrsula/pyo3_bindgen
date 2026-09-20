@@ -574,11 +574,13 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
     assert_eq!(report.modules[0].enums[1].kind, "Flag");
     assert_eq!(report.outputs.len(), 1);
     assert_eq!(report.outputs[0].kind, "token_stream");
-    assert!(report
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == "enum_flag_fallback"
-            && diagnostic.path.as_deref() == Some("mod_bindgen_report.LegacyPermission")));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "enum_flag_fallback"
+                && diagnostic.path.as_deref() == Some("mod_bindgen_report.LegacyPermission"))
+    );
     assert!(
         !report
             .diagnostics
@@ -607,8 +609,10 @@ fn bindgen_generated_output_contains_matching_provenance() {
         .find(|module| module.name == "mod_bindgen_provenance")
         .unwrap();
     assert!(generated_code.contains("pub const PYO3_BINDGEN_GENERATOR_VERSION"));
-    assert!(generated_code
-        .contains("pub const PYO3_BINDGEN_MODULE_NAME: &str = \"mod_bindgen_provenance\""));
+    assert!(
+        generated_code
+            .contains("pub const PYO3_BINDGEN_MODULE_NAME: &str = \"mod_bindgen_provenance\"")
+    );
     assert!(generated_code.contains(&format!(
         "pub const PYO3_BINDGEN_INPUT_HASH: &str = \"{}\"",
         module_report.input_hash
@@ -736,22 +740,28 @@ fn bindgen_report_tracks_generation_time_renames() {
         .generate_with_report()
         .unwrap();
 
-    assert!(generated
-        .report
-        .diagnostics
-        .iter()
-        .any(
-            |diagnostic| diagnostic.code == "function_invalid_ident_renamed"
-                && diagnostic.path.as_deref() == Some("mod_bindgen_generation_report.bad-function")
-        ));
-    assert!(generated
-        .report
-        .diagnostics
-        .iter()
-        .any(
-            |diagnostic| diagnostic.code == "class_invalid_ident_renamed"
-                && diagnostic.path.as_deref() == Some("mod_bindgen_generation_report.bad-class")
-        ));
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code == "function_invalid_ident_renamed"
+                    && diagnostic.path.as_deref()
+                        == Some("mod_bindgen_generation_report.bad-function")
+            )
+    );
+    assert!(
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code == "class_invalid_ident_renamed"
+                    && diagnostic.path.as_deref()
+                        == Some("mod_bindgen_generation_report.bad-class")
+            )
+    );
 
     let generated_code =
         prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
@@ -1402,7 +1412,7 @@ fn generated_fixture_compiles_and_runs() {
             r#"[package]
 name = "pyo3_bindgen_runtime_smoke"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [dependencies]
@@ -1556,7 +1566,7 @@ fn generated_enum_fixture_compiles_and_runs() {
             r#"[package]
 name = "pyo3_bindgen_enum_runtime_smoke"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [dependencies]
@@ -1692,7 +1702,7 @@ fn generated_flag_enum_fixture_compiles_and_runs() {
             r#"[package]
 name = "pyo3_bindgen_flag_runtime_smoke"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [dependencies]
@@ -2062,7 +2072,7 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             r#"[package]
 name = "pyo3_bindgen_live_owner_local_forwarder"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]
@@ -2609,7 +2619,7 @@ fn dedup_wrapper_api_compiles_and_runs_with_into_py_object_ext_in_scope() {
             r#"[package]
 name = "pyo3_bindgen_dedup_oracle"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [dependencies]
@@ -2804,7 +2814,7 @@ fn live_dedup_hierarchy_compiles_and_runs() {
             r#"[package]
 name = "pyo3_bindgen_dedup_rt_smoke"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [dependencies]

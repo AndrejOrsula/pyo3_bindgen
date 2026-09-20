@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
-use bounded_consumer::{OwnedTempDir, CARGO_COMMAND_TIMEOUT};
+use bounded_consumer::{CARGO_COMMAND_TIMEOUT, OwnedTempDir};
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
 fn empty_module(name: &str, is_package: bool) -> ModuleIr {
@@ -156,9 +156,11 @@ fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
     let error = codegen
         .generate()
         .expect_err("duplicate module paths must fail at terminal generation");
-    assert!(error
-        .to_string()
-        .contains("duplicate module path 'duplicate'"));
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate module path 'duplicate'")
+    );
 
     let context = ExternalIrSourceContext::bounded(
         format!("sha256:{}", "c".repeat(64)),
@@ -191,9 +193,11 @@ fn empty_external_ir_is_rejected_at_terminal_generation() {
     let error = codegen
         .generate()
         .expect_err("empty external IR must fail at terminal generation");
-    assert!(error
-        .to_string()
-        .contains("There are no modules for which to generate bindings"));
+    assert!(
+        error
+            .to_string()
+            .contains("There are no modules for which to generate bindings")
+    );
 }
 
 #[test]
@@ -2816,10 +2820,12 @@ fn authored_parent_metadata_survives_dotted_child_in_either_order() {
             .find(|module| module.name == "pkg")
             .unwrap();
         assert_eq!(root.input_kind, "external_ir");
-        assert!(generated
-            .tokens
-            .to_string()
-            .contains("Authored package documentation."));
+        assert!(
+            generated
+                .tokens
+                .to_string()
+                .contains("Authored package documentation.")
+        );
         assert!(generated.report.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "function_self_parameter_renamed"
                 && diagnostic.path.as_deref() == Some("pkg.root_value")
@@ -4815,9 +4821,11 @@ fn empty_external_ir_parameter_name_is_rejected() {
         .generate()
         .expect_err("empty parameter names must fail before identifier lowering");
 
-    assert!(error
-        .to_string()
-        .contains("parameter name must be non-empty"));
+    assert!(
+        error
+            .to_string()
+            .contains("parameter name must be non-empty")
+    );
 }
 
 #[test]
@@ -4946,9 +4954,11 @@ fn duplicate_external_ir_variadic_kinds_are_rejected() {
         .generate()
         .expect_err("multiple variadic positional parameters must be rejected");
 
-    assert!(error
-        .to_string()
-        .contains("multiple variadic positional parameters"));
+    assert!(
+        error
+            .to_string()
+            .contains("multiple variadic positional parameters")
+    );
 }
 
 #[test]
@@ -7327,7 +7337,7 @@ fn assert_ir_source_compiles(source: &str, tag: &str) {
             r#"[package]
 name = "pyo3_bindgen_enum_fallback_fixture"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]
@@ -7382,7 +7392,7 @@ fn assert_ir_source_runs(source: &str, tag: &str) {
             r#"[package]
 name = "pyo3_bindgen_{tag}_fixture"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [workspace]

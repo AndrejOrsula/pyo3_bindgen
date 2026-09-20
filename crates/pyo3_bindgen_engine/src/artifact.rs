@@ -511,7 +511,7 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
     use windows_sys::Win32::{
         Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
         Security::SECURITY_ATTRIBUTES,
-        Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL},
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
     };
 
     let mut security_descriptor = destination.map(windows_dacl).transpose()?.flatten();
@@ -562,7 +562,7 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
     use std::{mem::size_of, ptr};
     use windows_sys::Win32::{
         Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED},
-        Security::{GetFileSecurityW, DACL_SECURITY_INFORMATION},
+        Security::{DACL_SECURITY_INFORMATION, GetFileSecurityW},
     };
 
     let path = windows_path(path)?;
@@ -633,7 +633,7 @@ fn replace_file(
 ) -> Result<(), ReplaceFailure> {
     use std::ptr;
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, ReplaceFileW, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
     };
 
     let staged = windows_path(staged).map_err(ReplaceFailure::unchanged)?;
@@ -794,9 +794,11 @@ mod replace_failure_tests {
         assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
         assert!(error.to_string().contains("staged replacement preserved"));
         assert!(error.to_string().contains(&staged.display().to_string()));
-        assert!(error
-            .to_string()
-            .contains("original destination may have moved"));
+        assert!(
+            error
+                .to_string()
+                .contains("original destination may have moved")
+        );
         assert!(error.to_string().contains("inherited metadata"));
         assert!(!error.to_string().contains("destination may be absent"));
         let _ = std::fs::remove_dir_all(staged.parent().unwrap());

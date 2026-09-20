@@ -1,8 +1,8 @@
 //! Parsing of procedural macro arguments.
 
 use syn::{
-    parse::{Parse, ParseStream, Result},
     LitStr,
+    parse::{Parse, ParseStream, Result},
 };
 
 /// Arguments for the `import_python` procedural macro.

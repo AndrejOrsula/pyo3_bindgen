@@ -848,7 +848,7 @@ pub(crate) fn inspect_isroutine(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[cfg(not(any(PyPy, GraalPy)))]
     fn unstable_finalizer_globals<'py>(

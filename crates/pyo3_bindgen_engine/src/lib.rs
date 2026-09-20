@@ -50,14 +50,15 @@ pub fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
 
 #[doc(hidden)]
 pub use publication::{
-    artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
+    ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass,
+    IrArtifactOpenError, OperationCode, OperationFailure, PublicationAttempt, PublicationPlan,
+    PublicationPolicy, PublicationSession, PublicationTarget, PublicationTargets,
+    ReportWriteAttempt, RunFailure, RunOutcome, RunState, artifact_identity_key,
+    artifact_identity_path, artifact_lock_keys, artifact_lock_path,
     artifact_revalidation_identity_matches, conservative_casefold_identity_key,
     existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
-    validate_windows_artifact_component, ArtifactLockSet, ArtifactPath, ArtifactPathKind,
-    ArtifactPaths, CurrentArtifactIdentity, DeliveryDurability, DeliveryKind, DeliveryReceipt,
-    DeliveryState, ExitClass, IrArtifactOpenError, OperationCode, OperationFailure,
-    PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession, PublicationTarget,
-    PublicationTargets, ReportWriteAttempt, RunFailure, RunOutcome, RunState,
+    validate_windows_artifact_component,
 };
 
 /// Publication fault injection and lock-owner instrumentation for this workspace's own tests.
@@ -68,8 +69,8 @@ pub use publication::{
 #[cfg(feature = "internal-test-hooks")]
 #[doc(hidden)]
 pub use publication::{
-    inject_output_publication_failure_once, inject_report_publication_failure_once,
-    TestPublicationFailure, LOCK_OWNER_COUNTER,
+    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_output_publication_failure_once,
+    inject_report_publication_failure_once,
 };
 #[cfg(windows)]
 #[doc(hidden)]
@@ -78,9 +79,9 @@ pub use publication::{
     windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
 };
 pub use report::{
-    stable_hash, DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport,
-    GeneratedCounts, GenerationDiagnostic, GenerationReport, GenerationReportDocument,
-    GeneratorMetadata, ModuleReport, OutputMetadata, PythonMetadata,
+    DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport, GeneratedCounts,
+    GenerationDiagnostic, GenerationReport, GenerationReportDocument, GeneratorMetadata,
+    ModuleReport, OutputMetadata, PythonMetadata, stable_hash,
 };
 pub use resource::{
     GenerationBudget, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,

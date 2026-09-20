@@ -1,11 +1,11 @@
 use crate::{
+    BindingSource, Config, GenerationBudget, PyBindgenError, Result, SchemaSource,
     emission::EmissionPolicy,
-    normalized::{normalize, AcquisitionFacts, NormalizationInput, SourceKind},
+    normalized::{AcquisitionFacts, NormalizationInput, SourceKind, normalize},
     report::{DomainDiagnostic, GenerationReport, OutputMetadata},
     resource::{BudgetTracker, ResourcePhase, StructuralResources},
     schema::SchemaIr,
     syntax::{Module, Path},
-    BindingSource, Config, GenerationBudget, PyBindgenError, Result, SchemaSource,
 };
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -873,7 +873,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
     fn execution_accounting_counts_terminal_work_exactly() {

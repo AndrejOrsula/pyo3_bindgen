@@ -1,6 +1,6 @@
 //! Deterministic operation correlation identity.
 
-use crate::{normalized::NormalizedGraph, Config, Result};
+use crate::{Config, Result, normalized::NormalizedGraph};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct OperationId(String);

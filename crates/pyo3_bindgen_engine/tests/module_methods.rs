@@ -174,7 +174,7 @@ fn generated_module_bound_methods_compile_and_run() {
             [package]
             name = "pyo3_bindgen_module_methods_runtime"
             version = "0.0.0"
-            edition = "2021"
+            edition = "2024"
             publish = false
 
             [dependencies]
@@ -297,7 +297,7 @@ fn partial_callables_use_annotation_source_globals() {
             [package]
             name = "pyo3_bindgen_partial_annotations_runtime"
             version = "0.0.0"
-            edition = "2021"
+            edition = "2024"
             publish = false
 
             [dependencies]
@@ -625,7 +625,7 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
             [package]
             name = "pyo3_bindgen_async_signatureless_runtime"
             version = "0.0.0"
-            edition = "2021"
+            edition = "2024"
             publish = false
 
             [dependencies]
@@ -1164,7 +1164,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             [package]
             name = "pyo3_bindgen_postponed_shadow_runtime"
             version = "0.0.0"
-            edition = "2021"
+            edition = "2024"
             publish = false
 
             [dependencies]
