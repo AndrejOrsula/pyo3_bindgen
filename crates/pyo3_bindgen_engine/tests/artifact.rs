@@ -1,8 +1,8 @@
 #[cfg(windows)]
 use pyo3_bindgen_engine::TextArtifact;
 use pyo3_bindgen_engine::{
-    ArtifactDurability, ArtifactStatus, Codegen, Config, ModuleIr, OutputMetadata, RustArtifact,
-    SchemaIr, stable_hash,
+    ArtifactDurability, ArtifactStatus, ArtifactUpdate, Codegen, Config, ModuleIr, OutputMetadata,
+    RustArtifact, SchemaIr, stable_hash,
 };
 use quote::quote;
 use std::{
@@ -58,6 +58,111 @@ fn codegen() -> Codegen {
     )
     .modules_from_ir(empty_schema())
     .unwrap()
+}
+
+#[test]
+fn codegen_build_if_changed_preserves_bytes_metadata_and_report() {
+    let directory = temp_dir("build_if_changed_current");
+    let output = directory.join("bindings.rs");
+    let report = codegen().build_with_report(&output).unwrap();
+    let bytes = std::fs::read(&output).unwrap();
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    std::fs::File::options()
+        .write(true)
+        .open(&output)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let before = std::fs::metadata(&output).unwrap();
+
+    let updated = codegen().build_if_changed_with_report(&output).unwrap();
+
+    let after = std::fs::metadata(&output).unwrap();
+    assert_eq!(updated.update(), ArtifactUpdate::Unchanged);
+    assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(
+        serde_json::to_value(updated.report()).unwrap(),
+        serde_json::to_value(report).unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            (before.dev(), before.ino(), before.mode()),
+            (after.dev(), after.ino(), after.mode())
+        );
+        codegen().build(&output).unwrap();
+        assert_ne!(
+            std::fs::metadata(&output).unwrap().ino(),
+            after.ino(),
+            "ordinary build must still replace equal bytes"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn codegen_build_if_changed_creates_missing_and_replaces_arbitrary_drift() {
+    let directory = temp_dir("build_if_changed_drift");
+    let output = directory.join("nested/bindings.rs");
+    assert_eq!(
+        codegen().build_if_changed(&output).unwrap(),
+        ArtifactUpdate::Replaced
+    );
+    let expected = std::fs::read(&output).unwrap();
+    for drift in [
+        Vec::new(),
+        vec![b'x'],
+        vec![0xff; expected.len()],
+        vec![0; expected.len() + 1],
+    ] {
+        std::fs::write(&output, drift).unwrap();
+        assert_eq!(
+            codegen().build_if_changed(&output).unwrap(),
+            ArtifactUpdate::Replaced
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), expected);
+    }
+    assert_eq!(
+        codegen().build_if_changed(&output).unwrap(),
+        ArtifactUpdate::Unchanged
+    );
+    assert_eq!(
+        std::fs::read_dir(output.parent().unwrap()).unwrap().count(),
+        1,
+        "staging files must be cleaned up"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn codegen_build_if_changed_rejects_equal_symlink_and_special_file() {
+    use std::os::unix::fs::symlink;
+    let directory = temp_dir("build_if_changed_rejection");
+    let target = directory.join("target.rs");
+    codegen().build(&target).unwrap();
+    let expected = std::fs::read(&target).unwrap();
+    let output = directory.join("bindings.rs");
+    symlink(&target, &output).unwrap();
+    assert!(
+        codegen()
+            .build_if_changed(&output)
+            .unwrap_err()
+            .to_string()
+            .contains("symbolic link")
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), expected);
+    std::fs::remove_file(&output).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    assert!(codegen().build_if_changed(&output).is_err());
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

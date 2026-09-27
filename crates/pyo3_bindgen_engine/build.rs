@@ -16,10 +16,12 @@ fn main() {
         .expect("Cargo must provide CARGO_MANIFEST_DIR to build scripts");
     for directory in manifest_dir.ancestors() {
         let manifest_path = directory.join("Cargo.toml");
-        println!("cargo:rerun-if-changed={}", manifest_path.display());
         let Ok(manifest) = std::fs::read_to_string(&manifest_path) else {
             continue;
         };
+        // A missing tracked file makes Cargo rerun this script on every invocation.
+        // Ancestors without manifests are lookup gaps, not build inputs.
+        println!("cargo:rerun-if-changed={}", manifest_path.display());
         if let Some(version) = build_support::parse_pyo3_version(&manifest) {
             println!("cargo:rustc-env=PYO3_BINDGEN_PYO3_VERSION={version}");
             break;

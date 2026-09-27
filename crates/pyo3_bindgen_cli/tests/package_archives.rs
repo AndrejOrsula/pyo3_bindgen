@@ -58,6 +58,7 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--strict-completeness",
     "--version",
     "--warning-budget",
+    "--write-if-changed",
 ];
 // Keep these fixtures inside the CLI package: this integration test is shipped in the CLI
 // archive and must not reach back into a sibling source package when that archive is unpacked.
@@ -1038,6 +1039,45 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
         std::fs::metadata(&report_path).is_ok(),
         "packaged CLI should publish a generation report"
     );
+
+    let expected_bytes = std::fs::read(&output_path).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&output_path)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800)),
+        )
+        .unwrap();
+    let before = std::fs::metadata(&output_path).unwrap();
+    let conditional_report = root.path().join("conditional-report.json");
+    let mut conditional = Command::new(&executable);
+    conditional
+        .arg("--ir")
+        .arg(&ir)
+        .arg("--output")
+        .arg(&output_path)
+        .arg("--write-if-changed")
+        .arg("--report")
+        .arg(&conditional_report)
+        .current_dir(root.path());
+    let conditional = run_or_panic(
+        "packaged CLI unchanged output",
+        &mut conditional,
+        CLI_PROCESS_TIMEOUT,
+        root,
+    );
+    assert_command_succeeds("packaged CLI unchanged output", conditional);
+    let after = std::fs::metadata(&output_path).unwrap();
+    assert_eq!(std::fs::read(&output_path).unwrap(), expected_bytes);
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    }
+    assert!(conditional_report.is_file());
 
     let check_report_path = root.path().join("check-report.json");
     let mut check = Command::new(&executable);

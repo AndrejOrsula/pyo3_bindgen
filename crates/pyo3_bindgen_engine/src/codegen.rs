@@ -99,6 +99,30 @@ pub struct GeneratedArtifact {
     pub work: GenerationWork,
 }
 
+/// Successful file delivery with its generation report and filesystem update kind.
+#[derive(Debug, Clone)]
+pub struct BuildUpdate {
+    report: GenerationReport,
+    update: crate::ArtifactUpdate,
+}
+
+impl BuildUpdate {
+    /// Whether this build replaced the destination or retained equal bytes.
+    pub const fn update(&self) -> crate::ArtifactUpdate {
+        self.update
+    }
+
+    /// The ordinary version-1 generation report for the delivered bytes.
+    pub const fn report(&self) -> &GenerationReport {
+        &self.report
+    }
+
+    /// Take ownership of the ordinary generation report.
+    pub fn into_report(self) -> GenerationReport {
+        self.report
+    }
+}
+
 /// A generation error together with the report context available at the failure boundary.
 #[derive(Debug)]
 pub struct GeneratedArtifactFailure {
@@ -841,7 +865,37 @@ impl Codegen {
         self,
         output_path: impl AsRef<std::path::Path>,
     ) -> Result<GenerationReport> {
-        let output_path = output_path.as_ref();
+        self.build_with_update(output_path.as_ref(), false)
+            .map(BuildUpdate::into_report)
+    }
+
+    /// Generate bindings and replace the destination only when its bytes differ.
+    ///
+    /// Equal files retain their identity, modification time, and permissions, but are still
+    /// synchronized under the publication locks. Directory-sync failure is an error; unsupported
+    /// directory sync keeps the same compatibility behavior as [`Self::build`]. This operation
+    /// does not skip generation or claim that Cargo will skip recompiling the consumer.
+    pub fn build_if_changed(
+        self,
+        output_path: impl AsRef<std::path::Path>,
+    ) -> Result<crate::ArtifactUpdate> {
+        self.build_if_changed_with_report(output_path)
+            .map(|result| result.update())
+    }
+
+    /// Generate and deliver bindings conditionally, retaining both the report and update kind.
+    pub fn build_if_changed_with_report(
+        self,
+        output_path: impl AsRef<std::path::Path>,
+    ) -> Result<BuildUpdate> {
+        self.build_with_update(output_path.as_ref(), true)
+    }
+
+    fn build_with_update(
+        self,
+        output_path: &std::path::Path,
+        if_changed: bool,
+    ) -> Result<BuildUpdate> {
         let mut publication = crate::PublicationPlan::snapshot(
             crate::PublicationPolicy::codegen(),
             None,
@@ -857,7 +911,14 @@ impl Codegen {
         let emitted = self.generate_with_report_inner_tracking(policy, None)?;
         publication.set_operation_id(emitted.generated.report.operation_id.as_deref());
         let mut report = emitted.generated.report;
-        let publication_attempt = publication.publish_output(&emitted.artifact);
+        let (publication_attempt, update) = if if_changed {
+            publication.publish_output_if_changed(&emitted.artifact)
+        } else {
+            (
+                publication.publish_output(&emitted.artifact),
+                Some(crate::ArtifactUpdate::Replaced),
+            )
+        };
         if let Some(failure) = publication_attempt.failure {
             return Err(PyBindgenError::CodegenError(failure.message));
         }
@@ -866,7 +927,14 @@ impl Codegen {
             Some(output_path),
             emitted.artifact.bytes(),
         )];
-        Ok(report)
+        Ok(BuildUpdate {
+            report,
+            update: update.ok_or_else(|| {
+                PyBindgenError::CodegenError(
+                    "successful output delivery did not identify its filesystem update".to_owned(),
+                )
+            })?,
+        })
     }
 }
 

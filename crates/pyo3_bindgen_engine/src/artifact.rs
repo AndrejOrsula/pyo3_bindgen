@@ -199,6 +199,17 @@ pub enum ArtifactStatus {
     Drifted,
 }
 
+/// Observed filesystem update during a file-delivery attempt.
+///
+/// Consult the caller's result or delivery receipt separately for synchronization failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactUpdate {
+    /// The destination was created or atomically replaced.
+    Replaced,
+    /// Equal bytes were retained without replacing the destination.
+    Unchanged,
+}
+
 /// An immutable UTF-8 artifact with shared hashing, checking, and publication behavior.
 ///
 /// Direct artifact operations are single-file operations. They enforce regular-file and
@@ -222,7 +233,7 @@ impl TextArtifact {
     /// apply.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         let path = path.as_ref();
-        let mut file = open_regular_file_for_read(path)?;
+        let mut file = open_regular_file(path, false)?;
         let mut existing = String::new();
         file.read_to_string(&mut existing)?;
         Ok(if existing == self.contents {
@@ -292,7 +303,7 @@ fn reject_non_regular_path(path: &Path, metadata: &std::fs::Metadata) -> io::Res
 }
 
 #[cfg(unix)]
-fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_file(path: &Path, _for_sync: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
@@ -305,13 +316,15 @@ fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_file(path: &Path, for_sync: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
     reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
     let file = OpenOptions::new()
         .read(true)
+        // FlushFileBuffers requires write access, even when all bytes are retained.
+        .write(for_sync)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     reject_non_regular_path(path, &file.metadata()?)?;
@@ -319,11 +332,32 @@ fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn open_regular_file_for_read(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_file(path: &Path, _for_sync: bool) -> io::Result<File> {
     reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
     let file = File::open(path)?;
     reject_non_regular_path(path, &file.metadata()?)?;
     Ok(file)
+}
+
+/// Compare bytes with bounded scratch memory, accepting non-UTF-8 drift as different bytes.
+pub(crate) fn file_matches(file: &mut File, contents: &[u8]) -> io::Result<bool> {
+    if file.metadata()?.len() != contents.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0_u8; 8192];
+    for expected in contents.chunks(buffer.len()) {
+        match file.read_exact(&mut buffer[..expected.len()]) {
+            Ok(()) if &buffer[..expected.len()] == expected => {}
+            Ok(()) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    match file.read_exact(&mut buffer[..1]) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+        Ok(()) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Canonically formatted Rust source generated from a token stream.
@@ -691,7 +725,7 @@ fn windows_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(encoded)
 }
 
-fn parent_directory_durability(parent: &Path) -> ArtifactDurability {
+pub(crate) fn parent_directory_durability(parent: &Path) -> ArtifactDurability {
     #[cfg(unix)]
     {
         match sync_parent_directory(parent) {

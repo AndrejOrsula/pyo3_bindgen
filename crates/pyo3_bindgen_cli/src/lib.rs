@@ -62,7 +62,7 @@ use std::{
 };
 
 pub fn run(args: Args) -> Result<(), String> {
-    run_with_process_policy(args, args::DEFAULT_MAX_IR_BYTES, false).into_legacy_result()
+    run_with_process_policy(args, args::DEFAULT_MAX_IR_BYTES, false, false).into_legacy_result()
 }
 
 #[doc(hidden)]
@@ -72,11 +72,16 @@ pub fn run_cli(args: CliArgs) -> Result<(), String> {
 
 #[doc(hidden)]
 pub fn run_cli_detailed(args: CliArgs) -> RunOutcome {
-    let (args, max_ir_bytes, strict_completeness) = args.into_parts();
-    run_with_process_policy(args, max_ir_bytes, strict_completeness).into()
+    let (args, max_ir_bytes, strict_completeness, write_if_changed) = args.into_parts();
+    run_with_process_policy(args, max_ir_bytes, strict_completeness, write_if_changed).into()
 }
 
-fn run_with_process_policy(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outcome {
+fn run_with_process_policy(
+    args: Args,
+    max_ir_bytes: usize,
+    strict_completeness: bool,
+    write_if_changed: bool,
+) -> Outcome {
     let source = if args.ir.is_some() {
         "external_ir"
     } else {
@@ -92,7 +97,7 @@ fn run_with_process_policy(args: Args, max_ir_bytes: usize, strict_completeness:
     );
     let _entered = span.enter();
     tracing::info!(operation_id = "unavailable", "CLI run started");
-    let outcome = run_inner(args, max_ir_bytes, strict_completeness);
+    let outcome = run_inner(args, max_ir_bytes, strict_completeness, write_if_changed);
     span.record("operation_id", outcome.operation_id());
     match outcome.failure() {
         None => tracing::info!(
@@ -157,7 +162,12 @@ fn inject_output_write_once(failure: InjectedOutputWrite) {
     pyo3_bindgen::inject_output_publication_failure_once(failure);
 }
 
-fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outcome {
+fn run_inner(
+    args: Args,
+    max_ir_bytes: usize,
+    strict_completeness: bool,
+    write_if_changed: bool,
+) -> Outcome {
     let requested_output = match args.output_target() {
         Ok(output) => output,
         Err(message) => {
@@ -171,11 +181,21 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outc
         requested_output.clone(),
         args.report.clone(),
         args.check,
-    );
+    )
+    .with_write_if_changed(write_if_changed);
     if args.check && requested_output.is_none() {
         let primary = OperationFailure::new(
             OperationCode::InvalidArguments,
             "--check requires --output or --output-dir",
+        );
+        let mut report = GenerationReport::empty();
+        report.push_error("invalid_arguments", None, primary.message.clone());
+        return request.reject_with_report(primary, report);
+    }
+    if write_if_changed && requested_output.is_none() {
+        let primary = OperationFailure::new(
+            OperationCode::InvalidArguments,
+            "--write-if-changed requires --output or --output-dir",
         );
         let mut report = GenerationReport::empty();
         report.push_error("invalid_arguments", None, primary.message.clone());
@@ -437,7 +457,12 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outc
         }
         // Write the bindings to a file if the `--output` argument is provided
         if let Some(output) = output_target {
-            if let Err(failure) = publication.publish_output(&artifact) {
+            let delivered = if write_if_changed {
+                publication.publish_output_if_changed(&artifact).map(|_| ())
+            } else {
+                publication.publish_output(&artifact)
+            };
+            if let Err(failure) = delivered {
                 match failure.code {
                     OperationCode::OutputDurabilityFailed => {
                         report.push_error(
@@ -463,6 +488,15 @@ fn run_inner(args: Args, max_ir_bytes: usize, strict_completeness: bool) -> Outc
                             report,
                             failure,
                             "output_write_failed",
+                            Some(output.display().to_string()),
+                        );
+                    }
+                    OperationCode::OutputCheckFailed => {
+                        return finish_failure_report(
+                            publication,
+                            report,
+                            failure,
+                            "output_check_failed",
                             Some(output.display().to_string()),
                         );
                     }
@@ -623,6 +657,84 @@ mod tests {
             report.display().to_string(),
         ])
         .unwrap()
+    }
+
+    fn external_ir_conditional_cli_args(output: &Path, report: &Path) -> CliArgs {
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        CliArgs::try_parse_from(vec![
+            "pyo3_bindgen".to_owned(),
+            "--ir".to_owned(),
+            ir.display().to_string(),
+            "--output".to_owned(),
+            output.display().to_string(),
+            "--write-if-changed".to_owned(),
+            "--report".to_owned(),
+            report.display().to_string(),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn unchanged_output_retains_typed_durability_and_report_failures() {
+        let directory = artifact_test_directory("unchanged_failure_receipts");
+        let output = directory.join("bindings.rs");
+        let report = directory.join("report.json");
+        let initial = run_cli_detailed(external_ir_cli_args(&output, &report));
+        assert_eq!(initial.exit_class(), expected_file_publication_exit_class());
+        let bytes = std::fs::read(&output).unwrap();
+        let before = std::fs::metadata(&output).unwrap().modified().unwrap();
+        for fault in [
+            InjectedOutputWrite::NotPublished,
+            InjectedOutputWrite::DirectorySyncFailed,
+            InjectedOutputWrite::PlatformUnsupported,
+        ] {
+            inject_output_write_once(fault);
+            let outcome = run_cli_detailed(external_ir_conditional_cli_args(&output, &report));
+            let not_accepted = matches!(fault, InjectedOutputWrite::NotPublished);
+            assert_eq!(
+                outcome.exit_class(),
+                if not_accepted {
+                    expected_failure_report_exit_class()
+                } else {
+                    ExitClass::PartialPublication
+                }
+            );
+            assert_eq!(
+                outcome.failure().unwrap().primary.code,
+                if not_accepted {
+                    OperationCode::OutputWriteFailed
+                } else {
+                    OperationCode::OutputDurabilityFailed
+                }
+            );
+            let diagnostic: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+            assert_eq!(
+                diagnostic["outputs"].as_array().unwrap().len(),
+                usize::from(!not_accepted)
+            );
+            assert_eq!(std::fs::read(&output).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().modified().unwrap(),
+                before
+            );
+        }
+        inject_report_write_failure_once();
+        let outcome = run_cli_detailed(external_ir_conditional_cli_args(&output, &report));
+        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert!(matches!(
+            outcome.state().output,
+            DeliveryState::Published(_)
+        ));
+        assert_eq!(
+            outcome.failure().unwrap().primary.code,
+            if cfg!(unix) {
+                OperationCode::ReportWriteFailed
+            } else {
+                OperationCode::OutputDurabilityFailed
+            }
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

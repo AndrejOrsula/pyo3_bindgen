@@ -20,11 +20,19 @@ pub struct CliArgs {
     #[arg(long, conflicts_with = "ir")]
     /// Fail when optional live submodule or dependency discovery is incomplete
     strict_completeness: bool,
+    #[arg(long, conflicts_with = "check")]
+    /// Retain and synchronize byte-identical output files instead of replacing them
+    write_if_changed: bool,
 }
 
 impl CliArgs {
-    pub(crate) fn into_parts(self) -> (Args, usize, bool) {
-        (self.args, self.max_ir_bytes, self.strict_completeness)
+    pub(crate) fn into_parts(self) -> (Args, usize, bool, bool) {
+        (
+            self.args,
+            self.max_ir_bytes,
+            self.strict_completeness,
+            self.write_if_changed,
+        )
     }
 }
 

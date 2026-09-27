@@ -7,7 +7,7 @@
 use pyo3_bindgen_engine as engine;
 use std::{fs::File, io::Write, path::PathBuf};
 
-use engine::{ArtifactStatus, GenerationReport, RustArtifact};
+use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact};
 pub use engine::{ExitClass, IrArtifactOpenError, OperationCode, OperationFailure, RunFailure};
 
 /// An owned command request, before path validation or lock acquisition.
@@ -16,6 +16,7 @@ pub struct Request {
     output: Option<PathBuf>,
     report: Option<PathBuf>,
     check: bool,
+    write_if_changed: bool,
 }
 
 impl Request {
@@ -32,11 +33,25 @@ impl Request {
             output,
             report,
             check,
+            write_if_changed: false,
         }
+    }
+
+    /// Select conditional file publication instead of unconditional replacement.
+    /// Check mode and standard output cannot use this policy.
+    pub fn with_write_if_changed(mut self, enabled: bool) -> Self {
+        self.write_if_changed = enabled;
+        self
     }
 
     /// Validate the request, freeze target identities, and acquire the engine's ordered locks.
     pub fn start(self) -> Result<Session, Outcome> {
+        if self.write_if_changed && (self.check || self.output.is_none()) {
+            return Err(self.reject(OperationFailure::new(
+                OperationCode::InvalidArguments,
+                "--write-if-changed requires file output and cannot be combined with --check",
+            )));
+        }
         if self.check && self.output.is_none() {
             return Err(self.reject(OperationFailure::new(
                 OperationCode::InvalidArguments,
@@ -52,7 +67,12 @@ impl Request {
         })?;
         let state = frozen_state(&plan, self.check);
         match plan.acquire() {
-            Ok(inner) => Ok(Session::new(inner, state, self.check)),
+            Ok(inner) => Ok(Session::new(
+                inner,
+                state,
+                self.check,
+                self.write_if_changed,
+            )),
             Err(message) => Err(Outcome::failed(
                 OperationFailure::new(OperationCode::ArtifactLockFailed, message),
                 state,
@@ -86,8 +106,10 @@ impl Request {
         let mut state = frozen_state(&plan, self.check);
         state.set_operation_id(report.operation_id.as_deref());
         match plan.acquire() {
-            Ok(inner) => Session::new(inner, state, self.check).finish_failure(primary, report),
+            Ok(inner) => Session::new(inner, state, self.check, self.write_if_changed)
+                .finish_failure(primary, report),
             Err(message) => Outcome {
+                output_update: None,
                 inner: Box::new(engine::RunOutcome::failed(
                     RunFailure::new(primary).with_related(Some(OperationFailure::new(
                         OperationCode::ArtifactLockFailed,
@@ -167,16 +189,25 @@ pub struct Session {
     state: engine::RunState,
     report_failure: Option<OperationFailure>,
     check: bool,
+    write_if_changed: bool,
+    output_update: Option<ArtifactUpdate>,
     output_attempted: bool,
 }
 
 impl Session {
-    fn new(inner: engine::PublicationSession, state: engine::RunState, check: bool) -> Self {
+    fn new(
+        inner: engine::PublicationSession,
+        state: engine::RunState,
+        check: bool,
+        write_if_changed: bool,
+    ) -> Self {
         Self {
             inner,
             state,
             report_failure: None,
             check,
+            write_if_changed,
+            output_update: None,
             output_attempted: false,
         }
     }
@@ -222,7 +253,7 @@ impl Session {
         artifact: &RustArtifact,
         accepted: bool,
     ) -> Result<ArtifactStatus, OperationFailure> {
-        self.begin_output(true, true)?;
+        self.begin_output(true, true, false)?;
         let status = self
             .inner
             .check_output(artifact)
@@ -239,13 +270,39 @@ impl Session {
 
     /// Publish the output file and retain its receipt, including uncertain/durability failures.
     pub fn publish_output(&mut self, artifact: &RustArtifact) -> Result<(), OperationFailure> {
-        self.begin_output(false, true)?;
+        self.begin_output(false, true, false)?;
         let attempt = self.inner.publish_output(artifact);
+        if matches!(attempt.delivery, engine::DeliveryState::Published(_)) {
+            self.output_update = Some(ArtifactUpdate::Replaced);
+        }
         self.state.output = attempt.delivery;
         attempt.failure.map_or(Ok(()), Err)
     }
 
+    /// Retain and synchronize equal file contents, or atomically replace different bytes.
+    /// The retained delivery receipt also covers accepted unchanged contents; the typed result
+    /// distinguishes that case from replacement. Report delivery remains independent.
+    pub fn publish_output_if_changed(
+        &mut self,
+        artifact: &RustArtifact,
+    ) -> Result<ArtifactUpdate, OperationFailure> {
+        self.begin_output(false, true, true)?;
+        let (attempt, update) = self.inner.publish_output_if_changed(artifact);
+        self.state.output = attempt.delivery;
+        self.output_update = update;
+        match attempt.failure {
+            Some(failure) => Err(failure),
+            None => update.ok_or_else(|| {
+                OperationFailure::new(
+                    OperationCode::OutputWriteFailed,
+                    "successful output delivery did not identify its filesystem update",
+                )
+            }),
+        }
+    }
+
     /// Whether file or standard-output bytes were positively delivered, even if not durable.
+    /// Conditional delivery includes accepted existing bytes without replacement.
     pub fn output_published(&self) -> bool {
         matches!(self.state.output, engine::DeliveryState::Published(_))
     }
@@ -256,7 +313,7 @@ impl Session {
         artifact: &RustArtifact,
         writer: &mut W,
     ) -> Result<(), OperationFailure> {
-        self.begin_output(false, false)?;
+        self.begin_output(false, false, false)?;
         self.inner.revalidate().map_err(|error| {
             OperationFailure::new(
                 OperationCode::ArtifactRevalidationFailed,
@@ -286,8 +343,16 @@ impl Session {
         Ok(())
     }
 
-    fn begin_output(&mut self, check: bool, file: bool) -> Result<(), OperationFailure> {
-        if self.check != check || self.inner.targets().output().is_some() != file {
+    fn begin_output(
+        &mut self,
+        check: bool,
+        file: bool,
+        write_if_changed: bool,
+    ) -> Result<(), OperationFailure> {
+        if self.check != check
+            || self.write_if_changed != write_if_changed
+            || self.inner.targets().output().is_some() != file
+        {
             return Err(OperationFailure::new(
                 OperationCode::InvalidArguments,
                 "publication session does not permit this output operation",
@@ -357,6 +422,7 @@ impl Session {
         };
         Outcome {
             inner: Box::new(inner),
+            output_update: self.output_update,
         }
     }
 
@@ -389,13 +455,20 @@ fn receipt(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     inner: Box<engine::RunOutcome>,
+    output_update: Option<ArtifactUpdate>,
 }
 
 impl Outcome {
     fn failed(primary: OperationFailure, state: engine::RunState) -> Self {
         Self {
             inner: Box::new(engine::RunOutcome::failed(RunFailure::new(primary), state)),
+            output_update: None,
         }
+    }
+    /// Whether the file-delivery attempt replaced or retained current bytes, when known.
+    /// Consult the failure/exit class separately: synchronization may still have failed.
+    pub const fn output_update(&self) -> Option<ArtifactUpdate> {
+        self.output_update
     }
     /// Stable command exit classification.
     pub fn exit_class(&self) -> ExitClass {

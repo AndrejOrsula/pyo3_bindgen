@@ -1,8 +1,9 @@
 use std::{fs, io, io::Write, path::PathBuf};
 
 use pyo3_bindgen::{
-    ArtifactStatus, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass, GenerationReport,
-    OperationCode, OperationFailure, RunOutcome, RustArtifact, publication::Request,
+    ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass,
+    GenerationReport, OperationCode, OperationFailure, RunOutcome, RustArtifact,
+    publication::Request,
 };
 
 #[path = "test_support/bounded_consumer.rs"]
@@ -16,6 +17,134 @@ fn artifact(source: &str) -> RustArtifact {
 
 fn request(output: Option<PathBuf>, check: bool) -> Request {
     Request::new(None, output, None, check)
+}
+
+#[test]
+fn conditional_publication_guards_mode_and_preserves_update_outcome() {
+    let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-publication");
+    let output = workspace.path().join("bindings.rs");
+    let expected = artifact("pub fn conditional() {}");
+    expected.write(&output).unwrap();
+    let mut session = request(Some(output.clone()), false)
+        .with_write_if_changed(true)
+        .start()
+        .unwrap();
+    assert_eq!(
+        session.publish_output(&expected).unwrap_err().code,
+        OperationCode::InvalidArguments
+    );
+    let result = session.publish_output_if_changed(&expected);
+    if cfg!(unix) {
+        assert_eq!(result.unwrap(), ArtifactUpdate::Unchanged);
+    } else {
+        assert_eq!(
+            result.unwrap_err().code,
+            OperationCode::OutputDurabilityFailed
+        );
+    }
+    assert!(session.output_published());
+    assert_eq!(
+        session
+            .publish_output_if_changed(&expected)
+            .unwrap_err()
+            .code,
+        OperationCode::InvalidArguments
+    );
+    let failure = OperationFailure::new(OperationCode::ReportWriteFailed, "caller report failed");
+    let outcome = session.finish(vec![failure]);
+    assert_eq!(outcome.output_update(), Some(ArtifactUpdate::Unchanged));
+    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    let legacy: RunOutcome = outcome.into();
+    assert!(matches!(legacy.state().output, DeliveryState::Published(_)));
+
+    let mut ordinary = request(Some(output), false).start().unwrap();
+    assert_eq!(
+        ordinary
+            .publish_output_if_changed(&expected)
+            .unwrap_err()
+            .code,
+        OperationCode::InvalidArguments
+    );
+}
+
+#[test]
+fn conditional_request_requires_a_non_check_file_target() {
+    let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-invalid-mode");
+    for (output, check) in [
+        (None, false),
+        (Some(workspace.path().join("unused.rs")), true),
+    ] {
+        let result = request(output, check).with_write_if_changed(true).start();
+        let Err(outcome) = result else {
+            panic!("invalid conditional mode was accepted")
+        };
+        assert_eq!(
+            outcome.failure().unwrap().primary.code,
+            OperationCode::InvalidArguments
+        );
+        assert_eq!(outcome.output_update(), None);
+    }
+    assert!(!workspace.path().join("unused.rs").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn conditional_publication_revalidates_report_alias_before_accepting_equal_bytes() {
+    let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-report-alias");
+    let output = workspace.path().join("bindings.rs");
+    let report = workspace.path().join("report.json");
+    let expected = artifact("pub fn unchanged() {}");
+    expected.write(&output).unwrap();
+    let mut session = Request::new(None, Some(output.clone()), Some(report.clone()), false)
+        .with_write_if_changed(true)
+        .start()
+        .unwrap();
+    fs::hard_link(&output, &report).unwrap();
+    let failure = session.publish_output_if_changed(&expected).unwrap_err();
+    assert_eq!(failure.code, OperationCode::ArtifactRevalidationFailed);
+    assert_eq!(fs::read(&output).unwrap(), expected.bytes());
+    let outcome = session.finish(vec![failure]);
+    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.output_update(), None);
+}
+
+#[test]
+fn conditional_publication_compares_multiple_chunks_and_last_byte() {
+    let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-chunks");
+    let output = workspace.path().join("bindings.rs");
+    let expected = artifact(&format!("pub const DATA: &str = {:?};", "x".repeat(32_768)));
+    expected.write(&output).unwrap();
+    for changed in [false, true] {
+        if changed {
+            let mut bytes = expected.bytes().to_vec();
+            *bytes.last_mut().unwrap() = b'x';
+            fs::write(&output, bytes).unwrap();
+        }
+        let mut session = request(Some(output.clone()), false)
+            .with_write_if_changed(true)
+            .start()
+            .unwrap();
+        let result = session.publish_output_if_changed(&expected);
+        let failures = result.err().into_iter().collect();
+        let outcome = session.finish(failures);
+        assert_eq!(
+            outcome.output_update(),
+            Some(if changed {
+                ArtifactUpdate::Replaced
+            } else {
+                ArtifactUpdate::Unchanged
+            })
+        );
+        assert_eq!(
+            outcome.exit_class(),
+            if cfg!(unix) {
+                ExitClass::Success
+            } else {
+                ExitClass::PartialPublication
+            }
+        );
+        assert_eq!(fs::read(&output).unwrap(), expected.bytes());
+    }
 }
 
 #[test]

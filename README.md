@@ -269,6 +269,66 @@ Finalization rejects unfinished requested deliveries. Check errors retain typed 
 report publication and rejection adopt caller-provided operation identifiers.
 This does not change the direct artifact writers or the `Codegen::build` compatibility policy.
 
+Use `--write-if-changed` with file output to retain byte-identical bindings:
+
+```sh
+pyo3_bindgen --ir schema.json -o bindings.rs --write-if-changed
+```
+
+The comparison, file synchronization, and parent-directory synchronization run
+under the same publication locks. Equal bytes retain the file's modification
+time, identity, and permissions; changed bytes use atomic replacement. Requested
+reports are still written. The flag conflicts with `--check` and requires
+`--output` or `--output-dir`. Unsupported or failed parent synchronization keeps
+the CLI's exit-3 durability outcome even when the Rust file was unchanged.
+Library callers use `Codegen::build_if_changed` or
+`build_if_changed_with_report`, which return an `ArtifactUpdate` directly or
+through `BuildUpdate::update()`. Existing `build` and direct writers still replace
+files. Generation still runs; retaining a file alone does not promise that Cargo
+will skip every compilation.
+
+### Reproducible schema builds
+
+A build script can read a checked-in `SchemaIr` JSON document and declare its
+inputs explicitly. Add `serde_json = "1"` alongside `pyo3_bindgen` in
+`[build-dependencies]`; keep the direct `pyo3` runtime dependency shown above.
+The schema uses the library shape, for example
+`{"modules":[{"name":"example","is_package":false}]}`.
+
+```rs
+use pyo3_bindgen::{Codegen, SchemaIr};
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=PYO3_BINDGEN_SCHEMA");
+    let schema_path = PathBuf::from(
+        std::env::var_os("PYO3_BINDGEN_SCHEMA").unwrap_or_else(|| "schema.json".into()),
+    );
+    println!("cargo:rerun-if-changed={}", schema_path.display());
+    let schema: SchemaIr = serde_json::from_slice(&std::fs::read(schema_path)?)?;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    Codegen::default()
+        .modules_from_ir(schema)?
+        .build_if_changed(output)?;
+    Ok(())
+}
+```
+
+Include `bindings.rs` from `OUT_DIR` as in the earlier example. Cargo's
+[change-detection rules](https://doc.rust-lang.org/cargo/reference/build-scripts.html#change-detection)
+track the declared schema path and environment variable; the generated output
+comparison happens only when the build script runs. The repository compiles this
+snippet and checks unchanged inputs, an environment-selected equivalent schema,
+and changed schema contents.
+
+For live build scripts, declare known Python source files and relevant environment
+variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, and `VIRTUAL_ENV` with
+the corresponding Cargo directives. Also track a producer-owned environment lock
+or input manifest and recreate that environment when it changes. Dynamic imports
+and installed-package changes are not universally discoverable from module names;
+the generator does not infer a complete Cargo dependency list or pin that environment.
+
 > [!TIP]
 > Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
 
@@ -297,8 +357,20 @@ This project is a mature pre-1.0 generator. The API of the generated bindings is
 - Generation runs during builds; generated-code compilation can dominate build time.
   Benchmark sources live in [the engine](crates/pyo3_bindgen_engine/benches/).
 - The generation of bindings should never panic as long as the target Python module can be successfully imported. If it does, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
-- The generated bindings should always be compilable and usable in Rust. If you encounter any issues, consider manually fixing the problematic parts of the bindings and please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
-- However, the generated bindings are based on the introspection of the target Python module. Therefore, the completeness and correctness of the generated bindings are directly dependent on the quality of the module structure, type annotations and docstrings in the target Python module. Ideally, the generated bindings should be considered unsafe and serve as a starting point for safe and idiomatic Rust APIs. If you find that something in the generated bindings is incorrect or missing, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as well.
+- Generated bindings should compile for supported inputs. If they do not, retain a
+  reproducible Python/schema fixture and [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new)
+  the failure. Fix the producer input or generator and regenerate; keep application
+  adaptations in a separate handwritten wrapper so regeneration preserves them.
+- Binding precision depends on available type information. A wrong annotation can
+  cause a Python conversion error or an application-level mismatch; discovery
+  completeness does not prove precise types or correct application behavior.
+  Dynamic Python values are not inherently a Rust memory-safety violation. The
+  trusted-Python execution boundary described above still applies to live
+  generation and macros.
+- Python defaults currently remain required arguments in direct generated calls.
+  Async functions return a Python coroutine or async-generator handle; callers
+  must use the appropriate Python runtime to await or iterate it. Dedicated
+  default-aware builders and async adapters are still planned.
 - Not all Python types are mapped to their Rust equivalents yet. For this reason, some additional type-casting might be required when using the generated bindings (e.g. `let typed_value: MyType = any_value.extract()?;`).
 - Although implemented, the procedural macro might not work in many cases. Therefore, it is recommended that the build scripts be used wherever possible.
 

@@ -85,6 +85,7 @@ def ready():
                 .and(predicate::str::contains("--output-dir <OUTPUT_DIR>"))
                 .and(predicate::str::contains("--report <REPORT>"))
                 .and(predicate::str::contains("--check"))
+                .and(predicate::str::contains("--write-if-changed"))
                 .and(predicate::str::contains("--include-private"))
                 .and(predicate::str::contains("--no-traverse-submodules"))
                 .and(predicate::str::contains("--strict-completeness"))
@@ -111,6 +112,84 @@ def ready():
                 .and(predicate::str::contains("--module-name <MODULE_NAMES>"))
                 .and(predicate::str::contains(format!("Usage: {BIN_NAME}"))),
         );
+    }
+
+    #[test]
+    fn write_if_changed_retains_current_output_and_still_delivers_report() {
+        let directory = temp_dir("write_if_changed");
+        let output = directory.join("bindings.rs");
+        let report = directory.join("report.json");
+        let ir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        cli_command()
+            .arg("--ir")
+            .arg(&ir)
+            .arg("--output")
+            .arg(&output)
+            .assert()
+            .code(expected_file_publication_exit_code());
+        let bytes = fs::read(&output).unwrap();
+        let before = fs::metadata(&output).unwrap();
+
+        cli_command()
+            .arg("--ir")
+            .arg(&ir)
+            .arg("--output")
+            .arg(&output)
+            .arg("--write-if-changed")
+            .arg("--report")
+            .arg(&report)
+            .assert()
+            .code(expected_file_publication_exit_code());
+
+        let after = fs::metadata(&output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        }
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(report["outputs"][0]["kind"], "file");
+        assert_eq!(report["outputs"][0]["bytes"], bytes.len());
+    }
+
+    #[test]
+    fn write_if_changed_rejects_check_and_requires_file_output() {
+        let directory = temp_dir("write_if_changed_invalid");
+        let report = directory.join("failure.json");
+        cli_command()
+            .args([
+                "--module-name",
+                "module_must_not_be_imported",
+                "--write-if-changed",
+                "--report",
+            ])
+            .arg(&report)
+            .assert()
+            .code(expected_failure_report_exit_code())
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(
+                "--write-if-changed requires --output or --output-dir",
+            ));
+        let failed: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(failed["diagnostics"][0]["code"], "invalid_arguments");
+        assert_eq!(failed["outputs"], serde_json::json!([]));
+        cli_command()
+            .args([
+                "--module-name",
+                "module_must_not_be_imported",
+                "--write-if-changed",
+                "--check",
+                "--output",
+            ])
+            .arg(directory.join("unused.rs"))
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("ERROR[invalid_arguments]"));
+        assert!(!directory.join("unused.rs").exists());
     }
 
     #[test]

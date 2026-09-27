@@ -27,6 +27,11 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen_engine::ArtifactStatus
     );
     assert_engine_reexport!(
+        pyo3_bindgen::ArtifactUpdate,
+        pyo3_bindgen_engine::ArtifactUpdate
+    );
+    assert_engine_reexport!(pyo3_bindgen::BuildUpdate, pyo3_bindgen_engine::BuildUpdate);
+    assert_engine_reexport!(
         pyo3_bindgen::ArtifactWriteFailure,
         pyo3_bindgen_engine::ArtifactWriteFailure
     );

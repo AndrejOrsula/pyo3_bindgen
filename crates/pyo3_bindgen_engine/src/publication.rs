@@ -6,7 +6,8 @@
 
 use crate::{
     artifact::{
-        ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, RustArtifact, TextArtifact,
+        ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, RustArtifact,
+        TextArtifact,
     },
     report::GenerationReport,
 };
@@ -517,6 +518,97 @@ impl PublicationSession {
             );
         }
         attempt
+    }
+
+    /// Deliver current bytes without replacement, or publish through the ordinary writer.
+    /// The locks remain held across comparison, synchronization, and delivery.
+    #[doc(hidden)]
+    pub fn publish_output_if_changed(
+        &self,
+        artifact: &RustArtifact,
+    ) -> (PublicationAttempt, Option<ArtifactUpdate>) {
+        let Some(output) = self.paths.output.as_ref() else {
+            return (self.publish_output(artifact), None);
+        };
+        let path = output.resolved();
+        let rejected = |code, message: String| {
+            (
+                PublicationAttempt::failure(
+                    DeliveryKind::OutputFile,
+                    Some(path.to_owned()),
+                    code,
+                    message,
+                ),
+                None,
+            )
+        };
+        if let Err(error) = self.revalidate() {
+            return rejected(OperationCode::ArtifactRevalidationFailed, error);
+        }
+        let mut file = match crate::artifact::open_regular_file(path, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let attempt = self.publish_output(artifact);
+                let update = matches!(attempt.delivery, DeliveryState::Published(_))
+                    .then_some(ArtifactUpdate::Replaced);
+                return (attempt, update);
+            }
+            Err(error) => return rejected(OperationCode::OutputCheckFailed, error.to_string()),
+        };
+        if let Err(error) = self.revalidate_output_handle(&file, path) {
+            return rejected(OperationCode::ArtifactRevalidationFailed, error);
+        }
+        let current = match crate::artifact::file_matches(&mut file, artifact.bytes()) {
+            Ok(current) => current,
+            Err(error) => return rejected(OperationCode::OutputCheckFailed, error.to_string()),
+        };
+        if let Err(error) = self.revalidate_output_handle(&file, path) {
+            return rejected(OperationCode::ArtifactRevalidationFailed, error);
+        }
+        if !current {
+            drop(file);
+            let attempt = self.publish_output(artifact);
+            let update = matches!(attempt.delivery, DeliveryState::Published(_))
+                .then_some(ArtifactUpdate::Replaced);
+            return (attempt, update);
+        }
+        let result = synchronize_output_artifact(&file, path);
+        if let Err(error) = self.revalidate_output_handle(&file, path) {
+            return rejected(OperationCode::ArtifactRevalidationFailed, error);
+        }
+        let attempt = output_attempt_for_update(
+            self.policy,
+            path,
+            artifact,
+            result,
+            OperationCode::OutputWriteFailed,
+            OperationCode::OutputPublicationUncertain,
+            OperationCode::OutputDurabilityFailed,
+            ArtifactUpdate::Unchanged,
+        );
+        tracing::info!(
+            operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
+            target_kind = "output_file",
+            outcome = "unchanged",
+            accepted = matches!(attempt.delivery, DeliveryState::Published(_)),
+            successful = attempt.failure.is_none(),
+            bytes = artifact.len(),
+            hash = artifact.hash(),
+            "unchanged output synchronization completed"
+        );
+        (attempt, Some(ArtifactUpdate::Unchanged))
+    }
+
+    fn revalidate_output_handle(&self, file: &File, path: &Path) -> Result<(), String> {
+        self.revalidate()?;
+        let opened = opened_file_identity(file, path)?;
+        if existing_file_identity(path)?.as_ref() != Some(&opened) {
+            return Err(format!(
+                "Output {} changed file identity during comparison",
+                path.display()
+            ));
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -2214,6 +2306,33 @@ fn output_attempt(
     uncertain_code: OperationCode,
     durability_code: OperationCode,
 ) -> PublicationAttempt {
+    output_attempt_for_update(
+        policy,
+        path,
+        artifact,
+        result,
+        write_code,
+        uncertain_code,
+        durability_code,
+        ArtifactUpdate::Replaced,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn output_attempt_for_update(
+    policy: PublicationPolicy,
+    path: &Path,
+    artifact: &RustArtifact,
+    result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
+    write_code: OperationCode,
+    uncertain_code: OperationCode,
+    durability_code: OperationCode,
+    update: ArtifactUpdate,
+) -> PublicationAttempt {
+    let delivered = match update {
+        ArtifactUpdate::Replaced => "was published",
+        ArtifactUpdate::Unchanged => "was already current",
+    };
     let pending = || DeliveryState::pending(DeliveryKind::OutputFile, Some(path.to_owned()));
     match result {
         Ok(receipt) => match receipt.durability {
@@ -2235,11 +2354,17 @@ fn output_attempt(
                     artifact.len(),
                     DeliveryDurability::PlatformUnsupported,
                 )),
-                failure: unsupported_durability_failure(policy, DeliveryKind::OutputFile, path),
+                failure: unsupported_durability_failure(policy, DeliveryKind::OutputFile, path)
+                    .map(|mut failure| {
+                        if update == ArtifactUpdate::Unchanged {
+                            failure.message = format!("Output {} {delivered}, but parent directory synchronization is unsupported on this platform", path.display());
+                        }
+                        failure
+                    }),
             },
             ArtifactDurability::DirectorySyncFailed(error) => {
                 let message = format!(
-                    "Output {} was published, but parent directory synchronization failed: {error}",
+                    "Output {} {delivered}, but parent directory synchronization failed: {error}",
                     path.display()
                 );
                 PublicationAttempt {
@@ -2260,7 +2385,10 @@ fn output_attempt(
             delivery: pending(),
             failure: Some(OperationFailure::new(
                 write_code,
-                format!("Failed to write to file {}: {error}", path.display()),
+                match update {
+                    ArtifactUpdate::Replaced => format!("Failed to write to file {}: {error}", path.display()),
+                    ArtifactUpdate::Unchanged => format!("Failed to synchronize current file {}: {error}", path.display()),
+                },
             )),
         },
         Err(ArtifactWriteFailure::PossiblyPublished { error, staged_path }) => {
@@ -2519,6 +2647,105 @@ mod interface_tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn unchanged_comparison_rejects_a_replaced_open_handle() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        std::fs::write(&output, b"same bytes").unwrap();
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        let file = crate::artifact::open_regular_file(&output, true).unwrap();
+        session.revalidate_output_handle(&file, &output).unwrap();
+        std::fs::rename(&output, directory.join("old.rs")).unwrap();
+        std::fs::write(&output, b"same bytes").unwrap();
+        assert!(
+            session
+                .revalidate_output_handle(&file, &output)
+                .unwrap_err()
+                .contains("changed file identity")
+        );
+        drop(file);
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(all(feature = "internal-test-hooks", any(unix, windows)))]
+    #[test]
+    fn unchanged_publication_keeps_each_callers_durability_policy() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        let artifact = RustArtifact::from_tokens(quote::quote!(
+            pub fn unchanged() {}
+        ))
+        .unwrap();
+        artifact.write(&output).unwrap();
+        let before = std::fs::metadata(&output).unwrap().modified().unwrap();
+        for policy in [PublicationPolicy::Cli, PublicationPolicy::Codegen] {
+            for fault in [
+                TestPublicationFailure::NotPublished,
+                TestPublicationFailure::DirectorySyncFailed,
+                TestPublicationFailure::PlatformUnsupported,
+            ] {
+                let session = PublicationPlan::snapshot(policy, None, Some(&output), None)
+                    .unwrap()
+                    .acquire()
+                    .unwrap();
+                inject_output_publication_failure_once(fault);
+                let (attempt, update) = session.publish_output_if_changed(&artifact);
+                assert_eq!(update, Some(ArtifactUpdate::Unchanged));
+                match fault {
+                    TestPublicationFailure::NotPublished => {
+                        assert_eq!(
+                            attempt.failure.unwrap().code,
+                            OperationCode::OutputWriteFailed
+                        );
+                        assert!(matches!(
+                            attempt.delivery,
+                            DeliveryState::NotPublished { .. }
+                        ));
+                    }
+                    TestPublicationFailure::DirectorySyncFailed => {
+                        assert_eq!(
+                            attempt.failure.unwrap().code,
+                            OperationCode::OutputDurabilityFailed
+                        );
+                        assert!(matches!(
+                            attempt.delivery,
+                            DeliveryState::Published(DeliveryReceipt {
+                                durability: DeliveryDurability::DirectorySyncFailed { .. },
+                                ..
+                            })
+                        ));
+                    }
+                    TestPublicationFailure::PlatformUnsupported => {
+                        assert_eq!(
+                            attempt.failure.map(|failure| failure.code),
+                            (policy == PublicationPolicy::Cli)
+                                .then_some(OperationCode::OutputDurabilityFailed)
+                        );
+                        assert!(matches!(
+                            attempt.delivery,
+                            DeliveryState::Published(DeliveryReceipt {
+                                durability: DeliveryDurability::PlatformUnsupported,
+                                ..
+                            })
+                        ));
+                    }
+                }
+                assert_eq!(std::fs::read(&output).unwrap(), artifact.bytes());
+                assert_eq!(
+                    std::fs::metadata(&output).unwrap().modified().unwrap(),
+                    before
+                );
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2835,6 +3062,27 @@ fn write_output_artifact(
     artifact.write_detailed(path)
 }
 
+fn synchronize_output_artifact(
+    file: &File,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    let synchronize = || {
+        file.sync_all()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        Ok(crate::artifact::ArtifactWriteReceipt {
+            durability: crate::artifact::parent_directory_durability(parent),
+        })
+    };
+    #[cfg(feature = "internal-test-hooks")]
+    {
+        test_hooks::output_operation(synchronize)
+    }
+    #[cfg(not(feature = "internal-test-hooks"))]
+    {
+        synchronize()
+    }
+}
+
 #[cfg(not(feature = "internal-test-hooks"))]
 fn write_report_artifact(
     artifact: &TextArtifact,
@@ -2877,7 +3125,7 @@ mod test_hooks {
 
     fn injected(
         failure: TestPublicationFailure,
-        write: impl Fn() -> Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
+        write: impl FnOnce() -> Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
         what: &'static str,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
         match failure {
@@ -2899,12 +3147,16 @@ mod test_hooks {
         artifact: &RustArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        INJECT_OUTPUT_FAILURE
-            .with(std::cell::Cell::take)
-            .map_or_else(
-                || artifact.write_detailed(path),
-                |failure| injected(failure, || artifact.write_detailed(path), "output"),
-            )
+        output_operation(|| artifact.write_detailed(path))
+    }
+
+    pub(super) fn output_operation(
+        operation: impl FnOnce() -> Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        match INJECT_OUTPUT_FAILURE.with(std::cell::Cell::take) {
+            Some(failure) => injected(failure, operation, "output"),
+            None => operation(),
+        }
     }
 
     pub(super) fn write_report_artifact(

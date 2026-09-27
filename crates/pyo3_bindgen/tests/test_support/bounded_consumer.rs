@@ -410,6 +410,14 @@ fn terminate_direct_child(mut child: Child) -> (io::Result<()>, io::Result<ExitS
 pub fn cargo_check(
     working_directory: &mut ConsumerWorkspace,
 ) -> Result<BoundedCommandOutput, Box<BoundedCommandError>> {
+    cargo_check_with_env(working_directory, &[])
+}
+
+/// Run the same bounded check with child-local environment overrides.
+pub fn cargo_check_with_env(
+    working_directory: &mut ConsumerWorkspace,
+    environment: &[(&str, &str)],
+) -> Result<BoundedCommandOutput, Box<BoundedCommandError>> {
     let crate_directory = working_directory.path().to_owned();
     let stdout_path = crate_directory.join("cargo-check.stdout");
     let stderr_path = crate_directory.join("cargo-check.stderr");
@@ -417,7 +425,8 @@ pub fn cargo_check(
     command
         .args(["check", "--offline", "--quiet"])
         .current_dir(&crate_directory)
-        .env("CARGO_TARGET_DIR", crate_directory.join("target"));
+        .env("CARGO_TARGET_DIR", crate_directory.join("target"))
+        .envs(environment.iter().copied());
 
     run_bounded_command(
         "facade consumer cargo check",

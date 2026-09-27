@@ -143,16 +143,16 @@ pub mod publication;
 
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
-    ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, BindingSource,
-    ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr, EnumAliasReport, EnumIr, EnumKindIr,
-    EnumReport, EnumVariantIr, EnumVariantPlan, EnumVariantReport, FunctionIr, FunctionKindIr,
-    GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, GeneratedCounts,
-    GenerationBudget, GenerationDiagnostic, GenerationReport, GenerationReportDocument,
-    GenerationWork, GeneratorMetadata, ImportIr, LiveModules, MethodKindIr, ModuleIr, ModuleReport,
-    OutputMetadata, ParameterIr, ParameterKindIr, PropertyIr, PyBindgenError, PyBindgenResult,
-    PythonMetadata, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
-    ResourcePhase, RustArtifact, SchemaIr, SchemaSource, TextArtifact, enum_variant_ident,
-    plan_enum_variants, stable_hash,
+    ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt,
+    BindingSource, BuildUpdate, ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr,
+    EnumAliasReport, EnumIr, EnumKindIr, EnumReport, EnumVariantIr, EnumVariantPlan,
+    EnumVariantReport, FunctionIr, FunctionKindIr, GeneratedArtifact, GeneratedArtifactFailure,
+    GeneratedBindings, GeneratedCounts, GenerationBudget, GenerationDiagnostic, GenerationReport,
+    GenerationReportDocument, GenerationWork, GeneratorMetadata, ImportIr, LiveModules,
+    MethodKindIr, ModuleIr, ModuleReport, OutputMetadata, ParameterIr, ParameterKindIr, PropertyIr,
+    PyBindgenError, PyBindgenResult, PythonMetadata, ResourceKind, ResourceLimitExceeded,
+    ResourceMeasurementUnavailable, ResourcePhase, RustArtifact, SchemaIr, SchemaSource,
+    TextArtifact, enum_variant_ident, plan_enum_variants, stable_hash,
 };
 
 #[doc(hidden)]

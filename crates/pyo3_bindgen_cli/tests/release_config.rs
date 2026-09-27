@@ -2484,6 +2484,9 @@ fn pyo3_version_examples_track_workspace_pin() {
     let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
+    let schema_consumer =
+        std::fs::read_to_string(root.join("crates/pyo3_bindgen/tests/build_script_inputs.rs"))
+            .expect("documented schema consumer should exist");
 
     let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     let api_snippet = format!("targets the `pyo3` `{pyo3_minor_version}` API");
@@ -2504,6 +2507,10 @@ fn pyo3_version_examples_track_workspace_pin() {
     assert!(
         notes.contains(&release_notes_snippet),
         "release notes should name the workspace pyo3 minor version"
+    );
+    assert!(
+        schema_consumer.contains(&format!(r#"version = "={pyo3_version}""#)),
+        "documented schema consumer should pin the workspace pyo3 patch version"
     );
 }
 

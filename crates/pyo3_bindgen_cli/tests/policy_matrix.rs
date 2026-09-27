@@ -236,7 +236,9 @@ fn expected_file_publication_exit_code() -> i32 {
 
 fn expected_applicability_exit_code(control: &str) -> i32 {
     match control {
-        "--output" | "--output-dir" | "--report" => expected_file_publication_exit_code(),
+        "--output" | "--output-dir" | "--report" | "--write-if-changed" => {
+            expected_file_publication_exit_code()
+        }
         _ => 0,
     }
 }
@@ -262,6 +264,11 @@ fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<Strin
         }
         "--report" => vec!["--report".to_owned(), artifact("report.json")],
         "--check" => vec!["--check".to_owned()],
+        "--write-if-changed" => vec![
+            "--write-if-changed".to_owned(),
+            "--output".to_owned(),
+            artifact("bindings.rs"),
+        ],
         "--deny-warnings" => vec!["--deny-warnings".to_owned()],
         "--warning-budget" => vec!["--warning-budget".to_owned(), "1000000".to_owned()],
         "--include-private" => vec!["--include-private".to_owned()],

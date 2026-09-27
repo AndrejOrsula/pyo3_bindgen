@@ -26,11 +26,12 @@ use utils::result::Result;
 
 // Public API re-exports
 pub use artifact::{
-    ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, RustArtifact,
-    TextArtifact,
+    ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt,
+    RustArtifact, TextArtifact,
 };
 pub use codegen::{
-    Codegen, GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, GenerationWork,
+    BuildUpdate, Codegen, GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings,
+    GenerationWork,
 };
 pub use config::Config;
 
