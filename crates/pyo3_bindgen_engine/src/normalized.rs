@@ -43,6 +43,7 @@ pub(crate) struct AcquisitionFacts {
     kind: SourceKind,
     provenance: Vec<String>,
     transport: SourceTransport,
+    annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,7 @@ impl AcquisitionFacts {
             kind: SourceKind::Live,
             provenance,
             transport: SourceTransport::LiveInspection,
+            annotations: std::sync::Arc::default(),
         }
     }
 
@@ -72,6 +74,7 @@ impl AcquisitionFacts {
         Self {
             kind: SourceKind::ExternalIr,
             provenance,
+            annotations: std::sync::Arc::default(),
             transport: bounded.map_or(SourceTransport::MaterializedExternalIr, |facts| {
                 SourceTransport::BoundedExternalIr {
                     sha256: facts.0.to_owned(),
@@ -84,6 +87,14 @@ impl AcquisitionFacts {
 
     pub(crate) const fn kind(&self) -> SourceKind {
         self.kind
+    }
+
+    pub(crate) fn with_annotations(
+        mut self,
+        annotations: crate::annotation::AnnotationFacts,
+    ) -> Self {
+        self.annotations = std::sync::Arc::new(annotations);
+        self
     }
 }
 
@@ -283,9 +294,18 @@ pub(crate) struct NormalizedGraph {
     modules: Vec<Module>,
     source: SourceContext,
     diagnostics: Vec<DomainDiagnostic>,
+    annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
 }
 
 impl NormalizedGraph {
+    pub(crate) fn annotations(&self) -> &crate::annotation::AnnotationFacts {
+        &self.annotations
+    }
+
+    pub(crate) fn shared_annotations(&self) -> std::sync::Arc<crate::annotation::AnnotationFacts> {
+        self.annotations.clone()
+    }
+
     pub(crate) fn operation_roots(&self) -> Vec<String> {
         self.source.identity.roots.iter().map(Path::to_py).collect()
     }
@@ -381,6 +401,7 @@ impl NormalizedGraph {
             modules,
             source,
             diagnostics,
+            annotations: acquisition.annotations,
         })
     }
 
@@ -1757,7 +1778,11 @@ mod tests {
                     filename.as_c_str(),
                     name.as_c_str(),
                 )?;
-                Module::parse(&Config::default(), &module)
+                Module::parse(
+                    &Config::default(),
+                    &module,
+                    &mut crate::annotation::AnnotationFacts::default(),
+                )
             })
         })
         .expect("representative live module parses")

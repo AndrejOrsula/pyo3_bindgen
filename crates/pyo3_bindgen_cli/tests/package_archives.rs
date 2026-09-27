@@ -38,6 +38,7 @@ const TIMEOUT_CHILD_ROLE: &str = "pyo3-bindgen-package-archives-timeout-child-v1
 const CHILD_START_MARKER_ENV: &str = "PYO3_BINDGEN_PACKAGE_ARCHIVES_CHILD_START_MARKER";
 const CHILD_START_MARKER: &[u8] = b"pyo3-bindgen-package-archives-child-started-v1\n";
 const CLI_LONG_FLAGS: &[&str] = &[
+    "--analysis",
     "--blocklist-name",
     "--check",
     "--deny-warnings",
@@ -47,6 +48,7 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--include-private",
     "--ir",
     "--lenient-ir",
+    "--max-analysis-bytes",
     "--max-ir-bytes",
     "--module-name",
     "--no-deduplicate-inherited-members",
@@ -54,6 +56,9 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--no-traverse-submodules",
     "--output",
     "--output-dir",
+    "--precision-budget",
+    "--precision-reason",
+    "--precision-symbol",
     "--report",
     "--strict-completeness",
     "--version",
@@ -839,6 +844,8 @@ pub fn public_probe() {
     let _ = Codegen::default();
     let _ = Config::default();
     let _ = SchemaIr { modules: Vec::new() };
+    let build = pyo3_bindgen_engine::environment::build_info();
+    let _: &pyo3_bindgen_engine::environment::PythonBuildInfo = build.python();
 }
 "#
 }
@@ -854,6 +861,8 @@ pub fn public_probe(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<f64> {
     let _ = Codegen::default();
     let _ = Config::default();
     let _ = SchemaIr { modules: Vec::new() };
+    let build: pyo3_bindgen::environment::BuildInfo = pyo3_bindgen::environment::build_info();
+    let _ = build.effective_features();
     let outcome = Request::new(None, None, None, false).reject(
         OperationFailure::new(OperationCode::InvalidArguments, "consumer probe")
     );
@@ -1007,6 +1016,34 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
         version_text.contains(env!("CARGO_PKG_VERSION")),
         "packaged CLI --version should print the package version: {version_text}"
     );
+
+    let mut doctor = Command::new(&executable);
+    doctor
+        .args(["doctor", "--json"])
+        .current_dir(root.path())
+        .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+    let doctor = run_or_panic(
+        "packaged CLI doctor",
+        &mut doctor,
+        CLI_PROCESS_TIMEOUT,
+        root,
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_command_succeeds("packaged CLI doctor", doctor);
+    assert_eq!(snapshot["kind"], "pyo3_bindgen.doctor");
+    assert_eq!(
+        snapshot["build"]["generator_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(snapshot["build"]["pyo3_version"], "0.29.2");
+    assert!(
+        snapshot["build"]["rustc_version"]
+            .as_str()
+            .unwrap()
+            .starts_with("rustc ")
+    );
+    assert_eq!(snapshot["linked_runtime"]["initialized"], false);
+    assert_eq!(snapshot["inspection"]["status"], "not_requested");
 
     let ir = root.path().join("minimal_ir.json");
     std::fs::write(&ir, include_str!("fixtures/minimal_ir.json").as_bytes())

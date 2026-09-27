@@ -1,7 +1,10 @@
 //! CLI tool for automatic generation of Rust FFI bindings to Python modules.
 
+mod analysis_outcome;
+mod analysis_run;
 mod args;
 mod artifacts;
+mod doctor;
 mod input;
 mod locking;
 mod name_plan;
@@ -9,7 +12,10 @@ mod observability;
 mod outcome;
 mod reports;
 
+pub use analysis_outcome::{CliOperationCode, CliOperationFailure, CliOutcome, CliRunFailure};
 pub use args::{Args, CliArgs};
+#[doc(hidden)]
+pub use doctor::run_doctor;
 #[doc(hidden)]
 pub use name_plan::{run_name_plan, run_name_plan_detailed};
 pub use observability::init_observability;
@@ -72,8 +78,23 @@ pub fn run_cli(args: CliArgs) -> Result<(), String> {
 
 #[doc(hidden)]
 pub fn run_cli_detailed(args: CliArgs) -> RunOutcome {
-    let (args, max_ir_bytes, strict_completeness, write_if_changed) = args.into_parts();
-    run_with_process_policy(args, max_ir_bytes, strict_completeness, write_if_changed).into()
+    run_cli_outcome(args).into_legacy_outcome()
+}
+
+/// Run parsed process arguments, retaining analysis receipts and precision failure codes.
+pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
+    let (args, max_ir_bytes, strict_completeness, write_if_changed, analysis) = args.into_parts();
+    if analysis.enabled() {
+        analysis_run::run(
+            args,
+            max_ir_bytes,
+            strict_completeness,
+            write_if_changed,
+            analysis,
+        )
+    } else {
+        run_with_process_policy(args, max_ir_bytes, strict_completeness, write_if_changed).into()
+    }
 }
 
 fn run_with_process_policy(

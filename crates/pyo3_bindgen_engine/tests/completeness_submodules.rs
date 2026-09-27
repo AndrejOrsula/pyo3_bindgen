@@ -9,6 +9,9 @@ use std::{
 
 static TEMP_PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[path = "../test_support/python_fixture.rs"]
+mod python_fixture;
+
 struct TempPackage {
     name: String,
     root: PathBuf,
@@ -150,7 +153,83 @@ impl Drop for TempPackage {
 }
 
 #[test]
+fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
+    use pyo3_bindgen_engine::analysis::{
+        AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy,
+    };
+    let _fixture = python_fixture::isolate();
+    let package = TempPackage::incomplete();
+    package.add_to_sys_path();
+    let policy = PrecisionPolicy::new(0)
+        .with_symbols(["no_such_symbol"])
+        .unwrap();
+    let strict_generator = Codegen::new(Config {
+        strict_completeness: true,
+        ..Config::default()
+    })
+    .module_name(&package.name)
+    .unwrap();
+    let strict = strict_generator
+        .clone()
+        .generate_artifact_with_precision(policy.clone())
+        .unwrap_err();
+    assert_eq!(strict.kind(), PrecisionFailureKind::Generation);
+    assert!(
+        strict
+            .generation_error()
+            .unwrap()
+            .to_string()
+            .contains("strict completeness failed")
+    );
+    assert!(strict.analysis().is_none());
+    let strict_output = strict_generator
+        .generate_artifact_with_analysis_output(
+            AnalysisOutputOptions::default()
+                .with_precision(policy.clone())
+                .with_max_bytes(0),
+        )
+        .unwrap_err();
+    assert!(
+        strict_output
+            .generation_error()
+            .unwrap()
+            .to_string()
+            .contains("strict completeness failed")
+    );
+    assert!(strict_output.precision_failure().is_none());
+    assert!(strict_output.byte_limit_exceeded().is_none());
+    for report in [strict.report(), strict_output.report()] {
+        assert!(!report.complete);
+        assert!(report.outputs.is_empty());
+        assert!(report.operation_id.as_deref().unwrap().starts_with("op:"));
+        for code in [
+            "strict_completeness_failed",
+            "discovery_submodule_summary",
+            "discovery_submodule_failed",
+            "discovery_submodule_emitted",
+        ] {
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == code),
+                "strict failure must retain {code}"
+            );
+        }
+    }
+    let best_effort = Codegen::default()
+        .module_name(&package.name)
+        .unwrap()
+        .generate_artifact_with_precision(policy)
+        .unwrap_err();
+    assert_eq!(best_effort.kind(), PrecisionFailureKind::EmptySelection);
+    assert!(!best_effort.report().complete);
+    assert!(best_effort.analysis().is_some());
+}
+
+#[test]
 fn discovered_good_and_broken_submodules_are_not_silent() {
+    let _fixture = python_fixture::isolate();
     let package = TempPackage::incomplete();
     package.add_to_sys_path();
 
@@ -269,6 +348,7 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
 
 #[test]
 fn excluded_discovered_submodule_code_is_not_imported() {
+    let _fixture = python_fixture::isolate();
     let package = TempPackage::import_marker();
     let marker = package.import_marker_path();
     package.add_to_sys_path();
@@ -316,6 +396,7 @@ fn excluded_discovered_submodule_code_is_not_imported() {
 
 #[test]
 fn explicitly_included_discovered_submodule_code_is_imported() {
+    let _fixture = python_fixture::isolate();
     let package = TempPackage::import_marker();
     let marker = package.import_marker_path();
     package.add_to_sys_path();
@@ -355,6 +436,7 @@ fn explicitly_included_discovered_submodule_code_is_imported() {
 
 #[test]
 fn shadowed_submodule_recovery_reports_truncation_or_failure() {
+    let _fixture = python_fixture::isolate();
     let package = TempPackage::shadowed();
     package.add_to_sys_path();
 

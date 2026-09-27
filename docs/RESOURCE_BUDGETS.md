@@ -28,6 +28,34 @@ The boundaries are:
   overhead.
 - **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes. In
   adaptive live generation it is candidate-local: an oversized candidate may lose to one that fits.
+- **Observed analysis:** The opt-in result is projected once, after selection and strict
+  completeness, inside the same terminal-generation tracker. `max_model_nodes` also
+  bounds this derived graph independently of the raw/normalized checks: one node per
+  canonical position, contextual mapping, retained component, emitted location and
+  explicit export edge. Annotation fields, reason flags, strings and enum labels do
+  not add nodes. Check before appending each entity, with cooperative wall/RSS checks
+  at entry, every 128 entities and completion. Failures use `ModelNodes` at `Emission`;
+  the detailed API retains the established ID. This is a work/shape limit, not a
+  byte cap or allocator accounting. No sidecar is serialized or delivered by this API.
+- **Precision policy:** Filter state is checked independently against
+  `max_model_nodes` before allocation. Scoped projection retains only selected
+  canonical positions and their mappings/components/locations, plus all finite
+  exports, under the ordinary derived-graph count. Matching and assessment use the
+  same terminal wall/RSS tracker, including comparisons that reject every position.
+  Check at entry, every 128 comparisons/component visits and completion. Assessment
+  walks existing observations without allocating another per-position graph. Policy
+  input construction precedes the terminal budget, like other programmatic inputs.
+- **Analysis sidecar:** The additive analysis-output operation hashes
+  canonical Rust and serializes borrowed selected observations under the same terminal
+  tracker after precision acceptance. `AnalysisOutputOptions` provides an independent
+  inclusive serialized-byte maximum, default 64 MiB, including the final newline.
+  Check the maximum before appending bytes; a rejected append retains no over-limit
+  buffer. Hashing and serialization check cooperative emission wall/RSS limits at
+  entry, at most every 64 KiB of processed bytes, and completion. Allocation capacity
+  and serializer overhead are not byte-accounted. No public `GenerationBudget` field
+  or `ResourceKind` variant changes: `analysis_byte_limit_exceeded` has its own typed
+  attempted-size/limit receipt. Existing wall/RSS failures keep their typed generation
+  errors. Filesystem publication remains outside generation tracking.
 - **RSS:** The peak-RSS baseline is sampled when terminal generation starts, after pre-generation
   source loading and external-IR decoding/materialization. The delta therefore measures later
   process high-water growth from work performed inside terminal generation. A live module may have
@@ -95,3 +123,26 @@ each child record and pins deterministic output/work oracles in
 
 Elapsed time and peak-RSS delta remain printed and parsed as useful environment evidence, but are
 intentionally not exact assertions because scheduler and allocator behavior are not deterministic.
+
+## Environment diagnosis probes
+
+Doctor's default metadata inspection performs no Python initialization or module
+imports. An explicitly requested initialization/import probe runs in a fresh
+process with a 30-second default deadline, configurable from 1 through 300 seconds.
+Limit requests to 32 module names of at most 4096 UTF-8 bytes each. The parent
+polls direct-child completion and the two private capture-file lengths, rejecting
+an observed stream above 1 MiB. Retained reads use a 1 MiB plus one sentinel-byte
+window; oversized or malformed protocol output cannot be accepted as success.
+
+These are an elapsed-time guard and observed output thresholds, separate from
+`GenerationBudget`. Scheduling, process startup, filesystem calls, termination
+and cleanup can exceed the nominal deadline; capture writes can overshoot between
+polls. The guards do not bound Python memory, total disk use or descendant process
+lifetime. Kill and reap the direct probe on timeout/output failure; do not wait on
+inherited pipes. Cleanup owns only the freshly created system temporary directory.
+The inspection executes trusted code and does not promise a security sandbox.
+The temporary base must be trusted. Unix directories/files use 0700/0600 modes;
+Windows retains inherited ACLs. After requesting direct-child termination, the
+parent polls for at most five additional seconds. Unconfirmed termination is an
+error and retains the owned capture directory for diagnosis instead of claiming
+successful cleanup. OS calls and scheduling can still exceed that polling window.

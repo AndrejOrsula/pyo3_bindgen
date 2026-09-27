@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const CARGO_CHECK_TIMEOUT: Duration = Duration::from_secs(900);
+const CARGO_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
 const DIRECT_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_DIAGNOSTIC_BYTES: usize = 128 * 1024;
@@ -418,20 +418,37 @@ pub fn cargo_check_with_env(
     working_directory: &mut ConsumerWorkspace,
     environment: &[(&str, &str)],
 ) -> Result<BoundedCommandOutput, Box<BoundedCommandError>> {
+    cargo_with_env(working_directory, "check", environment)
+}
+
+/// Compile and execute a consumer with the same deadline and direct-child policy as checks.
+#[allow(dead_code)] // This shared helper is also included by compile-only consumer tests.
+pub fn cargo_run_with_env(
+    working_directory: &mut ConsumerWorkspace,
+    environment: &[(&str, &str)],
+) -> Result<BoundedCommandOutput, Box<BoundedCommandError>> {
+    cargo_with_env(working_directory, "run", environment)
+}
+
+fn cargo_with_env(
+    working_directory: &mut ConsumerWorkspace,
+    subcommand: &str,
+    environment: &[(&str, &str)],
+) -> Result<BoundedCommandOutput, Box<BoundedCommandError>> {
     let crate_directory = working_directory.path().to_owned();
-    let stdout_path = crate_directory.join("cargo-check.stdout");
-    let stderr_path = crate_directory.join("cargo-check.stderr");
+    let stdout_path = crate_directory.join(format!("cargo-{subcommand}.stdout"));
+    let stderr_path = crate_directory.join(format!("cargo-{subcommand}.stderr"));
     let mut command = Command::new(env!("CARGO"));
     command
-        .args(["check", "--offline", "--quiet"])
+        .args([subcommand, "--offline", "--quiet"])
         .current_dir(&crate_directory)
         .env("CARGO_TARGET_DIR", crate_directory.join("target"))
         .envs(environment.iter().copied());
 
     run_bounded_command(
-        "facade consumer cargo check",
+        &format!("facade consumer cargo {subcommand}"),
         command,
-        CARGO_CHECK_TIMEOUT,
+        CARGO_COMMAND_TIMEOUT,
         working_directory,
         &stdout_path,
         &stderr_path,

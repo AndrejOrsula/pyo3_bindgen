@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
     author,
     version,
     about,
-    after_help = "Producer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
+    after_help = "Environment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
 )]
 pub struct CliArgs {
     #[command(flatten)]
@@ -23,16 +23,82 @@ pub struct CliArgs {
     #[arg(long, conflicts_with = "check")]
     /// Retain and synchronize byte-identical output files instead of replacing them
     write_if_changed: bool,
+    #[command(flatten)]
+    analysis: AnalysisArgs,
 }
 
 impl CliArgs {
-    pub(crate) fn into_parts(self) -> (Args, usize, bool, bool) {
+    pub(crate) fn into_parts(self) -> (Args, usize, bool, bool, AnalysisArgs) {
         (
             self.args,
             self.max_ir_bytes,
             self.strict_completeness,
             self.write_if_changed,
+            self.analysis,
         )
+    }
+}
+
+/// Process-only controls; reusable `Args` struct literals remain compatible.
+#[derive(Debug, Default, clap::Args)]
+pub(crate) struct AnalysisArgs {
+    #[arg(long)]
+    /// Write the version-1 analysis sidecar to this file; stdout remains Rust only
+    pub(crate) analysis: Option<std::path::PathBuf>,
+    #[arg(long, requires = "analysis")]
+    /// Inclusive sidecar byte limit, including its newline [default: 67108864]
+    pub(crate) max_analysis_bytes: Option<usize>,
+    #[arg(long)]
+    /// Maximum canonical positions bearing selected fallback reasons; zero permits none
+    pub(crate) precision_budget: Option<usize>,
+    #[arg(long, requires = "precision_budget")]
+    /// Select an exact stable reason code; repeat to replace the default fallback set
+    pub(crate) precision_reason: Vec<String>,
+    #[arg(long, requires = "precision_budget")]
+    /// Select a canonical symbol, prefix.*, or *; repeat, and every pattern must match
+    pub(crate) precision_symbol: Vec<String>,
+}
+
+impl AnalysisArgs {
+    pub(crate) fn enabled(&self) -> bool {
+        self.analysis.is_some() || self.precision_budget.is_some()
+    }
+
+    pub(crate) fn policy(
+        &self,
+    ) -> Result<Option<pyo3_bindgen::analysis::PrecisionPolicy>, crate::CliOperationFailure> {
+        use crate::{CliOperationCode, CliOperationFailure};
+        use pyo3_bindgen::analysis::{PrecisionPolicy, Reason};
+        let invalid =
+            |message| CliOperationFailure::new(CliOperationCode::InvalidPrecisionPolicy, message);
+        let Some(maximum) = self.precision_budget else {
+            return Ok(None);
+        };
+        let mut policy = PrecisionPolicy::new(maximum);
+        if !self.precision_reason.is_empty() {
+            // The engine owns the eligible fallback set and stable spellings.
+            let eligible = PrecisionPolicy::new(0);
+            let mut reasons = Vec::with_capacity(self.precision_reason.len());
+            for code in &self.precision_reason {
+                let reason = eligible
+                    .reasons()
+                    .iter()
+                    .copied()
+                    .chain([Reason::ExplicitAny])
+                    .find(|reason| reason.code() == code)
+                    .ok_or_else(|| invalid(format!("invalid precision reason: {code:?}")))?;
+                reasons.push(reason);
+            }
+            policy = policy
+                .with_reasons(reasons)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        if !self.precision_symbol.is_empty() {
+            policy = policy
+                .with_symbols(self.precision_symbol.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        Ok(Some(policy))
     }
 }
 

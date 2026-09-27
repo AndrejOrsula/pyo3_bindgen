@@ -1,0 +1,334 @@
+{
+  "modules": [
+    {
+      "name": "compatibility",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "compatibility.absent",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "",
+              "has_default": false
+            }
+          ],
+          "return_type": ""
+        },
+        {
+          "name": "compatibility.choose",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int | str",
+              "has_default": false
+            }
+          ],
+          "return_type": "int | str"
+        },
+        {
+          "name": "compatibility.configured",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "count",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "label",
+              "kind": "KeywordOnly",
+              "annotation": "str",
+              "has_default": true
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "compatibility.fetch",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "Any"
+        },
+        {
+          "name": "compatibility.gen",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "int"
+        },
+        {
+          "name": "compatibility.intentional",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "Any",
+              "has_default": false
+            }
+          ],
+          "return_type": "Any"
+        },
+        {
+          "name": "compatibility.kinds",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "first",
+              "kind": "PositionalOnly",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "second",
+              "kind": "PositionalOnly",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "named",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "items",
+              "kind": "VarPositional",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "required_label",
+              "kind": "KeywordOnly",
+              "annotation": "str",
+              "has_default": false
+            },
+            {
+              "name": "label",
+              "kind": "KeywordOnly",
+              "annotation": "str",
+              "has_default": true
+            },
+            {
+              "name": "extras",
+              "kind": "VarKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "compatibility.literal",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "Literal[\"a\", \"b\"]",
+              "has_default": false
+            }
+          ],
+          "return_type": "Literal[\"a\", \"b\"]"
+        },
+        {
+          "name": "compatibility.optional_value",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "str | None",
+              "has_default": true
+            }
+          ],
+          "return_type": "None"
+        },
+        {
+          "name": "compatibility.paint",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "compatibility.Color",
+              "has_default": false
+            }
+          ],
+          "return_type": "compatibility.Color"
+        },
+        {
+          "name": "compatibility.unresolved",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "MissingType",
+              "has_default": false
+            }
+          ],
+          "return_type": "MissingType"
+        },
+        {
+          "name": "compatibility.values",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "Any"
+        }
+      ],
+      "classes": [
+        {
+          "name": "compatibility.Base",
+          "methods": [
+            {
+              "name": "compatibility.Base.__init__",
+              "kind": {
+                "Method": {
+                  "method_type": "Constructor"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": ""
+            },
+            {
+              "name": "compatibility.Base.method",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "extra",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            }
+          ],
+          "properties": [
+            {
+              "name": "compatibility.Base.double",
+              "py_type": "int",
+              "readonly": true
+            },
+            {
+              "name": "compatibility.Base.text",
+              "py_type": "str",
+              "setter_type": "int",
+              "readonly": false
+            },
+            {
+              "name": "compatibility.Base.value",
+              "py_type": "int",
+              "readonly": false
+            }
+          ]
+        },
+        {
+          "name": "compatibility.Child",
+          "base_classes": [
+            "compatibility.Base"
+          ]
+        }
+      ],
+      "enums": [
+        {
+          "name": "compatibility.Color",
+          "kind": "Enum",
+          "variants": [
+            {
+              "py_name": "BLUE",
+              "value_repr": "'blue'"
+            },
+            {
+              "py_name": "RED",
+              "value_repr": "'red'"
+            }
+          ],
+          "docstring": "Compatibility colors."
+        }
+      ],
+      "properties": [
+        {
+          "name": "compatibility.count",
+          "py_type": "int",
+          "readonly": false
+        }
+      ]
+    },
+    {
+      "name": "compatibility_alias",
+      "is_package": false,
+      "imports": [
+        {
+          "origin": "compatibility.Base",
+          "target": "compatibility_alias.Renamed"
+        }
+      ],
+      "functions": [
+        {
+          "name": "compatibility_alias.roundtrip",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "compatibility_alias.Renamed",
+              "has_default": false
+            }
+          ],
+          "return_type": "compatibility_alias.Renamed"
+        }
+      ]
+    }
+  ]
+}

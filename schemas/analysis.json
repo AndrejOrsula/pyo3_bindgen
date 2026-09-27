@@ -1,0 +1,802 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pyo3_bindgen analysis",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operation_id",
+    "generator_version",
+    "source_kind",
+    "selected_model",
+    "effective_features",
+    "options",
+    "rust",
+    "model_nodes",
+    "positions",
+    "exports",
+    "precision"
+  ],
+  "properties": {
+    "operation_id": {
+      "type": "string",
+      "pattern": "^op:fnv1a64:[0-9a-f]{16}$"
+    },
+    "generator_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_kind": {
+      "type": "string",
+      "enum": [
+        "live",
+        "external_ir"
+      ]
+    },
+    "selected_model": {
+      "type": "string",
+      "enum": [
+        "single",
+        "flat",
+        "deduplicated"
+      ]
+    },
+    "effective_features": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "numpy",
+          "num-complex",
+          "limited-api",
+          "pypy",
+          "graalpy",
+          "free-threaded",
+          "python>=3.8",
+          "python>=3.9",
+          "python>=3.10",
+          "python>=3.11",
+          "python>=3.12",
+          "python>=3.13",
+          "python>=3.14"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "options": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "capture_ownership",
+        "generation"
+      ],
+      "properties": {
+        "mode": {
+          "const": "observed"
+        },
+        "capture_ownership": {
+          "type": "boolean"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation_options"
+        }
+      }
+    },
+    "rust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "model_nodes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "positions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "identity",
+          "mappings"
+        ],
+        "properties": {
+          "identity": {
+            "$ref": "#/$defs/identity"
+          },
+          "mappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/mapping"
+            }
+          }
+        }
+      }
+    },
+    "exports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "origin",
+          "target",
+          "kind"
+        ],
+        "properties": {
+          "origin": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "import",
+              "prelude"
+            ]
+          }
+        }
+      }
+    },
+    "precision": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/assessment"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "reason": {
+      "type": "string",
+      "enum": [
+        "mapped",
+        "explicit_any",
+        "missing_annotation",
+        "unreadable_annotation",
+        "uninspected_annotation",
+        "untrusted_annotation",
+        "invalid_annotation",
+        "missing_type_information",
+        "dynamic_annotation",
+        "unresolved_reference",
+        "known_type_unavailable",
+        "type_variable",
+        "non_runtime_protocol",
+        "unsupported_union",
+        "none_dynamic",
+        "unsupported_builtin",
+        "async_handle",
+        "dictionary_unhashable_key",
+        "dictionary_dynamic_value",
+        "set_element_erased",
+        "frozen_set_element_erased",
+        "tuple_elements_erased",
+        "collection_wrapper_unavailable",
+        "numpy_untyped",
+        "local_arguments_erased",
+        "callable_signature_erased",
+        "ip_address_widened",
+        "constructor_self",
+        "setter_unit"
+      ]
+    },
+    "generation_options": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "traverse_submodules",
+        "generate_preludes",
+        "generate_imports",
+        "generate_classes",
+        "generate_enums",
+        "enum_raw_fallback_paths",
+        "enum_ir_class_fallback",
+        "enum_ir_string_backed",
+        "generate_type_vars",
+        "generate_functions",
+        "generate_properties",
+        "generate_docs",
+        "generate_provenance",
+        "blocklist_names",
+        "include_private",
+        "deduplicate_inherited_members",
+        "generate_inherent_forwarders",
+        "lenient_external_ir",
+        "generate_dependencies",
+        "strict_completeness",
+        "suppress_python_stdout",
+        "suppress_python_stderr"
+      ],
+      "properties": {
+        "traverse_submodules": {
+          "type": "boolean"
+        },
+        "generate_preludes": {
+          "type": "boolean"
+        },
+        "generate_imports": {
+          "type": "boolean"
+        },
+        "generate_classes": {
+          "type": "boolean"
+        },
+        "generate_enums": {
+          "type": "boolean"
+        },
+        "enum_raw_fallback_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "enum_ir_class_fallback": {
+          "type": "boolean"
+        },
+        "enum_ir_string_backed": {
+          "type": "boolean"
+        },
+        "generate_type_vars": {
+          "type": "boolean"
+        },
+        "generate_functions": {
+          "type": "boolean"
+        },
+        "generate_properties": {
+          "type": "boolean"
+        },
+        "generate_docs": {
+          "type": "boolean"
+        },
+        "generate_provenance": {
+          "type": "boolean"
+        },
+        "blocklist_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "include_private": {
+          "type": "boolean"
+        },
+        "deduplicate_inherited_members": {
+          "type": "boolean"
+        },
+        "generate_inherent_forwarders": {
+          "type": "boolean"
+        },
+        "lenient_external_ir": {
+          "type": "boolean"
+        },
+        "generate_dependencies": {
+          "type": "boolean"
+        },
+        "strict_completeness": {
+          "type": "boolean"
+        },
+        "suppress_python_stdout": {
+          "type": "boolean"
+        },
+        "suppress_python_stderr": {
+          "type": "boolean"
+        }
+      }
+    },
+    "position": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ordinal"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "parameter",
+                "synthetic_parameter"
+              ]
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "return",
+                "getter",
+                "setter",
+                "setter_result",
+                "type_alias"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "scope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "module",
+                "type_alias"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "class",
+            "delegate"
+          ],
+          "properties": {
+            "kind": {
+              "const": "inherent"
+            },
+            "class": {
+              "type": "string"
+            },
+            "delegate": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "kind": {
+              "const": "trait"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "class",
+            "trait_name"
+          ],
+          "properties": {
+            "kind": {
+              "const": "trait_implementation"
+            },
+            "class": {
+              "type": "string"
+            },
+            "trait_name": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "annotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "spelling",
+        "outcome",
+        "uninspected_reason",
+        "causes"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "absent",
+            "inferred",
+            "text",
+            "none_value",
+            "runtime_object",
+            "unreadable",
+            "uninspected"
+          ]
+        },
+        "spelling": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "parsed",
+                "unmapped",
+                "parse_failed",
+                "untrusted_source",
+                "not_lowered"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uninspected_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "variadic",
+                "async_result",
+                "async_setter",
+                "no_accessor",
+                "synthetic_parameter",
+                "type_alias",
+                "structural"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "causes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "explicit_any",
+              "mapping",
+              "sequence",
+              "iterable",
+              "iterator",
+              "callable",
+              "forbidden_name"
+            ]
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "owned_reasons",
+        "parameter_reasons"
+      ],
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "owned_reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reason"
+          },
+          "uniqueItems": true
+        },
+        "parameter_reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reason"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "member",
+        "parameter"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "member": {
+          "type": "string"
+        },
+        "parameter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bound_symbol",
+        "declaring_member",
+        "rust_module",
+        "python_parameter",
+        "owned_type",
+        "parameter_type",
+        "emitted_type",
+        "direction",
+        "annotation",
+        "effective_annotation",
+        "annotation_source",
+        "origin",
+        "components",
+        "locations"
+      ],
+      "properties": {
+        "bound_symbol": {
+          "type": "string"
+        },
+        "declaring_member": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rust_module": {
+          "type": "string"
+        },
+        "python_parameter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owned_type": {
+          "type": "string"
+        },
+        "parameter_type": {
+          "type": "string"
+        },
+        "emitted_type": {
+          "type": "string"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "owned",
+            "parameter"
+          ]
+        },
+        "annotation": {
+          "$ref": "#/$defs/annotation"
+        },
+        "effective_annotation": {
+          "$ref": "#/$defs/annotation"
+        },
+        "annotation_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "annotation",
+            "class_declaration",
+            "runtime_value",
+            "getter",
+            "unknown",
+            "async_handle",
+            "structural"
+          ]
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/component"
+          }
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol",
+        "symbol_kind",
+        "position"
+      ],
+      "properties": {
+        "symbol": {
+          "type": "string"
+        },
+        "symbol_kind": {
+          "type": "string",
+          "enum": [
+            "function",
+            "method",
+            "closure",
+            "property",
+            "type_alias"
+          ]
+        },
+        "position": {
+          "$ref": "#/$defs/position"
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maximum",
+        "reasons",
+        "symbols"
+      ],
+      "properties": {
+        "maximum": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "explicit_any",
+              "missing_annotation",
+              "unreadable_annotation",
+              "uninspected_annotation",
+              "untrusted_annotation",
+              "invalid_annotation",
+              "missing_type_information",
+              "dynamic_annotation",
+              "unresolved_reference",
+              "known_type_unavailable",
+              "type_variable",
+              "non_runtime_protocol",
+              "unsupported_union",
+              "none_dynamic",
+              "unsupported_builtin",
+              "async_handle",
+              "dictionary_unhashable_key",
+              "dictionary_dynamic_value",
+              "set_element_erased",
+              "frozen_set_element_erased",
+              "tuple_elements_erased",
+              "collection_wrapper_unavailable",
+              "numpy_untyped",
+              "local_arguments_erased",
+              "callable_signature_erased",
+              "ip_address_widened"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policy",
+        "positions",
+        "fallback_positions",
+        "explicit_any_positions",
+        "matching_positions"
+      ],
+      "properties": {
+        "policy": {
+          "$ref": "#/$defs/policy"
+        },
+        "positions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fallback_positions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "explicit_any_positions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matching_positions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

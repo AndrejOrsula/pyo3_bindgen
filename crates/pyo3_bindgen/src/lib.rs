@@ -141,6 +141,9 @@ pub use pyo3;
 
 pub mod publication;
 
+pub use pyo3_bindgen_engine::analysis;
+pub use pyo3_bindgen_engine::environment;
+
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
     ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt,
@@ -174,8 +177,8 @@ pub use pyo3_bindgen_engine::{
 #[cfg(feature = "internal-test-hooks")]
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{
-    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_output_publication_failure_once,
-    inject_report_publication_failure_once,
+    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
+    inject_output_publication_failure_once, inject_report_publication_failure_once,
 };
 
 #[cfg(windows)]

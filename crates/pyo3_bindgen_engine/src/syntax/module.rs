@@ -34,6 +34,7 @@ pub(crate) struct GenerationStats {
     /// Keyed by name, like `counts`/`emitted_modules`: names are unique after
     /// normalized canonicalization (see `get_duplicate_modules`).
     input_hashes: HashMap<Path, String>,
+    pub(crate) signatures: Vec<super::common::function_definition::ModuleSignatures>,
 }
 
 pub(crate) struct GenerationState<'a> {
@@ -648,7 +649,12 @@ impl Module {
     #[cfg(test)]
     pub(crate) fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
         let all_modules = std::slice::from_ref(ir);
-        Self::from_ir_in_schema(cfg, ir, &IrSchemaAnnotations::new(all_modules))
+        Self::from_ir_in_schema(
+            cfg,
+            ir,
+            &IrSchemaAnnotations::new(all_modules),
+            &mut crate::annotation::AnnotationFacts::default(),
+        )
     }
 
     /// Schema-aware external-IR constructor used by [`crate::Codegen`].
@@ -660,6 +666,7 @@ impl Module {
         cfg: &Config,
         ir: &crate::schema::ModuleIr,
         schema_annotations: &IrSchemaAnnotations<'_>,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         // The module's own name is validated here too (not only its children below): an empty
@@ -732,6 +739,24 @@ impl Module {
             }
         }
 
+        for name in ir
+            .classes
+            .iter()
+            .map(|class| &class.name)
+            .chain(ir.enums.iter().map(|py_enum| &py_enum.name))
+        {
+            facts.declare_type(
+                name.clone(),
+                crate::annotation::TypeDeclarationKind::Nominal,
+            );
+        }
+        for name in &ir.type_vars {
+            facts.declare_type(
+                name.clone(),
+                crate::annotation::TypeDeclarationKind::TypeVariable,
+            );
+        }
+
         let mut diagnostics = Vec::new();
         let prelude = ir.prelude.iter().map(|item| Ident::from_py(item)).collect();
         let imports = ir
@@ -742,7 +767,7 @@ impl Module {
         let submodules = ir
             .submodules
             .iter()
-            .map(|submodule| Self::from_ir_in_schema(cfg, submodule, schema_annotations))
+            .map(|submodule| Self::from_ir_in_schema(cfg, submodule, schema_annotations, facts))
             .collect::<Result<Vec<_>>>()?;
         let mut enums = Vec::new();
         let mut enum_fallback_classes: Vec<crate::schema::ClassIr> = Vec::new();
@@ -798,7 +823,9 @@ impl Module {
             .classes
             .iter()
             .chain(enum_fallback_classes.iter())
-            .map(|class| Class::from_ir(cfg, class, &mut diagnostics, &local_annotation_types))
+            .map(|class| {
+                Class::from_ir(cfg, class, &mut diagnostics, &local_annotation_types, facts)
+            })
             .collect::<Result<Vec<_>>>()?;
         let type_vars = ir
             .type_vars
@@ -824,6 +851,7 @@ impl Module {
                     FunctionType::from_ir_kind(&function.kind, None),
                     &mut diagnostics,
                     &local_annotation_types,
+                    facts,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -836,6 +864,7 @@ impl Module {
                     property,
                     PropertyOwner::Module,
                     &local_annotation_types,
+                    facts,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -901,15 +930,34 @@ impl Module {
         }
     }
 
-    pub(crate) fn parse(cfg: &Config, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
+    pub(crate) fn parse(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        facts: &mut crate::annotation::AnnotationFacts,
+    ) -> Result<Self> {
         let name = Path::from_live_module(&module.name()?.to_string())?;
-        Self::parse_named(cfg, module, name)
+        Self::parse_named(cfg, module, name, facts)
     }
 
     pub(crate) fn parse_named(
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         name: Path,
+        facts: &mut crate::annotation::AnnotationFacts,
+    ) -> Result<Self> {
+        // Optional children can fail after parsing valid earlier members. Publish their
+        // observations only when the whole child has succeeded, just like its model.
+        let mut acquired = facts.new_scope();
+        let module = Self::parse_named_observed(cfg, module, name, &mut acquired)?;
+        facts.extend(acquired);
+        Ok(module)
+    }
+
+    fn parse_named_observed(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        name: Path,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Self> {
         let py = module.py();
 
@@ -1071,6 +1119,10 @@ impl Module {
                         submodules_to_process.insert(attr_name.clone());
                     }
                     AttributeVariant::Class => {
+                        facts.declare_type(
+                            attr_name_full.to_py(),
+                            crate::annotation::TypeDeclarationKind::Nominal,
+                        );
                         let class_type = attr
                             .cast::<pyo3::types::PyType>()
                             .unwrap_or_else(|_| {
@@ -1085,6 +1137,10 @@ impl Module {
                             .and_then(|value| value.is_truthy())
                             .unwrap_or(false);
                         if is_protocol && !is_runtime_protocol {
+                            facts.declare_type(
+                                attr_name_full.to_py(),
+                                crate::annotation::TypeDeclarationKind::NonRuntimeProtocol,
+                            );
                             crate::report::warn(
                                 &mut diagnostics.borrow_mut(),
                                 "protocol_non_runtime_checkable_fallback",
@@ -1157,10 +1213,15 @@ impl Module {
                             class_type,
                             attr_name_full,
                             &mut diagnostics.borrow_mut(),
+                            facts,
                         )?;
                         classes.push(class);
                     }
                     AttributeVariant::TypeVar => {
+                        facts.declare_type(
+                            attr_name_full.to_py(),
+                            crate::annotation::TypeDeclarationKind::TypeVariable,
+                        );
                         let type_var = TypeVar::new(attr_name_full);
                         type_vars.push(type_var);
                     }
@@ -1171,6 +1232,7 @@ impl Module {
                             attr_name_full,
                             FunctionType::Function,
                             &mut diagnostics.borrow_mut(),
+                            facts,
                         )?;
                         functions.push(function);
                     }
@@ -1181,6 +1243,7 @@ impl Module {
                             attr_name_full,
                             FunctionType::Closure,
                             &mut diagnostics.borrow_mut(),
+                            facts,
                         )?;
                         functions.push(function);
                     }
@@ -1191,6 +1254,7 @@ impl Module {
                             attr_name_full,
                             PropertyOwner::Module,
                             &mut diagnostics.borrow_mut(),
+                            facts,
                         )
                         ?;
                         properties.push(property);
@@ -1241,6 +1305,9 @@ impl Module {
                     // that is intentionally not emitted as a module at all.
                     let mut recovery_cfg = cfg.clone();
                     recovery_cfg.traverse_submodules = false;
+                    // Only the recovered member becomes part of this module. Retaining
+                    // other child facts could overwrite an earlier explicit registration.
+                    let mut recovery_facts = facts.new_scope();
                     let recovery = py
                         .import(full_submodule_name_py.as_str())
                         .map_err(|error| {
@@ -1249,7 +1316,7 @@ impl Module {
                             )
                         })
                         .and_then(|module| {
-                            Self::parse(&recovery_cfg, &module).map_err(|error| {
+                            Self::parse(&recovery_cfg, &module, &mut recovery_facts).map_err(|error| {
                                 format!(
                                     "could not parse shadowed submodule '{full_submodule_name}': {error}"
                                 )
@@ -1278,6 +1345,11 @@ impl Module {
                                 .into_iter()
                                 .find(|class| class.name == conflicting_origin)
                             {
+                                facts.recover_class(
+                                    &mut recovery_facts,
+                                    &class.name.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                                 class.name = conflicting_target.clone();
                                 classes.push(class);
                                 recovered_items += 1;
@@ -1287,6 +1359,11 @@ impl Module {
                                 .into_iter()
                                 .find(|py_enum| py_enum.name == conflicting_origin)
                             {
+                                facts.recover_type_declaration(
+                                    &mut recovery_facts,
+                                    &py_enum.name.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                                 py_enum.name = conflicting_target.clone();
                                 enums.push(py_enum);
                                 recovered_items += 1;
@@ -1296,6 +1373,11 @@ impl Module {
                                 .into_iter()
                                 .find(|type_var| type_var.name == conflicting_origin)
                             {
+                                facts.recover_type_declaration(
+                                    &mut recovery_facts,
+                                    &type_var.name.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                                 type_var.name = conflicting_target.clone();
                                 type_vars.push(type_var);
                                 recovered_items += 1;
@@ -1305,6 +1387,11 @@ impl Module {
                                 .into_iter()
                                 .find(|function| function.name == conflicting_origin)
                             {
+                                facts.recover_callable(
+                                    &mut recovery_facts,
+                                    &function.name.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                                 function.name = conflicting_target.clone();
                                 functions.push(function);
                                 recovered_items += 1;
@@ -1314,6 +1401,11 @@ impl Module {
                                 .into_iter()
                                 .find(|property| property.name == conflicting_origin)
                             {
+                                facts.recover_property(
+                                    &mut recovery_facts,
+                                    &property.name.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                                 property.name = conflicting_target;
                                 properties.push(property);
                                 recovered_items += 1;
@@ -1382,7 +1474,7 @@ impl Module {
                     }
                 };
 
-                match Self::parse(cfg, &submodule) {
+                match Self::parse(cfg, &submodule, facts) {
                     Ok(submodule) => {
                         parsed_submodules.push(submodule);
                         diagnostics.borrow_mut().push(DomainDiagnostic::info(
@@ -1463,6 +1555,9 @@ impl Module {
         self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
+        let mut signatures = Vec::new();
+        let mut exports = Vec::new();
+        let mut type_aliases = Vec::new();
 
         // Extra configuration for top-level modules
         let is_top_level = top_level_modules.contains(self);
@@ -1632,12 +1727,19 @@ impl Module {
             if !generated.is_empty() {
                 counts.imports += 1;
                 module_content.extend(generated);
+                exports.push(super::common::function_definition::ExportDecision {
+                    origin: emitted_import.emitted_origin.clone(),
+                    target: rust_module_path.join(&Path::from(Ident::from_rs(
+                        &emitted_import.alias.to_string(),
+                    ))),
+                    kind: super::common::function_definition::ExportKind::Import,
+                });
             }
         }
         // Type variables
         if cfg.generate_type_vars {
             for type_var in &self.type_vars {
-                let generated = type_var.generate(cfg, state.diagnostics)?;
+                let generated = type_var.generate(cfg, state.diagnostics, &mut type_aliases)?;
                 if !generated.is_empty() {
                     counts.type_vars += 1;
                     module_content.extend(generated);
@@ -1677,6 +1779,7 @@ impl Module {
                     import_mode,
                     all_classes,
                     inherited_members,
+                    &mut signatures,
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
@@ -1694,12 +1797,17 @@ impl Module {
                     state.diagnostics,
                     import_mode,
                 )?;
-                let FunctionImplementation::Function(generated) = generated else {
+                let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
                 };
                 if !generated.is_empty() {
                     counts.functions += 1;
                     module_content.extend(generated);
+                    signatures.extend(
+                        observed
+                            .into_iter()
+                            .map(super::common::function_definition::EmittedSignature::module),
+                    );
                 }
             }
         }
@@ -1712,12 +1820,17 @@ impl Module {
                     &local_types,
                     import_mode,
                 )?;
-                let FunctionImplementation::Function(generated) = generated else {
+                let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
                 };
                 if !generated.is_empty() {
                     counts.properties += 1;
                     module_content.extend(generated);
+                    signatures.extend(
+                        observed
+                            .into_iter()
+                            .map(super::common::function_definition::EmittedSignature::module),
+                    );
                 }
             }
         }
@@ -1729,6 +1842,8 @@ impl Module {
                 cfg,
                 &scoped_function_names,
                 &emitted_imports,
+                &rust_module_path,
+                &mut exports,
             )?);
         }
         // Submodules
@@ -1861,6 +1976,15 @@ impl Module {
 
         state.stats.emitted_modules.insert(self.name.clone());
         state.stats.counts.insert(self.name.clone(), counts);
+        state
+            .stats
+            .signatures
+            .push(super::common::function_definition::ModuleSignatures {
+                module: rust_module_path,
+                signatures,
+                exports,
+                type_aliases,
+            });
 
         Ok(output)
     }
@@ -2537,6 +2661,8 @@ impl Module {
         cfg: &Config,
         name_plan: &NameAllocator,
         emitted_imports: &[EmittedImport<'_>],
+        rust_module_path: &Path,
+        decisions: &mut Vec<super::common::function_definition::ExportDecision>,
     ) -> Result<proc_macro2::TokenStream> {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
@@ -2544,10 +2670,13 @@ impl Module {
         }
 
         // Generate the prelude content (re-export all prelude items)
-        let exports = self
+        let export_idents = self
             .prelude
             .iter()
             .filter_map(|ident| self.prelude_rust_ident(ident, cfg, name_plan, emitted_imports))
+            .collect::<Vec<_>>();
+        let exports = export_idents
+            .iter()
             .map(|ident| {
                 quote::quote! {
                     #ident,
@@ -2619,6 +2748,16 @@ impl Module {
             names.reserve_ident(&emitted_import.alias);
         }
         let prelude_ident = names.allocate("prelude");
+        let prelude_path =
+            rust_module_path.join(&Path::from(Ident::from_rs(&prelude_ident.to_string())));
+        decisions.extend(export_idents.iter().map(|ident| {
+            let ident = Path::from(Ident::from_rs(&ident.to_string()));
+            super::common::function_definition::ExportDecision {
+                origin: rust_module_path.join(&ident),
+                target: prelude_path.join(&ident),
+                kind: super::common::function_definition::ExportKind::Prelude,
+            }
+        }));
         Ok(quote::quote! {
             pub mod #prelude_ident {
                 pub use super::{#exports};

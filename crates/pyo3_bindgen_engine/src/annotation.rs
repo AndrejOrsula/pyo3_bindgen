@@ -1,0 +1,464 @@
+//! Python-free observations retained independently of the legacy generation model.
+//!
+//! These values describe acquisition, not a second type resolver. They never participate
+//! in imported-module serialization, model equality, or adaptive byte selection.
+
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) enum CallableKind {
+    Function,
+    Method,
+    Closure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) struct CallableKey {
+    pub(crate) path: String,
+    pub(crate) kind: CallableKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum AnnotationForm {
+    Text,
+    NoneValue,
+    RuntimeObject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum AnnotationOutcome {
+    /// Parsed into the legacy type model; Rust emission may still select a fallback.
+    Parsed,
+    Unmapped,
+    ParseFailed,
+    UntrustedSource,
+    NotLowered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum UninspectedReason {
+    Variadic,
+    AsyncResult,
+    AsyncSetter,
+    NoAccessor,
+}
+
+/// Branches which the legacy parser collapses into the same dynamic type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum ParseCause {
+    ExplicitAny,
+    Mapping,
+    Sequence,
+    Iterable,
+    Iterator,
+    Callable,
+    ForbiddenName,
+}
+
+/// Bounded annotation-level facts, never component counts or a second type model.
+/// Keeping a bit per branch adds no allocation or Python metadata access.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ParseFacts(u8);
+
+impl ParseFacts {
+    pub(crate) fn record(&mut self, cause: ParseCause) {
+        self.0 |= 1 << cause as u8;
+    }
+
+    pub(crate) fn contains(self, cause: ParseCause) -> bool {
+        self.0 & (1 << cause as u8) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum AnnotationObservation {
+    Absent,
+    /// The existing parser used the value's runtime type, not a declaration.
+    Inferred,
+    Declared {
+        form: AnnotationForm,
+        /// Only text already available without calling arbitrary Python formatting.
+        spelling: Option<String>,
+        outcome: AnnotationOutcome,
+        parse_facts: ParseFacts,
+    },
+    Unreadable,
+    Uninspected(UninspectedReason),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ParameterObservation {
+    pub(crate) python_name: String,
+    pub(crate) kind: crate::syntax::function::ParameterKind,
+    pub(crate) has_default: bool,
+    pub(crate) annotation: AnnotationObservation,
+}
+
+/// Association for one finalized parameter, in actual generated argument order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ParameterBinding {
+    /// Original signature ordinal. Synthetic wildcard replacements have no original slot.
+    pub(crate) original: Option<usize>,
+    pub(crate) python_name: String,
+    /// Finalized spelling before emission adds its parameter prefix.
+    pub(crate) rust_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CallableObservations {
+    /// Keep the acquired owner even when a recovered import changes the bound name.
+    pub(crate) source_member: String,
+    pub(crate) signature_readable: bool,
+    pub(crate) parameters: Vec<ParameterObservation>,
+    pub(crate) return_annotation: AnnotationObservation,
+    pub(crate) bindings: Vec<ParameterBinding>,
+}
+
+/// Origin of the type chosen during acquisition. Actual Rust lowering happens later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum PropertyTypeOrigin {
+    Annotation,
+    ClassDeclaration,
+    RuntimeValue,
+    Getter,
+    Unknown,
+    AsyncHandle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PropertyObservations {
+    pub(crate) source_member: String,
+    /// Direct accessor/IR input. Fallback origins do not erase absence or read failure.
+    pub(crate) getter: AnnotationObservation,
+    pub(crate) setter: AnnotationObservation,
+    pub(crate) getter_origin: PropertyTypeOrigin,
+    pub(crate) setter_origin: PropertyTypeOrigin,
+    pub(crate) has_getter: bool,
+    pub(crate) has_setter: bool,
+}
+
+impl PropertyObservations {
+    pub(crate) fn new(source_member: String) -> Self {
+        Self {
+            source_member,
+            getter: AnnotationObservation::Uninspected(UninspectedReason::NoAccessor),
+            setter: AnnotationObservation::Uninspected(UninspectedReason::NoAccessor),
+            getter_origin: PropertyTypeOrigin::Unknown,
+            setter_origin: PropertyTypeOrigin::Unknown,
+            has_getter: false,
+            has_setter: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ClassFieldObservation {
+    /// Declaration owner resolved by acquisition, which can differ from the inspected subclass.
+    pub(crate) source_member: String,
+    pub(crate) annotation: AnnotationObservation,
+    pub(crate) is_instance_field: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum ClassAnnotationIssue {
+    HierarchyUnavailable,
+    OwnerDictionaryUnavailable,
+    /// The legacy lookup failed; it did not distinguish absence from an unreadable value.
+    DeclarationsUnavailable,
+    DeferredAnnotationsUnreadable,
+    MappingUnreadable,
+    EntryUnreadable,
+    NameInvalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ClassAnnotationFailure {
+    pub(crate) owner: String,
+    pub(crate) issue: ClassAnnotationIssue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum TypeDeclarationKind {
+    /// A class or enum was observed; this does not promise an emitted nominal wrapper.
+    Nominal,
+    TypeVariable,
+    /// Existing live classification selected the untyped alias for a non-runtime protocol.
+    NonRuntimeProtocol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct TypeDeclaration {
+    pub(crate) source_member: String,
+    pub(crate) kind: TypeDeclarationKind,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AnnotationFacts {
+    capture_ownership: bool,
+    member_owners: BTreeMap<String, String>,
+    #[serde(serialize_with = "serialize_callables")]
+    callables: BTreeMap<CallableKey, CallableObservations>,
+    properties: BTreeMap<String, PropertyObservations>,
+    class_fields: BTreeMap<String, ClassFieldObservation>,
+    class_failures: BTreeMap<String, Vec<ClassAnnotationFailure>>,
+    type_declarations: BTreeMap<String, TypeDeclaration>,
+}
+
+// JSON object keys cannot hold CallableKey. Stream sorted pairs without an extra
+// allocation; this projection is used only by opt-in operation identity.
+fn serialize_callables<S: serde::Serializer>(
+    values: &BTreeMap<CallableKey, CallableObservations>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.iter())
+}
+
+impl AnnotationFacts {
+    pub(crate) fn enable_ownership(&mut self) {
+        self.capture_ownership = true;
+    }
+
+    pub(crate) const fn captures_ownership(&self) -> bool {
+        self.capture_ownership
+    }
+
+    pub(crate) fn new_scope(&self) -> Self {
+        Self {
+            capture_ownership: self.capture_ownership,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn record_owners(
+        &mut self,
+        class: &str,
+        owners: &[(String, crate::planning::Path)],
+    ) {
+        for (name, owner) in owners {
+            self.member_owners.insert(
+                format!("{class}.{name}"),
+                format!("{}.{name}", owner.to_py()),
+            );
+        }
+    }
+
+    pub(crate) fn member_owner(&self, path: &str) -> Option<&str> {
+        self.member_owners.get(path).map(String::as_str)
+    }
+
+    pub(crate) fn get_callable(
+        &self,
+        path: &str,
+        kind: CallableKind,
+    ) -> Option<&CallableObservations> {
+        self.callables.get(&CallableKey {
+            path: path.to_owned(),
+            kind,
+        })
+    }
+
+    pub(crate) fn get_property(&self, path: &str) -> Option<&PropertyObservations> {
+        self.properties.get(path)
+    }
+
+    pub(crate) fn get_class_field(&self, path: &str) -> Option<&ClassFieldObservation> {
+        self.class_fields.get(path)
+    }
+
+    pub(crate) fn get_type_declaration(&self, path: &str) -> Option<&TypeDeclaration> {
+        self.type_declarations.get(path)
+    }
+
+    pub(crate) fn callable_count(&self) -> usize {
+        self.callables.len()
+    }
+
+    pub(crate) fn insert(&mut self, key: CallableKey, observations: CallableObservations) {
+        self.callables.insert(key, observations);
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.capture_ownership |= other.capture_ownership;
+        self.member_owners.extend(other.member_owners);
+        self.callables.extend(other.callables);
+        self.properties.extend(other.properties);
+        self.class_fields.extend(other.class_fields);
+        self.class_failures.extend(other.class_failures);
+        self.type_declarations.extend(other.type_declarations);
+    }
+
+    pub(crate) fn declare_type(&mut self, path: String, kind: TypeDeclarationKind) {
+        self.type_declarations.insert(
+            path.clone(),
+            TypeDeclaration {
+                source_member: path,
+                kind,
+            },
+        );
+    }
+
+    pub(crate) fn insert_property(&mut self, path: String, observation: PropertyObservations) {
+        self.properties.insert(path, observation);
+    }
+
+    pub(crate) fn insert_class_field(&mut self, path: String, observation: ClassFieldObservation) {
+        self.class_fields.insert(path, observation);
+    }
+
+    pub(crate) fn class_annotation_failure(
+        &mut self,
+        class: String,
+        owner: String,
+        issue: ClassAnnotationIssue,
+    ) {
+        self.class_failures
+            .entry(class)
+            .or_default()
+            .push(ClassAnnotationFailure { owner, issue });
+    }
+
+    pub(crate) fn recover_property(&mut self, source: &mut Self, original: &str, target: &str) {
+        if let Some(observations) = source.properties.remove(original) {
+            self.properties.insert(target.to_owned(), observations);
+        }
+    }
+
+    pub(crate) fn recover_type_declaration(
+        &mut self,
+        source: &mut Self,
+        original: &str,
+        target: &str,
+    ) {
+        if let Some(declaration) = source.type_declarations.remove(original) {
+            self.type_declarations
+                .insert(target.to_owned(), declaration);
+        }
+    }
+
+    /// Recovery changes the bound class name without rewriting legacy member paths.
+    /// Key its observations by the new owner while retaining each acquired source path.
+    pub(crate) fn recover_class(&mut self, source: &mut Self, original: &str, target: &str) {
+        let prefix = format!("{original}.");
+        let callables = source
+            .callables
+            .keys()
+            .filter(|key| key.path.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in callables {
+            if let Some(observations) = source.callables.remove(&key) {
+                let path = format!("{target}{}", &key.path[original.len()..]);
+                self.callables.insert(
+                    CallableKey {
+                        path,
+                        kind: key.kind,
+                    },
+                    observations,
+                );
+            }
+        }
+        fn transfer<T>(
+            source: &mut BTreeMap<String, T>,
+            destination: &mut BTreeMap<String, T>,
+            original: &str,
+            prefix: &str,
+            target: &str,
+        ) {
+            let paths = source
+                .keys()
+                .filter(|path| *path == original || path.starts_with(prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            for path in paths {
+                if let Some(value) = source.remove(&path) {
+                    destination.insert(format!("{target}{}", &path[original.len()..]), value);
+                }
+            }
+        }
+        transfer(
+            &mut source.properties,
+            &mut self.properties,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
+            &mut source.member_owners,
+            &mut self.member_owners,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
+            &mut source.class_fields,
+            &mut self.class_fields,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
+            &mut source.class_failures,
+            &mut self.class_failures,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
+            &mut source.type_declarations,
+            &mut self.type_declarations,
+            original,
+            &prefix,
+            target,
+        );
+    }
+
+    pub(crate) fn recover_callable(&mut self, source: &mut Self, original: &str, target: &str) {
+        for kind in [
+            CallableKind::Function,
+            CallableKind::Method,
+            CallableKind::Closure,
+        ] {
+            let original = CallableKey {
+                path: original.to_owned(),
+                kind,
+            };
+            if let Some(observations) = source.callables.remove(&original) {
+                self.callables.insert(
+                    CallableKey {
+                        path: target.to_owned(),
+                        kind,
+                    },
+                    observations,
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn callable(&self, path: &str, kind: CallableKind) -> &CallableObservations {
+        &self.callables[&CallableKey {
+            path: path.to_owned(),
+            kind,
+        }]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn property(&self, path: &str) -> &PropertyObservations {
+        &self.properties[path]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn class_field(&self, path: &str) -> &ClassFieldObservation {
+        &self.class_fields[path]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn class_failures(&self, path: &str) -> &[ClassAnnotationFailure] {
+        self.class_failures.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn type_declaration(&self, path: &str) -> &TypeDeclaration {
+        &self.type_declarations[path]
+    }
+}

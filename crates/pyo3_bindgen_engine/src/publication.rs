@@ -4,6 +4,12 @@
 //! a policy and provide paths; identity, locks, revalidation, replacement, durability, report
 //! delivery, and typed outcomes stay here.
 
+mod analysis;
+pub use analysis::{
+    AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
+    AnalysisOperationFailure, AnalysisPublicationAttempt,
+};
+
 use crate::{
     artifact::{
         ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, RustArtifact,
@@ -433,7 +439,8 @@ impl PublicationSession {
         let targets = self.targets();
         let target_count = usize::from(targets.ir().is_some())
             + usize::from(targets.output().is_some())
-            + usize::from(targets.report().is_some());
+            + usize::from(targets.report().is_some())
+            + usize::from(targets.analysis().is_some());
         tracing::debug!(
             operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
             target_count,
@@ -686,6 +693,7 @@ pub struct PublicationTargets<'a> {
     ir: Option<PublicationTarget<'a>>,
     output: Option<PublicationTarget<'a>>,
     report: Option<PublicationTarget<'a>>,
+    analysis: Option<&'a Path>,
 }
 
 impl<'a> PublicationTargets<'a> {
@@ -694,6 +702,7 @@ impl<'a> PublicationTargets<'a> {
             ir: paths.ir.as_ref().map(PublicationTarget::from_path),
             output: paths.output.as_ref().map(PublicationTarget::from_path),
             report: paths.report.as_ref().map(PublicationTarget::from_path),
+            analysis: paths.analysis.as_ref().map(ArtifactPath::resolved),
         }
     }
 
@@ -710,6 +719,11 @@ impl<'a> PublicationTargets<'a> {
     #[doc(hidden)]
     pub const fn report(self) -> Option<PublicationTarget<'a>> {
         self.report
+    }
+
+    /// The frozen analysis destination, with the same write-path policy as Rust/report targets.
+    pub const fn analysis(self) -> Option<&'a Path> {
+        self.analysis
     }
 }
 
@@ -812,6 +826,7 @@ impl ArtifactPathKind {
 #[doc(hidden)]
 pub struct ArtifactPath {
     kind: ArtifactPathKind,
+    argument: &'static str,
     absolute: PathBuf,
     resolved: PathBuf,
     identity_key: Vec<u8>,
@@ -848,6 +863,15 @@ impl ArtifactPath {
         requested: &Path,
         invocation_directory: &Path,
     ) -> Result<Self, String> {
+        Self::snapshot_named(kind, kind.argument(), requested, invocation_directory)
+    }
+
+    fn snapshot_named(
+        kind: ArtifactPathKind,
+        argument: &'static str,
+        requested: &Path,
+        invocation_directory: &Path,
+    ) -> Result<Self, String> {
         let absolute = if requested.is_absolute() {
             requested.to_owned()
         } else {
@@ -856,7 +880,7 @@ impl ArtifactPath {
         if !absolute.is_absolute() {
             return Err(format!(
                 "{} path {} could not be resolved to an absolute path",
-                kind.argument(),
+                argument,
                 requested.display()
             ));
         }
@@ -876,6 +900,7 @@ impl ArtifactPath {
         };
         Ok(Self {
             kind,
+            argument,
             absolute,
             resolved,
             identity_key,
@@ -918,7 +943,7 @@ impl ArtifactPath {
         if !artifact_revalidation_identity_matches(&self.resolved, &current_identity) {
             return Err(format!(
                 "{} path {} changed identity during generation (was {}, now {})",
-                self.kind.argument(),
+                self.argument,
                 self.absolute.display(),
                 self.resolved.display(),
                 current_identity.display()
@@ -936,7 +961,7 @@ impl ArtifactPath {
         if self.snapshot_file_identity != current_file_identity {
             return Err(format!(
                 "{} path {} changed identity during generation",
-                self.kind.argument(),
+                self.argument,
                 self.absolute.display()
             ));
         }
@@ -959,6 +984,7 @@ pub struct ArtifactPaths {
     ir: Option<ArtifactPath>,
     output: Option<ArtifactPath>,
     report: Option<ArtifactPath>,
+    analysis: Option<ArtifactPath>,
 }
 
 impl ArtifactPaths {
@@ -966,6 +992,15 @@ impl ArtifactPaths {
         ir: Option<&Path>,
         output: Option<&Path>,
         report: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::snapshot_all(ir, output, report, None)
+    }
+
+    fn snapshot_all(
+        ir: Option<&Path>,
+        output: Option<&Path>,
+        report: Option<&Path>,
+        analysis: Option<&Path>,
     ) -> Result<Self, String> {
         let invocation_directory = std::env::current_dir()
             .map_err(|err| format!("Failed to resolve artifact paths: {err}"))?;
@@ -985,6 +1020,16 @@ impl ArtifactPaths {
                     ArtifactPath::snapshot(ArtifactPathKind::Report, path, &invocation_directory)
                 })
                 .transpose()?,
+            analysis: analysis
+                .map(|path| {
+                    ArtifactPath::snapshot_named(
+                        ArtifactPathKind::Output,
+                        "analysis",
+                        path,
+                        &invocation_directory,
+                    )
+                })
+                .transpose()?,
         };
         paths.validate_distinct()?;
         Ok(paths)
@@ -1002,14 +1047,27 @@ impl ArtifactPaths {
                 reject_artifact_collision(ir, report)?;
             }
         }
+        if let Some(analysis) = &self.analysis {
+            for other in [self.ir.as_ref(), self.output.as_ref(), self.report.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                reject_artifact_collision(other, analysis)?;
+            }
+        }
         Ok(())
     }
 
     /// Re-resolve every path immediately before an externally visible read or delivery.
     pub(crate) fn revalidate(&self) -> Result<(), String> {
-        for path in [self.ir.as_ref(), self.output.as_ref(), self.report.as_ref()]
-            .into_iter()
-            .flatten()
+        for path in [
+            self.ir.as_ref(),
+            self.output.as_ref(),
+            self.report.as_ref(),
+            self.analysis.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             path.revalidate()?;
         }
@@ -1032,12 +1090,20 @@ impl ArtifactPaths {
             .as_ref()
             .map(ArtifactPath::current_identity)
             .transpose()?;
+        let analysis = self
+            .analysis
+            .as_ref()
+            .map(ArtifactPath::current_identity)
+            .transpose()?;
         let report_current = report.current_identity()?;
         if let (Some(ir), Some(ir_path)) = (ir.as_ref(), self.ir.as_ref()) {
             reject_current_artifact_collision(ir, &report_current, ir_path, report)?;
         }
         if let (Some(output), Some(output_path)) = (output.as_ref(), self.output.as_ref()) {
             reject_current_artifact_collision(output, &report_current, output_path, report)?;
+        }
+        if let (Some(analysis), Some(analysis_path)) = (analysis.as_ref(), self.analysis.as_ref()) {
+            reject_current_artifact_collision(analysis, &report_current, analysis_path, report)?;
         }
         Ok(())
     }
@@ -1054,8 +1120,8 @@ fn reject_artifact_collision(left: &ArtifactPath, right: &ArtifactPath) -> Resul
     if left.identity_key == right.identity_key || same_existing_file {
         return Err(format!(
             "{} and {} must refer to different files (both resolve to {})",
-            left.kind.argument(),
-            right.kind.argument(),
+            left.argument,
+            right.argument,
             left.resolved.display()
         ));
     }
@@ -1078,8 +1144,8 @@ fn reject_current_artifact_collision(
     if left.identity_key == right.identity_key || same_existing_file {
         return Err(format!(
             "{} and {} must refer to different files (both currently resolve to {})",
-            left_path.kind.argument(),
-            right_path.kind.argument(),
+            left_path.argument,
+            right_path.argument,
             right.resolved.display()
         ));
     }
@@ -1130,7 +1196,7 @@ fn open_ir_artifact_file_inner(path: &ArtifactPath) -> Result<File, IrArtifactOp
         {
             IrArtifactOpenError::Revalidation(format!(
                 "{} path {} changed identity during generation: {error}",
-                path.kind.argument(),
+                path.argument,
                 path.absolute().display()
             ))
         } else {
@@ -1151,7 +1217,7 @@ fn open_ir_artifact_file_inner(path: &ArtifactPath) -> Result<File, IrArtifactOp
         } else {
             Err(IrArtifactOpenError::Revalidation(format!(
                 "{} path {} changed identity during generation",
-                path.kind.argument(),
+                path.argument,
                 path.absolute().display()
             )))
         }
@@ -1228,19 +1294,7 @@ fn unix_file_identity(metadata: &std::fs::Metadata) -> Vec<u8> {
 #[cfg(windows)]
 #[doc(hidden)]
 pub fn existing_file_identity(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let file = match OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-    {
+    let file = match open_identity_reference(path) {
         Ok(file) => file,
         Err(err)
             if matches!(
@@ -1258,6 +1312,84 @@ pub fn existing_file_identity(path: &Path) -> Result<Option<Vec<u8>>, String> {
         }
     };
     windows_opened_file_identity(&file, path).map(Some)
+}
+
+#[cfg(windows)]
+fn open_identity_reference(path: &Path) -> io::Result<File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn open_identity_reference(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // O_PATH ignores O_RDONLY and needs only path-search access. Other Unix targets
+    // use a readable reference where permitted, without changing destination policy.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+#[cfg(any(unix, windows))]
+fn retained_lock_identity(
+    path: &Path,
+    references: &mut Vec<File>,
+) -> Result<Option<Vec<u8>>, String> {
+    let reference = match open_identity_reference(path) {
+        Ok(reference) => reference,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            // Replacing a file need not require reading it. Preserve that behavior
+            // on platforms without the metadata-only reference used above.
+            return existing_file_identity(path);
+        }
+        Err(error) => {
+            return Err(format!(
+                "Failed to retain artifact identity {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let identity = opened_file_identity(&reference, path)?;
+    if existing_file_identity(path)?.as_ref() != Some(&identity) {
+        return Err(format!(
+            "artifact {} changed identity while acquiring locks",
+            path.display()
+        ));
+    }
+    references.push(reference);
+    Ok(Some(identity))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn retained_lock_identity(
+    path: &Path,
+    _references: &mut Vec<File>,
+) -> Result<Option<Vec<u8>>, String> {
+    existing_file_identity(path)
 }
 
 #[cfg(windows)]
@@ -1802,25 +1934,35 @@ pub static LOCK_OWNER_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Ordered cross-process locks for a complete output/report write set.
 #[doc(hidden)]
 pub struct ArtifactLockSet {
+    // Field order releases the locks before the filesystem objects can be recycled.
     _locks: Vec<ArtifactLock>,
+    _identity_references: Vec<File>,
 }
 
 impl ArtifactLockSet {
     fn acquire(paths: &ArtifactPaths) -> Result<Self, String> {
-        let requested_targets =
-            usize::from(paths.output.is_some()) + usize::from(paths.report.is_some());
+        let requested_targets = usize::from(paths.output.is_some())
+            + usize::from(paths.report.is_some())
+            + usize::from(paths.analysis.is_some());
         let span =
             tracing::debug_span!("pyo3_bindgen.publication.artifact_locks", requested_targets,);
         let _entered = span.enter();
         let mut identities = Vec::new();
-        for path in [paths.output.as_ref(), paths.report.as_ref()]
-            .into_iter()
-            .flatten()
+        let mut references = Vec::new();
+        for path in [
+            paths.output.as_ref(),
+            paths.report.as_ref(),
+            paths.analysis.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             identities.extend(
-                artifact_lock_keys_inner(path)?
-                    .into_iter()
-                    .map(|key| (key, path.resolved().to_owned())),
+                artifact_lock_keys_with(path, |path| {
+                    retained_lock_identity(path, &mut references)
+                })?
+                .into_iter()
+                .map(|key| (key, path.resolved().to_owned())),
             );
         }
         identities.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -1835,12 +1977,22 @@ impl ArtifactLockSet {
             lock_count = locks.len(),
             "artifact lock set acquired"
         );
-        Ok(Self { _locks: locks })
+        Ok(Self {
+            _locks: locks,
+            _identity_references: references,
+        })
     }
 }
 
 #[doc(hidden)]
 fn artifact_lock_keys_inner(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
+    artifact_lock_keys_with(path, existing_file_identity)
+}
+
+fn artifact_lock_keys_with(
+    path: &ArtifactPath,
+    mut identity: impl FnMut(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<Vec<u8>>, String> {
     fn tagged_key(tag: &[u8], parts: &[&[u8]]) -> Vec<u8> {
         let mut key = tag.to_vec();
         for part in parts {
@@ -1851,12 +2003,12 @@ fn artifact_lock_keys_inner(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String>
     }
 
     let mut keys = vec![tagged_key(b"path\0", &[&path.identity_key])];
-    if let Some(file_identity) = existing_file_identity(path.resolved())? {
+    if let Some(file_identity) = identity(path.resolved())? {
         keys.push(tagged_key(b"file\0", &[&file_identity]));
     }
     if let (Some(parent), Some(file_name)) = (path.resolved().parent(), path.resolved().file_name())
     {
-        if let Some(parent_identity) = existing_file_identity(parent)? {
+        if let Some(parent_identity) = identity(parent)? {
             let final_component_key = artifact_identity_key(Path::new(file_name))?;
             keys.push(tagged_key(
                 b"directory-entry\0",
@@ -2621,6 +2773,146 @@ mod interface_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(target_os = "linux")]
+    fn retained_reference_count(identity: &[u8]) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .metadata()
+                    .is_ok_and(|metadata| unix_file_identity(&metadata) == identity)
+            })
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_lock_retains_replaced_object_until_session_release() {
+        let directory = test_directory();
+        let output = directory.join("retained.rs");
+        let report = directory.join("report.json");
+        let analysis = directory.join("analysis.json");
+        let mut identities = Vec::new();
+        for path in [&output, &report, &analysis] {
+            std::fs::write(path, "old contents").unwrap();
+            identities.push(existing_file_identity(path).unwrap().unwrap());
+        }
+        identities.push(existing_file_identity(&directory).unwrap().unwrap());
+        // Prevent unrelated concurrent tests from reusing these identities after drop.
+        // One witness per object remains; the session must add and then release its own.
+        let witnesses: Vec<_> = [&output, &report, &analysis, &directory]
+            .into_iter()
+            .map(|path| open_identity_reference(path).unwrap())
+            .collect();
+        let session = PublicationPlan::snapshot_with_analysis(
+            PublicationPolicy::cli(),
+            None,
+            Some(&output),
+            Some(&report),
+            &analysis,
+        )
+        .unwrap()
+        .acquire()
+        .unwrap();
+        let artifact =
+            RustArtifact::from_tokens(quote::quote! { pub fn replacement() {} }).unwrap();
+        assert!(session.publish_output(&artifact).failure.is_none());
+        assert!(
+            session
+                .publish_report(&GenerationReport::empty())
+                .failure
+                .is_none()
+        );
+        assert!(
+            session
+                .publish_analysis(&TextArtifact::new("{}".to_owned()))
+                .failure()
+                .is_none()
+        );
+        let unrelated = directory.join("unrelated.rs");
+        std::fs::write(&unrelated, "unrelated contents").unwrap();
+        let independent =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&unrelated), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        drop(independent);
+        std::fs::remove_dir_all(&directory).unwrap();
+        for identity in &identities {
+            assert!(
+                retained_reference_count(identity) > 1,
+                "write objects and parents must stay alive while identity locks are held"
+            );
+        }
+        drop(session);
+        for identity in &identities {
+            assert_eq!(
+                retained_reference_count(identity),
+                1,
+                "session drop must leave only the test witness"
+            );
+        }
+        drop(witnesses);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_reference_does_not_require_destination_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = test_directory();
+        let output = directory.join("unreadable.rs");
+        std::fs::write(&output, "old contents").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let old_identity = existing_file_identity(&output).unwrap().unwrap();
+        let witness = open_identity_reference(&output).unwrap();
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        let artifact =
+            RustArtifact::from_tokens(quote::quote! { pub fn replacement() {} }).unwrap();
+        assert!(session.publish_output(&artifact).failure.is_none());
+        assert!(retained_reference_count(&old_identity) > 1);
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0
+        );
+        drop(session);
+        assert_eq!(retained_reference_count(&old_identity), 1);
+        drop(witness);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_lock_acquisition_releases_references_and_partial_locks() {
+        let directory = test_directory();
+        let output = directory.join("contended.rs");
+        std::fs::write(&output, "old contents").unwrap();
+        let old_identity = existing_file_identity(&output).unwrap().unwrap();
+        let parent_identity = existing_file_identity(&directory).unwrap().unwrap();
+        let plan =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None).unwrap();
+        let mut keys = artifact_lock_keys(plan.paths.output.as_ref().unwrap()).unwrap();
+        keys.sort();
+        // Hold the last legacy key so acquisition must release earlier locks on failure.
+        let blocker = ArtifactLock::acquire(&output, keys.last().unwrap()).unwrap();
+        assert!(plan.acquire().is_err());
+        assert_eq!(retained_reference_count(&old_identity), 0);
+        assert_eq!(retained_reference_count(&parent_identity), 0);
+        drop(blocker);
+        let released =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        drop(released);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn test_directory() -> PathBuf {
@@ -3091,6 +3383,14 @@ fn write_report_artifact(
     artifact.write_detailed(path)
 }
 
+#[cfg(not(feature = "internal-test-hooks"))]
+fn write_analysis_artifact(
+    artifact: &TextArtifact,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    artifact.write_detailed(path)
+}
+
 #[cfg(feature = "internal-test-hooks")]
 mod test_hooks {
     use super::{ArtifactDurability, ArtifactWriteFailure, Path, RustArtifact, TextArtifact};
@@ -3111,6 +3411,8 @@ mod test_hooks {
             const { std::cell::Cell::new(None) };
         static INJECT_REPORT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
             const { std::cell::Cell::new(None) };
+        static INJECT_ANALYSIS_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
+            const { std::cell::Cell::new(None) };
     }
 
     #[doc(hidden)]
@@ -3121,6 +3423,11 @@ mod test_hooks {
     #[doc(hidden)]
     pub fn inject_report_publication_failure_once(failure: TestPublicationFailure) {
         INJECT_REPORT_FAILURE.with(|slot| slot.set(Some(failure)));
+    }
+
+    #[doc(hidden)]
+    pub fn inject_analysis_publication_failure_once(failure: TestPublicationFailure) {
+        INJECT_ANALYSIS_FAILURE.with(|slot| slot.set(Some(failure)));
     }
 
     fn injected(
@@ -3170,13 +3477,25 @@ mod test_hooks {
                 |failure| injected(failure, || artifact.write_detailed(path), "report"),
             )
     }
+
+    pub(super) fn write_analysis_artifact(
+        artifact: &TextArtifact,
+        path: &Path,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        INJECT_ANALYSIS_FAILURE
+            .with(std::cell::Cell::take)
+            .map_or_else(
+                || artifact.write_detailed(path),
+                |failure| injected(failure, || artifact.write_detailed(path), "analysis"),
+            )
+    }
 }
 
 #[cfg(feature = "internal-test-hooks")]
 pub use test_hooks::{
-    TestPublicationFailure, inject_output_publication_failure_once,
-    inject_report_publication_failure_once,
+    TestPublicationFailure, inject_analysis_publication_failure_once,
+    inject_output_publication_failure_once, inject_report_publication_failure_once,
 };
 
 #[cfg(feature = "internal-test-hooks")]
-use test_hooks::{write_output_artifact, write_report_artifact};
+use test_hooks::{write_analysis_artifact, write_output_artifact, write_report_artifact};

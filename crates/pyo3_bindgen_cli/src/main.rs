@@ -1,6 +1,6 @@
 use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen_cli::{
-    CliArgs, ExitClass, OperationCode, init_observability, run_cli_detailed, run_name_plan_detailed,
+    CliArgs, ExitClass, OperationCode, init_observability, run_cli_outcome, run_name_plan_detailed,
 };
 use std::process::ExitCode;
 
@@ -8,7 +8,16 @@ fn main() -> ExitCode {
     init_observability();
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
-    if raw_args.next().as_deref() == Some(std::ffi::OsStr::new("name-plan")) {
+    let command = raw_args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
+        return ExitCode::from(
+            pyo3_bindgen_cli::run_doctor(
+                std::iter::once(std::ffi::OsString::from("pyo3_bindgen doctor")).chain(raw_args),
+            )
+            .code(),
+        );
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("name-plan")) {
         if raw_args.next().is_some() {
             eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
             return ExitCode::from(ExitClass::Usage.code());
@@ -46,15 +55,15 @@ fn main() -> ExitCode {
             return ExitCode::from(ExitClass::Usage.code());
         }
     };
-    let outcome = run_cli_detailed(args);
+    let outcome = run_cli_outcome(args);
     if let Some(failure) = outcome.failure() {
         eprintln!(
             "ERROR[{}]: {}",
-            failure.primary.code.as_str(),
-            failure.primary.message
+            failure.primary().code().as_str(),
+            failure.primary().message()
         );
-        for related in &failure.related {
-            eprintln!("ERROR[{}]: {}", related.code.as_str(), related.message);
+        for related in failure.related() {
+            eprintln!("ERROR[{}]: {}", related.code().as_str(), related.message());
         }
     }
     ExitCode::from(outcome.exit_class().code())

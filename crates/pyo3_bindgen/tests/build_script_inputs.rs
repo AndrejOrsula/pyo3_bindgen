@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -8,20 +8,125 @@ use std::{
 #[allow(dead_code)]
 mod bounded_consumer;
 
-fn check(
+fn section<'a>(readme: &'a str, title: &str) -> &'a str {
+    let rest = readme
+        .split_once(&format!("{title}\n"))
+        .unwrap_or_else(|| panic!("README is missing section {title}"))
+        .1;
+    rest.split_once("\n### ").map_or(rest, |(body, _)| body)
+}
+
+fn snippet<'a>(section: &'a str, language: &str, index: usize) -> &'a str {
+    section
+        .split(&format!("```{language}\n"))
+        .nth(index + 1)
+        .unwrap_or_else(|| panic!("README section is missing {language} block {index}"))
+        .split_once("\n```")
+        .expect("README code fence must close")
+        .0
+}
+
+fn consumer(
+    root: &Path,
+    name: &str,
+    dependencies: &str,
+    build: &str,
+    main: &str,
+) -> bounded_consumer::ConsumerWorkspace {
+    let consumer = bounded_consumer::ConsumerWorkspace::new(name);
+    // Keep the documented dependencies verbatim. Only replace the facade's registry source.
+    fs::write(
+        consumer.path().join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+{dependencies}
+
+[patch.crates-io]
+pyo3_bindgen = {{ path = {:?} }}
+"#,
+            root.join("crates/pyo3_bindgen").to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(build.contains("build_if_changed"));
+    assert!(build.contains("fn main()"));
+    // Observe completed invocations without altering the documented generation function.
+    let instrumented = format!(
+        "{}\n{}",
+        build.replacen("fn main()", "fn generate_bindings()", 1),
+        r#"
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    generate_bindings()?;
+    use std::io::Write;
+    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("runs");
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(b"x")?;
+    Ok(())
+}
+"#
+    );
+    fs::write(consumer.path().join("build.rs"), instrumented).unwrap();
+    fs::write(consumer.path().join("src/main.rs"), main).unwrap();
+    consumer
+}
+
+fn run(
     consumer: &mut bounded_consumer::ConsumerWorkspace,
-    schema: &str,
+    environment: &[(&str, &str)],
 ) -> bounded_consumer::BoundedCommandOutput {
     let output =
-        bounded_consumer::cargo_check_with_env(consumer, &[("PYO3_BINDGEN_SCHEMA", schema)])
-            .unwrap_or_else(|error| panic!("build-script consumer failed: {error}"));
+        bounded_consumer::cargo_run_with_env(consumer, environment).unwrap_or_else(|error| {
+            panic!(
+                "documented consumer failed: {error}\n{}\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
     assert!(
         output.status.success(),
-        "{}\n{}",
+        "documented consumer failed\n{}\n{}",
         output.stdout,
         output.stderr
     );
     output
+}
+
+fn output_directory(consumer: &bounded_consumer::ConsumerWorkspace) -> PathBuf {
+    let outputs: Vec<PathBuf> = fs::read_dir(consumer.path().join("target/debug/build"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("out"))
+        .filter(|path| path.join("runs").is_file())
+        .collect();
+    assert_eq!(outputs.len(), 1);
+    outputs.into_iter().next().unwrap()
+}
+
+fn assert_retained(bindings: &Path, before: &fs::Metadata, bytes: &[u8]) {
+    let after = fs::metadata(bindings).unwrap();
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(before.ino(), after.ino());
+    }
+    assert_eq!(fs::read(bindings).unwrap(), bytes);
+}
+
+fn change_input(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    // Ensure a strictly newer input even on a filesystem with coarse modification times.
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)))
+        .unwrap();
 }
 
 #[test]
@@ -30,110 +135,48 @@ fn documented_schema_build_tracks_inputs_and_retains_equal_output() {
         return;
     };
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let section = readme
-        .split_once("### Reproducible schema builds\n")
-        .unwrap()
-        .1;
-    let source = section
-        .split_once("```rs\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
-    assert!(source.contains("build_if_changed"));
-    let mut consumer = bounded_consumer::ConsumerWorkspace::new("documented_schema_build");
-    fs::write(
-        consumer.path().join("Cargo.toml"),
-        format!(
-            r#"
-[package]
-name = "documented_schema_build"
-version = "0.0.0"
-edition = "2024"
-publish = false
-
-[workspace]
-
-[dependencies]
-pyo3 = {{ version = "=0.29.2", features = ["auto-initialize"] }}
-
-[build-dependencies]
-pyo3_bindgen = {{ path = {:?} }}
-serde_json = "1"
-"#,
-            root.join("crates/pyo3_bindgen").to_str().unwrap()
-        ),
-    )
-    .unwrap();
-    let instrumented = format!(
-        "{}\n{}",
-        source.replacen("fn main()", "fn generate_bindings()", 1),
-        r#"
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    generate_bindings()?;
-    use std::io::Write;
-    let path = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("runs");
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(b"x")?;
-    Ok(())
-}
-"#
+    let schema_section = section(&readme, "### Reproducible schema builds");
+    let mut consumer = consumer(
+        &root,
+        "documented_schema_build",
+        snippet(schema_section, "toml", 0),
+        snippet(schema_section, "rs", 0),
+        snippet(schema_section, "rs", 1),
     );
-    fs::write(consumer.path().join("build.rs"), instrumented).unwrap();
-    fs::write(
-        consumer.path().join("src/lib.rs"),
-        "include!(concat!(env!(\"OUT_DIR\"), \"/bindings.rs\"));\n",
-    )
-    .unwrap();
-    let schema = r#"{"modules":[{"name":"example","is_package":false}]}"#;
+    let schema = snippet(schema_section, "json", 0);
     for name in ["schema.json", "equivalent.json"] {
         fs::write(consumer.path().join(name), schema).unwrap();
     }
-    check(&mut consumer, "schema.json");
-    let outputs: Vec<PathBuf> = fs::read_dir(consumer.path().join("target/debug/build"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path().join("out"))
-        .filter(|path| path.join("runs").is_file())
-        .collect();
-    assert_eq!(outputs.len(), 1);
-    let out = &outputs[0];
+    run(&mut consumer, &[("PYO3_BINDGEN_SCHEMA", "schema.json")]);
+    let out = output_directory(&consumer);
     let bindings = out.join("bindings.rs");
     let before = fs::metadata(&bindings).unwrap();
     let bytes = fs::read(&bindings).unwrap();
     assert_eq!(fs::read(out.join("runs")).unwrap(), b"x");
 
-    let repeated = check(&mut consumer, "schema.json");
+    let repeated = run(&mut consumer, &[("PYO3_BINDGEN_SCHEMA", "schema.json")]);
     assert_eq!(
         fs::read(out.join("runs")).unwrap(),
         b"x",
         "unchanged declared inputs must not rerun the build script\n{}",
         repeated.stderr
     );
-    check(&mut consumer, "equivalent.json");
+    run(&mut consumer, &[("PYO3_BINDGEN_SCHEMA", "equivalent.json")]);
     assert_eq!(
         fs::read(out.join("runs")).unwrap(),
         b"xx",
         "a changed environment input must rerun the build script"
     );
-    let after = fs::metadata(&bindings).unwrap();
-    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(before.ino(), after.ino());
-    }
-    assert_eq!(fs::read(&bindings).unwrap(), bytes);
+    assert_retained(&bindings, &before, &bytes);
 
-    let changed = consumer.path().join("equivalent.json");
-    fs::write(&changed, r#"{"modules":[{"name":"example","is_package":false,"docstring":"Changed schema documentation."}]}"#).unwrap();
-    // Ensure a strictly newer input even on a filesystem with coarse modification times.
-    fs::File::options()
-        .write(true)
-        .open(changed)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)))
-        .unwrap();
-    check(&mut consumer, "equivalent.json");
+    let changed = schema.replacen(
+        "\"name\": \"math\",",
+        "\"name\": \"math\", \"docstring\": \"Changed schema documentation.\",",
+        1,
+    );
+    assert_ne!(changed, schema);
+    change_input(&consumer.path().join("equivalent.json"), &changed);
+    run(&mut consumer, &[("PYO3_BINDGEN_SCHEMA", "equivalent.json")]);
     assert_eq!(
         fs::read(out.join("runs")).unwrap(),
         b"xxx",
@@ -145,4 +188,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap()
             .contains("Changed schema documentation.")
     );
+}
+
+#[test]
+fn documented_live_build_tracks_source_and_environment() {
+    let Some(root) = bounded_consumer::workspace_root("documented_live_build") else {
+        return;
+    };
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&readme, "Option 1: Build script");
+    let mut consumer = consumer(
+        &root,
+        "documented_live_build",
+        snippet(live, "toml", 0),
+        snippet(live, "rs", 0),
+        snippet(live, "rs", 1),
+    );
+    let source = snippet(live, "py", 0);
+    fs::write(consumer.path().join("tutorial.py"), source).unwrap();
+    let first_path = consumer.path().join("imports-a");
+    let second_path = consumer.path().join("imports-b");
+    fs::create_dir(&first_path).unwrap();
+    fs::create_dir(&second_path).unwrap();
+    let first_env = [("PYTHONPATH", first_path.to_str().unwrap())];
+    let second_env = [("PYTHONPATH", second_path.to_str().unwrap())];
+    run(&mut consumer, &first_env);
+    let out = output_directory(&consumer);
+    let bindings = out.join("bindings.rs");
+    let before = fs::metadata(&bindings).unwrap();
+    let bytes = fs::read(&bindings).unwrap();
+    assert_eq!(fs::read(out.join("runs")).unwrap(), b"x");
+    run(&mut consumer, &first_env);
+    assert_eq!(fs::read(out.join("runs")).unwrap(), b"x");
+    run(&mut consumer, &second_env);
+    assert_eq!(fs::read(out.join("runs")).unwrap(), b"xx");
+    assert_retained(&bindings, &before, &bytes);
+
+    change_input(
+        &consumer.path().join("tutorial.py"),
+        &format!("# Input tracking regression.\n{source}"),
+    );
+    run(&mut consumer, &second_env);
+    assert_eq!(fs::read(out.join("runs")).unwrap(), b"xxx");
+    assert_ne!(fs::read(&bindings).unwrap(), bytes);
+    assert!(
+        fs::read_to_string(&bindings)
+            .unwrap()
+            .contains("Input tracking regression.")
+    );
+}
+
+#[test]
+fn documented_dynamic_consumer_extracts_and_rejects_mismatched_values() {
+    let Some(root) = bounded_consumer::workspace_root("documented_dynamic_consumer") else {
+        return;
+    };
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&readme, "Option 1: Build script");
+    let dynamic = section(&readme, "### Working with dynamic values");
+    let mut consumer = consumer(
+        &root,
+        "documented_dynamic_consumer",
+        snippet(live, "toml", 0),
+        snippet(live, "rs", 0),
+        snippet(dynamic, "rs", 0),
+    );
+    fs::write(
+        consumer.path().join("tutorial.py"),
+        snippet(dynamic, "py", 0),
+    )
+    .unwrap();
+    run(&mut consumer, &[]);
 }

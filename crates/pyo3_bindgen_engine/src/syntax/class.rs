@@ -2,7 +2,15 @@ use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
     MethodType, Path, Property, PropertyOwner,
 };
-use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
+use crate::{
+    Config, Result,
+    annotation::{
+        AnnotationFacts, AnnotationObservation, AnnotationOutcome, ClassAnnotationIssue,
+        ClassFieldObservation, PropertyTypeOrigin,
+    },
+    planning::Type,
+    report::DomainDiagnostic,
+};
 use itertools::Itertools;
 use pyo3::prelude::*;
 
@@ -443,6 +451,8 @@ struct GeneratedMembers {
     /// Python name. The origin name is required to distinguish a real override from a
     /// canonically equivalent but distinct inherited member. Empty on the live path.
     resolved_members: Vec<(String, String)>,
+    inherent_signatures: Vec<std::rc::Rc<super::common::function_definition::Signature>>,
+    trait_signatures: Vec<std::rc::Rc<super::common::function_definition::Signature>>,
 }
 
 /// Candidate-local, token-free selection facts for inherited callable names.
@@ -643,13 +653,14 @@ impl Class {
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Self> {
         let py = class.py();
 
         // Initialize lists for all members of the class
         let mut methods = Vec::new();
         let mut properties = Vec::new();
-        let annotations = Self::parse_live_annotations(cfg, class, &name, diagnostics);
+        let annotations = Self::parse_live_annotations(cfg, class, &name, diagnostics, facts);
         let annotation_indices = annotations
             .iter()
             .enumerate()
@@ -851,6 +862,7 @@ impl Class {
                             }),
                         },
                         diagnostics,
+                        facts,
                     )?;
                     methods.push(method);
                 }
@@ -884,6 +896,7 @@ impl Class {
                         diagnostics,
                     )?;
                     let mut property = parsed_property.property;
+                    let mut observations = parsed_property.observations;
                     let assignment_permission =
                         Self::instance_assignment_permission(py, class, attr_name.as_py());
                     // A Python `property` object's getter/setter signatures are the
@@ -914,6 +927,8 @@ impl Class {
                                 annotation.annotation.clone(),
                                 allow_instance_assignment,
                             );
+                            observations.getter_origin = PropertyTypeOrigin::ClassDeclaration;
+                            observations.setter_origin = PropertyTypeOrigin::ClassDeclaration;
                         }
                     }
                     // Explicit property setters and proven writable slot descriptors are
@@ -925,6 +940,7 @@ impl Class {
                         assignment_permission,
                         InstanceAssignmentPermission::Denied
                     ));
+                    property.record_annotations(facts, observations);
                     properties.push(property);
                 }
             }
@@ -945,6 +961,7 @@ impl Class {
                 name.join(&annotation.name.into()),
                 annotation.annotation,
                 is_mutable,
+                facts,
             ));
         }
 
@@ -972,6 +989,18 @@ impl Class {
         } else {
             (Vec::new(), Vec::new())
         };
+        if cfg.deduplicate_inherited_members {
+            facts.record_owners(&name.to_py(), &member_owners);
+        } else if facts.captures_ownership() {
+            // Explicit analysis acquisition must not alter the legacy flat class model.
+            let (_, owners) = Self::capture_live_hierarchy(
+                class,
+                &methods,
+                &properties,
+                &used_property_annotation_owners,
+            )?;
+            facts.record_owners(&name.to_py(), &owners);
+        }
 
         Ok(Self {
             name,
@@ -1059,12 +1088,18 @@ impl Class {
         class: &pyo3::Bound<pyo3::types::PyType>,
         class_name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
     ) -> Vec<LiveClassAnnotation> {
         let py = class.py();
         let Ok(mro) = class
             .getattr(pyo3::intern!(py, "__mro__"))
             .and_then(|mro| mro.try_iter())
         else {
+            facts.class_annotation_failure(
+                class_name.to_py(),
+                class_name.to_py(),
+                ClassAnnotationIssue::HierarchyUnavailable,
+            );
             return Vec::new();
         };
 
@@ -1078,6 +1113,11 @@ impl Class {
             let owner_path =
                 Self::canonical_live_class_path(&owner).unwrap_or_else(|| class_name.clone());
             let Ok(class_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
+                facts.class_annotation_failure(
+                    class_name.to_py(),
+                    owner_path.to_py(),
+                    ClassAnnotationIssue::OwnerDictionaryUnavailable,
+                );
                 continue;
             };
             let is_dataclass = class_dict
@@ -1107,6 +1147,11 @@ impl Class {
                 match lazy_annotations {
                     Ok(annotations) => annotations,
                     Err(_) => {
+                        facts.class_annotation_failure(
+                            class_name.to_py(),
+                            owner_path.to_py(),
+                            ClassAnnotationIssue::DeferredAnnotationsUnreadable,
+                        );
                         crate::report::warn(
                             diagnostics,
                             "class_annotations_unreadable",
@@ -1123,13 +1168,25 @@ impl Class {
             } else {
                 match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
                     Ok(raw_annotations) => raw_annotations,
-                    Err(_) => continue,
+                    Err(_) => {
+                        facts.class_annotation_failure(
+                            class_name.to_py(),
+                            owner_path.to_py(),
+                            ClassAnnotationIssue::DeclarationsUnavailable,
+                        );
+                        continue;
+                    }
                 }
             };
             let Ok(items) = raw_annotations
                 .call_method0(pyo3::intern!(py, "items"))
                 .and_then(|items| items.try_iter())
             else {
+                facts.class_annotation_failure(
+                    class_name.to_py(),
+                    owner_path.to_py(),
+                    ClassAnnotationIssue::MappingUnreadable,
+                );
                 crate::report::warn(
                     diagnostics,
                     "class_annotations_unreadable",
@@ -1144,6 +1201,11 @@ impl Class {
             let annotation_globals = Self::live_class_globals(&owner);
             for item in items {
                 let Ok(item) = item else {
+                    facts.class_annotation_failure(
+                        class_name.to_py(),
+                        owner_path.to_py(),
+                        ClassAnnotationIssue::EntryUnreadable,
+                    );
                     crate::report::warn(
                         diagnostics,
                         "class_annotation_unreadable",
@@ -1156,6 +1218,11 @@ impl Class {
                     continue;
                 };
                 let Ok((raw_name, annotation)) = item.extract::<(String, Py<PyAny>)>() else {
+                    facts.class_annotation_failure(
+                        class_name.to_py(),
+                        owner_path.to_py(),
+                        ClassAnnotationIssue::EntryUnreadable,
+                    );
                     crate::report::warn(
                         diagnostics,
                         "class_annotation_unreadable",
@@ -1170,6 +1237,11 @@ impl Class {
                 let Ok(name) = Ident::try_from_py(&raw_name, || {
                     format!("class '{owner_path}' has an empty annotation name")
                 }) else {
+                    facts.class_annotation_failure(
+                        class_name.to_py(),
+                        owner_path.to_py(),
+                        ClassAnnotationIssue::NameInvalid,
+                    );
                     crate::report::warn(
                         diagnostics,
                         "class_annotation_name_invalid",
@@ -1191,15 +1263,28 @@ impl Class {
                     annotation_globals.as_ref(),
                     is_dataclass,
                 );
+                let (form, spelling) = Function::annotation_form(annotation);
+                let mut outcome = AnnotationOutcome::NotLowered;
+                let mut parse_facts = crate::annotation::ParseFacts::default();
                 let annotation = if !is_instance_field {
                     Type::Unknown
                 } else {
                     match Function::parse_live_annotation(
                         annotation.clone(),
                         annotation_globals.as_ref(),
+                        &mut parse_facts,
                     ) {
-                        Ok(annotation) => annotation,
+                        Ok(annotation) => {
+                            outcome = if matches!(annotation, Type::Unknown) {
+                                AnnotationOutcome::Unmapped
+                            } else {
+                                AnnotationOutcome::Parsed
+                            };
+                            annotation
+                        }
                         Err(error) => {
+                            parse_facts = crate::annotation::ParseFacts::default();
+                            outcome = AnnotationOutcome::ParseFailed;
                             let field_name = class_name.join(&name.clone().into());
                             crate::report::warn(
                                 diagnostics,
@@ -1214,6 +1299,19 @@ impl Class {
                         }
                     }
                 };
+                facts.insert_class_field(
+                    class_name.join(&name.clone().into()).to_py(),
+                    ClassFieldObservation {
+                        source_member: owner_path.join(&name.clone().into()).to_py(),
+                        annotation: AnnotationObservation::Declared {
+                            form,
+                            spelling,
+                            outcome,
+                            parse_facts,
+                        },
+                        is_instance_field,
+                    },
+                );
                 annotations.push(LiveClassAnnotation {
                     name,
                     annotation,
@@ -1874,6 +1972,7 @@ impl Class {
         ir: &crate::schema::ClassIr,
         diagnostics: &mut Vec<DomainDiagnostic>,
         local_annotation_types: &super::IrAnnotationTypes,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let base_classes: Vec<Path> = ir
@@ -1886,14 +1985,20 @@ impl Class {
             .iter()
             .map(|method| {
                 let typ = FunctionType::from_ir_kind(&method.kind, Some(&name));
-                Function::from_ir(cfg, method, typ, diagnostics, local_annotation_types)
+                Function::from_ir(cfg, method, typ, diagnostics, local_annotation_types, facts)
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
             .properties
             .iter()
             .map(|property| {
-                Property::from_ir(cfg, property, PropertyOwner::Class, local_annotation_types)
+                Property::from_ir(
+                    cfg,
+                    property,
+                    PropertyOwner::Class,
+                    local_annotation_types,
+                    facts,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let docstring = ir.docstring.clone();
@@ -1960,6 +2065,8 @@ impl Class {
         let mut struct_impl = proc_macro2::TokenStream::new();
         let mut method_defs = proc_macro2::TokenStream::new();
         let mut method_impls = proc_macro2::TokenStream::new();
+        let mut inherent_signatures = Vec::new();
+        let mut trait_signatures = Vec::new();
         // (name, forwarders) per own member, in declaration order. Empty on the live
         // path; on the external-IR path each entry drives an inherent forwarder that
         // takes resolution precedence over every same-named ancestor trait method.
@@ -1975,8 +2082,9 @@ impl Class {
                     import_mode,
                 )?;
                 match def {
-                    FunctionImplementation::Function(impl_fn) => {
+                    FunctionImplementation::Function(impl_fn, signatures) => {
                         struct_impl.extend(impl_fn);
+                        inherent_signatures.extend(signatures);
                     }
                     FunctionImplementation::Method(tm) => {
                         if !tm.forwarders.is_empty() {
@@ -1984,6 +2092,7 @@ impl Class {
                         }
                         method_defs.extend(tm.trait_fn);
                         method_impls.extend(tm.impl_fn);
+                        trait_signatures.extend(tm.signatures);
                     }
                 }
             }
@@ -1994,8 +2103,9 @@ impl Class {
                 let def =
                     property.generate(cfg, &mut scoped_function_names, local_types, import_mode)?;
                 match def {
-                    FunctionImplementation::Function(impl_fn) => {
+                    FunctionImplementation::Function(impl_fn, signatures) => {
                         struct_impl.extend(impl_fn);
+                        inherent_signatures.extend(signatures);
                     }
                     FunctionImplementation::Method(tm) => {
                         if !tm.forwarders.is_empty() {
@@ -2004,6 +2114,7 @@ impl Class {
                         }
                         method_defs.extend(tm.trait_fn);
                         method_impls.extend(tm.impl_fn);
+                        trait_signatures.extend(tm.signatures);
                     }
                 }
             }
@@ -2016,7 +2127,36 @@ impl Class {
             method_impls,
             forwarders,
             resolved_members: scoped_function_names.resolved_members(),
+            inherent_signatures,
+            trait_signatures,
         })
+    }
+
+    fn signature_owners(&self) -> rustc_hash::FxHashMap<&str, &Path> {
+        // Index once per emission pass; a linear scan for every signature would add
+        // quadratic work to wide live classes. Preserve the existing first owner.
+        let mut owners = rustc_hash::FxHashMap::default();
+        for (name, owner) in &self.member_owners {
+            owners.entry(name.as_str()).or_insert(owner);
+        }
+        owners
+    }
+
+    fn emitted_signature(
+        owners: &rustc_hash::FxHashMap<&str, &Path>,
+        signature: std::rc::Rc<super::common::function_definition::Signature>,
+        bound_owner: &Path,
+        locations: Vec<super::common::function_definition::MemberLocation>,
+    ) -> super::common::function_definition::EmittedSignature {
+        let name = signature.member.name();
+        let bound_member = bound_owner.join(&name.clone().into());
+        let declaring_class = owners.get(name.as_py()).copied().cloned();
+        super::common::function_definition::EmittedSignature {
+            bound_member,
+            declaring_class,
+            signature,
+            locations,
+        }
     }
 
     /// Reject an inherited trait surface on which two distinct Python members become
@@ -2154,6 +2294,7 @@ impl Class {
         inherited_members: &InheritedMemberPlan,
         validated: &ValidatedAncestorForwarders,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        signatures: &mut Vec<super::common::function_definition::EmittedSignature>,
     ) -> Result<proc_macro2::TokenStream> {
         // Every inherent identifier already present on the newtype, so a synthesized
         // rule-(b) forwarder can never collide (which would be E0201). Seed with the
@@ -2179,6 +2320,7 @@ impl Class {
                 params,
                 args,
                 ret,
+                ..
             } = forwarder;
             quote::quote! {
                 #[inline]
@@ -2193,6 +2335,7 @@ impl Class {
         };
 
         let mut forwarders_tokens = proc_macro2::TokenStream::new();
+        let signature_owners = self.signature_owners();
 
         // Rule (a): this class's own members. Their idents come from the same
         // allocator that reserved the boilerplate, so they are collision-free.
@@ -2203,6 +2346,17 @@ impl Class {
                     &forwarder.ident.to_string(),
                 ));
                 forwarders_tokens.extend(render(forwarder, &own_trait_path));
+                signatures.push(Self::emitted_signature(
+                    &signature_owners,
+                    forwarder.signature.clone(),
+                    &self.name,
+                    vec![
+                        super::common::function_definition::MemberLocation::Inherent {
+                            class: struct_ident.clone(),
+                            delegate: Some(own_trait_path.clone()),
+                        },
+                    ],
+                ));
             }
         }
 
@@ -2288,6 +2442,17 @@ impl Class {
                     continue;
                 }
                 forwarders_tokens.extend(render(forwarder, &winner_trait_tokens));
+                signatures.push(Self::emitted_signature(
+                    &signature_owners,
+                    forwarder.signature.clone(),
+                    winner_base,
+                    vec![
+                        super::common::function_definition::MemberLocation::Inherent {
+                            class: struct_ident.clone(),
+                            delegate: Some(winner_trait_tokens.clone()),
+                        },
+                    ],
+                ));
             }
         }
 
@@ -2342,6 +2507,7 @@ impl Class {
         import_mode: &ImportMode,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
         inherited_members: &InheritedMemberPlan,
+        signatures: &mut Vec<super::common::function_definition::EmittedSignature>,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -2545,6 +2711,8 @@ impl Class {
             method_impls,
             forwarders: member_forwarders,
             resolved_members: member_resolved_members,
+            inherent_signatures,
+            trait_signatures,
         } = self.generate_members(cfg, local_types, diagnostics, import_mode)?;
 
         // Add the implementation block for the struct
@@ -2559,6 +2727,30 @@ impl Class {
         let trait_ident: syn::Ident =
             Ident::from_py(&format!("{struct_ident}Methods")).try_into()?;
         let struct_ident_str = struct_ident.to_string();
+
+        use super::common::function_definition::MemberLocation;
+        let signature_owners = self.signature_owners();
+        signatures.extend(inherent_signatures.into_iter().map(|signature| {
+            Self::emitted_signature(
+                &signature_owners,
+                signature,
+                &self.name,
+                vec![MemberLocation::Inherent {
+                    class: struct_ident.clone(),
+                    delegate: None,
+                }],
+            )
+        }));
+        signatures.extend(trait_signatures.into_iter().map(|signature| {
+            let mut locations = vec![MemberLocation::Trait(trait_ident.clone())];
+            if !import_mode.uses_dedup_model() {
+                locations.push(MemberLocation::TraitImplementation {
+                    class: struct_ident.clone(),
+                    trait_ident: trait_ident.clone(),
+                });
+            }
+            Self::emitted_signature(&signature_owners, signature, &self.name, locations)
+        }));
 
         if import_mode.uses_dedup_model() {
             let validated = self.validate_forwarder_ident_collisions(
@@ -2706,6 +2898,7 @@ impl Class {
                     inherited_members,
                     &validated,
                     diagnostics,
+                    signatures,
                 )?;
                 quote::quote! {
                     #[automatically_derived]
@@ -3069,6 +3262,7 @@ mod forwarder_planning_tests {
                                     params,
                                     args,
                                     ret,
+                                    ..
                                 } = forwarder;
                                 quote::quote! { #ident (#params) (#args) -> #ret }.to_string()
                             })
@@ -3105,6 +3299,7 @@ mod forwarder_planning_tests {
                 &enum_types,
                 &plan,
                 &validated,
+                &mut Vec::new(),
                 &mut Vec::new(),
             )
             .expect_err("a lost validated winner must not silently erase forwarders");

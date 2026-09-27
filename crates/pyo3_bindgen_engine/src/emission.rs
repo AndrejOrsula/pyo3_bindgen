@@ -27,6 +27,21 @@ pub(crate) struct EmittedBindings {
     pub(crate) module_tree_clones: usize,
     pub(crate) validation_lowering_passes: usize,
     pub(crate) normalization_passes: usize,
+    pub(crate) decisions: EmissionDecisions,
+    pub(crate) analysis: Option<crate::analysis::GenerationAnalysis>,
+    pub(crate) precision: Option<crate::analysis::PrecisionAssessment>,
+    pub(crate) analysis_output: Option<crate::TextArtifact>,
+}
+
+/// Observations from exactly one successfully emitted candidate.
+pub(crate) struct EmissionDecisions {
+    pub(crate) annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
+    pub(crate) modules: Vec<crate::syntax::common::function_definition::ModuleSignatures>,
+}
+
+pub(crate) struct PlanEmission {
+    pub(crate) generated: GeneratedBindings,
+    pub(crate) decisions: EmissionDecisions,
 }
 
 impl EmittedBindings {
@@ -136,6 +151,9 @@ pub(crate) struct EmissionPolicy {
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
+    analysis: bool,
+    precision: Option<std::sync::Arc<crate::analysis::PrecisionPolicy>>,
+    analysis_max_bytes: Option<usize>,
 }
 
 impl EmissionPolicy {
@@ -144,11 +162,48 @@ impl EmissionPolicy {
             token_stream_metadata,
             python_metadata: None,
             operation_id: None,
+            analysis: false,
+            precision: None,
+            analysis_max_bytes: None,
         }
     }
 
     pub(crate) fn token_stream_metadata(&self) -> bool {
         self.token_stream_metadata
+    }
+
+    pub(crate) const fn with_analysis(mut self) -> Self {
+        self.analysis = true;
+        self
+    }
+
+    pub(crate) const fn analysis(&self) -> bool {
+        self.analysis
+    }
+
+    pub(crate) fn with_precision(mut self, precision: crate::analysis::PrecisionPolicy) -> Self {
+        self.analysis = true;
+        self.precision = Some(std::sync::Arc::new(precision));
+        self
+    }
+
+    pub(crate) fn precision(&self) -> Option<&std::sync::Arc<crate::analysis::PrecisionPolicy>> {
+        self.precision.as_ref()
+    }
+
+    pub(crate) fn with_analysis_output(
+        mut self,
+        options: crate::analysis::AnalysisOutputOptions,
+    ) -> Self {
+        let (maximum, precision) = options.into_parts();
+        self.analysis = true;
+        self.analysis_max_bytes = Some(maximum);
+        self.precision = precision.map(std::sync::Arc::new);
+        self
+    }
+
+    pub(crate) const fn analysis_max_bytes(&self) -> Option<usize> {
+        self.analysis_max_bytes
     }
 
     pub(crate) fn with_python_metadata(mut self, metadata: Option<PythonMetadata>) -> Self {
@@ -193,24 +248,33 @@ pub(crate) fn emit_candidates(
                 live_import_prefixes.clone(),
             )
             .and_then(|plan| emit_plan(&plan, policy))
-            .and_then(|generated| {
-                let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
-                canonical_renders.set(canonical_renders.get() + 1);
-                budget.check_whole_resource(
-                    ResourceKind::OutputBytes,
-                    ResourcePhase::Emission,
-                    artifact.len() as u128,
-                )?;
-                Ok(EmittedBindings {
-                    generated,
-                    artifact,
-                    selected_model,
-                    canonical_renders: canonical_renders.get(),
-                    module_tree_clones: candidates.module_tree_clones(),
-                    validation_lowering_passes: 0,
-                    normalization_passes: 0,
-                })
-            })
+            .and_then(
+                |PlanEmission {
+                     generated,
+                     decisions,
+                 }| {
+                    let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
+                    canonical_renders.set(canonical_renders.get() + 1);
+                    budget.check_whole_resource(
+                        ResourceKind::OutputBytes,
+                        ResourcePhase::Emission,
+                        artifact.len() as u128,
+                    )?;
+                    Ok(EmittedBindings {
+                        generated,
+                        artifact,
+                        selected_model,
+                        canonical_renders: canonical_renders.get(),
+                        module_tree_clones: candidates.module_tree_clones(),
+                        validation_lowering_passes: 0,
+                        normalization_passes: 0,
+                        decisions,
+                        analysis: None,
+                        precision: None,
+                        analysis_output: None,
+                    })
+                },
+            )
         };
     let candidate = emit_candidate(
         candidates.primary(),
@@ -252,7 +316,7 @@ pub(crate) fn emit_candidates(
 pub(crate) fn emit_plan(
     plan: &NormalizedPlan<'_>,
     policy: &EmissionPolicy,
-) -> Result<GeneratedBindings> {
+) -> Result<PlanEmission> {
     let graph = plan.graph();
     let cfg = plan.config();
     graph.source().trace(policy.operation_id());
@@ -262,6 +326,7 @@ pub(crate) fn emit_plan(
         operation_id = policy.operation_id(),
         source = source_kind,
         import_mode = plan.import_mode_name(),
+        acquired_callable_count = graph.annotations().callable_count(),
     );
     let _candidate = candidate_span.enter();
 
@@ -311,7 +376,13 @@ pub(crate) fn emit_plan(
         generation_diagnostics,
         &generation_stats,
     )?;
-    Ok(GeneratedBindings { tokens, report })
+    Ok(PlanEmission {
+        generated: GeneratedBindings { tokens, report },
+        decisions: EmissionDecisions {
+            annotations: graph.shared_annotations(),
+            modules: generation_stats.signatures,
+        },
+    })
 }
 
 pub(crate) fn discovery_counts(
@@ -737,7 +808,11 @@ mod tests {
                     pyo3::ffi::c_str!("emission_probe.py"),
                     pyo3::ffi::c_str!("emission_probe"),
                 )?;
-                Module::parse(&config, &module)
+                Module::parse(
+                    &config,
+                    &module,
+                    &mut crate::annotation::AnnotationFacts::default(),
+                )
             },
         )
         .expect("live fixture parses");

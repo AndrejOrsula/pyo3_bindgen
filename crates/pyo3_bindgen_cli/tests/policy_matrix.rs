@@ -236,9 +236,12 @@ fn expected_file_publication_exit_code() -> i32 {
 
 fn expected_applicability_exit_code(control: &str) -> i32 {
     match control {
-        "--output" | "--output-dir" | "--report" | "--write-if-changed" => {
-            expected_file_publication_exit_code()
-        }
+        "--output"
+        | "--output-dir"
+        | "--report"
+        | "--write-if-changed"
+        | "--analysis"
+        | "--max-analysis-bytes" => expected_file_publication_exit_code(),
         _ => 0,
     }
 }
@@ -263,6 +266,26 @@ fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<Strin
             ]
         }
         "--report" => vec!["--report".to_owned(), artifact("report.json")],
+        "--analysis" => vec!["--analysis".to_owned(), artifact("analysis.json")],
+        "--max-analysis-bytes" => vec![
+            "--analysis".to_owned(),
+            artifact("analysis.json"),
+            "--max-analysis-bytes".to_owned(),
+            "67108864".to_owned(),
+        ],
+        "--precision-budget" => vec!["--precision-budget".to_owned(), "1000000".to_owned()],
+        "--precision-reason" => vec![
+            "--precision-budget".to_owned(),
+            "1000000".to_owned(),
+            "--precision-reason".to_owned(),
+            "explicit_any".to_owned(),
+        ],
+        "--precision-symbol" => vec![
+            "--precision-budget".to_owned(),
+            "1000000".to_owned(),
+            "--precision-symbol".to_owned(),
+            "*".to_owned(),
+        ],
         "--check" => vec!["--check".to_owned()],
         "--write-if-changed" => vec![
             "--write-if-changed".to_owned(),
@@ -787,7 +810,7 @@ fn minimal_ir_json() -> String {
             "name": "policy_fixture",
             "is_package": false,
             "classes": [],
-            "functions": [],
+            "functions": [{"name": "policy_fixture.answer", "kind": "Function", "params": [], "return_type": "int"}],
             "properties": [],
             "imports": [],
             "submodules": [],

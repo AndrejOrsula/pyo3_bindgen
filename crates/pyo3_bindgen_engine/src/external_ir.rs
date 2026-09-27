@@ -33,6 +33,7 @@ impl Drop for ExternalIrState {
 #[derive(Debug)]
 pub(crate) struct ExternalIrFinish {
     pub(crate) modules: Vec<Module>,
+    pub(crate) annotations: crate::annotation::AnnotationFacts,
     pub(crate) registration_count: usize,
     pub(crate) validation_lowering_passes: usize,
 }
@@ -241,14 +242,18 @@ impl ExternalIrState {
         // Prepared once for the whole schema: the mappings it holds are schema-wide, and
         // rebuilding them per module made lowering quadratic in module count.
         let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
+        let mut annotations = crate::annotation::AnnotationFacts::default();
         let modules = schema
             .modules
             .iter()
-            .map(|module_ir| Module::from_ir_in_schema(cfg, module_ir, &schema_annotations))
+            .map(|module_ir| {
+                Module::from_ir_in_schema(cfg, module_ir, &schema_annotations, &mut annotations)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(ExternalIrFinish {
             modules,
+            annotations,
             registration_count: self.registration_count,
             validation_lowering_passes: 1,
         })

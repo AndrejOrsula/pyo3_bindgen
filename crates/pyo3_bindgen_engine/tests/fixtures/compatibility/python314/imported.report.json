@@ -1,0 +1,64 @@
+{
+  "operation_id": "op:fnv1a64:d93cac0cdabc252f",
+  "complete": true,
+  "generator": {
+    "name": "pyo3_bindgen",
+    "version": "0.6.0",
+    "pyo3_version": "0.29.2"
+  },
+  "python": null,
+  "modules": [
+    {
+      "name": "compatibility",
+      "input_kind": "imported_module",
+      "input_hash": "fnv1a64:6c249d46de631016",
+      "source_hash": null,
+      "enums": [
+        {
+          "name": "compatibility.Color",
+          "kind": "Enum",
+          "variants": [
+            {
+              "python_name": "BLUE",
+              "rust_name": "Blue",
+              "value_repr": "'blue'"
+            },
+            {
+              "python_name": "RED",
+              "rust_name": "Red",
+              "value_repr": "'red'"
+            }
+          ],
+          "aliases": []
+        }
+      ],
+      "counts": {
+        "imports": 0,
+        "submodules": 0,
+        "enums": 1,
+        "classes": 2,
+        "type_vars": 0,
+        "functions": 12,
+        "properties": 1
+      }
+    },
+    {
+      "name": "compatibility_alias",
+      "input_kind": "imported_module",
+      "input_hash": "fnv1a64:804fb8c1d1845635",
+      "source_hash": null,
+      "enums": [],
+      "counts": {
+        "imports": 0,
+        "submodules": 0,
+        "enums": 0,
+        "classes": 0,
+        "type_vars": 0,
+        "functions": 1,
+        "properties": 0
+      }
+    }
+  ],
+  "diagnostics": [],
+  "outputs": []
+}

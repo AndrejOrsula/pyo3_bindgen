@@ -155,9 +155,14 @@ impl<'py> LiveSession<'py> {
     }
 
     /// Import and parse a module without exposing the live Python object to the caller.
-    pub(crate) fn import_module(&self, config: &Config, path: &Path) -> Result<Module> {
+    pub(crate) fn import_module(
+        &self,
+        config: &Config,
+        path: &Path,
+        facts: &mut crate::annotation::AnnotationFacts,
+    ) -> Result<Module> {
         let module = self.import_module_value(path)?;
-        self.inspect_module(config, &module, None)
+        self.inspect_module(config, &module, None, facts)
     }
 
     /// Execute and parse source as a module without exposing the live Python object.
@@ -166,6 +171,7 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         source_code: &str,
         module_path: &Path,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Module> {
         let canonical_name = module_path.to_py();
         let source_code = python_c_string(source_code, "source")?;
@@ -178,7 +184,7 @@ impl<'py> LiveSession<'py> {
             file_name.as_c_str(),
             module_name.as_c_str(),
         )?;
-        self.inspect_module(config, &module, Some(module_path))
+        self.inspect_module(config, &module, Some(module_path), facts)
     }
 
     /// Parse a caller-created module into a Python-free domain value.
@@ -187,6 +193,7 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         module: &Bound<'py, pyo3::types::PyModule>,
         expected_path: Option<&Path>,
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Module> {
         let actual_path = Path::from_live_module(&module.name()?.to_string())?;
         if let Some(expected_path) = expected_path {
@@ -196,7 +203,7 @@ impl<'py> LiveSession<'py> {
                 )));
             }
         }
-        Module::parse_named(config, module, actual_path)
+        Module::parse_named(config, module, actual_path, facts)
     }
 
     /// Construct the live synthetic parents requested by normalization.
@@ -319,6 +326,7 @@ impl<'py> LiveSession<'py> {
         &self,
         config: &Config,
         existing_modules: &[Module],
+        facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<LiveDependencyOutput> {
         fn collect_origins(modules: &[Module], origins: &mut Vec<String>) {
             for module in modules {
@@ -409,7 +417,7 @@ impl<'py> LiveSession<'py> {
                 continue;
             }
 
-            match Module::parse(config, &resolved.module) {
+            match Module::parse(config, &resolved.module, facts) {
                 Ok(module) => {
                     modules.push(module);
                     resolved_modules.insert(module_name.clone(), None);

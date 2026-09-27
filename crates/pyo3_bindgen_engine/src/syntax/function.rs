@@ -1,7 +1,16 @@
 use super::{
     AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
 };
-use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
+use crate::{
+    Config, Result,
+    annotation::{
+        AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKey,
+        CallableKind, CallableObservations, ParameterBinding, ParameterObservation, ParseFacts,
+        UninspectedReason,
+    },
+    planning::Type,
+    report::DomainDiagnostic,
+};
 use itertools::Itertools;
 use proc_macro2::TokenStream;
 use pyo3::{
@@ -12,7 +21,6 @@ use pyo3::{
         PyDict, PyDictMethods, PyFunction, PyModule, PyModuleMethods, PyString, PyTuple, PyType,
     },
 };
-use std::str::FromStr;
 
 const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
 
@@ -104,6 +112,7 @@ impl Function {
         name: Path,
         mut typ: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let py = function.py();
 
@@ -136,6 +145,7 @@ impl Function {
         // an `if let` scrutinee would be dropped before entering the fallback branch.
         match Self::inspect_signature(&inspect, function) {
             Ok(function_signature) => {
+                let mut observations = Vec::new();
                 // Extract the parameters of the function
                 let mut parameters = function_signature
                     .getattr(pyo3::intern!(py, "parameters"))?
@@ -160,18 +170,24 @@ impl Function {
                         let kind = ParameterKind::try_from(
                             param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
                         )?;
-                        let annotation = match kind {
-                            ParameterKind::VarPositional => Type::PyTuple(vec![Type::Unknown]),
-                            ParameterKind::VarKeyword => Type::Optional(Box::new(Type::PyDict {
-                                key_type: Box::new(Type::Unknown),
-                                value_type: Box::new(Type::Unknown),
-                            })),
+                        let (annotation, observation) = match kind {
+                            ParameterKind::VarPositional => (
+                                Type::PyTuple(vec![Type::Unknown]),
+                                AnnotationObservation::Uninspected(UninspectedReason::Variadic),
+                            ),
+                            ParameterKind::VarKeyword => (
+                                Type::Optional(Box::new(Type::PyDict {
+                                    key_type: Box::new(Type::Unknown),
+                                    value_type: Box::new(Type::Unknown),
+                                })),
+                                AnnotationObservation::Uninspected(UninspectedReason::Variadic),
+                            ),
                             _ => {
                                 let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
                                 if annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?) {
-                                    Type::Unknown
+                                    (Type::Unknown, AnnotationObservation::Absent)
                                 } else {
-                                    Self::parse_signature_annotation_or_unknown(
+                                    Self::parse_signature_annotation_observed(
                                         annotation,
                                         signature_chain.as_deref(),
                                         diagnostics,
@@ -191,6 +207,13 @@ impl Function {
                             !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
                         };
 
+                        observations.push(ParameterObservation {
+                            python_name: parameter_name.as_py().to_owned(),
+                            kind,
+                            has_default,
+                            annotation: observation,
+                        });
+
                         Result::Ok(Parameter {
                             name: parameter_name,
                             kind,
@@ -201,17 +224,20 @@ impl Function {
                     .collect::<Result<Vec<_>>>()?;
 
                 // Extract the return annotation of the function
-                let return_annotation = if returns_async_handle {
-                    Type::PyAny
+                let (return_annotation, return_observation) = if returns_async_handle {
+                    (
+                        Type::PyAny,
+                        AnnotationObservation::Uninspected(UninspectedReason::AsyncResult),
+                    )
                 } else {
                     let return_annotation =
                         function_signature.getattr(pyo3::intern!(py, "return_annotation"))?;
                     if return_annotation
                         .is(&function_signature.getattr(pyo3::intern!(py, "empty"))?)
                     {
-                        Type::Unknown
+                        (Type::Unknown, AnnotationObservation::Absent)
                     } else {
-                        Self::parse_signature_annotation_or_unknown(
+                        Self::parse_signature_annotation_observed(
                             return_annotation,
                             signature_chain.as_deref(),
                             diagnostics,
@@ -246,18 +272,21 @@ impl Function {
                 // Run the shared post-extraction parameter finalize/validate logic
                 // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
                 // factored so the IR path (`from_ir`) produces byte-identical output.
-                Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
+                let origins =
+                    Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
 
-                Ok(Self {
+                let function = Self {
                     name,
                     typ,
                     parameters,
                     return_annotation,
                     docstring,
-                })
+                };
+                function.record_annotations(facts, true, observations, return_observation, origins);
+                Ok(function)
             }
             Err(_) => {
-                Ok(Self {
+                let function = Self {
                     name,
                     typ,
                     // The generated fallback invokes a receiver/class-bound dispatcher.
@@ -267,9 +296,113 @@ impl Function {
                     parameters: Self::variadic_fallback_parameters(),
                     return_annotation: Type::Unknown,
                     docstring,
-                })
+                };
+                function.record_annotations(
+                    facts,
+                    false,
+                    Vec::new(),
+                    AnnotationObservation::Unreadable,
+                    vec![None; function.parameters.len()],
+                );
+                Ok(function)
             }
         }
+    }
+
+    fn record_annotations(
+        &self,
+        facts: &mut AnnotationFacts,
+        signature_readable: bool,
+        parameters: Vec<ParameterObservation>,
+        return_annotation: AnnotationObservation,
+        origins: Vec<Option<usize>>,
+    ) {
+        debug_assert_eq!(origins.len(), self.parameters.len());
+        let path = self.name.to_py();
+        facts.insert(
+            CallableKey {
+                path: path.clone(),
+                kind: match self.typ {
+                    FunctionType::Function => CallableKind::Function,
+                    FunctionType::Method { .. } => CallableKind::Method,
+                    FunctionType::Closure => CallableKind::Closure,
+                },
+            },
+            CallableObservations {
+                source_member: path,
+                signature_readable,
+                parameters,
+                return_annotation,
+                bindings: self
+                    .parameters
+                    .iter()
+                    .zip(origins)
+                    .map(|(parameter, original)| ParameterBinding {
+                        original,
+                        python_name: parameter.name.as_py().to_owned(),
+                        rust_name: parameter.name.as_rs().to_owned(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+
+    /// Observe an already-fetched annotation using concrete C-level value checks only.
+    /// Never request its repr, str, name, module, or any additional descriptor metadata.
+    pub(crate) fn annotation_form(
+        annotation: &Bound<'_, PyAny>,
+    ) -> (AnnotationForm, Option<String>) {
+        if annotation.is_none() {
+            (AnnotationForm::NoneValue, None)
+        } else if let Ok(text) = annotation.cast::<PyString>() {
+            (AnnotationForm::Text, text.to_str().ok().map(str::to_owned))
+        } else {
+            (AnnotationForm::RuntimeObject, None)
+        }
+    }
+
+    pub(crate) fn parse_signature_annotation_observed(
+        annotation: Bound<'_, PyAny>,
+        signature_chain: Option<&[Bound<'_, PyAny>]>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        diagnostic_path: &Path,
+        subject: String,
+    ) -> (Type, AnnotationObservation) {
+        let (form, spelling) = Self::annotation_form(&annotation);
+        let first_diagnostic = diagnostics.len();
+        let mut parse_facts = ParseFacts::default();
+        let parsed = Self::parse_signature_annotation_or_unknown(
+            annotation,
+            signature_chain,
+            diagnostics,
+            diagnostic_path,
+            subject,
+            &mut parse_facts,
+        );
+        let outcome = if diagnostics[first_diagnostic..]
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == "signature_annotation_source_untrusted")
+        {
+            AnnotationOutcome::UntrustedSource
+        } else if diagnostics[first_diagnostic..]
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == "live_annotation_parse_fallback")
+        {
+            AnnotationOutcome::ParseFailed
+        } else if matches!(parsed, Type::Unknown) {
+            AnnotationOutcome::Unmapped
+        } else {
+            AnnotationOutcome::Parsed
+        };
+        (
+            parsed,
+            AnnotationObservation::Declared {
+                form,
+                spelling,
+                outcome,
+                parse_facts,
+            },
+        )
     }
 
     /// Inspect a callable with Python 3.14+ deferred annotations in public STRING format.
@@ -823,6 +956,7 @@ impl Function {
         diagnostics: &mut Vec<DomainDiagnostic>,
         diagnostic_path: &Path,
         subject: String,
+        parse_facts: &mut ParseFacts,
     ) -> Type {
         let Some(signature_chain) = signature_chain else {
             crate::report::warn(
@@ -855,6 +989,7 @@ impl Function {
             diagnostics,
             diagnostic_path,
             subject,
+            parse_facts,
         )
     }
 
@@ -866,10 +1001,12 @@ impl Function {
         diagnostics: &mut Vec<DomainDiagnostic>,
         diagnostic_path: &Path,
         subject: String,
+        parse_facts: &mut ParseFacts,
     ) -> Type {
-        match Self::parse_live_annotation(annotation, globals) {
+        match Self::parse_live_annotation(annotation, globals, parse_facts) {
             Ok(annotation) => annotation,
             Err(error) => {
+                *parse_facts = ParseFacts::default();
                 crate::report::warn(
                     diagnostics,
                     "live_annotation_parse_fallback",
@@ -890,6 +1027,7 @@ impl Function {
     pub(crate) fn parse_live_annotation(
         annotation: Bound<'_, pyo3::types::PyAny>,
         globals: Option<&Bound<'_, PyDict>>,
+        parse_facts: &mut ParseFacts,
     ) -> Result<Type> {
         if let Some(globals) = globals {
             if let Ok(annotation_string) = annotation.cast::<PyString>() {
@@ -898,11 +1036,11 @@ impl Function {
                     annotation_string.to_str()?,
                     globals,
                 )? {
-                    return Type::from_str(&rewritten);
+                    return Type::parse_str(&rewritten, parse_facts);
                 }
             }
         }
-        annotation.try_into()
+        Type::from_python(annotation, parse_facts)
     }
 
     /// Resolve parser-reserved identifier tokens whose globals-dict binding is a class.
@@ -1008,7 +1146,7 @@ impl Function {
         Ok(changed.then_some(rewritten))
     }
 
-    /// Names with special meaning to [`Type::from_str`] when unqualified.
+    /// Names with special meaning to [`Type::parse_str`] when unqualified.
     ///
     /// Capitalized builtin aliases are included only in their subscripted form by that
     /// parser, but rewriting the bare token here is harmless and lets the same lexical
@@ -1168,6 +1306,7 @@ impl Function {
         mut typ: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
         local_annotation_types: &super::IrAnnotationTypes,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let docstring = ir.docstring.clone();
@@ -1212,11 +1351,13 @@ impl Function {
                 Some(_) => {}
             }
         }
+        let mut observations = Vec::new();
         let mut parameters = ir
             .params
             .iter()
             .map(|param| {
                 let kind = ParameterKind::from_ir(param.kind);
+                let mut parse_facts = ParseFacts::default();
                 // Variadic parameters carry a kind-fixed synthetic annotation in
                 // `Self::parse`; force the same here so the IR path stays byte-identical
                 // (an omitted `*args`/`**kwargs` annotation must not fall through to the
@@ -1227,8 +1368,26 @@ impl Function {
                         key_type: Box::new(Type::Unknown),
                         value_type: Box::new(Type::Unknown),
                     })),
-                    _ => Self::parse_ir_annotation(&param.annotation, local_annotation_types)?,
+                    _ => Self::parse_ir_annotation_with_facts(
+                        &param.annotation,
+                        local_annotation_types,
+                        &mut parse_facts,
+                    )?,
                 };
+                observations.push(ParameterObservation {
+                    python_name: param.name.clone(),
+                    kind,
+                    has_default: param.has_default,
+                    annotation: Self::ir_annotation_observation(
+                        &param.annotation,
+                        &annotation,
+                        matches!(
+                            kind,
+                            ParameterKind::VarPositional | ParameterKind::VarKeyword
+                        ),
+                        parse_facts,
+                    ),
+                });
                 Result::Ok(Parameter {
                     name: Ident::from_py(&param.name),
                     kind,
@@ -1238,19 +1397,56 @@ impl Function {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let return_annotation = Self::parse_ir_annotation(&ir.return_type, local_annotation_types)?;
+        let mut parse_facts = ParseFacts::default();
+        let return_annotation = Self::parse_ir_annotation_with_facts(
+            &ir.return_type,
+            local_annotation_types,
+            &mut parse_facts,
+        )?;
+        let return_observation = Self::ir_annotation_observation(
+            &ir.return_type,
+            &return_annotation,
+            false,
+            parse_facts,
+        );
 
         // Run the SAME post-extraction parameter finalize/validate logic as `parse` and
         // retain its diagnostics in the owning module's generation report.
-        Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
+        let origins = Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
 
-        Ok(Self {
+        let function = Self {
             name,
             typ,
             parameters,
             return_annotation,
             docstring,
-        })
+        };
+        function.record_annotations(facts, true, observations, return_observation, origins);
+        Ok(function)
+    }
+
+    pub(crate) fn ir_annotation_observation(
+        spelling: &str,
+        parsed: &Type,
+        not_lowered: bool,
+        parse_facts: ParseFacts,
+    ) -> AnnotationObservation {
+        if spelling.is_empty() {
+            AnnotationObservation::Absent
+        } else {
+            AnnotationObservation::Declared {
+                form: AnnotationForm::Text,
+                spelling: Some(spelling.to_owned()),
+                outcome: if not_lowered {
+                    AnnotationOutcome::NotLowered
+                } else if matches!(parsed, Type::Unknown) {
+                    AnnotationOutcome::Unmapped
+                } else {
+                    AnnotationOutcome::Parsed
+                },
+                parse_facts,
+            }
+        }
     }
 
     /// Parse an external-IR annotation after qualifying direct local types that collide
@@ -1328,6 +1524,18 @@ impl Function {
     pub(crate) fn parse_ir_annotation(
         annotation: &str,
         local_annotation_types: &super::IrAnnotationTypes,
+    ) -> Result<Type> {
+        Self::parse_ir_annotation_with_facts(
+            annotation,
+            local_annotation_types,
+            &mut ParseFacts::default(),
+        )
+    }
+
+    pub(crate) fn parse_ir_annotation_with_facts(
+        annotation: &str,
+        local_annotation_types: &super::IrAnnotationTypes,
+        parse_facts: &mut ParseFacts,
     ) -> Result<Type> {
         let bytes = annotation.as_bytes();
         let mut rewritten = String::with_capacity(annotation.len());
@@ -1419,7 +1627,7 @@ impl Function {
             }
         }
 
-        Type::from_str(if changed { &rewritten } else { annotation })
+        Type::parse_str(if changed { &rewritten } else { annotation }, parse_facts)
             .map(Self::restore_forced_custom_ir_annotations)
             .map_err(|error| {
                 if !changed {
@@ -1447,7 +1655,8 @@ impl Function {
         typ: &mut FunctionType,
         name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
-    ) {
+    ) -> Vec<Option<usize>> {
+        let mut origins = (0..parameters.len()).map(Some).collect::<Vec<_>>();
         // A parameter literally named `_` must be RETAINED, not dropped: dropping
         // it before the receiver strip and positional emission shifts every subsequent
         // parameter's index, breaking positional call arity. Give each a distinct
@@ -1522,6 +1731,7 @@ impl Function {
                     // class receiver.
                     Some("cls" | "mcs" | "mcls" | "metacls") if first_parameter_is_positional => {
                         parameters.remove(0);
+                        origins.remove(0);
                         *typ = FunctionType::Method {
                             class_path,
                             typ: MethodType::ClassMethod,
@@ -1591,6 +1801,7 @@ impl Function {
                                 has_default: false,
                             },
                         ];
+                        origins = vec![None; parameters.len()];
                     }
                 }
             }
@@ -1631,6 +1842,7 @@ impl Function {
             // `Vec::remove(0)`.
             if !parameters.is_empty() {
                 parameters.remove(0);
+                origins.remove(0);
             }
         }
 
@@ -1672,6 +1884,7 @@ impl Function {
                     has_default: false,
                 },
             ];
+            origins = vec![None; parameters.len()];
         }
 
         // Final pass, deliberately last: it must observe the parameter list exactly as
@@ -1726,6 +1939,7 @@ impl Function {
                 param.name = Ident::with_rs_override(&original_py_name, &candidate);
             }
         }
+        origins
     }
 
     /// Whether this function's signature (parameters or return) references a
@@ -1848,12 +2062,20 @@ impl Function {
                 )
             })
             .collect();
-        let param_types: Vec<proc_macro2::TokenStream> = self
+        let param_types: Vec<_> = self
             .parameters
             .iter()
-            .map(|param| Result::Ok(param.annotation.clone().into_rs_borrowed(local_types)))
-            .collect::<Result<Vec<_>>>()?;
-        let return_type = self.return_annotation.clone().into_rs_owned(local_types);
+            .map(|param| {
+                param
+                    .annotation
+                    .clone()
+                    .into_rs_borrowed_observed(local_types)
+            })
+            .collect();
+        let return_type = self
+            .return_annotation
+            .clone()
+            .into_rs_owned_observed(local_types);
         // The actual Rust identifier the method is emitted under. For an instance
         // method it is `function_ident`; a callable is renamed to `call`. Captured
         // here so the external-IR inherent forwarder (below) can name the trait
@@ -1900,6 +2122,7 @@ impl Function {
                 // `x.new(..)` the instance method regardless of the allocated name.
                 let new_fn_ident = name_allocator.allocate("new");
                 name_allocator.record_resolution(self.name.name(), &new_fn_ident);
+                method_ident = new_fn_ident.clone();
                 quote::quote! {
                     pub fn #new_fn_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -2170,6 +2393,32 @@ impl Function {
             }
         });
 
+        let forwarder_params = quote::quote! { #(#param_idents: #param_types),* };
+        let forwarder_args = quote::quote! { #(#param_idents),* };
+        let forwarder_return = return_type.tokens.clone();
+        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
+        let signature = std::rc::Rc::new(Signature {
+            member: self.name.clone(),
+            kind: MemberKind::Callable(match &self.typ {
+                FunctionType::Function => crate::annotation::CallableKind::Function,
+                FunctionType::Closure => crate::annotation::CallableKind::Closure,
+                FunctionType::Method { .. } => crate::annotation::CallableKind::Method,
+            }),
+            ident: method_ident.clone(),
+            parameters: param_idents.into_iter().zip(param_types).collect(),
+            result: if matches!(
+                self.typ,
+                FunctionType::Method {
+                    typ: MethodType::Constructor,
+                    ..
+                }
+            ) {
+                SignatureResult::Constructor
+            } else {
+                SignatureResult::Lowered(return_type)
+            },
+        });
+
         Ok(match &self.typ {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod | MethodType::Callable,
@@ -2186,20 +2435,23 @@ impl Function {
                         impl_fn: TokenStream::new(),
                         forwarders: vec![Forwarder {
                             ident: method_ident,
-                            params: quote::quote! { #(#param_idents: #param_types),* },
-                            args: quote::quote! { #(#param_idents),* },
-                            ret: return_type,
+                            params: forwarder_params,
+                            args: forwarder_args,
+                            ret: forwarder_return,
+                            signature: signature.clone(),
                         }],
+                        signatures: vec![signature],
                     })
                 } else {
                     FunctionImplementation::Method(TraitMethod {
                         trait_fn: quote::quote! { #fn_contract ; },
                         impl_fn,
                         forwarders: Vec::new(),
+                        signatures: vec![signature],
                     })
                 }
             }
-            _ => FunctionImplementation::Function(impl_fn),
+            _ => FunctionImplementation::Function(impl_fn, vec![signature]),
         })
     }
 }
@@ -2259,7 +2511,7 @@ impl FunctionType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-enum ParameterKind {
+pub(crate) enum ParameterKind {
     PositionalOnly,
     PositionalOrKeyword,
     VarPositional,
@@ -2303,6 +2555,48 @@ impl ParameterKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_function_decisions_are_discarded() {
+        let mut function = Function {
+            name: Path::from_py("decision_skipped.Example.unknown"),
+            typ: FunctionType::Method {
+                class_path: Path::from_py("decision_skipped.Example"),
+                typ: MethodType::Unknown,
+            },
+            parameters: Vec::new(),
+            return_annotation: Type::PyAny,
+            docstring: None,
+        };
+        let mode = ImportMode::Static([Path::from_py("decision_skipped")].into_iter().collect());
+        for name in [
+            "decision_skipped.Example.unknown",
+            "decision_skipped.Example.☃",
+        ] {
+            function.name = Path::from_py(name);
+            let generated = function
+                .generate(
+                    &Config::default(),
+                    &mut super::super::naming::NameAllocator::default(),
+                    &super::super::LocalTypes::default(),
+                    &mut Vec::new(),
+                    &mode,
+                )
+                .unwrap();
+            match generated {
+                FunctionImplementation::Function(tokens, signatures) => {
+                    assert!(tokens.is_empty());
+                    assert!(signatures.is_empty());
+                }
+                FunctionImplementation::Method(method) => {
+                    assert!(method.trait_fn.is_empty());
+                    assert!(method.impl_fn.is_empty());
+                    assert!(method.signatures.is_empty());
+                    assert!(method.forwarders.is_empty());
+                }
+            }
+        }
+    }
 
     /// Build a plain positional-or-keyword parameter from its Python spelling.
     fn py_param(name: &str) -> Parameter {
@@ -2688,6 +2982,7 @@ mod tests {
                     &mut diagnostics,
                     &Path::from_py("mod.endless"),
                     "Endless return annotation".to_owned(),
+                    &mut ParseFacts::default(),
                 ),
                 Type::Unknown,
             );

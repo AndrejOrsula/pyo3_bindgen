@@ -7,8 +7,16 @@
 use pyo3_bindgen_engine as engine;
 use std::{fs::File, io::Write, path::PathBuf};
 
+pub use engine::{
+    AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure,
+};
 use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact};
 pub use engine::{ExitClass, IrArtifactOpenError, OperationCode, OperationFailure, RunFailure};
+
+mod analysis;
+pub use analysis::{
+    AnalysisCheck, AnalysisOutcome, AnalysisRequest, AnalysisRunFailure, AnalysisSession,
+};
 
 /// An owned command request, before path validation or lock acquisition.
 pub struct Request {
@@ -44,19 +52,32 @@ impl Request {
         self
     }
 
-    /// Validate the request, freeze target identities, and acquire the engine's ordered locks.
-    pub fn start(self) -> Result<Session, Outcome> {
+    /// Add coordinated delivery of the checked analysis sidecar through an additive session.
+    /// Select any conditional Rust-file policy before calling this method.
+    pub fn with_analysis(self, path: impl Into<PathBuf>) -> AnalysisRequest {
+        AnalysisRequest::new(self, path.into())
+    }
+
+    fn validate(&self) -> Result<(), OperationFailure> {
         if self.write_if_changed && (self.check || self.output.is_none()) {
-            return Err(self.reject(OperationFailure::new(
+            return Err(OperationFailure::new(
                 OperationCode::InvalidArguments,
                 "--write-if-changed requires file output and cannot be combined with --check",
-            )));
+            ));
         }
         if self.check && self.output.is_none() {
-            return Err(self.reject(OperationFailure::new(
+            return Err(OperationFailure::new(
                 OperationCode::InvalidArguments,
                 "--check requires --output or --output-dir",
-            )));
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the request, freeze target identities, and acquire the engine's ordered locks.
+    pub fn start(self) -> Result<Session, Outcome> {
+        if let Err(failure) = self.validate() {
+            return Err(self.reject(failure));
         }
         let state = self.provisional_state();
         let plan = self.snapshot().map_err(|message| {

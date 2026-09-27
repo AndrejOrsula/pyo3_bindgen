@@ -96,6 +96,31 @@ fn serialized_report_document_extensions_validate_with_draft_2020_12() {
 }
 
 #[test]
+fn observed_analysis_report_identity_validates_without_accepting_future_versions() {
+    let schema: SchemaIr =
+        serde_json::from_str(r#"{"modules":[{"name":"analyzed_report","is_package":false}]}"#)
+            .unwrap();
+    let analyzed = Codegen::default()
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_analysis()
+        .unwrap();
+    let mut report = serde_json::to_value(&analyzed.generated().report).unwrap();
+    let validator = jsonschema::draft202012::new(&checked_report_schema()).unwrap();
+    assert!(validator.is_valid(&report));
+    assert!(report["operation_id"].as_str().unwrap().starts_with("op:"));
+    for invalid in [
+        "op-bad:fnv1a64:0123456789abcdef",
+        "fnv1a64:0123456789abcdef",
+        "op:fnv1a64:0123456789ABCDEf",
+        "op:fnv1a64:0",
+    ] {
+        report["operation_id"] = Value::String(invalid.into());
+        assert!(!validator.is_valid(&report), "accepted {invalid}");
+    }
+}
+
+#[test]
 fn hand_authored_report_corpus_matches_the_checked_schema() {
     let validator = jsonschema::draft202012::new(&checked_report_schema())
         .expect("checked report schema should compile independently");

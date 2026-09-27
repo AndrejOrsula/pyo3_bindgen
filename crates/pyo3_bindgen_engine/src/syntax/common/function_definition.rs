@@ -1,11 +1,113 @@
+use crate::{annotation::CallableKind, planning::Path, typing::into_rs::LoweredType};
+use std::rc::Rc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberKind {
+    Callable(CallableKind),
+    Getter,
+    Setter,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SignatureResult {
+    Lowered(LoweredType),
+    /// Constructors emit Self regardless of their Python return annotation.
+    Constructor,
+    /// Property assignment emits unit; fset's return annotation is not its result.
+    Setter,
+}
+
+#[derive(Debug, Clone)]
+// These private observations feed the selected-result analysis API.
+#[allow(dead_code)]
+pub(crate) struct Signature {
+    /// Legacy model path. The containing emission supplies the actual bound owner.
+    pub(crate) member: Path,
+    pub(crate) kind: MemberKind,
+    pub(crate) ident: syn::Ident,
+    /// Finalized parameter order; acquisition facts map this to original ordinals.
+    pub(crate) parameters: Vec<(syn::Ident, LoweredType)>,
+    pub(crate) result: SignatureResult,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) enum MemberLocation {
+    Module,
+    Inherent {
+        class: syn::Ident,
+        /// Present only for an actual emitted forwarding method.
+        delegate: Option<proc_macro2::TokenStream>,
+    },
+    Trait(syn::Ident),
+    TraitImplementation {
+        class: syn::Ident,
+        trait_ident: syn::Ident,
+    },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct EmittedSignature {
+    pub(crate) bound_member: Path,
+    /// Existing live hierarchy observation; None when acquisition did not capture it.
+    pub(crate) declaring_class: Option<Path>,
+    pub(crate) signature: Rc<Signature>,
+    pub(crate) locations: Vec<MemberLocation>,
+}
+
+impl EmittedSignature {
+    pub(crate) fn module(signature: Rc<Signature>) -> Self {
+        Self {
+            bound_member: signature.member.clone(),
+            declaring_class: None,
+            signature,
+            locations: vec![MemberLocation::Module],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    Import,
+    Prelude,
+}
+
+/// One actual pub-use edge. Module aliases remain finite edges, not expanded paths.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct ExportDecision {
+    pub(crate) origin: Path,
+    pub(crate) target: Path,
+    pub(crate) kind: ExportKind,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct TypeAliasDecision {
+    pub(crate) member: Path,
+    pub(crate) ident: syn::Ident,
+    pub(crate) rust_type: proc_macro2::TokenStream,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct ModuleSignatures {
+    /// The actual sanitized Rust module path already computed by module emission.
+    pub(crate) module: Path,
+    pub(crate) signatures: Vec<EmittedSignature>,
+    pub(crate) exports: Vec<ExportDecision>,
+    pub(crate) type_aliases: Vec<TypeAliasDecision>,
+}
+
 pub(crate) enum FunctionImplementation {
-    Function(proc_macro2::TokenStream),
+    Function(proc_macro2::TokenStream, Vec<Rc<Signature>>),
     Method(TraitMethod),
 }
 
 impl FunctionImplementation {
     pub(crate) fn empty_function() -> Self {
-        Self::Function(proc_macro2::TokenStream::new())
+        Self::Function(proc_macro2::TokenStream::new(), Vec::new())
     }
 
     pub(crate) fn empty_method() -> Self {
@@ -21,6 +123,7 @@ pub(crate) struct TraitMethod {
     /// that produce no callable trait method. See [`Forwarder`] and the inherent
     /// forwarder emission in `Class::generate`.
     pub(crate) forwarders: Vec<Forwarder>,
+    pub(crate) signatures: Vec<Rc<Signature>>,
 }
 
 impl TraitMethod {
@@ -29,6 +132,7 @@ impl TraitMethod {
             trait_fn: proc_macro2::TokenStream::new(),
             impl_fn: proc_macro2::TokenStream::new(),
             forwarders: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 }
@@ -50,4 +154,6 @@ pub(crate) struct Forwarder {
     pub(crate) args: proc_macro2::TokenStream,
     /// The return type inside `::pyo3::PyResult<...>`.
     pub(crate) ret: proc_macro2::TokenStream,
+    /// Shared with its declaration; validation-only copies never enter final results.
+    pub(crate) signature: Rc<Signature>,
 }

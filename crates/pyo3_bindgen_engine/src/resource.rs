@@ -20,7 +20,7 @@ pub enum ResourceKind {
     Definitions,
     /// Maximum recursive source/model depth observed by the operation.
     RecursionDepth,
-    /// Number of nodes in the normalized model.
+    /// Nodes in the raw/normalized model or the independently metered opt-in analysis graph.
     ModelNodes,
     /// Number of bytes in the canonical generated artifact.
     OutputBytes,
@@ -149,7 +149,7 @@ pub struct GenerationBudget {
     pub max_definitions: usize,
     /// Maximum recursion depth permitted by one generation operation.
     pub max_recursion_depth: usize,
-    /// Maximum number of nodes in the normalized model.
+    /// Maximum nodes in each raw/normalized graph and, independently, opt-in analysis.
     pub max_model_nodes: usize,
     /// Maximum canonical generated artifact size in bytes.
     pub max_output_bytes: usize,

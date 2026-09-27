@@ -1,9 +1,12 @@
 //! Engine for automatic generation of Rust FFI bindings to Python modules.
 
+pub mod analysis;
+mod annotation;
 mod artifact;
 mod codegen;
 mod config;
 mod emission;
+pub mod environment;
 mod external_ir;
 mod live_operation;
 mod normalized;
@@ -34,6 +37,10 @@ pub use codegen::{
     GenerationWork,
 };
 pub use config::Config;
+pub use publication::{
+    AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
+    AnalysisOperationFailure, AnalysisPublicationAttempt,
+};
 
 pub use syntax::naming::EnumVariantPlan;
 
@@ -70,8 +77,8 @@ pub use publication::{
 #[cfg(feature = "internal-test-hooks")]
 #[doc(hidden)]
 pub use publication::{
-    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_output_publication_failure_once,
-    inject_report_publication_failure_once,
+    LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
+    inject_output_publication_failure_once, inject_report_publication_failure_once,
 };
 #[cfg(windows)]
 #[doc(hidden)]

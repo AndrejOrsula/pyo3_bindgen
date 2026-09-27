@@ -1,5 +1,13 @@
 use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
-use crate::{Config, Result, planning::Type, report::DomainDiagnostic};
+use crate::{
+    Config, Result,
+    annotation::{
+        AnnotationFacts, AnnotationObservation, PropertyObservations, PropertyTypeOrigin,
+        UninspectedReason,
+    },
+    planning::Type,
+    report::DomainDiagnostic,
+};
 use pyo3::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -23,6 +31,7 @@ pub(crate) enum PropertyOwner {
 pub(crate) struct ParsedLiveProperty {
     pub(crate) property: Property,
     pub(crate) used_declared_annotation: bool,
+    pub(crate) observations: PropertyObservations,
 }
 
 impl Property {
@@ -55,8 +64,16 @@ impl Property {
         })
     }
 
-    pub(crate) fn from_live_annotation(name: Path, annotation: Type, is_mutable: bool) -> Self {
-        Self {
+    pub(crate) fn from_live_annotation(
+        name: Path,
+        annotation: Type,
+        is_mutable: bool,
+        facts: &mut AnnotationFacts,
+    ) -> Self {
+        let mut observations = PropertyObservations::new(name.to_py());
+        observations.getter_origin = PropertyTypeOrigin::ClassDeclaration;
+        observations.setter_origin = PropertyTypeOrigin::ClassDeclaration;
+        let property = Self {
             name,
             owner: PropertyOwner::Class,
             has_getter: true,
@@ -65,7 +82,19 @@ impl Property {
             is_mutable,
             docstring: None,
             setter_docstring: None,
-        }
+        };
+        property.record_annotations(facts, observations);
+        property
+    }
+
+    pub(crate) fn record_annotations(
+        &self,
+        facts: &mut AnnotationFacts,
+        mut observations: PropertyObservations,
+    ) {
+        observations.has_getter = self.has_getter;
+        observations.has_setter = self.is_mutable;
+        facts.insert_property(self.name.to_py(), observations);
     }
 
     pub(crate) fn apply_live_annotation(
@@ -144,11 +173,14 @@ impl Property {
         name: Path,
         owner: PropertyOwner,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
-        Ok(
-            Self::parse_with_live_annotation(cfg, property, name, owner, None, diagnostics)?
-                .property,
-        )
+        let parsed =
+            Self::parse_with_live_annotation(cfg, property, name, owner, None, diagnostics)?;
+        parsed
+            .property
+            .record_annotations(facts, parsed.observations);
+        Ok(parsed.property)
     }
 
     pub(crate) fn parse_with_live_annotation(
@@ -162,10 +194,12 @@ impl Property {
         fn declared_or_unknown(
             declared_annotation: Option<&Type>,
             used_declared_annotation: &mut bool,
+            origin: &mut PropertyTypeOrigin,
         ) -> Type {
             match declared_annotation {
                 Some(annotation) => {
                     *used_declared_annotation = true;
+                    *origin = PropertyTypeOrigin::ClassDeclaration;
                     annotation.clone()
                 }
                 None => Type::Unknown,
@@ -174,6 +208,7 @@ impl Property {
 
         let py = property.py();
         let mut used_declared_annotation = false;
+        let mut observations = PropertyObservations::new(name.to_py());
 
         // Extract the type of the property
         let typ = property.get_type();
@@ -189,6 +224,9 @@ impl Property {
                 has_getter = true;
                 is_mutable = true;
                 annotation = Type::try_from(typ)?;
+                observations.getter = AnnotationObservation::Inferred;
+                observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
+                observations.setter_origin = PropertyTypeOrigin::Getter;
                 setter_annotation = annotation.clone();
                 docstring.clone_from(&setter_docstring);
             }
@@ -211,6 +249,10 @@ impl Property {
                         match super::Function::inspect_signature(&inspect, &getter) {
                             Ok(function_signature) => {
                                 annotation = if returns_async_handle {
+                                    observations.getter = AnnotationObservation::Uninspected(
+                                        UninspectedReason::AsyncResult,
+                                    );
+                                    observations.getter_origin = PropertyTypeOrigin::AsyncHandle;
                                     Type::PyAny
                                 } else {
                                     let return_annotation = function_signature
@@ -219,28 +261,42 @@ impl Property {
                                         .is(&function_signature
                                             .getattr(pyo3::intern!(py, "empty"))?)
                                     {
+                                        observations.getter = AnnotationObservation::Absent;
                                         declared_or_unknown(
                                             declared_annotation,
                                             &mut used_declared_annotation,
+                                            &mut observations.getter_origin,
                                         )
                                     } else {
-                                        super::Function::parse_signature_annotation_or_unknown(
-                                            return_annotation,
-                                            signature_chain.as_deref(),
-                                            diagnostics,
-                                            &name,
-                                            format!("Getter annotation of property '{name}'"),
-                                        )
+                                        let (parsed, observation) =
+                                            super::Function::parse_signature_annotation_observed(
+                                                return_annotation,
+                                                signature_chain.as_deref(),
+                                                diagnostics,
+                                                &name,
+                                                format!("Getter annotation of property '{name}'"),
+                                            );
+                                        observations.getter = observation;
+                                        observations.getter_origin = PropertyTypeOrigin::Annotation;
+                                        parsed
                                     }
                                 };
                             }
                             Err(_) => {
+                                observations.getter = AnnotationObservation::Unreadable;
                                 annotation = if returns_async_handle {
+                                    observations.getter = AnnotationObservation::Uninspected(
+                                        UninspectedReason::AsyncResult,
+                                    );
+                                    observations.getter_origin = PropertyTypeOrigin::AsyncHandle;
                                     Type::PyAny
                                 } else if let Some(annotation) = declared_annotation {
                                     used_declared_annotation = true;
+                                    observations.getter_origin =
+                                        PropertyTypeOrigin::ClassDeclaration;
                                     annotation.clone()
                                 } else {
+                                    observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
                                     Type::try_from(typ.clone())?
                                 };
                             }
@@ -270,8 +326,11 @@ impl Property {
                     has_getter = true;
                     annotation = if let Some(annotation) = declared_annotation {
                         used_declared_annotation = true;
+                        observations.getter_origin = PropertyTypeOrigin::ClassDeclaration;
                         annotation.clone()
                     } else {
+                        observations.getter = AnnotationObservation::Inferred;
+                        observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
                         Type::try_from(typ.clone())?
                     };
                 }
@@ -291,6 +350,8 @@ impl Property {
                             // advertise a Rust setter with those false mutation semantics.
                             is_mutable = false;
                             setter_annotation = Type::Unknown;
+                            observations.setter =
+                                AnnotationObservation::Uninspected(UninspectedReason::AsyncSetter);
                             crate::report::warn(
                                 diagnostics,
                                 "async_property_setter_skipped",
@@ -307,6 +368,7 @@ impl Property {
                             // Extract the annotation from the parameter of the function (if available)
                             match super::Function::inspect_signature(&inspect, &setter) {
                                 Ok(function_signature) => {
+                                    observations.setter = AnnotationObservation::Absent;
                                     let signature_chain =
                                         super::Function::signature_annotation_chain(
                                             &inspect, &setter, true,
@@ -327,28 +389,36 @@ impl Property {
                                                 declared_or_unknown(
                                                     declared_annotation,
                                                     &mut used_declared_annotation,
+                                                    &mut observations.setter_origin,
                                                 )
                                             } else {
-                                                super::Function::parse_signature_annotation_or_unknown(
+                                                let (parsed, observation) = super::Function::parse_signature_annotation_observed(
                                                 annotation,
                                                 signature_chain.as_deref(),
                                                 diagnostics,
                                                 &name,
                                                 format!("Setter annotation of property '{name}'"),
-                                            )
+                                                );
+                                                observations.setter = observation;
+                                                observations.setter_origin =
+                                                    PropertyTypeOrigin::Annotation;
+                                                parsed
                                             }
                                         } else {
                                             declared_or_unknown(
                                                 declared_annotation,
                                                 &mut used_declared_annotation,
+                                                &mut observations.setter_origin,
                                             )
                                         }
                                     };
                                 }
                                 Err(_) => {
+                                    observations.setter = AnnotationObservation::Unreadable;
                                     setter_annotation = declared_or_unknown(
                                         declared_annotation,
                                         &mut used_declared_annotation,
+                                        &mut observations.setter_origin,
                                     );
                                 }
                             }
@@ -382,6 +452,7 @@ impl Property {
                         // `__slots__` before emitting a setter.
                         is_mutable = is_writable_slot_descriptor(py, property)?;
                         setter_annotation = if is_mutable {
+                            observations.setter_origin = PropertyTypeOrigin::Getter;
                             annotation.clone()
                         } else {
                             Type::Unknown
@@ -404,6 +475,7 @@ impl Property {
                 setter_docstring,
             },
             used_declared_annotation,
+            observations,
         })
     }
 
@@ -416,18 +488,53 @@ impl Property {
         ir: &crate::schema::PropertyIr,
         owner: PropertyOwner,
         local_annotation_types: &super::IrAnnotationTypes,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let is_mutable = !ir.readonly;
-        let annotation = super::Function::parse_ir_annotation(&ir.py_type, local_annotation_types)?;
-        let setter_annotation = super::Function::parse_ir_annotation(
+        let mut getter_parse_facts = crate::annotation::ParseFacts::default();
+        let mut setter_parse_facts = crate::annotation::ParseFacts::default();
+        let annotation = super::Function::parse_ir_annotation_with_facts(
+            &ir.py_type,
+            local_annotation_types,
+            &mut getter_parse_facts,
+        )?;
+        let setter_annotation = super::Function::parse_ir_annotation_with_facts(
             ir.setter_type.as_deref().unwrap_or(ir.py_type.as_str()),
             local_annotation_types,
+            &mut setter_parse_facts,
         )?;
         let docstring = ir.docstring.clone();
         let setter_docstring = ir.setter_docstring.clone();
-
-        Ok(Self {
+        let mut observations = PropertyObservations::new(name.to_py());
+        observations.getter = super::Function::ir_annotation_observation(
+            &ir.py_type,
+            &annotation,
+            false,
+            getter_parse_facts,
+        );
+        observations.getter_origin = if ir.py_type.is_empty() {
+            PropertyTypeOrigin::Unknown
+        } else {
+            PropertyTypeOrigin::Annotation
+        };
+        observations.setter =
+            ir.setter_type
+                .as_ref()
+                .map_or(AnnotationObservation::Absent, |spelling| {
+                    super::Function::ir_annotation_observation(
+                        spelling,
+                        &setter_annotation,
+                        false,
+                        setter_parse_facts,
+                    )
+                });
+        observations.setter_origin = match ir.setter_type.as_deref() {
+            None => PropertyTypeOrigin::Getter,
+            Some("") => PropertyTypeOrigin::Unknown,
+            Some(_) => PropertyTypeOrigin::Annotation,
+        };
+        let property = Self {
             name,
             owner,
             has_getter: true,
@@ -436,7 +543,9 @@ impl Property {
             setter_annotation,
             docstring,
             setter_docstring,
-        })
+        };
+        property.record_annotations(facts, observations);
+        Ok(property)
     }
 
     /// Whether the getter or setter type references a collection-protocol type that
@@ -462,38 +571,38 @@ impl Property {
             .is_none()
         {
             return Ok(match self.owner {
-                PropertyOwner::Module => {
-                    FunctionImplementation::Function(proc_macro2::TokenStream::new())
-                }
+                PropertyOwner::Module => FunctionImplementation::empty_function(),
                 PropertyOwner::Class => FunctionImplementation::Method(TraitMethod::empty()),
             });
         }
         Ok(match self.owner {
             PropertyOwner::Module => {
                 let mut functions = proc_macro2::TokenStream::new();
+                let mut signatures = Vec::new();
 
                 // Getter
                 if self.has_getter {
-                    let impl_fn = self
-                        .generate_getter(cfg, name_allocator, local_types, import_mode)?
-                        .impl_fn;
-                    functions.extend(impl_fn);
+                    let getter =
+                        self.generate_getter(cfg, name_allocator, local_types, import_mode)?;
+                    functions.extend(getter.impl_fn);
+                    signatures.extend(getter.signatures);
                 }
 
                 // Setter (if mutable)
                 if self.is_mutable {
-                    let impl_fn = self
-                        .generate_setter(cfg, name_allocator, local_types, import_mode)?
-                        .impl_fn;
-                    functions.extend(impl_fn);
+                    let setter =
+                        self.generate_setter(cfg, name_allocator, local_types, import_mode)?;
+                    functions.extend(setter.impl_fn);
+                    signatures.extend(setter.signatures);
                 }
 
-                FunctionImplementation::Function(functions)
+                FunctionImplementation::Function(functions, signatures)
             }
             PropertyOwner::Class => {
                 let mut trait_fn = proc_macro2::TokenStream::new();
                 let mut impl_fn = proc_macro2::TokenStream::new();
                 let mut forwarders = Vec::new();
+                let mut signatures = Vec::new();
 
                 // Getter
                 if self.has_getter {
@@ -502,6 +611,7 @@ impl Property {
                     trait_fn.extend(getter.trait_fn);
                     impl_fn.extend(getter.impl_fn);
                     forwarders.extend(getter.forwarders);
+                    signatures.extend(getter.signatures);
                 }
 
                 // Setter (if mutable)
@@ -511,12 +621,14 @@ impl Property {
                     trait_fn.extend(setter.trait_fn);
                     impl_fn.extend(setter.impl_fn);
                     forwarders.extend(setter.forwarders);
+                    signatures.extend(setter.signatures);
                 }
 
                 FunctionImplementation::Method(TraitMethod {
                     trait_fn,
                     impl_fn,
                     forwarders,
+                    signatures,
                 })
             }
         })
@@ -558,7 +670,18 @@ impl Property {
         };
         name_allocator.record_resolution(self.name.name(), &function_ident);
         let param_name = self.name.name().as_py();
-        let param_type = self.annotation.clone().into_rs_owned(local_types);
+        let param_type = self.annotation.clone().into_rs_owned_observed(local_types);
+        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
+        let signature = std::rc::Rc::new(Signature {
+            member: self.name.clone(),
+            kind: MemberKind::Getter,
+            ident: function_ident.clone(),
+            parameters: Vec::new(),
+            result: SignatureResult::Lowered(param_type),
+        });
+        let SignatureResult::Lowered(param_type) = &signature.result else {
+            unreachable!()
+        };
         match &self.owner {
             PropertyOwner::Module => {
                 let import =
@@ -605,7 +728,8 @@ impl Property {
                         ident: function_ident.clone(),
                         params: proc_macro2::TokenStream::new(),
                         args: proc_macro2::TokenStream::new(),
-                        ret: param_type.clone(),
+                        ret: param_type.tokens.clone(),
+                        signature: signature.clone(),
                     });
                 } else {
                     trait_fn.extend(quote::quote! {
@@ -623,6 +747,7 @@ impl Property {
             trait_fn,
             impl_fn,
             forwarders,
+            signatures: vec![signature],
         })
     }
 
@@ -663,7 +788,19 @@ impl Property {
             // A property setter value is never the synthetic `**kwargs` parameter.
             false,
         );
-        let param_type = self.setter_annotation.clone().into_rs_borrowed(local_types);
+        let param_type = self
+            .setter_annotation
+            .clone()
+            .into_rs_borrowed_observed(local_types);
+        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
+        let signature = std::rc::Rc::new(Signature {
+            member: self.name.clone(),
+            kind: MemberKind::Setter,
+            ident: function_ident.clone(),
+            parameters: vec![(quote::format_ident!("p_value"), param_type)],
+            result: SignatureResult::Setter,
+        });
+        let param_type = &signature.parameters[0].1;
         match &self.owner {
             PropertyOwner::Module => {
                 let import =
@@ -706,6 +843,7 @@ impl Property {
                         params: quote::quote! { p_value: #param_type },
                         args: quote::quote! { p_value },
                         ret: quote::quote! { () },
+                        signature: signature.clone(),
                     });
                 } else {
                     trait_fn.extend(quote::quote! {
@@ -724,6 +862,7 @@ impl Property {
             trait_fn,
             impl_fn,
             forwarders,
+            signatures: vec![signature],
         })
     }
 }

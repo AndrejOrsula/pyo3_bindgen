@@ -20,6 +20,7 @@ impl TypeVar {
         &self,
         _cfg: &Config,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        decisions: &mut Vec<super::common::function_definition::TypeAliasDecision>,
     ) -> Result<proc_macro2::TokenStream> {
         let typevar_ident: syn::Ident = {
             let name = self.name.name();
@@ -58,8 +59,14 @@ impl TypeVar {
                 return Ok(proc_macro2::TokenStream::new());
             }
         };
+        let rust_type = quote::quote!(::pyo3::types::PyAny);
+        decisions.push(super::common::function_definition::TypeAliasDecision {
+            member: self.name.clone(),
+            ident: typevar_ident.clone(),
+            rust_type: rust_type.clone(),
+        });
         Ok(quote::quote! {
-            pub type #typevar_ident = ::pyo3::types::PyAny;
+            pub type #typevar_ident = #rust_type;
         })
     }
 }

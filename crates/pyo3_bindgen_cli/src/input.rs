@@ -406,10 +406,10 @@ fn validate_import(value: &Value, path: &str) -> Result<(), ExternalIrInputError
 
 pub(crate) struct ExternalIrLoadFailure {
     pub(crate) operation: OperationFailure,
+    pub(crate) report: Box<GenerationReport>,
 }
 
 fn external_ir_failure(
-    publication: &mut publication::Session,
     operation_code: OperationCode,
     diagnostic_code: &'static str,
     path: Option<String>,
@@ -417,14 +417,43 @@ fn external_ir_failure(
 ) -> ExternalIrLoadFailure {
     let mut report = GenerationReport::empty();
     report.push_error(diagnostic_code, path, message.clone());
-    let _ = publication.publish_report_recovery(&report);
     ExternalIrLoadFailure {
         operation: OperationFailure::new(operation_code, message),
+        report: Box::new(report),
     }
 }
 
+/// The shared transport needs only the facade's captured target and guarded open.
+pub(crate) trait IrInputSession {
+    fn ir_target(&self) -> Option<publication::IrTarget>;
+    fn revalidate(&self) -> Result<(), String>;
+    fn open_ir(&self) -> Result<std::fs::File, IrArtifactOpenError>;
+}
+
+impl IrInputSession for publication::Session {
+    fn ir_target(&self) -> Option<publication::IrTarget> {
+        self.ir_target()
+    }
+    fn revalidate(&self) -> Result<(), String> {
+        self.revalidate()
+    }
+    fn open_ir(&self) -> Result<std::fs::File, IrArtifactOpenError> {
+        self.open_ir()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn external_ir_open_failure(
     publication: &mut publication::Session,
+    error: IrArtifactOpenError,
+) -> ExternalIrLoadFailure {
+    let failure = ir_open_failure(publication, error);
+    publication.publish_report_recovery(&failure.report);
+    failure
+}
+
+fn ir_open_failure(
+    publication: &impl IrInputSession,
     error: IrArtifactOpenError,
 ) -> ExternalIrLoadFailure {
     let (operation_code, diagnostic_code) = match &error {
@@ -436,7 +465,6 @@ pub(crate) fn external_ir_open_failure(
         ),
     };
     external_ir_failure(
-        publication,
         operation_code,
         diagnostic_code,
         None,
@@ -454,10 +482,20 @@ pub(crate) fn load_external_schema_snapshot(
     publication: &mut publication::Session,
     limit: usize,
 ) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
+    let result = read_external_schema_snapshot(publication, limit);
+    if let Err(failure) = &result {
+        publication.publish_report_recovery(&failure.report);
+    }
+    result
+}
+
+pub(crate) fn read_external_schema_snapshot(
+    publication: &impl IrInputSession,
+    limit: usize,
+) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
     let Some(ir_target) = publication.ir_target() else {
         let message = "publication request has no IR path".to_owned();
         return Err(external_ir_failure(
-            publication,
             OperationCode::InputReadFailed,
             "ir_read_failed",
             None,
@@ -492,7 +530,6 @@ pub(crate) fn load_external_schema_snapshot(
         };
         let message = format!("Failed to read IR file {}: {error}", ir_path.display());
         return Err(external_ir_failure(
-            publication,
             operation_code,
             diagnostic_code,
             None,
@@ -501,11 +538,10 @@ pub(crate) fn load_external_schema_snapshot(
     }
     let ir_file = publication
         .open_ir()
-        .map_err(|error| external_ir_open_failure(publication, error))?;
+        .map_err(|error| ir_open_failure(publication, error))?;
     if let Err(error) = publication.revalidate() {
         let message = format!("Failed to read IR file {}: {error}", ir_path.display());
         return Err(external_ir_failure(
-            publication,
             OperationCode::ArtifactRevalidationFailed,
             "artifact_revalidation_failed",
             None,
@@ -557,7 +593,7 @@ pub(crate) fn load_external_schema_snapshot(
                 )
             }
         };
-        external_ir_failure(publication, operation_code, diagnostic_code, path, message)
+        external_ir_failure(operation_code, diagnostic_code, path, message)
     })?;
     for path in snapshot.warnings() {
         tracing::warn!(

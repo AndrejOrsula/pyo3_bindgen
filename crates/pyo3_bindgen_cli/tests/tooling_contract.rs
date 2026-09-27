@@ -73,11 +73,12 @@ fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
     for relative in [
         "crates/pyo3_bindgen_engine/src/codegen.rs",
         "crates/pyo3_bindgen_cli/src/lib.rs",
+        "crates/pyo3_bindgen_cli/src/analysis_run.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).unwrap();
-        let (production, _) = source
+        let production = source
             .split_once("#[cfg(test)]\nmod tests")
-            .expect("the checked production prefix must end at the explicit test module");
+            .map_or(source.as_str(), |(production, _)| production);
         let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         for forbidden in [
             "write_atomically",
@@ -100,35 +101,41 @@ fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
 #[test]
 fn production_cli_leaves_delivery_state_inside_the_facade_session() {
     let root = workspace_root();
-    let source = fs::read_to_string(root.join("crates/pyo3_bindgen_cli/src/lib.rs")).unwrap();
-    // Compatibility root reexports remain public. Check actual command orchestration instead.
-    let operations = source.split_once("pub fn run(").unwrap().1;
-    let production = operations.split_once("#[cfg(test)]\nmod tests").unwrap().0;
-    for forbidden in [
-        "PublicationPlan",
-        "PublicationPolicy",
-        "RunState",
-        "DeliveryState",
-        "DeliveryReceipt",
-        "ReportWriteAttempt",
-        ".delivery",
-        "set_operation_id",
-        "output_delivery_receipt",
+    for relative in [
+        "crates/pyo3_bindgen_cli/src/lib.rs",
+        "crates/pyo3_bindgen_cli/src/analysis_run.rs",
     ] {
-        assert!(
-            !production.contains(forbidden),
-            "CLI regained delivery ownership: {forbidden}"
-        );
-    }
-    for required in [
-        "Request::new",
-        "publication.finish(",
-        "publication.write_stdout(",
-    ] {
-        assert!(
-            production.contains(required),
-            "CLI lost facade delegation: {required}"
-        );
+        let source = fs::read_to_string(root.join(relative)).unwrap();
+        // Compatibility root reexports remain public. Check command orchestration,
+        // including the opt-in adapter; read-only outcome conversion is a separate module.
+        let operations = source
+            .split_once("pub fn run(")
+            .map_or(source.as_str(), |(_, rest)| rest);
+        let production = operations
+            .split_once("#[cfg(test)]\nmod tests")
+            .map_or(operations, |(production, _)| production);
+        for forbidden in [
+            "PublicationPlan",
+            "PublicationPolicy",
+            "RunState",
+            "DeliveryState",
+            "DeliveryReceipt",
+            "ReportWriteAttempt",
+            ".delivery",
+            "set_operation_id",
+            "output_delivery_receipt",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "{relative} regained delivery ownership: {forbidden}"
+            );
+        }
+        for required in ["Request::new", ".finish(", ".write_stdout("] {
+            assert!(
+                production.contains(required),
+                "{relative} lost facade delegation: {required}"
+            );
+        }
     }
 }
 
@@ -774,9 +781,10 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "windows_legacy_file_identity_is_sound",
         "windows_lexically_normalized_absolute_path",
     ];
-    const TEST_ONLY: [&str; 4] = [
+    const TEST_ONLY: [&str; 5] = [
         "LOCK_OWNER_COUNTER",
         "TestPublicationFailure",
+        "inject_analysis_publication_failure_once",
         "inject_output_publication_failure_once",
         "inject_report_publication_failure_once",
     ];

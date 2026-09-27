@@ -1,0 +1,488 @@
+//! Precision policy over canonical positions from the selected emission.
+
+use super::{AnalyzedArtifact, GenerationAnalysis, Reason};
+use crate::{
+    GeneratedArtifactFailure, GenerationReport, PyBindgenError, Result,
+    resource::{BudgetTracker, ResourceKind, ResourcePhase},
+};
+use std::sync::Arc;
+
+/// Validated selection and inclusive limit for an opt-in precision operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecisionPolicy {
+    maximum: usize,
+    reasons: Vec<Reason>,
+    symbols: Vec<String>,
+}
+
+impl PrecisionPolicy {
+    /// Allow at most this many positions bearing any selected reason.
+    /// Initially select every fallback reason, excluding intentional `Any`.
+    pub fn new(maximum: usize) -> Self {
+        let mut reasons = vec![
+            Reason::MissingAnnotation,
+            Reason::UnreadableAnnotation,
+            Reason::UninspectedAnnotation,
+            Reason::UntrustedAnnotation,
+            Reason::InvalidAnnotation,
+            Reason::MissingTypeInformation,
+            Reason::DynamicAnnotation,
+            Reason::UnresolvedReference,
+            Reason::KnownTypeUnavailable,
+            Reason::TypeVariable,
+            Reason::NonRuntimeProtocol,
+            Reason::UnsupportedUnion,
+            Reason::NoneDynamic,
+            Reason::UnsupportedBuiltin,
+            Reason::AsyncHandle,
+            Reason::DictionaryUnhashableKey,
+            Reason::DictionaryDynamicValue,
+            Reason::SetElementErased,
+            Reason::FrozenSetElementErased,
+            Reason::TupleElementsErased,
+            Reason::CollectionWrapperUnavailable,
+            Reason::NumpyUntyped,
+            Reason::LocalArgumentsErased,
+            Reason::CallableSignatureErased,
+            Reason::IpAddressWidened,
+        ];
+        reasons.sort_by_key(|reason| reason.code());
+        Self {
+            maximum,
+            reasons,
+            symbols: Vec::new(),
+        }
+    }
+
+    /// Replace the nonempty reason set. Intentional `Any` may be selected explicitly;
+    /// direct mappings and structural results are not precision reasons.
+    pub fn with_reasons(
+        mut self,
+        reasons: impl IntoIterator<Item = Reason>,
+    ) -> std::result::Result<Self, PrecisionConfigError> {
+        let mut reasons: Vec<_> = reasons.into_iter().collect();
+        if reasons.is_empty()
+            || reasons
+                .iter()
+                .any(|reason| !reason.is_fallback() && *reason != Reason::ExplicitAny)
+        {
+            return Err(PrecisionConfigError::new(
+                "select at least one fallback or explicit_any reason",
+            ));
+        }
+        reasons.sort_by_key(|reason| reason.code());
+        reasons.dedup();
+        self.reasons = reasons;
+        Ok(self)
+    }
+
+    /// Replace the nonempty filter set: exact canonical member paths, `prefix.*`
+    /// descendants, or `*`. Every explicit filter must match an emitted source symbol.
+    /// Rust names and bound/re-export aliases are not canonical source identities.
+    pub fn with_symbols<I, S>(
+        mut self,
+        symbols: I,
+    ) -> std::result::Result<Self, PrecisionConfigError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut symbols: Vec<String> = symbols.into_iter().map(Into::into).collect();
+        if symbols.is_empty() {
+            return Err(PrecisionConfigError::new(
+                "an explicit symbol filter list cannot be empty",
+            ));
+        }
+        for symbol in &symbols {
+            if symbol == "*" {
+                continue;
+            }
+            let literal = symbol.strip_suffix(".*").unwrap_or(symbol);
+            if literal.split('.').any(str::is_empty)
+                || literal.chars().any(|value| {
+                    value.is_control()
+                        || value.is_whitespace()
+                        || matches!(value, '*' | '?' | '[' | ']' | '\\')
+                })
+            {
+                return Err(PrecisionConfigError::new(format!(
+                    "invalid canonical symbol filter: {symbol:?}"
+                )));
+            }
+        }
+        symbols.sort();
+        symbols.dedup();
+        self.symbols = symbols;
+        Ok(self)
+    }
+
+    /// Inclusive maximum; zero requires no positions with selected reasons.
+    pub const fn maximum(&self) -> usize {
+        self.maximum
+    }
+    /// Selected reasons, sorted by stable code and deduplicated.
+    pub fn reasons(&self) -> &[Reason] {
+        &self.reasons
+    }
+    /// Sorted explicit patterns; empty means the implicit unfiltered scope.
+    pub fn symbols(&self) -> &[String] {
+        &self.symbols
+    }
+
+    pub(crate) fn identity(&self) -> PrecisionIdentity<'_> {
+        PrecisionIdentity {
+            maximum: self.maximum,
+            reasons: self.reasons.iter().map(|reason| reason.code()).collect(),
+            symbols: &self.symbols,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct PrecisionIdentity<'a> {
+    maximum: usize,
+    reasons: Vec<&'static str>,
+    symbols: &'a [String],
+}
+
+/// Invalid policy input, before generation or Python acquisition.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Invalid precision policy: {message}")]
+pub struct PrecisionConfigError {
+    message: String,
+}
+
+impl PrecisionConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+    /// Stable machine-readable configuration failure code.
+    pub const fn code(&self) -> &'static str {
+        "invalid_precision_policy"
+    }
+}
+
+/// Counts of canonical positions in the selected explanation scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecisionAssessment {
+    policy: Arc<PrecisionPolicy>,
+    positions: usize,
+    fallback_positions: usize,
+    explicit_any_positions: usize,
+    matching_positions: usize,
+}
+
+impl PrecisionAssessment {
+    /// The validated policy used by this operation.
+    pub fn policy(&self) -> &PrecisionPolicy {
+        &self.policy
+    }
+    /// Canonical positions in the explanation scope.
+    pub const fn positions(&self) -> usize {
+        self.positions
+    }
+    /// Positions bearing any actual fallback, independent of selected reasons.
+    pub const fn fallback_positions(&self) -> usize {
+        self.fallback_positions
+    }
+    /// Positions with distinguishable intentional Any in an emitted direction.
+    /// This category may overlap fallback positions containing other components.
+    pub const fn explicit_any_positions(&self) -> usize {
+        self.explicit_any_positions
+    }
+    /// Positions bearing at least one policy-selected reason in an emitted direction.
+    pub const fn matching_positions(&self) -> usize {
+        self.matching_positions
+    }
+
+    pub(crate) fn evaluate(
+        analysis: &GenerationAnalysis,
+        policy: Arc<PrecisionPolicy>,
+        budget: &BudgetTracker,
+    ) -> Result<Self> {
+        let mut work = WorkMeter { budget, visits: 0 };
+        work.checkpoint()?;
+        let mut assessment = Self {
+            policy,
+            positions: analysis.positions().len(),
+            fallback_positions: 0,
+            explicit_any_positions: 0,
+            matching_positions: 0,
+        };
+        for position in analysis.positions() {
+            let (mut fallback, mut explicit_any, mut matching) = (false, false, false);
+            for mapping in position.mappings() {
+                for component in mapping.components() {
+                    work.visit()?;
+                    for reason in component.reasons(mapping.direction()) {
+                        fallback |= reason.is_fallback();
+                        explicit_any |= *reason == Reason::ExplicitAny;
+                        matching |= assessment.policy.reasons.contains(reason);
+                    }
+                }
+            }
+            assessment.fallback_positions += usize::from(fallback);
+            assessment.explicit_any_positions += usize::from(explicit_any);
+            assessment.matching_positions += usize::from(matching);
+        }
+        work.checkpoint()?;
+        Ok(assessment)
+    }
+}
+
+/// An analyzed artifact whose selected canonical positions satisfy its policy.
+#[derive(Debug, Clone)]
+pub struct PrecisionArtifact {
+    analyzed: AnalyzedArtifact,
+    assessment: PrecisionAssessment,
+}
+
+impl PrecisionArtifact {
+    pub(crate) const fn new(analyzed: AnalyzedArtifact, assessment: PrecisionAssessment) -> Self {
+        Self {
+            analyzed,
+            assessment,
+        }
+    }
+    /// Canonical Rust, ordinary report, and scoped explanations.
+    pub const fn analyzed(&self) -> &AnalyzedArtifact {
+        &self.analyzed
+    }
+    /// Canonical counts and the policy that was satisfied.
+    pub const fn assessment(&self) -> &PrecisionAssessment {
+        &self.assessment
+    }
+    /// Take ownership without rerunning generation or precision assessment.
+    pub fn into_parts(self) -> (AnalyzedArtifact, PrecisionAssessment) {
+        (self.analyzed, self.assessment)
+    }
+}
+
+/// Typed failure boundary for the additive precision operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrecisionFailureKind {
+    Generation,
+    EmptySelection,
+    LimitExceeded,
+}
+
+impl PrecisionFailureKind {
+    /// Stable machine-readable failure code.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Generation => "generation_failed",
+            Self::EmptySelection => "precision_empty_selection",
+            Self::LimitExceeded => "precision_limit_exceeded",
+        }
+    }
+}
+
+/// Generation failure or rejected precision, without a publishable artifact.
+#[derive(Debug)]
+pub struct PrecisionFailure {
+    inner: FailureData,
+}
+
+#[derive(Debug)]
+enum FailureData {
+    Generation(GeneratedArtifactFailure),
+    Policy(Box<PolicyFailure>),
+}
+
+#[derive(Debug)]
+struct PolicyFailure {
+    kind: PrecisionFailureKind,
+    report: GenerationReport,
+    analysis: GenerationAnalysis,
+    assessment: PrecisionAssessment,
+    unmatched: Vec<String>,
+}
+
+impl PrecisionFailure {
+    pub(crate) const fn generation(failure: GeneratedArtifactFailure) -> Self {
+        Self {
+            inner: FailureData::Generation(failure),
+        }
+    }
+    pub(crate) fn policy(
+        kind: PrecisionFailureKind,
+        report: GenerationReport,
+        analysis: GenerationAnalysis,
+        assessment: PrecisionAssessment,
+        unmatched: Vec<String>,
+    ) -> Self {
+        Self {
+            inner: FailureData::Policy(Box::new(PolicyFailure {
+                kind,
+                report,
+                analysis,
+                assessment,
+                unmatched,
+            })),
+        }
+    }
+    /// Typed cause, separate from discovery completeness.
+    pub fn kind(&self) -> PrecisionFailureKind {
+        match &self.inner {
+            FailureData::Generation(_) => PrecisionFailureKind::Generation,
+            FailureData::Policy(value) => value.kind,
+        }
+    }
+    /// Stable machine-readable failure code.
+    pub fn code(&self) -> &'static str {
+        self.kind().code()
+    }
+    /// Available generation report; policy rejection preserves discovery completeness.
+    pub fn report(&self) -> &GenerationReport {
+        match &self.inner {
+            FailureData::Generation(value) => value.report(),
+            FailureData::Policy(value) => &value.report,
+        }
+    }
+    /// The existing typed error for a failure before precision rejection.
+    pub fn generation_error(&self) -> Option<&PyBindgenError> {
+        match &self.inner {
+            FailureData::Generation(value) => Some(value.error()),
+            FailureData::Policy(_) => None,
+        }
+    }
+    /// Scoped explanations when generation succeeded but precision was rejected.
+    pub fn analysis(&self) -> Option<&GenerationAnalysis> {
+        match &self.inner {
+            FailureData::Generation(_) => None,
+            FailureData::Policy(value) => Some(&value.analysis),
+        }
+    }
+    /// Counts computed before a policy rejection.
+    pub fn assessment(&self) -> Option<&PrecisionAssessment> {
+        match &self.inner {
+            FailureData::Generation(_) => None,
+            FailureData::Policy(value) => Some(&value.assessment),
+        }
+    }
+    /// Sorted explicit filters matching no emitted canonical source symbol.
+    pub fn unmatched_symbols(&self) -> &[String] {
+        match &self.inner {
+            FailureData::Generation(_) => &[],
+            FailureData::Policy(value) => &value.unmatched,
+        }
+    }
+}
+
+impl std::fmt::Display for PrecisionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            FailureData::Generation(value) => value.fmt(formatter),
+            FailureData::Policy(value) if value.kind == PrecisionFailureKind::EmptySelection => {
+                write!(
+                    formatter,
+                    "precision symbol filters matched no emitted canonical symbol: {}",
+                    value.unmatched.join(", ")
+                )
+            }
+            FailureData::Policy(value) => write!(
+                formatter,
+                "precision limit exceeded: {} matching positions; maximum {}",
+                value.assessment.matching_positions, value.assessment.policy.maximum
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PrecisionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.generation_error()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+struct WorkMeter<'a> {
+    budget: &'a BudgetTracker,
+    visits: usize,
+}
+impl WorkMeter<'_> {
+    fn checkpoint(&self) -> Result<()> {
+        self.budget.checkpoint_wall(ResourcePhase::Emission)?;
+        self.budget
+            .checkpoint_peak_rss_delta(ResourcePhase::Emission)
+    }
+    fn visit(&mut self) -> Result<()> {
+        self.visits += 1;
+        if self.visits == 128 {
+            self.visits = 0;
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct SymbolSelection<'a> {
+    policy: Option<&'a PrecisionPolicy>,
+    matched: Vec<bool>,
+    work: WorkMeter<'a>,
+}
+
+impl<'a> SymbolSelection<'a> {
+    pub(crate) fn new(
+        policy: Option<&'a PrecisionPolicy>,
+        budget: &'a BudgetTracker,
+    ) -> Result<Self> {
+        let work = WorkMeter { budget, visits: 0 };
+        let count = policy.map_or(0, |policy| policy.symbols.len());
+        if policy.is_some() {
+            work.checkpoint()?;
+            budget.check_whole_resource(
+                ResourceKind::ModelNodes,
+                ResourcePhase::Emission,
+                count as u128,
+            )?;
+        }
+        Ok(Self {
+            policy,
+            matched: vec![false; count],
+            work,
+        })
+    }
+    pub(crate) fn matches(&mut self, symbol: &str) -> Result<bool> {
+        let Some(policy) = self.policy else {
+            return Ok(true);
+        };
+        self.work.visit()?;
+        if policy.symbols.is_empty() {
+            return Ok(true);
+        }
+        let mut selected = false;
+        for (index, pattern) in policy.symbols.iter().enumerate() {
+            self.work.visit()?;
+            let matches = if pattern == "*" {
+                true
+            } else if let Some(prefix) = pattern.strip_suffix(".*") {
+                symbol
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+            } else {
+                pattern == symbol
+            };
+            self.matched[index] |= matches;
+            selected |= matches;
+        }
+        Ok(selected)
+    }
+    pub(crate) fn finish(mut self) -> Result<Vec<String>> {
+        let Some(policy) = self.policy else {
+            return Ok(Vec::new());
+        };
+        let mut unmatched = Vec::new();
+        for (pattern, matched) in policy.symbols.iter().zip(self.matched) {
+            self.work.visit()?;
+            if !matched {
+                unmatched.push(pattern.clone());
+            }
+        }
+        self.work.checkpoint()?;
+        Ok(unmatched)
+    }
+}

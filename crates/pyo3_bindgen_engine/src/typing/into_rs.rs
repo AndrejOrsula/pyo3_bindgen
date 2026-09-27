@@ -4,15 +4,92 @@ use itertools::Itertools;
 use quote::quote;
 use std::rc::Rc;
 
+/// Private branch observations, not the public precision reason taxonomy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Mapping {
+    #[default]
+    Direct,
+    Dynamic,
+    Local {
+        is_enum: bool,
+    },
+    #[cfg(feature = "numpy")]
+    Numpy,
+    DictionaryHandle {
+        hashable_key: bool,
+        dynamic_value: bool,
+    },
+    SetHandle,
+    FrozenSetHandle,
+    TupleHandle,
+    MissingCollectionWrapper,
+}
+
+/// Children exist only for types whose tokens are nested in the chosen mapping.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Resolution {
+    pub(crate) mapping: Mapping,
+    pub(crate) children: Vec<Self>,
+}
+
+#[derive(Debug, Clone)]
+// Retained for the private analysis API; default entry points intentionally discard it.
+#[allow(dead_code)]
+pub(crate) struct TypeDecision {
+    pub(crate) input: Type,
+    pub(crate) owned: proc_macro2::TokenStream,
+    pub(crate) borrowed: proc_macro2::TokenStream,
+    /// The existing lowering flag, not a measure of all erased annotation detail.
+    pub(crate) contains_py_any: bool,
+    pub(crate) resolution: Resolution,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoweredType {
+    pub(crate) tokens: proc_macro2::TokenStream,
+    #[allow(dead_code)]
+    pub(crate) decision: TypeDecision,
+}
+
+impl quote::ToTokens for LoweredType {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        tokens.extend(self.tokens.clone());
+    }
+}
+
 impl Type {
-    pub(crate) fn into_rs_owned(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
-        let owned = self.into_rs(local_types).owned;
-        Rc::into_inner(owned).unwrap_or_else(|| unreachable!())
+    pub(crate) fn into_rs_owned_observed(self, local_types: &LocalTypes) -> LoweredType {
+        self.into_rs_observed(local_types, false)
     }
 
-    pub(crate) fn into_rs_borrowed(self, local_types: &LocalTypes) -> proc_macro2::TokenStream {
-        let borrowed = self.into_rs(local_types).borrowed;
-        Rc::into_inner(borrowed).unwrap_or_else(|| unreachable!())
+    pub(crate) fn into_rs_borrowed_observed(self, local_types: &LocalTypes) -> LoweredType {
+        self.into_rs_observed(local_types, true)
+    }
+
+    fn into_rs_observed(self, local_types: &LocalTypes, borrowed: bool) -> LoweredType {
+        // Copy the input once per signature slot, never once per recursive node.
+        let input = self.clone();
+        let output = self.into_rs(local_types);
+        let decision = TypeDecision {
+            input,
+            owned: (*output.owned).clone(),
+            borrowed: (*output.borrowed).clone(),
+            contains_py_any: output.contains_py_any,
+            resolution: output.resolution,
+        };
+        // The observation clones tokens, not their Rc owner. Drop the other direction
+        // before extracting so identical owned/borrowed mappings retain the invariant.
+        let selected = if borrowed {
+            drop(output.owned);
+            output.borrowed
+        } else {
+            drop(output.borrowed);
+            output.owned
+        };
+        LoweredType {
+            tokens: Rc::into_inner(selected).unwrap_or_else(|| unreachable!()),
+            decision,
+        }
     }
 
     /// Emit any per-parameter preconversion needed before the value is forwarded to
@@ -127,11 +204,13 @@ impl Type {
             Self::Optional(inner_type) => {
                 let inner_type = inner_type.into_rs(local_types);
                 let contains_py_any = inner_type.contains_py_any;
+                let resolution = inner_type.resolution;
                 let inner_type = inner_type.owned;
                 OutputType::new_identical_with_dynamic(
                     quote!(::std::option::Option<#inner_type>),
                     contains_py_any,
                 )
+                .with_children(vec![resolution])
             }
             Self::Union(_inner_types) => {
                 // TODO: Support Rust enums where possible | alternatively, overload functions for each variant
@@ -169,17 +248,20 @@ impl Type {
                     Some(wrapper) => {
                         let inner_type = inner_type.into_rs(local_types);
                         let contains_py_any = inner_type.contains_py_any;
+                        let resolution = inner_type.resolution;
                         let inner_type = inner_type.owned;
                         OutputType::new_with_dynamic(
                             quote!(#wrapper<#inner_type>),
                             quote!(&#wrapper<#inner_type>),
                             contains_py_any,
                         )
+                        .with_children(vec![resolution])
                     }
                     None => OutputType::new_dynamic(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                         quote!(impl ::pyo3::IntoPyObject<'py>),
-                    ),
+                    )
+                    .with_mapping(Mapping::MissingCollectionWrapper),
                 }
             }
             // Lower a fixed-shape numeric array to a Rust fixed-size array.
@@ -189,6 +271,7 @@ impl Type {
             Self::FixedArray(elem, dims) => {
                 let elem_ty = elem.into_rs(local_types);
                 let contains_py_any = elem_ty.contains_py_any;
+                let resolution = elem_ty.resolution;
                 let elem_ty = elem_ty.owned;
                 let mut owned = quote!(#elem_ty);
                 for &dim in dims.iter().rev() {
@@ -196,24 +279,33 @@ impl Type {
                     owned = quote!([#owned; #len]);
                 }
                 OutputType::new_with_dynamic(quote!(#owned), quote!(&#owned), contains_py_any)
+                    .with_children(vec![resolution])
             }
             Self::PyDict {
                 key_type,
                 value_type,
             } => {
                 let value_type = value_type.into_rs(local_types);
-                if key_type.is_hashable_key(local_types) && !value_type.contains_py_any {
-                    let key_type = key_type.into_rs(local_types).owned;
+                let hashable_key = key_type.is_hashable_key(local_types);
+                if hashable_key && !value_type.contains_py_any {
+                    let key_type = key_type.into_rs(local_types);
+                    let resolutions = vec![key_type.resolution, value_type.resolution];
+                    let key_type = key_type.owned;
                     let value_type = value_type.owned;
                     OutputType::new(
                         quote!(::std::collections::HashMap<#key_type, #value_type>),
                         quote!(&::std::collections::HashMap<#key_type, #value_type>),
                     )
+                    .with_children(resolutions)
                 } else {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyDict>),
                         quote!(impl ::pyo3::types::IntoPyDict<'py>),
                     )
+                    .with_mapping(Mapping::DictionaryHandle {
+                        hashable_key,
+                        dynamic_value: value_type.contains_py_any,
+                    })
                 }
             }
             // `&HashSet<T>: IntoPyObject` always builds a *mutable* `PySet` via
@@ -226,16 +318,19 @@ impl Type {
             Self::PyFrozenSet(_inner_type) => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyFrozenSet>),
-            ),
+            )
+            .with_mapping(Mapping::FrozenSetHandle),
             Self::PyList(inner_type) => {
                 let inner_type = inner_type.into_rs(local_types);
                 let contains_py_any = inner_type.contains_py_any;
+                let resolution = inner_type.resolution;
                 let inner_type = inner_type.owned;
                 OutputType::new_with_dynamic(
                     quote!(Vec<#inner_type>),
                     quote!(&[#inner_type]),
                     contains_py_any,
                 )
+                .with_children(vec![resolution])
             }
             Self::PySet(inner_type) => {
                 // Only lower to a typed `HashSet<T>` when the element is known to be
@@ -247,16 +342,20 @@ impl Type {
                 // `LocalType::is_enum` (the resolver now carries type kinds), so
                 // `set[SomeEnum]` lowers to `HashSet<Enum>`.
                 if inner_type.is_hashable_key(local_types) {
-                    let inner_type = inner_type.into_rs(local_types).owned;
+                    let inner_type = inner_type.into_rs(local_types);
+                    let resolution = inner_type.resolution;
+                    let inner_type = inner_type.owned;
                     OutputType::new(
                         quote!(::std::collections::HashSet<#inner_type>),
                         quote!(&::std::collections::HashSet<#inner_type>),
                     )
+                    .with_children(vec![resolution])
                 } else {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PySet>),
                         quote!(&::pyo3::Bound<'py, ::pyo3::types::PySet>),
                     )
+                    .with_mapping(Mapping::SetHandle)
                 }
             }
             Self::PyTuple(inner_types) => {
@@ -269,6 +368,7 @@ impl Type {
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
                         quote!(&::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
                     )
+                    .with_mapping(Mapping::TupleHandle)
                 } else {
                     let inner_types = inner_types
                         .into_iter()
@@ -277,14 +377,15 @@ impl Type {
                     let contains_py_any = inner_types
                         .iter()
                         .any(|inner_type| inner_type.contains_py_any);
-                    let inner_types = inner_types
+                    let (inner_types, resolutions): (Vec<_>, Vec<_>) = inner_types
                         .into_iter()
-                        .map(|inner_type| inner_type.owned)
-                        .collect_vec();
+                        .map(|inner_type| (inner_type.owned, inner_type.resolution))
+                        .unzip();
                     OutputType::new_identical_with_dynamic(
                         quote!((#(#inner_types),*)),
                         contains_py_any,
                     )
+                    .with_children(resolutions)
                 }
             }
 
@@ -463,8 +564,10 @@ impl Type {
         if let Some(relative_path) = Self::local_type_path(type_name_without_delimiters)
             .and_then(|path| local_types.get(&path))
         {
+            let is_enum = relative_path.is_enum;
             let relative_path = relative_path.rust_path();
-            return OutputType::new(quote!(#relative_path), quote!(&#relative_path));
+            return OutputType::new(quote!(#relative_path), quote!(&#relative_path))
+                .with_mapping(Mapping::Local { is_enum });
         }
 
         // External adapters are fallback mappings. An explicitly generated local type
@@ -487,10 +590,13 @@ impl Type {
             .map_or(type_name, |(base_type, _)| base_type);
         match base_type {
             #[cfg(feature = "numpy")]
-            "numpy.ndarray" => Some(OutputType::new(
-                quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
-                quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
-            )),
+            "numpy.ndarray" => Some(
+                OutputType::new(
+                    quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                    quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                )
+                .with_mapping(Mapping::Numpy),
+            ),
             _ => None,
         }
     }
@@ -501,14 +607,26 @@ struct OutputType {
     owned: Rc<proc_macro2::TokenStream>,
     borrowed: Rc<proc_macro2::TokenStream>,
     contains_py_any: bool,
+    resolution: Resolution,
 }
 
 impl OutputType {
+    fn with_mapping(mut self, mapping: Mapping) -> Self {
+        self.resolution.mapping = mapping;
+        self
+    }
+
+    fn with_children(mut self, children: Vec<Resolution>) -> Self {
+        self.resolution.children = children;
+        self
+    }
+
     fn new(owned: proc_macro2::TokenStream, borrowed: proc_macro2::TokenStream) -> Self {
         Self {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any: false,
+            resolution: Resolution::default(),
         }
     }
 
@@ -517,6 +635,10 @@ impl OutputType {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any: true,
+            resolution: Resolution {
+                mapping: Mapping::Dynamic,
+                children: Vec::new(),
+            },
         }
     }
 
@@ -529,6 +651,7 @@ impl OutputType {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any,
+            resolution: Resolution::default(),
         }
     }
 
@@ -538,6 +661,7 @@ impl OutputType {
             owned: output_type.clone(),
             borrowed: output_type,
             contains_py_any: false,
+            resolution: Resolution::default(),
         }
     }
 
@@ -550,6 +674,7 @@ impl OutputType {
             owned: output_type.clone(),
             borrowed: output_type,
             contains_py_any,
+            resolution: Resolution::default(),
         }
     }
 }
@@ -582,6 +707,120 @@ mod tests {
             "unexpected owned type: {}",
             output.owned,
         );
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn lowering_decisions_retain_input_and_both_directional_tokens() {
+        let types = LocalTypes::default();
+        for input in [Type::PyAny, Type::Unknown, Type::PyNone, Type::IpV4Addr] {
+            let owned = input.clone().into_rs_owned_observed(&types);
+            let borrowed = input.clone().into_rs_borrowed_observed(&types);
+            assert_eq!(owned.decision.input, input);
+            assert_eq!(borrowed.decision.input, input);
+            assert_eq!(owned.tokens.to_string(), owned.decision.owned.to_string());
+            assert_eq!(
+                borrowed.tokens.to_string(),
+                borrowed.decision.borrowed.to_string()
+            );
+            assert_eq!(
+                owned.decision.owned.to_string(),
+                borrowed.decision.owned.to_string()
+            );
+            assert_eq!(
+                owned.decision.borrowed.to_string(),
+                borrowed.decision.borrowed.to_string()
+            );
+        }
+        let ip = Type::IpV4Addr.into_rs_owned_observed(&types);
+        assert_eq!(
+            ip.decision.owned.to_string(),
+            quote!(::std::net::IpAddr).to_string()
+        );
+        assert_eq!(
+            ip.decision.borrowed.to_string(),
+            quote!(::std::net::Ipv4Addr).to_string()
+        );
+    }
+
+    #[test]
+    fn lowering_decisions_distinguish_nested_dynamic_types_from_container_handles() {
+        let types = LocalTypes::default();
+        let optional = Type::Optional(Box::new(Type::PyList(Box::new(Type::Unknown))))
+            .into_rs_owned_observed(&types);
+        assert!(optional.decision.contains_py_any);
+        assert_eq!(
+            optional.decision.resolution.children[0].children[0].mapping,
+            Mapping::Dynamic
+        );
+        let dict = Type::PyDict {
+            key_type: Box::new(Type::PyString),
+            value_type: Box::new(Type::Unknown),
+        }
+        .into_rs_owned_observed(&types);
+        assert_eq!(
+            dict.tokens.to_string(),
+            quote!(::pyo3::Bound<'py, ::pyo3::types::PyDict>).to_string()
+        );
+        assert!(
+            !dict.decision.contains_py_any,
+            "preserve the legacy dynamic propagation flag"
+        );
+        assert_eq!(
+            dict.decision.resolution.mapping,
+            Mapping::DictionaryHandle {
+                hashable_key: true,
+                dynamic_value: true
+            }
+        );
+        assert!(
+            dict.decision.resolution.children.is_empty(),
+            "discarded candidate element types are not emitted nested positions"
+        );
+        let missing_collection =
+            Type::Collection(Box::new(Type::PyInt)).into_rs_owned_observed(&types);
+        assert_eq!(
+            missing_collection.decision.resolution.mapping,
+            Mapping::MissingCollectionWrapper
+        );
+        assert!(missing_collection.decision.resolution.children.is_empty());
+    }
+
+    #[test]
+    fn lowering_decisions_preserve_local_type_precedence_and_collection_children() {
+        let path = Path::from_py("numpy.ndarray");
+        let local =
+            crate::planning::LocalType::try_from_path(Path::from_rs("LocalArray"), false).unwrap();
+        let map = Rc::new(
+            [(path, local)]
+                .into_iter()
+                .collect::<rustc_hash::FxHashMap<_, _>>(),
+        );
+        let types = LocalTypes::from_maps(map.clone(), map, None);
+        let named = Type::Other("numpy.ndarray[int]".into()).into_rs_owned_observed(&types);
+        assert_eq!(
+            named.decision.resolution.mapping,
+            Mapping::Local { is_enum: false }
+        );
+        assert_eq!(named.tokens.to_string(), "LocalArray");
+        let tuple = Type::PyTuple(vec![Type::PyInt, Type::PyString]).into_rs_owned_observed(&types);
+        assert_eq!(tuple.decision.resolution.children.len(), 2);
+        assert_eq!(
+            tuple.tokens.to_string(),
+            quote!((i64, ::std::string::String)).to_string()
+        );
+        let short = Type::PyTuple(vec![Type::PyInt]).into_rs_owned_observed(&types);
+        assert_eq!(short.decision.resolution.mapping, Mapping::TupleHandle);
+        assert!(short.decision.resolution.children.is_empty());
+        let set = Type::PySet(Box::new(Type::Other("numpy.ndarray".into())))
+            .into_rs_owned_observed(&types);
+        assert_eq!(set.decision.resolution.mapping, Mapping::SetHandle);
+        let frozen = Type::PyFrozenSet(Box::new(Type::PyInt)).into_rs_owned_observed(&types);
+        assert_eq!(frozen.decision.resolution.mapping, Mapping::FrozenSetHandle);
     }
 }
 

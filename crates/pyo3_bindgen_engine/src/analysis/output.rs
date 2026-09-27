@@ -1,0 +1,216 @@
+//! Additive bounded JSON output, separate from the in-memory analysis contract.
+
+use super::{AnalyzedArtifact, PrecisionAssessment, PrecisionFailure, PrecisionPolicy};
+use crate::{GeneratedArtifactFailure, GenerationReport, PyBindgenError, TextArtifact};
+
+/// Options for producing an analysis sidecar in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalysisOutputOptions {
+    max_bytes: usize,
+    precision: Option<PrecisionPolicy>,
+}
+
+impl Default for AnalysisOutputOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            precision: None,
+        }
+    }
+}
+
+impl AnalysisOutputOptions {
+    /// Replace the inclusive JSON byte limit, including its final newline.
+    /// Zero rejects every nonempty sidecar. This does not limit canonical Rust bytes.
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+    /// Enforce this validated policy before serializing or returning artifacts.
+    pub fn with_precision(mut self, precision: PrecisionPolicy) -> Self {
+        self.precision = Some(precision);
+        self
+    }
+    /// The inclusive serialized-byte maximum.
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+    /// Optional policy; absence requests analysis without precision rejection.
+    pub const fn precision(&self) -> Option<&PrecisionPolicy> {
+        self.precision.as_ref()
+    }
+    pub(crate) fn into_parts(self) -> (usize, Option<PrecisionPolicy>) {
+        (self.max_bytes, self.precision)
+    }
+}
+
+/// Canonical Rust with its bounded version-1 JSON sidecar, before filesystem delivery.
+#[derive(Debug, Clone)]
+pub struct AnalysisOutput {
+    analyzed: AnalyzedArtifact,
+    assessment: Option<PrecisionAssessment>,
+    sidecar: TextArtifact,
+}
+
+impl AnalysisOutput {
+    pub(crate) const fn new(
+        analyzed: AnalyzedArtifact,
+        assessment: Option<PrecisionAssessment>,
+        sidecar: TextArtifact,
+    ) -> Self {
+        Self {
+            analyzed,
+            assessment,
+            sidecar,
+        }
+    }
+    /// Selected Rust, ordinary report and immutable explanations.
+    pub const fn analyzed(&self) -> &AnalyzedArtifact {
+        &self.analyzed
+    }
+    /// Assessment when a precision policy was requested and satisfied.
+    pub const fn assessment(&self) -> Option<&PrecisionAssessment> {
+        self.assessment.as_ref()
+    }
+    /// Canonical UTF-8 JSON conforming to `analysis.json`, including one newline.
+    pub const fn sidecar(&self) -> &TextArtifact {
+        &self.sidecar
+    }
+    /// Take ownership of the checked artifacts without regenerating or serializing.
+    pub fn into_parts(self) -> (AnalyzedArtifact, Option<PrecisionAssessment>, TextArtifact) {
+        (self.analyzed, self.assessment, self.sidecar)
+    }
+}
+
+/// An append would exceed the independent analysis serialization limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("analysis byte limit exceeded: attempted {observed} bytes, limit {limit}")]
+pub struct AnalysisByteLimitExceeded {
+    observed: u128,
+    limit: usize,
+}
+
+impl AnalysisByteLimitExceeded {
+    pub(crate) const fn new(observed: u128, limit: usize) -> Self {
+        Self { observed, limit }
+    }
+    /// Size of the retained prefix plus the rejected append, not the eventual document size.
+    pub const fn observed(&self) -> u128 {
+        self.observed
+    }
+    /// Inclusive configured byte maximum.
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// Failure category for bounded analysis output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnalysisOutputFailureKind {
+    Generation,
+    Precision,
+    ByteLimit,
+}
+
+/// A failed operation with its correlated report and no publishable artifact.
+#[derive(Debug)]
+pub struct AnalysisOutputFailure {
+    inner: FailureData,
+}
+
+#[derive(Debug)]
+enum FailureData {
+    Generation(GeneratedArtifactFailure),
+    Precision(PrecisionFailure),
+    ByteLimit(Box<ByteFailure>),
+}
+
+#[derive(Debug)]
+struct ByteFailure {
+    report: GenerationReport,
+    error: AnalysisByteLimitExceeded,
+}
+
+impl AnalysisOutputFailure {
+    pub(crate) const fn generation(failure: GeneratedArtifactFailure) -> Self {
+        Self {
+            inner: FailureData::Generation(failure),
+        }
+    }
+    pub(crate) const fn precision(failure: PrecisionFailure) -> Self {
+        Self {
+            inner: FailureData::Precision(failure),
+        }
+    }
+    pub(crate) fn byte_limit(report: GenerationReport, error: AnalysisByteLimitExceeded) -> Self {
+        Self {
+            inner: FailureData::ByteLimit(Box::new(ByteFailure { report, error })),
+        }
+    }
+    /// Typed failure category; precision retains its more specific original code.
+    pub const fn kind(&self) -> AnalysisOutputFailureKind {
+        match self.inner {
+            FailureData::Generation(_) => AnalysisOutputFailureKind::Generation,
+            FailureData::Precision(_) => AnalysisOutputFailureKind::Precision,
+            FailureData::ByteLimit(_) => AnalysisOutputFailureKind::ByteLimit,
+        }
+    }
+    /// Stable machine-readable failure code.
+    pub fn code(&self) -> &'static str {
+        match &self.inner {
+            FailureData::Generation(_) => "generation_failed",
+            FailureData::Precision(failure) => failure.code(),
+            FailureData::ByteLimit(_) => "analysis_byte_limit_exceeded",
+        }
+    }
+    /// Ordinary report, preserving discovery completeness for policy/byte rejection.
+    pub fn report(&self) -> &GenerationReport {
+        match &self.inner {
+            FailureData::Generation(failure) => failure.report(),
+            FailureData::Precision(failure) => failure.report(),
+            FailureData::ByteLimit(failure) => &failure.report,
+        }
+    }
+    /// Existing typed generation error, including wall/RSS resource failures.
+    pub fn generation_error(&self) -> Option<&PyBindgenError> {
+        match &self.inner {
+            FailureData::Generation(failure) => Some(failure.error()),
+            _ => None,
+        }
+    }
+    /// Original precision rejection and its scoped explanations/assessment.
+    pub const fn precision_failure(&self) -> Option<&PrecisionFailure> {
+        match &self.inner {
+            FailureData::Precision(failure) => Some(failure),
+            _ => None,
+        }
+    }
+    /// Exact attempted append and limit for a byte-cap rejection.
+    pub fn byte_limit_exceeded(&self) -> Option<&AnalysisByteLimitExceeded> {
+        match &self.inner {
+            FailureData::ByteLimit(failure) => Some(&failure.error),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AnalysisOutputFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            FailureData::Generation(failure) => failure.fmt(formatter),
+            FailureData::Precision(failure) => failure.fmt(formatter),
+            FailureData::ByteLimit(failure) => failure.error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for AnalysisOutputFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.inner {
+            FailureData::Generation(failure) => Some(failure.error()),
+            FailureData::Precision(failure) => Some(failure),
+            FailureData::ByteLimit(failure) => Some(&failure.error),
+        }
+    }
+}

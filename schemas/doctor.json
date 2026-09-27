@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pyo3_bindgen doctor",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "status", "build", "linked_runtime", "environment", "path_python", "inspection", "diagnostics"],
+  "properties": {
+    "kind": {"const": "pyo3_bindgen.doctor"},
+    "status": {"enum": ["ok", "error"]},
+    "build": {"$ref": "#/$defs/build"},
+    "linked_runtime": {"$ref": "#/$defs/linked_runtime"},
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["PYO3_PYTHON", "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"],
+      "properties": {
+        "PYO3_PYTHON": {"$ref": "#/$defs/optional_encoded_string"},
+        "PYTHONHOME": {"$ref": "#/$defs/optional_encoded_string"},
+        "PYTHONPATH": {"$ref": "#/$defs/optional_encoded_string"},
+        "VIRTUAL_ENV": {"$ref": "#/$defs/optional_encoded_string"}
+      }
+    },
+    "path_python": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "path"],
+        "properties": {
+          "name": {"enum": ["python3", "python", "python3.exe", "python.exe"]},
+          "path": {"$ref": "#/$defs/optional_encoded_string"}
+        }
+      }
+    },
+    "inspection": {"$ref": "#/$defs/inspection"},
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["severity", "code", "message", "guidance"],
+        "properties": {
+          "severity": {"enum": ["warning", "error"]},
+          "code": {"enum": ["path_python_missing", "build_python_missing", "python_selection_ignored", "runtime_metadata_unavailable", "runtime_metadata_unsupported", "runtime_version_mismatch", "feature_missing", "module_import_failed", "runtime_inspection_failed", "runtime_initialization_unsupported", "probe_start_failed", "probe_exit_failed", "probe_protocol_failed", "probe_timeout", "probe_output_limit", "probe_io_failed", "probe_cleanup_failed"]},
+          "message": {"type": "string", "minLength": 1},
+          "guidance": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "optional_string": {"type": ["string", "null"]},
+    "encoded_string": {
+      "type": "object", "additionalProperties": false,
+      "required": ["value", "lossy"],
+      "properties": {"value": {"type": "string"}, "lossy": {"type": "boolean"}}
+    },
+    "optional_encoded_string": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/encoded_string"}]},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+    "build": {
+      "type": "object", "additionalProperties": false,
+      "required": ["generator_version", "pyo3_version", "rustc_version", "host", "target", "effective_features", "python"],
+      "properties": {
+        "generator_version": {"type": "string", "minLength": 1},
+        "pyo3_version": {"$ref": "#/$defs/optional_string"},
+        "rustc_version": {"$ref": "#/$defs/optional_string"},
+        "host": {"type": "string", "minLength": 1},
+        "target": {"type": "string", "minLength": 1},
+        "effective_features": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "python": {
+          "type": "object", "additionalProperties": false,
+          "required": ["implementation", "version", "executable", "target_implementation", "target_version", "target_abi", "abi_kind", "limited_api", "free_threaded", "shared", "library", "library_directory", "pointer_width", "initialization_supported"],
+          "properties": {
+            "implementation": {"type": "string", "minLength": 1},
+            "version": {"$ref": "#/$defs/version"},
+            "executable": {"$ref": "#/$defs/optional_string"},
+            "target_implementation": {"type": "string", "minLength": 1},
+            "target_version": {"$ref": "#/$defs/version"},
+            "target_abi": {"type": "string", "minLength": 1},
+            "abi_kind": {"type": "string", "minLength": 1},
+            "limited_api": {"type": "boolean"},
+            "free_threaded": {"type": "boolean"},
+            "shared": {"type": "boolean"},
+            "initialization_supported": {"type": "boolean"},
+            "library": {"$ref": "#/$defs/optional_string"},
+            "library_directory": {"$ref": "#/$defs/optional_string"},
+            "pointer_width": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295}
+          }
+        }
+      }
+    },
+    "linked_runtime": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "build", "compiler", "platform", "initialized"],
+      "properties": {
+        "version": {"$ref": "#/$defs/optional_string"},
+        "build": {"$ref": "#/$defs/optional_string"},
+        "compiler": {"$ref": "#/$defs/optional_string"},
+        "platform": {"$ref": "#/$defs/optional_string"},
+        "initialized": {"type": ["boolean", "null"]}
+      }
+    },
+    "runtime": {
+      "type": "object", "additionalProperties": false,
+      "required": ["implementation", "version", "executable", "prefix", "base_prefix", "sys_path"],
+      "properties": {
+        "implementation": {"type": "string"},
+        "version": {"type": "string"},
+        "executable": {"$ref": "#/$defs/encoded_string"},
+        "prefix": {"$ref": "#/$defs/encoded_string"},
+        "base_prefix": {"$ref": "#/$defs/encoded_string"},
+        "sys_path": {"type": "array", "items": {"$ref": "#/$defs/encoded_string"}}
+      }
+    },
+    "module": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "status", "error"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "status": {"enum": ["ok", "error", "unavailable"]},
+        "error": {"$ref": "#/$defs/optional_string"}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "error"}}}, "then": {"properties": {"error": {"type": "string"}}}, "else": {"properties": {"error": {"type": "null"}}}}]
+    },
+    "inspection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "runtime", "modules", "stdout", "stderr", "exit_code"],
+      "properties": {
+        "status": {"enum": ["not_requested", "completed", "failed"]},
+        "runtime": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/runtime"}]},
+        "modules": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/module"}},
+        "stdout": {"$ref": "#/$defs/optional_encoded_string"},
+        "stderr": {"$ref": "#/$defs/optional_encoded_string"},
+        "exit_code": {"type": ["integer", "null"], "minimum": -2147483648, "maximum": 2147483647}
+      },
+      "allOf": [
+        {"if": {"properties": {"status": {"const": "not_requested"}}}, "then": {"properties": {"runtime": {"type": "null"}, "modules": {"maxItems": 0}, "stdout": {"type": "null"}, "stderr": {"type": "null"}, "exit_code": {"type": "null"}}}},
+        {"if": {"properties": {"status": {"const": "completed"}}}, "then": {"properties": {"runtime": {"$ref": "#/$defs/runtime"}, "stdout": {"$ref": "#/$defs/encoded_string"}, "stderr": {"$ref": "#/$defs/encoded_string"}, "exit_code": {"const": 0}, "modules": {"items": {"properties": {"status": {"const": "ok"}}}}}}}
+      ]
+    }
+  }
+}

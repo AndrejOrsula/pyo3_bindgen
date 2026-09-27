@@ -140,34 +140,60 @@ imports, descriptors, callbacks, finalizers, or other Python effects.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
-First, add `pyo3_bindgen` as a **build dependency** to your [`Cargo.toml`](https://doc.rust-lang.org/cargo/reference/manifest.html) manifest. To compile the generated bindings, you must also add `pyo3` as a regular dependency because generated paths refer to the `pyo3` crate directly.
+Start with a binary crate using edition 2021 or 2024. Add these dependencies to
+`Cargo.toml`; generated bindings refer to `pyo3` directly, so it must be a regular
+dependency. The examples below use the workspace's compatible PyO3 version.
 
 ```toml
 [build-dependencies]
-pyo3_bindgen = { version = "0.6" }
+pyo3_bindgen = "=0.6.0"
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["auto-initialize"] }
+pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
 ```
 
-Then, create a [`build.rs`](https://doc.rust-lang.org/cargo/reference/build-scripts.html) script in the root of your crate that generates bindings to the selected Python modules. In this example, the bindings are simultaneously generated for the "os", "posixpath", and "sys" Python modules. At the end of the generation process, the Rust bindings are written to `${OUT_DIR}/bindings.rs`.
+Create `tutorial.py` beside `Cargo.toml`:
 
-> [!TIP]
-> With this approach, you can also customize the generation process via [`pyo3_bindgen::Config`](https://docs.rs/pyo3_bindgen/latest/pyo3_bindgen/struct.Config.html) that can be passed to the constructor, e.g. `Codegen::new(Config::builder().include_private(true).build())`.
+```py
+def answer_to(question: str) -> int:
+    """Return the answer to a question."""
+    return 42
+```
+
+Create `build.rs`. This live source-text workflow executes `tutorial.py` during
+generation and writes Rust bindings to `OUT_DIR/bindings.rs`. Only use trusted
+Python source and environments. Select the build's shared, linkable interpreter
+with `PYO3_PYTHON` when needed; generated consumers still require a compatible
+Python runtime.
 
 ```rs
 //! build.rs
-use pyo3_bindgen::Codegen;
+use pyo3_bindgen::{Codegen, Config};
+use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Codegen::default()
-        .module_names(["os", "posixpath", "sys"])?
-        .build(format!("{}/bindings.rs", std::env::var("OUT_DIR")?))?;
+    println!("cargo:rerun-if-changed=tutorial.py");
+    for name in ["PYO3_PYTHON", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    let config = Config::builder()
+        .generate_dependencies(false)
+        .traverse_submodules(false)
+        .build();
+    Codegen::new(config)
+        .module_from_str(&std::fs::read_to_string("tutorial.py")?, "tutorial")?
+        .build_if_changed(output)?;
     Ok(())
 }
 ```
 
-Afterwards, you can include the generated Rust code via the `include!` macro anywhere in your crate and use the generated bindings as regular Rust modules. The bindings take a `pyo3::Python<'_>` token and can be called from a `pyo3::Python::attach` closure.
+Include the result in `src/main.rs`. Call the generated embedding helper once
+before using this module: it executes the embedded Python source in the consumer
+process. The build-time interpreter and the consumer's interpreter are separate
+processes, so build-time registration alone does not make the module available
+at runtime.
 
 ```rs
 //! src/main.rs
@@ -175,18 +201,61 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 fn main() -> pyo3::PyResult<()> {
     pyo3::Python::attach(|py| {
-        // Get the path to the Python executable via "sys" Python module
-        let python_exe_path = sys::executable(py)?;
-        // Get the current working directory via "os" Python module
-        let current_dir = os::getcwd(py)?;
-        // Get the relative path to the Python executable via "posixpath" Python module
-        let relpath_to_python_exe = posixpath::relpath(py, python_exe_path, current_dir)?;
-
-        println!("Relative path to Python executable: '{relpath_to_python_exe}'");
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::answer_to(py, "life")?, 42);
         Ok(())
     })
 }
 ```
+
+Run `cargo run` from the crate directory. No third-party Python package is needed
+for this example. Keep `Cargo.lock` with an application, and track any additional
+Python sources or producer-owned environment lock used by a larger build. Cargo
+watches the declared file and environment inputs; the generator does not discover
+every dynamically imported file or installed-package change. `build_if_changed`
+retains byte-identical output when the script does run.
+
+For installed modules, use `module_name("package")` or `module_names([...])`
+instead of `module_from_str`. The selected build interpreter must import those
+modules, and the consumer's runtime environment must provide them too. Imported
+modules have no generated source-embedding helper.
+
+### Working with dynamic values
+
+Use the same `Cargo.toml` and `build.rs` as the live tutorial. Replace `tutorial.py`
+with an unannotated function:
+
+```py
+def payload():
+    return {"answer": 42, "label": "life"}
+```
+
+Its generated result is `pyo3::Bound<'py, pyo3::PyAny>`. Use PyO3's ordinary
+object methods and fallible extraction in `src/main.rs`:
+
+```rs
+use pyo3::prelude::*;
+
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> PyResult<()> {
+    Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        let value: Bound<'_, PyAny> = tutorial::payload(py)?;
+        let answer: i64 = value.get_item("answer")?.extract()?;
+        let label: String = value.get_item("label")?.extract()?;
+        assert_eq!(answer, 42);
+        assert_eq!(label, "life");
+        // A mismatched conversion returns a Python error.
+        assert!(value.get_item("label")?.extract::<i64>().is_err());
+        Ok(())
+    })
+}
+```
+
+Run `cargo run` again. Missing keys and incompatible types produce `PyErr` values
+that callers can propagate with `?` or handle. Keep repeated application-specific
+conversions in a handwritten wrapper; regenerate the bindings after source changes.
 
 ### <a href="#-option-2-procedural-macros-experimental"><img src="https://www.svgrepo.com/show/269868/lab.svg" width="16" height="16"></a> Option 2: Procedural macros (experimental)
 
@@ -287,13 +356,117 @@ through `BuildUpdate::update()`. Existing `build` and direct writers still repla
 files. Generation still runs; retaining a file alone does not promise that Cargo
 will skip every compilation.
 
+Request a separate explanation of the selected Rust types with `--analysis`:
+
+```sh
+pyo3_bindgen --ir schema.json -o bindings.rs --analysis analysis.json
+```
+
+The JSON contains canonical source positions, actual owned/parameter
+Rust mappings, stable reason codes, emitted locations and the exact Rust SHA-256.
+Its default size cap is 64 MiB; override it with `--max-analysis-bytes`. Rust is
+delivered first, then analysis. A later sidecar failure is partial delivery
+(exit 3); the files are not an atomic group. `--check` compares both requested
+files, and `--write-if-changed` retains equal Rust while still writing analysis.
+When no Rust file is requested, stdout contains only Rust.
+
+Use `--precision-budget 0` to reject every selected fallback before publication.
+It works without a sidecar. Intentional `Any` is excluded by default; repeated
+`--precision-reason CODE` values replace the selected reason set, and repeated
+`--precision-symbol PATTERN` values restrict canonical source symbols. Patterns
+are exact names, `prefix.*`, or `*`; every supplied pattern must match. Filters
+restrict explanations and policy, while generated Rust stays unchanged. Numeric
+limits count each canonical position once, including shared inherited/alias
+locations. Precision does not redefine discovery completeness or `--deny-warnings`.
+See the [analysis and CLI contracts](docs/CONFIG_CLI_POLICY_MATRIX.md) for error
+codes and scope. Reusable process integrations call `run_cli_outcome` for rich
+receipts; `pyo3_bindgen_cli::run_cli_detailed` keeps its legacy return type through
+explicit conversion.
+
+### Environment diagnosis
+
+Use `doctor` to inspect generator/PyO3/compiler versions, the build target and
+Python ABI, effective generator features, the linked CPython library, and current
+environment/PATH observations. Its default inspection neither starts Python nor
+executes a discovered Python executable.
+
+```bash
+pyo3_bindgen doctor
+pyo3_bindgen doctor --json
+```
+
+Runtime `PYO3_PYTHON` cannot retarget an already-linked
+binary. PyPy/GraalPy do not support runtime inspection, but external-IR
+generation remains available. See the [doctor contract](CONFIG_CLI_POLICY_MATRIX.md#environment-diagnosis)
+for output and exit codes.
+
+**Security:** `--initialize` starts trusted Python, including startup hooks.
+`--module-name` additionally imports trusted modules and implies initialization.
+These actions execute code with your process's privileges.
+
+```bash
+pyo3_bindgen doctor --initialize
+pyo3_bindgen doctor --json --module-name math --timeout-seconds 10
+```
+
+The optional probe reports actual implementation/version, executable, prefixes,
+`sys.path`, ordered module outcomes and captured stdout/stderr. It runs in a fresh
+process with a default 30-second deadline and observed 1 MiB limits per captured
+stream. These guards are not a sandbox or hard memory/disk/process-tree limits.
+Ordinary bytecode-cache writes are disabled; trusted imports can have other effects.
+No packages are installed and no persistent environment repair is attempted.
+
+Repeat `--require-feature numpy` or `--require-feature num-complex` to diagnose
+missing effective Cargo features. Exit 0 means no error diagnostics; warnings can
+remain. Diagnosis failures use exit 1, invalid arguments exit 2, and stdout
+write/flush failure exit 3. `doctor --help` lists the available controls.
+
 ### Reproducible schema builds
 
-A build script can read a checked-in `SchemaIr` JSON document and declare its
-inputs explicitly. Add `serde_json = "1"` alongside `pyo3_bindgen` in
-`[build-dependencies]`; keep the direct `pyo3` runtime dependency shown above.
-The schema uses the library shape, for example
-`{"modules":[{"name":"example","is_package":false}]}`.
+A separate binary crate can generate from a checked-in `SchemaIr` JSON document.
+This example describes the standard library's `math.sqrt` without importing it
+during generation. Add these dependencies to `Cargo.toml`:
+
+```toml
+[build-dependencies]
+pyo3_bindgen = "=0.6.0"
+serde_json = "1"
+
+[dependencies]
+pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
+```
+
+Save this reviewed interface as `schema.json` beside the manifest. The producer
+owns its agreement with the runtime Python API; generation does not verify that
+the named function exists or behaves as declared.
+
+```json
+{
+  "modules": [
+    {
+      "name": "math",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "math.sqrt",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "x",
+              "kind": "PositionalOnly",
+              "annotation": "float",
+              "has_default": false
+            }
+          ],
+          "return_type": "float"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Create `build.rs` to declare and read that input:
 
 ```rs
 use pyo3_bindgen::{Codegen, SchemaIr};
@@ -315,12 +488,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Include `bindings.rs` from `OUT_DIR` as in the earlier example. Cargo's
+Create `src/main.rs` and run `cargo run`. Calling the generated function imports
+`math` in the consumer's Python runtime; no source-embedding helper is needed.
+
+```rs
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        assert_eq!(math::sqrt(py, 81.0)?, 9.0);
+        assert!(math::sqrt(py, -1.0).is_err());
+        Ok(())
+    })
+}
+```
+
+Cargo's
 [change-detection rules](https://doc.rust-lang.org/cargo/reference/build-scripts.html#change-detection)
 track the declared schema path and environment variable; the generated output
-comparison happens only when the build script runs. The repository compiles this
-snippet and checks unchanged inputs, an environment-selected equivalent schema,
-and changed schema contents.
+comparison happens only when the build script runs. Keep this schema, the
+application's `Cargo.lock`, and the producer's input/environment lock under version
+control. The repository compiles and runs all three tutorials from their exact
+documented snippets. Tests also check unchanged inputs, an environment-selected
+equivalent schema, changed schema contents, and live source/environment changes.
 
 For live build scripts, declare known Python source files and relevant environment
 variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, and `VIRTUAL_ENV` with

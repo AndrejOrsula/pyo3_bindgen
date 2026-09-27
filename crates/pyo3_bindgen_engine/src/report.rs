@@ -676,7 +676,7 @@ fn stable_hash_display(value: &impl std::fmt::Display) -> (String, usize) {
     (format!("fnv1a64:{:016x}", sink.hasher.finish()), sink.len)
 }
 
-struct StableFnv1a64(u64);
+pub(crate) struct StableFnv1a64(u64);
 
 impl Default for StableFnv1a64 {
     fn default() -> Self {

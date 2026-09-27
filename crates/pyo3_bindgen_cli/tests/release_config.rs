@@ -22,6 +22,29 @@ fn bounded_section<'a>(document: &'a str, start: &str, end: &str, name: &str) ->
         .unwrap_or_else(|| panic!("{name} should contain a bounded {start} section"))
 }
 
+fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
+    [
+        (
+            "live",
+            bounded_section(
+                readme,
+                "Option 1: Build script",
+                "### Working with dynamic values",
+                "README",
+            ),
+        ),
+        (
+            "schema",
+            bounded_section(
+                readme,
+                "### Reproducible schema builds",
+                "## Status",
+                "README",
+            ),
+        ),
+    ]
+}
+
 fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
     let marker = format!("\n  {name}:");
     let start = workflow
@@ -337,9 +360,15 @@ fn release_version_examples_track_workspace_package_version() {
         "README API compatibility note should track workspace package minor version"
     );
     assert!(
-        readme.matches(&dependency_snippet).count() >= 2,
-        "README dependency examples should track workspace package minor version"
+        readme.contains(&dependency_snippet),
+        "README macro dependency example should track workspace package minor version"
     );
+    for (name, tutorial) in readme_build_tutorials(&readme) {
+        assert!(
+            tutorial.contains(&format!("pyo3_bindgen = \"={workspace_version}\"")),
+            "README {name} tutorial should pin the workspace package version"
+        );
+    }
     assert!(
         public_docs.matches(&dependency_snippet).count() >= 2,
         "public crate docs dependency examples should track workspace package minor version"
@@ -2484,9 +2513,6 @@ fn pyo3_version_examples_track_workspace_pin() {
     let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
-    let schema_consumer =
-        std::fs::read_to_string(root.join("crates/pyo3_bindgen/tests/build_script_inputs.rs"))
-            .expect("documented schema consumer should exist");
 
     let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     let api_snippet = format!("targets the `pyo3` `{pyo3_minor_version}` API");
@@ -2508,10 +2534,12 @@ fn pyo3_version_examples_track_workspace_pin() {
         notes.contains(&release_notes_snippet),
         "release notes should name the workspace pyo3 minor version"
     );
-    assert!(
-        schema_consumer.contains(&format!(r#"version = "={pyo3_version}""#)),
-        "documented schema consumer should pin the workspace pyo3 patch version"
-    );
+    for (name, tutorial) in readme_build_tutorials(&readme) {
+        assert!(
+            tutorial.contains(&format!(r#"pyo3 = {{ version = "={pyo3_version}""#)),
+            "README {name} tutorial should pin the workspace pyo3 patch version"
+        );
+    }
 }
 
 #[test]
@@ -2519,9 +2547,11 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
     let Some(root) = workspace_root() else {
         return;
     };
-    let pyo3_minor_version = minor_version(&workspace_pyo3_version(&root));
+    let pyo3_version = workspace_pyo3_version(&root);
+    let pyo3_minor_version = minor_version(&pyo3_version);
     let release_minor_version = release_minor_version(&root);
     let pyo3_dependency = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
+    let pinned_pyo3_dependency = format!("pyo3 = {{ version = \"={pyo3_version}\"");
     let facade_dependency = format!(
         "pyo3_bindgen = {{ version = \"{release_minor_version}\", features = [\"macros\"] }}"
     );
@@ -2530,15 +2560,19 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
     let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
 
-    for (name, document) in [
-        ("README", readme.as_str()),
-        ("public docs", public_docs.as_str()),
+    for (name, document, build_dependency) in [
+        ("README", readme.as_str(), pinned_pyo3_dependency.as_str()),
+        (
+            "public docs",
+            public_docs.as_str(),
+            pyo3_dependency.as_str(),
+        ),
     ] {
         let build_script = bounded_section(document, "Option 1: Build script", "Option 2:", name);
         let macros = bounded_section(document, "Option 2: Procedural macros", "Option 3:", name);
 
         assert!(
-            build_script.contains(&pyo3_dependency),
+            build_script.contains(build_dependency),
             "{name} build-script instructions should require direct PyO3 dependency"
         );
         assert!(

@@ -68,6 +68,8 @@ pub struct Codegen {
     cfg: Config,
     budget: GenerationBudget,
     modules: Vec<Module>,
+    /// Source observations remain separate from the serialized/equality/hash model.
+    annotation_facts: crate::annotation::AnnotationFacts,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
     /// A generation run has exactly one source adapter. Mixing live Python objects
@@ -272,6 +274,23 @@ impl Codegen {
         self
     }
 
+    /// Opt into analysis ownership acquisition before registering any source.
+    ///
+    /// Required for live analysis when inherited-member deduplication is disabled.
+    /// That legacy acquisition route otherwise skips ownership inspection. This option
+    /// uses the existing hierarchy reader without changing the generated class model.
+    /// Default adaptive live acquisition already observes owners; external IR needs no
+    /// additional acquisition. A late call fails instead of silently repeating Python.
+    pub fn with_analysis(mut self) -> Result<Self> {
+        if self.source_mode != SourceMode::Unset {
+            return Err(PyBindgenError::CodegenError(
+                "with_analysis must precede source registration".into(),
+            ));
+        }
+        self.annotation_facts.enable_ownership();
+        Ok(self)
+    }
+
     /// Snapshot stdlib identities used by live introspection.
     ///
     /// [`Self::module_name`] and [`Self::module_from_str`] call this automatically
@@ -296,7 +315,8 @@ impl Codegen {
         self.record_source_provenance("live:preloaded_module");
         let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
         crate::live_operation::with_preloaded(module, policy, |session| {
-            let parsed = session.inspect_module(&self.cfg, module, None)?;
+            let parsed =
+                session.inspect_module(&self.cfg, module, None, &mut self.annotation_facts)?;
             self.add_live_module(parsed)
         })
     }
@@ -317,7 +337,8 @@ impl Codegen {
         crate::live_operation::with_session(policy, |session| {
             // Python may expose an imported module through an alias whose requested path
             // differs from `module.__name__` (for example, `os.path` -> `posixpath`).
-            let parsed = session.import_module(&self.cfg, &expected_path)?;
+            let parsed =
+                session.import_module(&self.cfg, &expected_path, &mut self.annotation_facts)?;
             self.add_live_module(parsed)
         })
     }
@@ -347,7 +368,12 @@ impl Codegen {
         let canonical_name = expected_path.to_py();
         let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
         let mut codegen = crate::live_operation::with_session(policy, |session| {
-            let parsed = session.execute_module(&self.cfg, source_code, &expected_path)?;
+            let parsed = session.execute_module(
+                &self.cfg,
+                source_code,
+                &expected_path,
+                &mut self.annotation_facts,
+            )?;
             self.add_live_module(parsed)
         })?;
         codegen
@@ -569,6 +595,158 @@ impl Codegen {
         })
     }
 
+    /// Generate canonical Rust with explanations of its selected type mappings.
+    ///
+    /// Uses already-acquired observations without additional Python reads. The ordinary
+    /// report retains its shape and uses the analysis operation identity. Analysis runs
+    /// within the terminal generation budget; no artifact is published by this method.
+    pub fn generate_artifact_with_analysis(self) -> Result<crate::analysis::AnalyzedArtifact> {
+        self.generate_artifact_with_analysis_detailed()
+            .map_err(|failure| failure.error)
+    }
+
+    /// Generate observed analysis while preserving the established correlation on failure.
+    pub fn generate_artifact_with_analysis_detailed(
+        self,
+    ) -> std::result::Result<crate::analysis::AnalyzedArtifact, GeneratedArtifactFailure> {
+        let mut operation_id = None;
+        let emitted = self
+            .generate_with_report_inner_tracking(
+                EmissionPolicy::new(false).with_analysis(),
+                Some(&mut operation_id),
+            )
+            .map_err(|error| GeneratedArtifactFailure::new(error, operation_id.clone()))?;
+        let work = emitted.work();
+        let analysis = emitted.analysis.ok_or_else(|| {
+            GeneratedArtifactFailure::new(
+                PyBindgenError::CodegenError(
+                    "selected generation did not retain requested analysis".into(),
+                ),
+                operation_id,
+            )
+        })?;
+        Ok(crate::analysis::AnalyzedArtifact::new(
+            GeneratedArtifact {
+                artifact: emitted.artifact,
+                report: emitted.generated.report,
+                work,
+            },
+            analysis,
+        ))
+    }
+
+    /// Generate scoped explanations and reject positions exceeding a precision policy.
+    ///
+    /// Selection uses canonical source symbols and never changes generated Rust or Python
+    /// acquisition. Strict completeness precedes precision. A rejection returns the report,
+    /// assessment and explanations without a publishable artifact. No files are written.
+    pub fn generate_artifact_with_precision(
+        self,
+        precision: crate::analysis::PrecisionPolicy,
+    ) -> std::result::Result<crate::analysis::PrecisionArtifact, crate::analysis::PrecisionFailure>
+    {
+        use crate::analysis::{AnalyzedArtifact, PrecisionArtifact, PrecisionFailure};
+
+        let mut operation_id = None;
+        let mut precision_failure = None;
+        let emitted = self
+            .generate_with_report_unemitted_policy(
+                EmissionPolicy::new(false).with_precision(precision),
+                Some(&mut operation_id),
+                Some(&mut precision_failure),
+                None,
+            )
+            .map_err(|error| {
+                precision_failure.unwrap_or_else(|| {
+                    PrecisionFailure::generation(GeneratedArtifactFailure::new(
+                        error,
+                        operation_id.clone(),
+                    ))
+                })
+            })?;
+        let work = emitted.work();
+        let (analysis, assessment) = emitted.analysis.zip(emitted.precision).ok_or_else(|| {
+            PrecisionFailure::generation(GeneratedArtifactFailure::new(
+                PyBindgenError::CodegenError(
+                    "selected generation did not retain requested precision assessment".into(),
+                ),
+                operation_id,
+            ))
+        })?;
+        crate::report::emit_warnings(&emitted.generated.report);
+        Ok(PrecisionArtifact::new(
+            AnalyzedArtifact::new(
+                GeneratedArtifact {
+                    artifact: emitted.artifact,
+                    report: emitted.generated.report,
+                    work,
+                },
+                analysis,
+            ),
+            assessment,
+        ))
+    }
+
+    /// Generate analyzed Rust and a bounded JSON sidecar in memory.
+    ///
+    /// Optional precision rejection precedes serialization. Both use the existing operation
+    /// budget and finish before warnings or successful completion. Delivery options do not
+    /// alter the corresponding analysis/precision operation identity. No files are written.
+    pub fn generate_artifact_with_analysis_output(
+        self,
+        options: crate::analysis::AnalysisOutputOptions,
+    ) -> std::result::Result<crate::analysis::AnalysisOutput, crate::analysis::AnalysisOutputFailure>
+    {
+        use crate::analysis::{AnalysisOutput, AnalysisOutputFailure, AnalyzedArtifact};
+
+        let mut operation_id = None;
+        let mut precision_failure = None;
+        let mut analysis_failure = None;
+        let emitted = self
+            .generate_with_report_unemitted_policy(
+                EmissionPolicy::new(false).with_analysis_output(options),
+                Some(&mut operation_id),
+                Some(&mut precision_failure),
+                Some(&mut analysis_failure),
+            )
+            .map_err(|error| {
+                analysis_failure
+                    .or_else(|| precision_failure.map(AnalysisOutputFailure::precision))
+                    .unwrap_or_else(|| {
+                        AnalysisOutputFailure::generation(GeneratedArtifactFailure::new(
+                            error,
+                            operation_id.clone(),
+                        ))
+                    })
+            })?;
+        let work = emitted.work();
+        let (analysis, sidecar) =
+            emitted
+                .analysis
+                .zip(emitted.analysis_output)
+                .ok_or_else(|| {
+                    AnalysisOutputFailure::generation(GeneratedArtifactFailure::new(
+                        PyBindgenError::CodegenError(
+                            "selected generation did not retain requested analysis output".into(),
+                        ),
+                        operation_id,
+                    ))
+                })?;
+        crate::report::emit_warnings(&emitted.generated.report);
+        Ok(AnalysisOutput::new(
+            AnalyzedArtifact::new(
+                GeneratedArtifact {
+                    artifact: emitted.artifact,
+                    report: emitted.generated.report,
+                    work,
+                },
+                analysis,
+            ),
+            emitted.precision,
+            sidecar,
+        ))
+    }
+
     fn generate_with_report_inner_tracking(
         self,
         policy: EmissionPolicy,
@@ -583,10 +761,31 @@ impl Codegen {
     /// candidates. The public generation entry points emit the selected warnings exactly
     /// once after this returns.
     fn generate_with_report_unemitted(
-        mut self,
+        self,
         policy: EmissionPolicy,
         operation_id_out: Option<&mut Option<String>>,
     ) -> Result<crate::emission::EmittedBindings> {
+        self.generate_with_report_unemitted_policy(policy, operation_id_out, None, None)
+    }
+
+    // Keep typed precision failures out of the established public error enum. Both
+    // terminal APIs still share selection, metering and completion-event ordering.
+    fn generate_with_report_unemitted_policy(
+        mut self,
+        policy: EmissionPolicy,
+        operation_id_out: Option<&mut Option<String>>,
+        precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
+        analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+    ) -> Result<crate::emission::EmittedBindings> {
+        if policy.analysis()
+            && self.source_mode == SourceMode::Live
+            && !self.cfg.deduplicate_inherited_members
+            && !self.annotation_facts.captures_ownership()
+        {
+            return Err(PyBindgenError::CodegenError(
+                "live analysis with deduplicate_inherited_members=false requires Codegen::with_analysis before source registration".into(),
+            ));
+        }
         let budget = BudgetTracker::new(self.budget);
         let source = self.source_mode.as_str();
         let pending_external_modules = self
@@ -635,6 +834,7 @@ impl Codegen {
                     "external IR graph validated and lowered"
                 );
                 self.modules = finish.modules;
+                self.annotation_facts = finish.annotations;
                 budget.checkpoint_wall(ResourcePhase::Lowering)?;
                 budget.checkpoint_peak_rss_delta(ResourcePhase::Lowering)?;
             }
@@ -697,7 +897,11 @@ impl Codegen {
                                 phase = "dependency_discovery",
                             );
                             let _phase = dependency_span.enter();
-                            let acquired = session.discover_dependencies(&config, &modules)?;
+                            let acquired = session.discover_dependencies(
+                                &config,
+                                &modules,
+                                &mut self.annotation_facts,
+                            )?;
                             modules.extend(acquired.modules);
                             self.dependency_diagnostics.extend(acquired.diagnostics);
                         }
@@ -714,7 +918,8 @@ impl Codegen {
                 tracing::debug_span!("pyo3_bindgen.generate.phase", phase = "normalization",);
             let _entered = phase.enter();
             let input = NormalizationInput {
-                acquisition,
+                acquisition: acquisition
+                    .with_annotations(std::mem::take(&mut self.annotation_facts)),
                 config: config.clone(),
                 modules,
                 dependency_diagnostics: std::mem::take(&mut self.dependency_diagnostics),
@@ -722,8 +927,16 @@ impl Codegen {
             };
             normalize(input, &budget)?
         };
-        let operation_id =
-            crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?;
+        let operation_id = if policy.analysis() {
+            crate::operation::OperationId::for_graph_with_analysis(
+                normalized.primary().graph(),
+                &config,
+                policy.precision().map(|value| value.as_ref()),
+                &budget,
+            )?
+        } else {
+            crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?
+        };
         if let Some(operation_id_out) = operation_id_out {
             *operation_id_out = Some(operation_id.as_str().to_owned());
         }
@@ -755,6 +968,8 @@ impl Codegen {
                     Ok(emitted)
                 });
 
+        let mut precision_failure = None;
+        let mut analysis_failure = None;
         let result = if config.strict_completeness && !source_kind.is_external_ir() {
             match result {
                 Ok(emitted) => {
@@ -783,11 +998,31 @@ impl Codegen {
                             dependency_truncated = dependency_counts[4],
                             "strict completeness failed"
                         );
-                        Err(PyBindgenError::CodegenError(format!(
+                        let message = format!(
                             "strict completeness failed: submodule={};dependency={}",
                             crate::emission::discovery_summary_message(submodule_counts),
                             crate::emission::discovery_summary_message(dependency_counts),
-                        )))
+                        );
+                        if precision_failure_out.is_some() || analysis_failure_out.is_some() {
+                            // Opt-in command callers enforce discovery before precision while
+                            // retaining the selected per-origin facts for a recovery report.
+                            let mut report = emitted.generated.report;
+                            report.outputs.clear();
+                            report.push_error("strict_completeness_failed", None, message.clone());
+                            let failure = GeneratedArtifactFailure {
+                                error: PyBindgenError::CodegenError(message.clone()),
+                                report: Box::new(report),
+                            };
+                            if analysis_failure_out.is_some() {
+                                analysis_failure = Some(
+                                    crate::analysis::AnalysisOutputFailure::generation(failure),
+                                );
+                            } else {
+                                precision_failure =
+                                    Some(crate::analysis::PrecisionFailure::generation(failure));
+                            }
+                        }
+                        Err(PyBindgenError::CodegenError(message))
                     } else {
                         Ok(emitted)
                     }
@@ -797,6 +1032,93 @@ impl Codegen {
         } else {
             result
         };
+
+        let result = result.and_then(|mut emitted| {
+            if policy.analysis() {
+                let projected = crate::analysis::GenerationAnalysis::from_selected(
+                    &emitted.decisions,
+                    operation_id.as_str(),
+                    emitted.selected_model,
+                    source_kind.is_external_ir(),
+                    policy.precision().map(|value| value.as_ref()),
+                    &budget,
+                )?;
+                if let Some(precision) = policy.precision() {
+                    use crate::analysis::{
+                        PrecisionAssessment, PrecisionFailure, PrecisionFailureKind,
+                    };
+
+                    let assessment = PrecisionAssessment::evaluate(
+                        &projected.analysis,
+                        precision.clone(),
+                        &budget,
+                    )?;
+                    let rejection = if !projected.unmatched_symbols.is_empty() {
+                        Some(PrecisionFailureKind::EmptySelection)
+                    } else if assessment.matching_positions() > precision.maximum() {
+                        Some(PrecisionFailureKind::LimitExceeded)
+                    } else {
+                        None
+                    };
+                    tracing::info!(
+                        operation_id = operation_id.as_str(),
+                        positions = assessment.positions(),
+                        fallback_positions = assessment.fallback_positions(),
+                        explicit_any_positions = assessment.explicit_any_positions(),
+                        matching_positions = assessment.matching_positions(),
+                        maximum = precision.maximum(),
+                        outcome = rejection.map_or("passed", PrecisionFailureKind::code),
+                        "precision policy evaluated"
+                    );
+                    if let Some(kind) = rejection {
+                        let failure = PrecisionFailure::policy(
+                            kind,
+                            emitted.generated.report.clone(),
+                            projected.analysis,
+                            assessment,
+                            projected.unmatched_symbols,
+                        );
+                        let error = PyBindgenError::CodegenError(failure.to_string());
+                        budget.checkpoint_wall(ResourcePhase::Emission)?;
+                        budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
+                        precision_failure = Some(failure);
+                        return Err(error);
+                    }
+                    emitted.precision = Some(assessment);
+                }
+                if let Some(maximum) = policy.analysis_max_bytes() {
+                    use crate::analysis::{AnalysisOutputFailure, SerializationFailure};
+                    match crate::analysis::serialize_analysis(
+                        &projected.analysis,
+                        emitted.precision.as_ref(),
+                        &emitted.artifact,
+                        crate::analysis::AnalysisSource {
+                            config: &config,
+                            kind: source,
+                            capture_ownership: emitted.decisions.annotations.captures_ownership(),
+                        },
+                        maximum,
+                        &budget,
+                    ) {
+                        Ok(sidecar) => emitted.analysis_output = Some(sidecar),
+                        Err(SerializationFailure::Generation(error)) => return Err(error),
+                        Err(SerializationFailure::ByteLimit(error)) => {
+                            let failure = AnalysisOutputFailure::byte_limit(
+                                emitted.generated.report.clone(),
+                                error,
+                            );
+                            let error = PyBindgenError::CodegenError(failure.to_string());
+                            budget.checkpoint_wall(ResourcePhase::Emission)?;
+                            budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
+                            analysis_failure = Some(failure);
+                            return Err(error);
+                        }
+                    }
+                }
+                emitted.analysis = Some(projected.analysis);
+            }
+            Ok(emitted)
+        });
 
         match &result {
             Ok(emitted) => {
@@ -835,13 +1157,23 @@ impl Codegen {
                 );
             }
             Err(error) => {
-                let failure_kind = match error {
-                    PyBindgenError::ResourceLimitExceeded(_) => "resource_limit_exceeded",
-                    PyBindgenError::ResourceMeasurementUnavailable(_) => {
-                        "resource_measurement_unavailable"
-                    }
-                    _ => "generation_failed",
-                };
+                let failure_kind = precision_failure.as_ref().map_or_else(
+                    || {
+                        analysis_failure.as_ref().map_or_else(
+                            || match error {
+                                PyBindgenError::ResourceLimitExceeded(_) => {
+                                    "resource_limit_exceeded"
+                                }
+                                PyBindgenError::ResourceMeasurementUnavailable(_) => {
+                                    "resource_measurement_unavailable"
+                                }
+                                _ => "generation_failed",
+                            },
+                            crate::analysis::AnalysisOutputFailure::code,
+                        )
+                    },
+                    crate::analysis::PrecisionFailure::code,
+                );
                 tracing::error!(
                     operation_id = operation_id.as_str(),
                     failure_kind,
@@ -849,6 +1181,12 @@ impl Codegen {
                 );
                 tracing::debug!(error = %error, "generation failure detail");
             }
+        }
+        if let Some(destination) = precision_failure_out {
+            *destination = precision_failure;
+        }
+        if let Some(destination) = analysis_failure_out {
+            *destination = analysis_failure;
         }
         result
     }
@@ -939,9 +1277,742 @@ impl Codegen {
 }
 
 #[cfg(test)]
+#[path = "codegen/decision_tests.rs"]
+mod decision_tests;
+
+#[cfg(test)]
+#[path = "codegen/inventory_tests.rs"]
+mod inventory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotation::{
+        AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
+        ClassAnnotationIssue, PropertyTypeOrigin, UninspectedReason,
+    };
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn annotation_fixture_config() -> Config {
+        Config {
+            generate_dependencies: false,
+            traverse_submodules: false,
+            ..Config::default()
+        }
+    }
+
+    fn text_annotation(spelling: &str) -> AnnotationObservation {
+        AnnotationObservation::Declared {
+            form: AnnotationForm::Text,
+            spelling: Some(spelling.to_owned()),
+            outcome: AnnotationOutcome::Parsed,
+            parse_facts: crate::annotation::ParseFacts::default(),
+        }
+    }
+
+    #[test]
+    fn annotation_origins_are_shared_across_candidates_without_changing_models_or_hashes() {
+        let methods = (0..40)
+            .map(|index| {
+                format!(
+                    "    def method_{index}(self, value: int, text: str) -> int:\n\
+                     \x20       \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n\
+                     \x20       return value\n"
+                )
+            })
+            .collect::<String>();
+        let source = format!("class Base:\n{methods}\nclass Child(Base):\n    pass\n");
+        let codegen = Codegen::new(annotation_fixture_config())
+            .module_from_str(&source, "annotation_candidates")
+            .unwrap();
+        let normalize = |annotations| {
+            crate::normalized::normalize(
+                NormalizationInput {
+                    acquisition: AcquisitionFacts::live(vec!["test".to_owned()])
+                        .with_annotations(annotations),
+                    config: codegen.cfg.clone(),
+                    modules: codegen.modules.clone(),
+                    dependency_diagnostics: Vec::new(),
+                    live_parents: Vec::new(),
+                },
+                &BudgetTracker::new(GenerationBudget::default()),
+            )
+            .unwrap()
+        };
+        let baseline = normalize(crate::annotation::AnnotationFacts::default());
+        let observed = normalize(codegen.annotation_facts.clone());
+        let primary = observed.primary().graph();
+        let flat = observed
+            .flat()
+            .expect("fixture requires both adaptive candidates")
+            .graph();
+        assert!(std::ptr::eq(primary.annotations(), flat.annotations()));
+        assert_eq!(primary.annotations(), &codegen.annotation_facts);
+        assert_eq!(primary.modules(), baseline.primary().graph().modules());
+        assert_eq!(flat.modules(), baseline.flat().unwrap().graph().modules());
+        assert_eq!(
+            primary.input_hashes(),
+            baseline.primary().graph().input_hashes()
+        );
+        assert_eq!(
+            flat.input_hashes(),
+            baseline.flat().unwrap().graph().input_hashes()
+        );
+    }
+
+    #[test]
+    fn annotation_origins_keep_recovered_members_separate_and_rollback_failed_children() {
+        let config = Config {
+            traverse_submodules: true,
+            ..annotation_fixture_config()
+        };
+        crate::live_operation::with_session(crate::live_operation::LivePolicy::from_config(&config), |_| {
+            Python::attach(|py| {
+                let fixture = pyo3::types::PyModule::from_code(
+                    py,
+                    &std::ffi::CString::new(indoc::indoc! {r#"
+                        import contextlib
+                        import pathlib
+                        import sys
+                        import tempfile
+
+                        def replace_definition():
+                            # Replace the definition itself: deferred STRING inspection may
+                            # still use __annotate__ after an in-place __annotations__ edit.
+                            exec("from __future__ import annotations\nclass Widget:\n    value: str\n    def method(self, value: str) -> str: return value\n", sys.modules["annotation_recovery.shadowed"].__dict__)
+
+                        def replace_unrecovered_definition():
+                            exec("from __future__ import annotations\nclass Other:\n    field: str\n", sys.modules["annotation_recovery.shadowed"].__dict__)
+
+                        @contextlib.contextmanager
+                        def package():
+                            with tempfile.TemporaryDirectory(prefix="pyo3_bindgen_annotation_") as root:
+                                path = pathlib.Path(root, "annotation_recovery")
+                                path.mkdir()
+                                (path / "__init__.py").write_text("from .shadowed import Widget as shadowed\nfrom .func import original as func\nfrom .protocol import Protocol as protocol\nfrom .enumeration import Mode as enumeration\n", encoding="utf-8")
+                                (path / "shadowed.py").write_text("from __future__ import annotations\nclass Widget:\n    value: int\n    def method(self, value: int) -> int: return value\nclass Other:\n    field: int\n", encoding="utf-8")
+                                (path / "func.py").write_text("from __future__ import annotations\ndef original(value: int) -> int: return value\n", encoding="utf-8")
+                                (path / "protocol.py").write_text("from typing import Protocol as _Protocol\nclass Protocol(_Protocol):\n    def member(self) -> int: ...\n", encoding="utf-8")
+                                (path / "enumeration.py").write_text("from enum import Enum as _Enum\nclass Mode(_Enum):\n    VALUE = 1\n", encoding="utf-8")
+                                (path / "broken.py").write_text("import sys as _sys\nimport types as _types\nclass _Broken(_types.ModuleType):\n    def __getattribute__(self, name):\n        if name == '__doc__': raise RuntimeError('child documentation unavailable')\n        return super().__getattribute__(name)\n_sys.modules[__name__].__class__ = _Broken\ndef observed(value: int) -> int: return value\n", encoding="utf-8")
+                                sys.path.insert(0, root)
+                                try:
+                                    import annotation_recovery
+                                    yield annotation_recovery
+                                finally:
+                                    sys.path.remove(root)
+                                    for name in tuple(sys.modules):
+                                        if name == "annotation_recovery" or name.startswith("annotation_recovery."):
+                                            del sys.modules[name]
+                    "#}).unwrap(),
+                    pyo3::ffi::c_str!("annotation_recovery_setup.py"),
+                    pyo3::ffi::c_str!("annotation_recovery_setup"),
+                )?;
+                let context = fixture.getattr("package")?.call0()?;
+                let package = context.call_method0("__enter__")?.cast_into::<pyo3::types::PyModule>().map_err(pyo3::PyErr::from)?;
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let earlier = Codegen::new(config.clone()).module_name("annotation_recovery.shadowed").unwrap();
+                    fixture.getattr("replace_unrecovered_definition").unwrap().call0().unwrap();
+                    let earlier = earlier.module(&package).unwrap();
+                    assert_eq!(earlier.annotation_facts.class_field("annotation_recovery.shadowed.Other.field").annotation, text_annotation("int"), "an unrecovered member must not overwrite an earlier registered module's observations");
+                    let codegen = Codegen::new(config).module(&package).unwrap();
+                    let recovered = codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method);
+                    assert_eq!(recovered.source_member, "annotation_recovery.shadowed.Widget.method");
+                    assert_eq!(recovered.parameters[1].annotation, text_annotation("int"));
+                    let recovered_field = codegen.annotation_facts.class_field("annotation_recovery.shadowed.value");
+                    assert_eq!(recovered_field.source_member, "annotation_recovery.shadowed.Widget.value");
+                    assert_eq!(recovered_field.annotation, text_annotation("int"));
+                    assert_eq!(codegen.annotation_facts.type_declaration("annotation_recovery.shadowed").source_member, "annotation_recovery.shadowed.Widget");
+                    let recovered_function = codegen.annotation_facts.callable("annotation_recovery.func", CallableKind::Function);
+                    assert_eq!(recovered_function.source_member, "annotation_recovery.func.original");
+                    for (target, original) in [("protocol", "Protocol"), ("enumeration", "Mode")] {
+                        let declaration = codegen.annotation_facts.get_type_declaration(&format!("annotation_recovery.{target}")).expect("recovered type declaration must follow its bound name");
+                        assert_eq!(declaration.source_member, format!("annotation_recovery.{target}.{original}"));
+                    }
+                    assert!(!format!("{:?}", codegen.annotation_facts).contains("annotation_recovery.broken.observed"));
+                    let emitted = codegen.clone().generate_with_report_unemitted(EmissionPolicy::new(false), None).unwrap();
+                    super::decision_tests::assert_emitted_positions(&emitted);
+                    let analyzed = codegen.clone().generate_artifact_with_analysis().unwrap();
+                    let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &crate::analysis::PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
+                    assert_eq!(protocol.mappings()[0].bound_symbol(), "annotation_recovery.protocol");
+                    assert_eq!(protocol.mappings()[0].components()[0].owned_reasons(), &[crate::analysis::Reason::NonRuntimeProtocol]);
+
+                    fixture.getattr("replace_definition").unwrap().call0().unwrap();
+                    let codegen = codegen.module_name("annotation_recovery.shadowed").unwrap();
+                    assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.value").annotation, text_annotation("int"));
+                    assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.Widget.value").annotation, text_annotation("str"));
+                    assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method).parameters[1].annotation, text_annotation("int"));
+                    assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.Widget.method", CallableKind::Method).parameters[1].annotation, text_annotation("str"));
+                }));
+                context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+                if let Err(panic) = result { std::panic::resume_unwind(panic); }
+                Ok(())
+            })
+        }).unwrap();
+    }
+
+    #[test]
+    fn property_annotation_origins_separate_accessors_fields_and_inferred_values() {
+        let codegen = Codegen::new(annotation_fixture_config())
+            .module_from_str(
+                include_str!("../tests/fixtures/compatibility/module.py"),
+                "property_origins",
+            )
+            .unwrap();
+        let facts = &codegen.annotation_facts;
+        let text = facts.property("property_origins.Base.text");
+        assert_eq!(text.getter, text_annotation("str"));
+        assert_eq!(text.setter, text_annotation("int"));
+        assert_eq!(text.getter_origin, PropertyTypeOrigin::Annotation);
+        assert_eq!(text.setter_origin, PropertyTypeOrigin::Annotation);
+        assert!(text.has_getter && text.has_setter);
+        let readonly = facts.property("property_origins.Base.double");
+        assert!(readonly.has_getter && !readonly.has_setter);
+        assert_eq!(
+            readonly.setter,
+            AnnotationObservation::Uninspected(UninspectedReason::NoAccessor)
+        );
+        let field = facts.property("property_origins.Child.value");
+        assert_eq!(field.getter_origin, PropertyTypeOrigin::ClassDeclaration);
+        assert_eq!(field.setter_origin, PropertyTypeOrigin::ClassDeclaration);
+        assert!(field.has_getter && field.has_setter);
+        let declaration = facts.class_field("property_origins.Child.value");
+        assert_eq!(declaration.source_member, "property_origins.Base.value");
+        assert_eq!(declaration.annotation, text_annotation("int"));
+        assert!(declaration.is_instance_field);
+        let value = facts.property("property_origins.count");
+        assert_eq!(value.getter, AnnotationObservation::Inferred);
+        assert_eq!(value.getter_origin, PropertyTypeOrigin::RuntimeValue);
+        assert_eq!(value.setter_origin, PropertyTypeOrigin::Getter);
+    }
+
+    #[test]
+    fn property_annotation_origins_keep_fallback_causes_and_uninspected_async_slots() {
+        let codegen = Codegen::new(annotation_fixture_config())
+            .module_from_str(
+                indoc::indoc! {r#"
+                    from __future__ import annotations
+                    import typing as _typing
+
+                    class _Unreadable(dict):
+                        def items(self):
+                            raise RuntimeError("annotation mapping unreadable")
+
+                    class Broken:
+                        pass
+                    Broken.__annotations__ = _Unreadable()
+
+                    class Owner:
+                        plain: str = "value"
+                        value: int
+                        absent: int
+                        class_only: _typing.ClassVar[int]
+                        @property
+                        def value(self):
+                            return 1
+                        @value.setter
+                        def value(self, new):
+                            pass
+                        value.fget.__signature__ = "broken"
+                        value.fset.__signature__ = "broken"
+                        @property
+                        def absent(self):
+                            return 1
+                        @absent.setter
+                        def absent(self, new):
+                            pass
+                        @property
+                        async def asynchronous(self) -> int:
+                            return 1
+                        @asynchronous.setter
+                        async def asynchronous(self, new: int):
+                            pass
+                "#},
+                "property_fallbacks",
+            )
+            .unwrap();
+        let facts = &codegen.annotation_facts;
+        for name in ["value", "absent"] {
+            let field = facts.property(&format!("property_fallbacks.Owner.{name}"));
+            let input = if name == "value" {
+                AnnotationObservation::Unreadable
+            } else {
+                AnnotationObservation::Absent
+            };
+            assert_eq!(field.getter, input);
+            assert_eq!(field.setter, input);
+            assert_eq!(field.getter_origin, PropertyTypeOrigin::ClassDeclaration);
+            assert_eq!(field.setter_origin, PropertyTypeOrigin::ClassDeclaration);
+        }
+        let plain = facts.property("property_fallbacks.Owner.plain");
+        assert_eq!(plain.getter_origin, PropertyTypeOrigin::ClassDeclaration);
+        assert_eq!(plain.setter_origin, PropertyTypeOrigin::ClassDeclaration);
+        assert!(plain.has_setter);
+        let class_only = facts.class_field("property_fallbacks.Owner.class_only");
+        assert!(!class_only.is_instance_field);
+        assert!(matches!(
+            class_only.annotation,
+            AnnotationObservation::Declared {
+                outcome: AnnotationOutcome::NotLowered,
+                ..
+            }
+        ));
+        let asynchronous = facts.property("property_fallbacks.Owner.asynchronous");
+        assert_eq!(
+            asynchronous.getter,
+            AnnotationObservation::Uninspected(UninspectedReason::AsyncResult)
+        );
+        assert_eq!(
+            asynchronous.setter,
+            AnnotationObservation::Uninspected(UninspectedReason::AsyncSetter)
+        );
+        assert!(asynchronous.has_getter && !asynchronous.has_setter);
+        assert!(
+            facts
+                .class_failures("property_fallbacks.Broken")
+                .iter()
+                .any(|failure| matches!(
+                    failure.issue,
+                    ClassAnnotationIssue::MappingUnreadable
+                        | ClassAnnotationIssue::DeferredAnnotationsUnreadable
+                ))
+        );
+    }
+
+    #[test]
+    fn property_annotation_origins_preserve_ir_direction_and_shared_type_fallback() {
+        let mut codegen = Codegen::new(annotation_fixture_config())
+            .modules_from_ir(
+                serde_json::from_str(include_str!("../tests/fixtures/compatibility/schema.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+        let finished = codegen
+            .external_ir_state
+            .take()
+            .unwrap()
+            .finish(&codegen.cfg)
+            .unwrap();
+        let text = finished.annotations.property("compatibility.Base.text");
+        assert_eq!(text.getter, text_annotation("str"));
+        assert_eq!(text.setter, text_annotation("int"));
+        assert_eq!(text.setter_origin, PropertyTypeOrigin::Annotation);
+        let value = finished.annotations.property("compatibility.Base.value");
+        assert_eq!(value.getter, text_annotation("int"));
+        assert_eq!(value.setter, AnnotationObservation::Absent);
+        assert_eq!(value.setter_origin, PropertyTypeOrigin::Getter);
+        assert!(value.has_setter);
+        assert!(
+            !finished
+                .annotations
+                .property("compatibility.Base.double")
+                .has_setter
+        );
+    }
+
+    #[test]
+    fn annotation_origins_preserve_failed_parses_and_untrusted_sources() {
+        let codegen = Codegen::new(annotation_fixture_config()).module_from_str(indoc::indoc! {r#"
+            import inspect as _inspect
+
+            def malformed(value: "list[int") -> "dict[str":
+                pass
+
+            def untrusted(value):
+                return value
+            untrusted.__signature__ = _inspect.Signature([
+                _inspect.Parameter("value", _inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation="int"),
+            ], return_annotation="int")
+
+            class Owner:
+                field: "list[int"
+                @property
+                def value(self) -> "list[int":
+                    return []
+                @value.setter
+                def value(self, next_value: "dict[str"):
+                    pass
+        "#}, "annotation_failures").unwrap();
+        let facts = &codegen.annotation_facts;
+        let malformed = facts.callable("annotation_failures.malformed", CallableKind::Function);
+        for observation in [
+            &malformed.parameters[0].annotation,
+            &malformed.return_annotation,
+            &facts.property("annotation_failures.Owner.value").getter,
+            &facts.property("annotation_failures.Owner.value").setter,
+            &facts
+                .class_field("annotation_failures.Owner.field")
+                .annotation,
+        ] {
+            assert!(
+                matches!(
+                    observation,
+                    AnnotationObservation::Declared {
+                        form: AnnotationForm::Text,
+                        spelling: Some(_),
+                        outcome: AnnotationOutcome::ParseFailed,
+                        ..
+                    }
+                ),
+                "{observation:?}"
+            );
+        }
+        let untrusted = facts.callable("annotation_failures.untrusted", CallableKind::Function);
+        for observation in [
+            &untrusted.parameters[0].annotation,
+            &untrusted.return_annotation,
+        ] {
+            assert!(
+                matches!(
+                    observation,
+                    AnnotationObservation::Declared {
+                        form: AnnotationForm::Text,
+                        spelling: Some(_),
+                        outcome: AnnotationOutcome::UntrustedSource,
+                        ..
+                    }
+                ),
+                "{observation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callable_annotation_origins_distinguish_absence_declarations_and_uninspected_slots() {
+        let codegen = Codegen::new(annotation_fixture_config())
+            .module_from_str(
+                include_str!("../tests/fixtures/compatibility/module.py"),
+                "annotation_origins",
+            )
+            .unwrap();
+        let facts = &codegen.annotation_facts;
+        let absent = facts.callable("annotation_origins.absent", CallableKind::Function);
+        assert_eq!(
+            absent.parameters[0].annotation,
+            AnnotationObservation::Absent
+        );
+        assert_eq!(absent.return_annotation, AnnotationObservation::Absent);
+        let intentional = facts.callable("annotation_origins.intentional", CallableKind::Function);
+        assert_eq!(
+            intentional.parameters[0].annotation,
+            AnnotationObservation::Declared {
+                form: AnnotationForm::Text,
+                spelling: Some("typing.Any".to_owned()),
+                outcome: AnnotationOutcome::Parsed,
+                parse_facts: {
+                    let mut facts = crate::annotation::ParseFacts::default();
+                    facts.record(crate::annotation::ParseCause::ExplicitAny);
+                    facts
+                },
+            },
+        );
+        let kinds = facts.callable("annotation_origins.kinds", CallableKind::Function);
+        for index in [3, 6] {
+            assert_eq!(
+                kinds.parameters[index].annotation,
+                AnnotationObservation::Uninspected(UninspectedReason::Variadic),
+            );
+        }
+        assert_eq!(kinds.parameters[3].python_name, "items");
+        assert!(kinds.parameters[1].has_default);
+        for name in ["fetch", "values"] {
+            assert_eq!(
+                facts
+                    .callable(
+                        &format!("annotation_origins.{name}"),
+                        CallableKind::Function
+                    )
+                    .return_annotation,
+                AnnotationObservation::Uninspected(UninspectedReason::AsyncResult),
+            );
+        }
+        let imported = Codegen::new(annotation_fixture_config())
+            .module_name("annotation_origins")
+            .unwrap();
+        assert_eq!(facts, &imported.annotation_facts);
+
+        let eager = Codegen::new(annotation_fixture_config())
+            .module_from_str(
+                include_str!("../tests/fixtures/compatibility/eager.py"),
+                "annotation_eager",
+            )
+            .unwrap();
+        for name in [
+            "intentional",
+            "explicit_none",
+            "explicit_none_type",
+            "opaque",
+        ] {
+            let observed = eager
+                .annotation_facts
+                .callable(&format!("annotation_eager.{name}"), CallableKind::Function);
+            assert!(matches!(
+                observed.return_annotation,
+                AnnotationObservation::Declared { .. }
+            ));
+        }
+        let unavailable = eager
+            .annotation_facts
+            .callable("annotation_eager.signatureless", CallableKind::Function);
+        assert!(!unavailable.signature_readable);
+        assert!(unavailable.parameters.is_empty());
+        assert_eq!(
+            unavailable.return_annotation,
+            AnnotationObservation::Unreadable
+        );
+        assert_eq!(unavailable.bindings.len(), 2);
+        assert!(
+            unavailable
+                .bindings
+                .iter()
+                .all(|binding| binding.original.is_none())
+        );
+    }
+
+    #[test]
+    fn callable_annotation_origins_follow_receiver_removal_renames_and_replacements() {
+        let codegen = Codegen::new(annotation_fixture_config())
+            .module_from_str(
+                indoc::indoc! {r#"
+                    def renamed(self: int, _: str, __unknown_self__: int = 1):
+                        pass
+
+                    def wildcard(*self: int):
+                        pass
+
+                    class Owner:
+                        def method(receiver, _: int, extra: str):
+                            pass
+
+                        def ambiguous(receiver, self: int):
+                            pass
+
+                        @staticmethod
+                        def ordinary(self: int):
+                            pass
+                "#},
+                "annotation_bindings",
+            )
+            .unwrap();
+        let renamed = codegen
+            .annotation_facts
+            .callable("annotation_bindings.renamed", CallableKind::Function);
+        assert_eq!(renamed.parameters[0].python_name, "self");
+        assert_eq!(renamed.parameters[1].python_name, "_");
+        assert_eq!(renamed.bindings[0].original, Some(0));
+        assert_eq!(renamed.bindings[0].rust_name, "__unknown_self___");
+        assert_eq!(renamed.bindings[1].original, Some(1));
+        assert_eq!(renamed.bindings[1].python_name, "_");
+        assert_eq!(renamed.bindings[1].rust_name, "_arg1");
+        let method = codegen
+            .annotation_facts
+            .callable("annotation_bindings.Owner.method", CallableKind::Method);
+        assert_eq!(method.parameters.len(), 3);
+        assert_eq!(method.bindings.len(), 2);
+        assert_eq!(method.bindings[0].original, Some(1));
+        assert_eq!(method.bindings[1].original, Some(2));
+        let ordinary = codegen
+            .annotation_facts
+            .callable("annotation_bindings.Owner.ordinary", CallableKind::Method);
+        assert_eq!(ordinary.bindings[0].original, Some(0));
+        assert_eq!(ordinary.bindings[0].python_name, "self");
+        for (path, kind) in [
+            ("annotation_bindings.wildcard", CallableKind::Function),
+            ("annotation_bindings.Owner.ambiguous", CallableKind::Method),
+        ] {
+            let replaced = codegen.annotation_facts.callable(path, kind);
+            assert!(!replaced.parameters.is_empty());
+            assert_eq!(replaced.bindings.len(), 2);
+            assert!(
+                replaced
+                    .bindings
+                    .iter()
+                    .all(|binding| binding.original.is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn callable_annotation_origins_preserve_ir_spelling_before_lowering() {
+        let mut codegen = Codegen::new(annotation_fixture_config())
+            .modules_from_ir(
+                serde_json::from_str(include_str!("../tests/fixtures/compatibility/schema.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(codegen.annotation_facts.callable_count(), 0);
+        let finished = codegen
+            .external_ir_state
+            .take()
+            .unwrap()
+            .finish(&codegen.cfg)
+            .unwrap();
+        let kinds = finished
+            .annotations
+            .callable("compatibility.kinds", CallableKind::Function);
+        assert_eq!(
+            kinds.parameters[3].annotation,
+            AnnotationObservation::Declared {
+                form: AnnotationForm::Text,
+                spelling: Some("int".to_owned()),
+                outcome: AnnotationOutcome::NotLowered,
+                parse_facts: crate::annotation::ParseFacts::default(),
+            },
+        );
+        let alias = finished
+            .annotations
+            .callable("compatibility_alias.roundtrip", CallableKind::Function);
+        assert_eq!(
+            alias.return_annotation,
+            AnnotationObservation::Declared {
+                form: AnnotationForm::Text,
+                spelling: Some("compatibility_alias.Renamed".to_owned()),
+                outcome: AnnotationOutcome::Parsed,
+                parse_facts: crate::annotation::ParseFacts::default(),
+            },
+        );
+        let constructor = finished
+            .annotations
+            .callable("compatibility.Base.__init__", CallableKind::Method);
+        assert_eq!(constructor.parameters[0].python_name, "self");
+        assert_eq!(constructor.bindings[0].original, Some(1));
+        fn pure_owned<T: Send + Sync + 'static>() {}
+        pure_owned::<crate::annotation::AnnotationFacts>();
+    }
+
+    #[test]
+    fn callable_annotation_origins_do_not_probe_variadics_async_results_or_repr() {
+        let config = annotation_fixture_config();
+        crate::live_operation::with_session(
+            crate::live_operation::LivePolicy::from_config(&config),
+            |_| {
+                let codegen = Codegen::new(config).module_from_str(
+                    indoc::indoc! {r#"
+                        import inspect as _inspect
+                        _events = []
+
+                        class _Parameter(_inspect.Parameter):
+                            @property
+                            def annotation(self):
+                                _events.append(self.name)
+                                if self.kind in (self.VAR_POSITIONAL, self.VAR_KEYWORD):
+                                    raise AssertionError("variadic annotation was inspected")
+                                return super().annotation
+
+                        class _Signature(_inspect.Signature):
+                            @property
+                            def return_annotation(self):
+                                _events.append("return")
+                                return super().return_annotation
+
+                        async def handle(handle_value):
+                            pass
+                        handle.__signature__ = _Signature([
+                            _Parameter("handle_value", _Parameter.POSITIONAL_OR_KEYWORD, annotation=int),
+                        ], return_annotation=str)
+
+                        def inspected(value, *items, **extras):
+                            pass
+                        inspected.__signature__ = _Signature([
+                            _Parameter("value", _Parameter.POSITIONAL_OR_KEYWORD, annotation=int),
+                            _Parameter("items", _Parameter.VAR_POSITIONAL, annotation=int),
+                            _Parameter("extras", _Parameter.VAR_KEYWORD, annotation=int),
+                        ], return_annotation=int)
+
+                        class Owner:
+                            def _get(self):
+                                return 1
+                            def _set(self, property_value):
+                                pass
+                            _get.__signature__ = _Signature([
+                                _Parameter("self", _Parameter.POSITIONAL_OR_KEYWORD),
+                            ], return_annotation=int)
+                            _set.__signature__ = _Signature([
+                                _Parameter("self", _Parameter.POSITIONAL_OR_KEYWORD),
+                                _Parameter("property_value", _Parameter.POSITIONAL_OR_KEYWORD, annotation=int),
+                            ])
+                            value = property(_get, _set)
+
+                        class _Opaque:
+                            def __str__(self):
+                                raise AssertionError("opaque str was called")
+                            def __repr__(self):
+                                raise AssertionError("opaque repr was called")
+                        _opaque = _Opaque()
+                        def opaque(value: _opaque) -> _opaque:
+                            return value
+                    "#},
+                    "annotation_effects",
+                )?;
+                let observed = codegen.annotation_facts.callable("annotation_effects.inspected", CallableKind::Function);
+                assert_eq!(observed.parameters[1].annotation, AnnotationObservation::Uninspected(UninspectedReason::Variadic));
+                Python::attach(|py| {
+                    let mut events = py.import("annotation_effects")?.getattr("_events")?.extract::<Vec<String>>()?;
+                    events.sort();
+                    assert_eq!(events, ["handle_value", "property_value", "return", "return", "value"]);
+                    Ok(())
+                })
+            },
+        ).unwrap();
+    }
+
+    #[test]
+    fn callable_annotation_origins_discard_partial_failed_module_acquisition() {
+        let config = annotation_fixture_config();
+        crate::live_operation::with_session(
+            crate::live_operation::LivePolicy::from_config(&config),
+            |session| {
+                Python::attach(|py| {
+                    let fixture = pyo3::types::PyModule::from_code(
+                        py,
+                        &std::ffi::CString::new(indoc::indoc! {r#"
+                        import types
+                        class Broken(types.ModuleType):
+                            def __getattribute__(self, name):
+                                if name == "__doc__":
+                                    raise RuntimeError("module documentation unavailable")
+                                return super().__getattribute__(name)
+                        bad = Broken("annotation_failed")
+                        exec("class ObservedType: pass\ndef observed(value: 'Any') -> 'Sequence[int]': return value", bad.__dict__)
+                    "#})
+                        .unwrap(),
+                        pyo3::ffi::c_str!("annotation_failure_setup.py"),
+                        pyo3::ffi::c_str!("annotation_failure_setup"),
+                    )?;
+                    let bad = fixture
+                        .getattr("bad")?
+                        .cast_into::<pyo3::types::PyModule>()
+                        .map_err(pyo3::PyErr::from)?;
+                    let mut facts = crate::annotation::AnnotationFacts::default();
+                    let error = session
+                        .inspect_module(&config, &bad, None, &mut facts)
+                        .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("module documentation unavailable")
+                    );
+                    assert_eq!(facts, crate::annotation::AnnotationFacts::default());
+                    let good = pyo3::types::PyModule::from_code(
+                        py,
+                        pyo3::ffi::c_str!("def kept(value: int) -> int: return value"),
+                        pyo3::ffi::c_str!("annotation_kept.py"),
+                        pyo3::ffi::c_str!("annotation_kept"),
+                    )?;
+                    session.inspect_module(&config, &good, None, &mut facts)?;
+                    assert_eq!(facts.callable_count(), 1);
+                    assert_eq!(
+                        facts
+                            .callable("annotation_kept.kept", CallableKind::Function)
+                            .source_member,
+                        "annotation_kept.kept"
+                    );
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+    }
 
     #[test]
     fn execution_accounting_counts_terminal_work_exactly() {
