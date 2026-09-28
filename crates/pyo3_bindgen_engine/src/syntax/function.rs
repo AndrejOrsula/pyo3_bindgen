@@ -28,9 +28,9 @@ const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
 pub(crate) struct Function {
     pub(crate) name: Path,
     pub(crate) typ: FunctionType,
-    parameters: Vec<Parameter>,
-    return_annotation: Type,
-    docstring: Option<String>,
+    pub(super) parameters: Vec<Parameter>,
+    pub(super) return_annotation: Type,
+    pub(super) docstring: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -143,7 +143,7 @@ impl Function {
 
         // Retain an inspection error through fallback construction. In edition 2024,
         // an `if let` scrutinee would be dropped before entering the fallback branch.
-        match Self::inspect_signature(&inspect, function) {
+        let parsed: Result<Self> = match Self::inspect_signature(&inspect, function) {
             Ok(function_signature) => {
                 let mut observations = Vec::new();
                 // Extract the parameters of the function
@@ -306,7 +306,16 @@ impl Function {
                 );
                 Ok(function)
             }
-        }
+        };
+        let parsed = parsed?;
+        crate::live_operation::observe_capture_callable(
+            function,
+            &parsed.name,
+            matches!(parsed.typ, FunctionType::Method { .. }),
+            crate::annotation::CaptureMember::Callable,
+            facts,
+        )?;
+        Ok(parsed)
     }
 
     fn record_annotations(
@@ -1952,27 +1961,14 @@ impl Function {
                 .any(|param| param.annotation.mentions_collection())
     }
 
-    pub(crate) fn generate(
+    /// Allocate the ordinary callable name without lowering its annotations.
+    /// Builder planning and real emission share this exact routine.
+    pub(crate) fn allocate_names(
         &self,
-        cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
-        local_types: &super::LocalTypes,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
-    ) -> Result<FunctionImplementation> {
-        let mut impl_fn = proc_macro2::TokenStream::new();
-
-        // Documentation
-        if cfg.generate_docs {
-            if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
-                impl_fn.extend(quote::quote! {
-                    #[doc = #docstring]
-                });
-            }
-        }
-
-        // Function signature
+    ) -> Result<Option<(syn::Ident, syn::Ident)>> {
         let function_ident: syn::Ident = {
             let name = self.name.name();
             if let Some(ident) =
@@ -2036,8 +2032,58 @@ impl Function {
                         self.name
                     ),
                 );
-                return Ok(FunctionImplementation::empty_function());
+                return Ok(None);
             }
+        };
+        let method_ident = match self.typ {
+            FunctionType::Method {
+                typ: MethodType::Callable,
+                ..
+            } => name_allocator.allocate("call"),
+            FunctionType::Method {
+                typ: MethodType::Constructor,
+                ..
+            } => name_allocator.allocate("new"),
+            _ => function_ident.clone(),
+        };
+        if !matches!(
+            self.typ,
+            FunctionType::Method {
+                typ: MethodType::Unknown,
+                ..
+            }
+        ) {
+            name_allocator.record_resolution(self.name.name(), &method_ident);
+        }
+        Ok(Some((function_ident, method_ident)))
+    }
+
+    pub(crate) fn generate(
+        &self,
+        cfg: &Config,
+        name_allocator: &mut super::naming::NameAllocator,
+        local_types: &super::LocalTypes,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        import_mode: &ImportMode,
+        call_builders: bool,
+    ) -> Result<FunctionImplementation> {
+        let mut impl_fn = proc_macro2::TokenStream::new();
+
+        // Documentation
+        if cfg.generate_docs {
+            if let Some(mut docstring) = self.docstring.clone() {
+                crate::utils::text::format_docstring(&mut docstring);
+                impl_fn.extend(quote::quote! {
+                    #[doc = #docstring]
+                });
+            }
+        }
+
+        // Function signature
+        let Some((function_ident, method_ident)) =
+            self.allocate_names(name_allocator, diagnostics, import_mode)?
+        else {
+            return Ok(FunctionImplementation::empty_function());
         };
         let param_idents: Vec<syn::Ident> = self
             .parameters
@@ -2050,7 +2096,7 @@ impl Function {
             })
             .collect::<Result<Vec<_>>>()?;
         // Pre-process parameters that require it
-        let param_preprocessing: proc_macro2::TokenStream = self
+        let param_preprocessing: Vec<proc_macro2::TokenStream> = self
             .parameters
             .iter()
             .zip(param_idents.iter())
@@ -2076,17 +2122,11 @@ impl Function {
             .return_annotation
             .clone()
             .into_rs_owned_observed(local_types);
-        // The actual Rust identifier the method is emitted under. For an instance
-        // method it is `function_ident`; a callable is renamed to `call`. Captured
-        // here so the external-IR inherent forwarder (below) can name the trait
-        // method it delegates to.
-        let mut method_ident = function_ident.clone();
         let fn_contract = match &self.typ {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod,
                 ..
             } => {
-                name_allocator.record_resolution(self.name.name(), &function_ident);
                 quote::quote! {
                     fn #function_ident<'py>(
                         &self,
@@ -2099,9 +2139,7 @@ impl Function {
                 typ: MethodType::Callable,
                 ..
             } => {
-                let call_fn_ident = name_allocator.allocate("call");
-                name_allocator.record_resolution(self.name.name(), &call_fn_ident);
-                method_ident = call_fn_ident.clone();
+                let call_fn_ident = &method_ident;
                 quote::quote! {
                     fn #call_fn_ident<'py>(
                         &self,
@@ -2114,15 +2152,7 @@ impl Function {
                 typ: MethodType::Constructor,
                 ..
             } => {
-                // The `new`/`call` slots are allocated on demand here, after any
-                // deduplication has already dropped inherited members. A base with an
-                // instance method literally named `new` therefore keeps this constructor at
-                // `new1` on the flat build but frees the `new` slot on a deduplicated
-                // subclass -- cosmetic only: `T::new(..)` binds the constructor and
-                // `x.new(..)` the instance method regardless of the allocated name.
-                let new_fn_ident = name_allocator.allocate("new");
-                name_allocator.record_resolution(self.name.name(), &new_fn_ident);
-                method_ident = new_fn_ident.clone();
+                let new_fn_ident = &method_ident;
                 quote::quote! {
                     pub fn #new_fn_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -2131,15 +2161,6 @@ impl Function {
                 }
             }
             _ => {
-                if !matches!(
-                    self.typ,
-                    FunctionType::Method {
-                        typ: MethodType::Unknown,
-                        ..
-                    }
-                ) {
-                    name_allocator.record_resolution(self.name.name(), &function_ident);
-                }
                 quote::quote! {
                     pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
@@ -2386,7 +2407,7 @@ impl Function {
         impl_fn.extend(quote::quote! {
             {
                 #maybe_extract_py
-                #param_preprocessing
+                #(#param_preprocessing)*
                 ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
                     &#call?
                 )?)
@@ -2398,6 +2419,37 @@ impl Function {
         let forwarder_return = return_type.tokens.clone();
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
+            call_builder: call_builders.then(|| super::call_builder::CallShape {
+                parameters: self
+                    .parameters
+                    .iter()
+                    .zip(param_preprocessing)
+                    .map(
+                        |(parameter, preprocessing)| super::call_builder::CallParameter {
+                            python_name: parameter.name.as_py().to_owned(),
+                            kind: parameter.kind,
+                            has_default: parameter.has_default,
+                            preprocessing,
+                        },
+                    )
+                    .collect(),
+                dispatcher: function_dispatcher,
+                method: self.name.name().as_py().to_owned(),
+                receiver: matches!(
+                    self.typ,
+                    FunctionType::Method {
+                        typ: MethodType::InstanceMethod | MethodType::Callable,
+                        ..
+                    }
+                ),
+                direct: matches!(
+                    self.typ,
+                    FunctionType::Method {
+                        typ: MethodType::Constructor | MethodType::Callable,
+                        ..
+                    }
+                ),
+            }),
             member: self.name.clone(),
             kind: MemberKind::Callable(match &self.typ {
                 FunctionType::Function => crate::annotation::CallableKind::Function,
@@ -2457,11 +2509,11 @@ impl Function {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-struct Parameter {
-    name: Ident,
-    kind: ParameterKind,
-    annotation: Type,
-    has_default: bool,
+pub(super) struct Parameter {
+    pub(super) name: Ident,
+    pub(super) kind: ParameterKind,
+    pub(super) annotation: Type,
+    pub(super) has_default: bool,
 }
 
 impl PartialEq for Parameter {
@@ -2581,6 +2633,7 @@ mod tests {
                     &super::super::LocalTypes::default(),
                     &mut Vec::new(),
                     &mode,
+                    false,
                 )
                 .unwrap();
             match generated {

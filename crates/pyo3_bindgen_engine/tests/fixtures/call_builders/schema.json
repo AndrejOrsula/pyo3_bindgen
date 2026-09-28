@@ -1,0 +1,312 @@
+{
+  "modules": [
+    {
+      "name": "builder_probe",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "builder_probe.describe",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "required",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "Optional[str]",
+              "has_default": true
+            },
+            {
+              "name": "tag",
+              "kind": "KeywordOnly",
+              "annotation": "str",
+              "has_default": true
+            },
+            {
+              "name": "raw",
+              "kind": "KeywordOnly",
+              "annotation": "Any",
+              "has_default": true
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "builder_probe.accept",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "required",
+              "kind": "PositionalOrKeyword",
+              "annotation": "Any",
+              "has_default": false
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "builder_probe.bump",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "values",
+              "kind": "PositionalOrKeyword",
+              "annotation": "List[int]",
+              "has_default": true
+            }
+          ],
+          "return_type": "int"
+        },
+        {
+          "name": "builder_probe.shape",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "first",
+              "kind": "PositionalOnly",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "second",
+              "kind": "PositionalOnly",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "named",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "args",
+              "kind": "VarPositional",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "required",
+              "kind": "KeywordOnly",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "option",
+              "kind": "KeywordOnly",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "kwargs",
+              "kind": "VarKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "builder_probe.required_shape",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "first",
+              "kind": "PositionalOnly",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "named",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "required",
+              "kind": "KeywordOnly",
+              "annotation": "int",
+              "has_default": false
+            },
+            {
+              "name": "kwargs",
+              "kind": "VarKeyword",
+              "annotation": "int",
+              "has_default": false
+            }
+          ],
+          "return_type": "str"
+        },
+        {
+          "name": "builder_probe.sparse_operator",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "location",
+              "kind": "KeywordOnly",
+              "annotation": "List[int]",
+              "has_default": true
+            },
+            {
+              "name": "rotation",
+              "kind": "KeywordOnly",
+              "annotation": "List[int]",
+              "has_default": true
+            },
+            {
+              "name": "scale",
+              "kind": "KeywordOnly",
+              "annotation": "List[int]",
+              "has_default": true
+            },
+            {
+              "name": "visible",
+              "kind": "KeywordOnly",
+              "annotation": "bool",
+              "has_default": true
+            },
+            {
+              "name": "label",
+              "kind": "KeywordOnly",
+              "annotation": "str",
+              "has_default": true
+            }
+          ],
+          "return_type": "str"
+        }
+      ],
+      "classes": [
+        {
+          "name": "builder_probe.Receiver",
+          "methods": [
+            {
+              "name": "builder_probe.Receiver.__init__",
+              "kind": {
+                "Method": {
+                  "method_type": "Constructor"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "offset",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": ""
+            },
+            {
+              "name": "builder_probe.Receiver.read",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "required",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "Optional[str]",
+                  "has_default": true
+                },
+                {
+                  "name": "tag",
+                  "kind": "KeywordOnly",
+                  "annotation": "str",
+                  "has_default": true
+                },
+                {
+                  "name": "raw",
+                  "kind": "KeywordOnly",
+                  "annotation": "Any",
+                  "has_default": true
+                }
+              ],
+              "return_type": "str"
+            },
+            {
+              "name": "builder_probe.Receiver.__call__",
+              "kind": {
+                "Method": {
+                  "method_type": "Callable"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            },
+            {
+              "name": "builder_probe.Receiver.static",
+              "kind": {
+                "Method": {
+                  "method_type": "Static"
+                }
+              },
+              "params": [
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            },
+            {
+              "name": "builder_probe.Receiver.kind",
+              "kind": {
+                "Method": {
+                  "method_type": "Class"
+                }
+              },
+              "params": [
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "str",
+                  "has_default": true
+                }
+              ],
+              "return_type": "str"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

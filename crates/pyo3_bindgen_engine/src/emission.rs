@@ -148,6 +148,7 @@ fn select_live_candidate<T>(
 /// later `Codegen` mutation.
 #[derive(Debug, Clone)]
 pub(crate) struct EmissionPolicy {
+    generation_options: crate::GenerationOptions,
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
@@ -159,6 +160,7 @@ pub(crate) struct EmissionPolicy {
 impl EmissionPolicy {
     pub(crate) const fn new(token_stream_metadata: bool) -> Self {
         Self {
+            generation_options: crate::GenerationOptions::new(),
             token_stream_metadata,
             python_metadata: None,
             operation_id: None,
@@ -170,6 +172,15 @@ impl EmissionPolicy {
 
     pub(crate) fn token_stream_metadata(&self) -> bool {
         self.token_stream_metadata
+    }
+
+    pub(crate) fn with_generation_options(mut self, options: crate::GenerationOptions) -> Self {
+        self.generation_options = options;
+        self
+    }
+
+    pub(crate) fn generation_options(&self) -> &crate::GenerationOptions {
+        &self.generation_options
     }
 
     pub(crate) const fn with_analysis(mut self) -> Self {
@@ -290,6 +301,7 @@ pub(crate) fn emit_candidates(
         // authoritative selector. The proof-based early-winner optimization is intentionally
         // not performed here.
         let flat_policy = EmissionPolicy::new(policy.token_stream_metadata())
+            .with_generation_options(policy.generation_options().clone())
             .with_python_metadata(policy.python_metadata())
             .with_operation_id(policy.operation_id());
         let flat = emit_candidate(flat, &flat_policy, "flat");
@@ -337,7 +349,16 @@ pub(crate) fn emit_plan(
             &mut generation_diagnostics,
             &mut generation_stats,
             plan.inherited_members(),
-        );
+        )
+        .with_builder_names(if policy.generation_options().call_builders() {
+            Some(crate::syntax::class::BuilderNames::build(
+                cfg,
+                plan.all_classes(),
+                plan.import_mode(),
+            )?)
+        } else {
+            None
+        });
         graph
             .modules()
             .iter()

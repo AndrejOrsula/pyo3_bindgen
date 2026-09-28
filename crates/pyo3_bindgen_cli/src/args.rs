@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
     author,
     version,
     about,
-    after_help = "Environment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
+    after_help = "Trusted capture: pyo3_bindgen capture saves a portable external-IR envelope; see pyo3_bindgen capture --help for strict/partial policy and text delivery.\n\nEnvironment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
 )]
 pub struct CliArgs {
     #[command(flatten)]
@@ -23,18 +23,31 @@ pub struct CliArgs {
     #[arg(long, conflicts_with = "check")]
     /// Retain and synchronize byte-identical output files instead of replacing them
     write_if_changed: bool,
+    #[arg(long)]
+    /// Add typed call builders whose unused optional arguments keep Python defaults
+    call_builders: bool,
     #[command(flatten)]
     analysis: AnalysisArgs,
 }
 
 impl CliArgs {
-    pub(crate) fn into_parts(self) -> (Args, usize, bool, bool, AnalysisArgs) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Args,
+        usize,
+        bool,
+        bool,
+        AnalysisArgs,
+        pyo3_bindgen::GenerationOptions,
+    ) {
         (
             self.args,
             self.max_ir_bytes,
             self.strict_completeness,
             self.write_if_changed,
             self.analysis,
+            pyo3_bindgen::GenerationOptions::new().with_call_builders(self.call_builders),
         )
     }
 }

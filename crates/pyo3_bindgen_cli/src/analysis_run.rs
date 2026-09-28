@@ -187,12 +187,14 @@ struct InputContext {
     sha256: String,
     byte_limit: usize,
     warnings: Vec<String>,
+    capture_metadata: crate::input::CaptureMetadata,
 }
 
 fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>) {
     if let Some(input) = input {
         attach_external_ir_provenance(report, input.bytes, &input.sha256, input.byte_limit);
         attach_external_ir_warnings(report, &input.warnings);
+        input.capture_metadata.attach(report);
     }
 }
 
@@ -224,6 +226,7 @@ pub(crate) fn run(
     strict: bool,
     write_if_changed: bool,
     analysis: AnalysisArgs,
+    options: pyo3_bindgen::GenerationOptions,
 ) -> CliOutcome {
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
@@ -241,7 +244,14 @@ pub(crate) fn run(
     );
     let _entered = span.enter();
     tracing::info!(operation_id = "unavailable", "CLI run started");
-    let outcome = run_inner(args, max_ir_bytes, strict, write_if_changed, analysis);
+    let outcome = run_inner(
+        args,
+        max_ir_bytes,
+        strict,
+        write_if_changed,
+        analysis,
+        options,
+    );
     span.record("operation_id", outcome.operation_id());
     let code = outcome
         .failure()
@@ -282,6 +292,7 @@ fn run_inner(
     strict: bool,
     write_if_changed: bool,
     analysis: AnalysisArgs,
+    options: pyo3_bindgen::GenerationOptions,
 ) -> CliOutcome {
     let output = match args.output_target() {
         Ok(output) => output,
@@ -327,7 +338,7 @@ fn run_inner(
     };
     let mut config = args.config();
     config.strict_completeness = strict;
-    let mut codegen = Codegen::new(config);
+    let mut codegen = Codegen::new(config).with_generation_options(options);
     let mut input = None;
     if let Some(target) = publication.ir_target() {
         let snapshot = match input::read_external_schema_snapshot(&publication, max_ir_bytes) {
@@ -351,12 +362,14 @@ fn run_inner(
             sha256,
             byte_limit,
             compatibility_warnings,
+            capture_metadata,
         } = snapshot;
         input = Some(InputContext {
             bytes: raw_bytes.len(),
             sha256,
             byte_limit,
             warnings: compatibility_warnings,
+            capture_metadata,
         });
         codegen = match context
             .and_then(|context| codegen.modules_from_ir_with_source_context(schema, context))

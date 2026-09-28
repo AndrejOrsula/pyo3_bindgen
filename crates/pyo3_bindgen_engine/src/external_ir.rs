@@ -61,6 +61,12 @@ impl ExternalIrState {
     }
 
     pub(crate) fn resources(&self) -> Result<crate::resource::StructuralResources> {
+        Self::schema_resources(&self.schema)
+    }
+
+    pub(crate) fn schema_resources(
+        schema: &SchemaIr,
+    ) -> Result<crate::resource::StructuralResources> {
         fn annotation_shape(annotation: &str) -> (usize, usize) {
             let mut nodes = 1;
             let mut depth = 1usize;
@@ -164,8 +170,7 @@ impl ExternalIrState {
             ..crate::resource::StructuralResources::default()
         };
         let mut classes = HashMap::default();
-        let mut pending = self
-            .schema
+        let mut pending = schema
             .modules
             .iter()
             .map(|module| (module, 1usize))

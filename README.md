@@ -257,6 +257,67 @@ Run `cargo run` again. Missing keys and incompatible types produce `PyErr` value
 that callers can propagate with `?` or handle. Keep repeated application-specific
 conversions in a handwritten wrapper; regenerate the bindings after source changes.
 
+### Omitting Python default arguments
+
+Enable call builders to supply only selected optional arguments. Keep the live
+tutorial's `Cargo.toml`, and replace `tutorial.py` with:
+
+```py
+def greet(name: str, prefix: str = "Hello") -> str:
+    return f"{prefix}, {name}!"
+```
+
+Select `GenerationOptions` in `build.rs`:
+
+```rs
+use pyo3_bindgen::{Codegen, Config, GenerationOptions};
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=tutorial.py");
+    for name in ["PYO3_PYTHON", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    Codegen::new(Config::builder().generate_dependencies(false).traverse_submodules(false).build())
+        .with_generation_options(GenerationOptions::new().with_call_builders(true))
+        .module_from_str(&std::fs::read_to_string("tutorial.py")?, "tutorial")?
+        .build_if_changed(output)?;
+    Ok(())
+}
+```
+
+Use the generated builder in `src/main.rs`:
+
+```rs
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::greet_builder(py, "Ada")?.call()?, "Hello, Ada!");
+        assert_eq!(tutorial::greet_builder(py, "Ada")?.with_prefix("Hi")?.call()?, "Hi, Ada!");
+        Ok(())
+    })
+}
+```
+
+Run `cargo run`. The ordinary `greet(py, name, prefix)` remains available. Entry
+points take required arguments; consuming setters supply optional or variadic
+arguments; `call` invokes Python using its current defaults. For an Optional
+parameter, omitting its setter differs from supplying Rust `None`, which sends
+Python `None`. Conversions happen in the entry point or setter and may execute
+Python. Builders own their converted values and method receivers, but remain
+within the current Python attachment and cannot move between threads.
+
+The CLI selects the same behavior with `--call-builders`, for live input or IR.
+Names gain numeric suffixes when they collide with existing generated members.
+Positional-only arguments must form a contiguous supplied prefix; nonempty
+`*args` require every preceding positional slot. Duplicate typed/raw keywords
+fail before the target call. See the [builder contract](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-call-builders)
+for inheritance and naming rules.
+
 ### <a href="#-option-2-procedural-macros-experimental"><img src="https://www.svgrepo.com/show/269868/lab.svg" width="16" height="16"></a> Option 2: Procedural macros (experimental)
 
 As an alternative to build scripts, you can use procedural macros to generate the bindings in-place. First, add `pyo3_bindgen` as a **regular dependency** to your [`Cargo.toml`](https://doc.rust-lang.org/cargo/reference/manifest.html) manifest and enable the `macros` feature. Add `pyo3` directly because the generated paths refer to that crate.
@@ -383,6 +444,89 @@ codes and scope. Reusable process integrations call `run_cli_outcome` for rich
 receipts; `pyo3_bindgen_cli::run_cli_detailed` keeps its legacy return type through
 explicit conversion.
 
+### Capturing and replaying Python interfaces
+
+Capture a trusted Python interface once, review the JSON, then generate Rust from
+that document. Capture imports and introspects Python with the process's privileges.
+Replay through `--ir` does not execute Python; the generator still has its normal
+PyO3 build/link requirements, and calling the generated bindings needs the actual
+Python module at runtime.
+
+In a new Rust binary crate using edition 2021 or 2024, add:
+
+```toml
+[dependencies]
+pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
+```
+
+Create `captured_tutorial.py` beside `Cargo.toml`:
+
+```py
+def answer(value: int = 40, *, offset: int = 2) -> int:
+    return value + offset
+```
+
+With the CLI installed, capture this module from the crate directory:
+
+```sh
+env PYTHONPATH=. pyo3_bindgen capture --module-name captured_tutorial --no-traverse-submodules --allow-partial --output capture.json
+```
+
+Strict capture is the default and refuses output when discovery or representation
+is incomplete. This example explicitly permits partial capture because older
+interpreters cannot inspect the overload registry, even for this small module.
+Review `extensions["pyo3_bindgen.capture"].assessment`: `discovery.complete`
+describes source discovery, while `representation.complete` and `losses` describe
+what the IR could retain. An IR generation success does not recover lost source
+semantics. Keep the reviewed capture and a producer-owned environment lock with
+the application; the manifest describes the producer's environment but does not
+recreate or authenticate it. `--distribution NAME` records selected installed
+distribution versions, and `--provenance KEY=VALUE` records explicit caller facts.
+
+Generate the Rust file and a separate replay report:
+
+```sh
+pyo3_bindgen --ir capture.json --call-builders --output src/bindings.rs --report replay-report.json
+```
+
+Replay checks the manifest's association with the decoded schema and reports
+producer losses separately from actual generation completeness. Its configuration
+comes from the replay command, so `--call-builders` is selected here independently
+of capture. Existing `--deny-warnings` and `--warning-budget` policies can reject
+capture warnings before publishing Rust. Capture stdout contains JSON; replay
+stdout contains Rust when no output file is requested. Both file workflows support
+`--check` and `--write-if-changed`. Capture's default inclusive byte cap is 64 MiB;
+set `--max-capture-bytes` explicitly to change it.
+
+Create `src/main.rs`:
+
+```rs
+include!("bindings.rs");
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        assert_eq!(captured_tutorial::answer_builder(py)?.call()?, 42);
+        assert_eq!(
+            captured_tutorial::answer_builder(py)?.with_value(7)?.with_offset(3)?.call()?,
+            10,
+        );
+        Ok(())
+    })
+}
+```
+
+Run with the original module on Python's import path:
+
+```sh
+env PYTHONPATH=. cargo run
+```
+
+The captured interface contains no embedded implementation. Python owns the
+default values used by omitted builder arguments. The executable tutorial tests
+capture, replay with Python startup unavailable, and both consumer editions.
+See the [capture and replay contract](docs/EXTERNAL_IR_LOWERING_CONTRACT.md)
+for supported representations and metadata compatibility.
+
 ### Environment diagnosis
 
 Use `doctor` to inspect generator/PyO3/compiler versions, the build target and
@@ -508,7 +652,7 @@ Cargo's
 track the declared schema path and environment variable; the generated output
 comparison happens only when the build script runs. Keep this schema, the
 application's `Cargo.lock`, and the producer's input/environment lock under version
-control. The repository compiles and runs all three tutorials from their exact
+control. The repository compiles and runs these tutorials from their exact
 documented snippets. Tests also check unchanged inputs, an environment-selected
 equivalent schema, changed schema contents, and live source/environment changes.
 
@@ -530,7 +674,7 @@ responsibility. Release packaging uses a shared, linkable CPython because static
 can fail while linking the procedural macro before generation begins.
 
 The CLI emits structured lifecycle, source, generation, lock, report, and artifact
-events through `tracing`. Engine warnings remain visible by default. Set `RUST_LOG`
+events through `tracing`. Engine and capture-replay warnings remain visible by default. Set `RUST_LOG`
 to inspect phase timings and fields without mixing telemetry into generated STDOUT:
 
 ```bash

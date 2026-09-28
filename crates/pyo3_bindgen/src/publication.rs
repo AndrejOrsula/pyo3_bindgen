@@ -10,7 +10,7 @@ use std::{fs::File, io::Write, path::PathBuf};
 pub use engine::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure,
 };
-use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact};
+use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact, TextArtifact};
 pub use engine::{ExitClass, IrArtifactOpenError, OperationCode, OperationFailure, RunFailure};
 
 mod analysis;
@@ -274,13 +274,22 @@ impl Session {
         artifact: &RustArtifact,
         accepted: bool,
     ) -> Result<ArtifactStatus, OperationFailure> {
+        self.check_text_output(artifact.as_text(), accepted)
+    }
+
+    /// Check exact text bytes under the same path and caller-policy guards as Rust output.
+    pub fn check_text_output(
+        &mut self,
+        artifact: &TextArtifact,
+        accepted: bool,
+    ) -> Result<ArtifactStatus, OperationFailure> {
         self.begin_output(true, true, false)?;
         let status = self
             .inner
-            .check_output(artifact)
+            .check_text_output(artifact)
             .map_err(|message| OperationFailure::new(OperationCode::OutputCheckFailed, message))?;
         if accepted && status == ArtifactStatus::Current {
-            self.state.output = engine::DeliveryState::Verified(receipt(
+            self.state.output = engine::DeliveryState::Verified(text_receipt(
                 artifact,
                 engine::DeliveryKind::OutputFile,
                 self.output_path(),
@@ -291,8 +300,13 @@ impl Session {
 
     /// Publish the output file and retain its receipt, including uncertain/durability failures.
     pub fn publish_output(&mut self, artifact: &RustArtifact) -> Result<(), OperationFailure> {
+        self.publish_text_output(artifact.as_text())
+    }
+
+    /// Publish exact text without parsing or formatting, retaining actual delivery evidence.
+    pub fn publish_text_output(&mut self, artifact: &TextArtifact) -> Result<(), OperationFailure> {
         self.begin_output(false, true, false)?;
-        let attempt = self.inner.publish_output(artifact);
+        let attempt = self.inner.publish_text_output(artifact);
         if matches!(attempt.delivery, engine::DeliveryState::Published(_)) {
             self.output_update = Some(ArtifactUpdate::Replaced);
         }
@@ -307,8 +321,16 @@ impl Session {
         &mut self,
         artifact: &RustArtifact,
     ) -> Result<ArtifactUpdate, OperationFailure> {
+        self.publish_text_output_if_changed(artifact.as_text())
+    }
+
+    /// Synchronize equal text without replacement, or atomically publish changed bytes.
+    pub fn publish_text_output_if_changed(
+        &mut self,
+        artifact: &TextArtifact,
+    ) -> Result<ArtifactUpdate, OperationFailure> {
         self.begin_output(false, true, true)?;
-        let (attempt, update) = self.inner.publish_output_if_changed(artifact);
+        let (attempt, update) = self.inner.publish_text_output_if_changed(artifact);
         self.state.output = attempt.delivery;
         self.output_update = update;
         match attempt.failure {
@@ -334,6 +356,24 @@ impl Session {
         artifact: &RustArtifact,
         writer: &mut W,
     ) -> Result<(), OperationFailure> {
+        self.write_text_stdout_labeled(artifact.as_text(), writer, "generated bindings")
+    }
+
+    /// Write exact text to the selected stdout writer, preserving uncertain-prefix failures.
+    pub fn write_text_stdout<W: Write>(
+        &mut self,
+        artifact: &TextArtifact,
+        writer: &mut W,
+    ) -> Result<(), OperationFailure> {
+        self.write_text_stdout_labeled(artifact, writer, "output")
+    }
+
+    fn write_text_stdout_labeled<W: Write>(
+        &mut self,
+        artifact: &TextArtifact,
+        writer: &mut W,
+        label: &str,
+    ) -> Result<(), OperationFailure> {
         self.begin_output(false, false, false)?;
         self.inner.revalidate().map_err(|error| {
             OperationFailure::new(
@@ -343,7 +383,7 @@ impl Session {
         })?;
         if let Err(error) = writer.write_all(artifact.bytes()) {
             let message = format!(
-                "Failed to write generated bindings to stdout; a prefix may have been delivered: {error}"
+                "Failed to write {label} to stdout; a prefix may have been delivered: {error}"
             );
             self.state.output = engine::DeliveryState::PossiblyPublished {
                 kind: engine::DeliveryKind::StandardOutput,
@@ -356,7 +396,7 @@ impl Session {
                 message,
             ));
         }
-        self.state.output = engine::DeliveryState::Published(receipt(
+        self.state.output = engine::DeliveryState::Published(text_receipt(
             artifact,
             engine::DeliveryKind::StandardOutput,
             None,
@@ -460,6 +500,14 @@ impl Session {
 
 fn receipt(
     artifact: &RustArtifact,
+    kind: engine::DeliveryKind,
+    path: Option<PathBuf>,
+) -> engine::DeliveryReceipt {
+    text_receipt(artifact.as_text(), kind, path)
+}
+
+fn text_receipt(
+    artifact: &TextArtifact,
     kind: engine::DeliveryKind,
     path: Option<PathBuf>,
 ) -> engine::DeliveryReceipt {

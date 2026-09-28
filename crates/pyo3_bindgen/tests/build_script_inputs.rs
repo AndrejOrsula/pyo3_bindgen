@@ -260,3 +260,26 @@ fn documented_dynamic_consumer_extracts_and_rejects_mismatched_values() {
     .unwrap();
     run(&mut consumer, &[]);
 }
+
+#[test]
+fn documented_builder_consumer_omits_and_supplies_python_defaults() {
+    let Some(root) = bounded_consumer::workspace_root("documented_builder_consumer") else {
+        return;
+    };
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&readme, "Option 1: Build script");
+    let builders = section(&readme, "### Omitting Python default arguments");
+    let mut consumer = consumer(
+        &root,
+        "documented_builder_consumer",
+        snippet(live, "toml", 0),
+        snippet(builders, "rs", 0),
+        snippet(builders, "rs", 1),
+    );
+    fs::write(
+        consumer.path().join("tutorial.py"),
+        snippet(builders, "py", 0),
+    )
+    .unwrap();
+    run(&mut consumer, &[]);
+}

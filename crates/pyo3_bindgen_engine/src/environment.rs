@@ -39,11 +39,13 @@ impl BuildInfo {
     }
 }
 
-/// PyO3's build-time host selection and target ABI/link configuration.
+/// PyO3's resolved interpreter configuration and target ABI/link configuration.
 ///
 /// A historical executable or library path need not exist on the running machine.
-/// Host interpreter version and target ABI version may differ, particularly with
-/// stable-ABI or cross builds. Neither identifies a PATH executable at runtime.
+/// Native discovery records the build interpreter; cross, configuration-file and
+/// interpreter-free stable-ABI builds need not detect a host interpreter. The
+/// configured version and target ABI version may differ. Neither identifies a
+/// PATH executable at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PythonBuildInfo {
     implementation: &'static str,
@@ -62,11 +64,14 @@ pub struct PythonBuildInfo {
 }
 
 impl PythonBuildInfo {
-    /// Build-host interpreter implementation selected by PyO3.
+    /// Interpreter implementation in PyO3's resolved build configuration.
     pub const fn implementation(&self) -> &'static str {
         self.implementation
     }
-    /// Build-host interpreter major/minor version, not the target ABI minimum.
+    /// Interpreter major/minor version in PyO3's resolved build configuration.
+    ///
+    /// This can describe the detected build interpreter or a supplied/default
+    /// configuration. Use [`Self::target_version`] for the target ABI minimum.
     pub const fn version(&self) -> (u8, u8) {
         self.version
     }

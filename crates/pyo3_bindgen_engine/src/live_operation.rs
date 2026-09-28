@@ -456,6 +456,68 @@ impl<'py> LiveSession<'py> {
         })
     }
 
+    /// Read only portable runtime fields and explicitly selected distribution versions.
+    pub(crate) fn capture_environment(
+        &self,
+        distributions: &[String],
+        budget: &crate::resource::BudgetTracker,
+    ) -> Result<(
+        crate::capture::CaptureRuntime,
+        Vec<crate::capture::CapturePackage>,
+    )> {
+        let version = self.py.version_info();
+        let runtime = crate::capture::CaptureRuntime {
+            implementation: if cfg!(PyPy) {
+                "pypy"
+            } else if cfg!(GraalPy) {
+                "graalpy"
+            } else {
+                "cpython"
+            },
+            version: (version.major, version.minor, version.patch),
+            suffix: version
+                .suffix
+                .filter(|suffix| {
+                    suffix.len() <= 64
+                        && suffix
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b".+-_".contains(&byte))
+                })
+                .map(str::to_owned),
+            free_threaded_build: cfg!(Py_GIL_DISABLED),
+        };
+        let lookup = if distributions.is_empty() {
+            None
+        } else {
+            self.py
+                .import("importlib.metadata")
+                .and_then(|module| module.getattr("version"))
+                .ok()
+        };
+        let mut packages = Vec::new();
+        for distribution in distributions {
+            crate::syntax::capture::checkpoint(budget)?;
+            let version = lookup
+                .as_ref()
+                .and_then(|lookup| lookup.call1((distribution,)).ok())
+                .and_then(|value| {
+                    let value = value.cast::<pyo3::types::PyString>().ok()?.to_str().ok()?;
+                    (!value.is_empty()
+                        && value.len() <= 4096
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b".!+-_".contains(&byte)))
+                    .then(|| value.to_owned())
+                });
+            packages.push(crate::capture::CapturePackage {
+                distribution: distribution.clone(),
+                version,
+            });
+        }
+        crate::syntax::capture::checkpoint(budget)?;
+        Ok((runtime, packages))
+    }
+
     /// Acquire every live-only value needed by pure normalization and planning.
     pub(crate) fn generation_context(
         &self,
@@ -481,6 +543,100 @@ impl<'py> LiveSession<'py> {
             import_prefixes: ImportPrefixes::new(entries)?,
         })
     }
+}
+
+/// Record only bounded ownership shape, never an arbitrary Python spelling.
+pub(crate) fn observe_capture_definition(
+    value: &Bound<'_, pyo3::types::PyAny>,
+    path: &Path,
+    class_member: bool,
+    facts: &mut crate::annotation::AnnotationFacts,
+) {
+    use crate::annotation::{CaptureKey, CaptureMember, CaptureObservation};
+    let Some(capture) = facts.capture_mut() else {
+        return;
+    };
+    capture.observations.insert(
+        CaptureKey {
+            path: path.to_py(),
+            member: CaptureMember::Definition,
+        },
+        CaptureObservation {
+            ownership: capture_qualified_ownership(value, class_member),
+            overloads: None,
+        },
+    );
+}
+
+fn capture_qualified_ownership(
+    value: &Bound<'_, pyo3::types::PyAny>,
+    class_member: bool,
+) -> crate::annotation::QualifiedOwnership {
+    use crate::annotation::QualifiedOwnership;
+    value
+        .getattr(pyo3::intern!(value.py(), "__qualname__"))
+        .ok()
+        .and_then(|name| {
+            let name = name.cast::<pyo3::types::PyString>().ok()?;
+            let name = name.to_str().ok()?;
+            if name.is_empty() || name.len() > 4096 {
+                return None;
+            }
+            Some(if name.matches('.').count() <= usize::from(class_member) {
+                QualifiedOwnership::FitsBinding
+            } else {
+                QualifiedOwnership::Nested
+            })
+        })
+        .unwrap_or(QualifiedOwnership::Unavailable)
+}
+
+/// Additional trusted inspection exists only when capture was enabled before registration.
+pub(crate) fn observe_capture_callable(
+    value: &Bound<'_, pyo3::types::PyAny>,
+    path: &Path,
+    class_member: bool,
+    member: crate::annotation::CaptureMember,
+    facts: &mut crate::annotation::AnnotationFacts,
+) -> Result<()> {
+    use crate::annotation::{CaptureKey, CaptureObservation, OverloadObservation};
+    if facts.capture().is_none() {
+        return Ok(());
+    }
+    let inspection = crate::runtime_sentinels::optional_attr(
+        value.py(),
+        crate::runtime_sentinels::StdlibModule::Typing,
+        "get_overloads",
+    )?;
+    let observation = match inspection {
+        None => OverloadObservation::Unavailable,
+        Some(inspection) => match inspection.call1((value,)) {
+            Ok(overloads) => overloads.cast_exact::<pyo3::types::PyList>().map_or(
+                OverloadObservation::Unreadable,
+                |overloads| {
+                    if overloads.is_empty() {
+                        OverloadObservation::Empty
+                    } else {
+                        OverloadObservation::Present
+                    }
+                },
+            ),
+            Err(_) => OverloadObservation::Unreadable,
+        },
+    };
+    if let Some(capture) = facts.capture_mut() {
+        capture.observations.insert(
+            CaptureKey {
+                path: path.to_py(),
+                member,
+            },
+            CaptureObservation {
+                ownership: capture_qualified_ownership(value, class_member),
+                overloads: Some(observation),
+            },
+        );
+    }
+    Ok(())
 }
 
 fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::ffi::CString> {
@@ -555,6 +711,123 @@ pub(crate) fn with_preloaded<'py, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_disabled_metadata_performs_no_python_attribute_reads() {
+        with_session(LivePolicy::from_config(&Config::default()), |session| {
+            let py = session.py;
+            let fixture = pyo3::types::PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!("reads = []\nclass Bomb:\n    def __getattribute__(self, name):\n        reads.append(name)\n        raise RuntimeError('must not inspect')\nvalue = Bomb()\n"),
+                pyo3::ffi::c_str!("capture_disabled.py"),
+                pyo3::ffi::c_str!("capture_disabled"),
+            )?;
+            let value = fixture.getattr("value")?;
+            let mut facts = crate::annotation::AnnotationFacts::default();
+            let path = Path::from_py("capture_disabled.value");
+            observe_capture_definition(&value, &path, false, &mut facts);
+            observe_capture_callable(
+                &value,
+                &path,
+                false,
+                crate::annotation::CaptureMember::Callable,
+                &mut facts,
+            )?;
+            assert_eq!(fixture.getattr("reads")?.len()?, 0);
+            assert!(facts.capture().is_none());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn capture_metadata_failure_keeps_unknowns_and_restores_mutations_on_error() {
+        use crate::annotation::{
+            CaptureKey, CaptureMember, OverloadObservation, QualifiedOwnership,
+        };
+        #[cfg(not(any(PyPy, GraalPy)))]
+        Python::initialize();
+        Python::attach(|py| {
+            let _permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            prime(py).unwrap();
+            let inspect = py.import("inspect").unwrap();
+            let typing = py.import("typing").unwrap();
+            let signature = inspect.getattr("signature").unwrap();
+            let overloads = typing.getattr("get_overloads").ok();
+            let mut facts = crate::annotation::AnnotationFacts::default();
+            facts.enable_capture();
+            let result: Result<()> = with_session(
+                LivePolicy::from_config(&Config::default()),
+                |session| {
+                    let fixture = pyo3::types::PyModule::from_code(
+                        session.py,
+                        pyo3::ffi::c_str!(
+                            "class Broken:\n    def __getattribute__(self, name):\n        if name in ('__module__', '__qualname__'):\n            import inspect, typing\n            inspect.signature = object()\n            typing.get_overloads = lambda value: [object()]\n            raise RuntimeError('private environment detail')\n        return super().__getattribute__(name)\nvalue = Broken()\n"
+                        ),
+                        pyo3::ffi::c_str!("capture_failure.py"),
+                        pyo3::ffi::c_str!("capture_failure"),
+                    )?;
+                    observe_capture_callable(
+                        &fixture.getattr("value")?,
+                        &Path::from_py("capture_failure.value"),
+                        false,
+                        CaptureMember::Callable,
+                        &mut facts,
+                    )?;
+                    Err(PyBindgenError::CodegenError(
+                        "intentional capture failure".into(),
+                    ))
+                },
+            );
+            assert!(result.is_err());
+            // Raw readback under the permit, without a restoration helper that could
+            // repair a broken cleanup and hide the regression.
+            assert!(inspect.getattr("signature").unwrap().is(&signature));
+            match overloads {
+                Some(original) => assert!(typing.getattr("get_overloads").unwrap().is(&original)),
+                None => assert!(!typing.hasattr("get_overloads").unwrap()),
+            }
+            let observation = &facts.capture().unwrap().observations[&CaptureKey {
+                path: "capture_failure.value".into(),
+                member: CaptureMember::Callable,
+            }];
+            assert_eq!(observation.ownership, QualifiedOwnership::Unavailable);
+            assert_eq!(
+                observation.overloads,
+                Some(if cfg!(Py_3_11) {
+                    OverloadObservation::Unreadable
+                } else {
+                    OverloadObservation::Unavailable
+                })
+            );
+            assert!(!format!("{facts:?}").contains("private environment detail"));
+        });
+    }
+
+    #[test]
+    fn capture_overloads_use_the_snapshotted_public_function() {
+        use crate::annotation::{CaptureKey, CaptureMember, OverloadObservation};
+        with_session(LivePolicy::from_config(&Config::default()), |session| {
+            let fixture = pyo3::types::PyModule::from_code(
+                session.py,
+                pyo3::ffi::c_str!("import typing\ndef plain(): pass\ntyping.get_overloads = lambda value: [object()]\n"),
+                pyo3::ffi::c_str!("capture_replaced_api.py"),
+                pyo3::ffi::c_str!("capture_replaced_api"),
+            )?;
+            let mut facts = crate::annotation::AnnotationFacts::default();
+            facts.enable_capture();
+            observe_capture_callable(
+                &fixture.getattr("plain")?,
+                &Path::from_py("capture_replaced_api.plain"),
+                false,
+                CaptureMember::Callable,
+                &mut facts,
+            )?;
+            assert_eq!(facts.capture().unwrap().observations[&CaptureKey {
+                path: "capture_replaced_api.plain".into(), member: CaptureMember::Callable
+            }].overloads, Some(if cfg!(Py_3_11) { OverloadObservation::Empty } else { OverloadObservation::Unavailable }));
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn preloaded_operation_requires_explicit_priming() {

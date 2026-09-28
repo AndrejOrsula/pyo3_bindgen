@@ -3,6 +3,7 @@
 pub mod analysis;
 mod annotation;
 mod artifact;
+pub mod capture;
 mod codegen;
 mod config;
 mod emission;
@@ -18,6 +19,8 @@ mod resource;
 mod runtime_sentinels;
 mod schema;
 mod schema_validation;
+#[cfg(test)]
+mod selection;
 mod source;
 mod syntax;
 mod typing;
@@ -34,7 +37,7 @@ pub use artifact::{
 };
 pub use codegen::{
     BuildUpdate, Codegen, GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings,
-    GenerationWork,
+    GenerationOptions, GenerationWork,
 };
 pub use config::Config;
 pub use publication::{

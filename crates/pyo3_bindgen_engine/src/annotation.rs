@@ -192,9 +192,54 @@ pub(crate) struct TypeDeclaration {
     pub(crate) kind: TypeDeclarationKind,
 }
 
+/// Extra capture observations never enter ordinary generation identity or wire output.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CaptureFacts {
+    pub(crate) observations: BTreeMap<CaptureKey, CaptureObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CaptureKey {
+    pub(crate) path: String,
+    pub(crate) member: CaptureMember,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CaptureMember {
+    Definition,
+    Callable,
+    Getter,
+    Setter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureObservation {
+    pub(crate) ownership: QualifiedOwnership,
+    pub(crate) overloads: Option<OverloadObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QualifiedOwnership {
+    FitsBinding,
+    Nested,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverloadObservation {
+    Empty,
+    Present,
+    /// The interpreter has no snapshotted public overload inspection API.
+    Unavailable,
+    /// The API exists, but inspection failed or did not return its documented list.
+    Unreadable,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AnnotationFacts {
     capture_ownership: bool,
+    #[serde(skip)]
+    capture: Option<CaptureFacts>,
     member_owners: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_callables")]
     callables: BTreeMap<CallableKey, CallableObservations>,
@@ -214,6 +259,44 @@ fn serialize_callables<S: serde::Serializer>(
 }
 
 impl AnnotationFacts {
+    /// Retained observation entities, excluding string bytes and fixed enum fields.
+    pub(crate) fn capture_resource_nodes(&self) -> usize {
+        let mut nodes = self
+            .member_owners
+            .len()
+            .saturating_add(self.properties.len().saturating_mul(3))
+            .saturating_add(self.class_fields.len().saturating_mul(2))
+            .saturating_add(self.type_declarations.len())
+            .saturating_add(
+                self.capture
+                    .as_ref()
+                    .map_or(0, |facts| facts.observations.len()),
+            );
+        for callable in self.callables.values() {
+            nodes = nodes
+                .saturating_add(2)
+                .saturating_add(callable.parameters.len().saturating_mul(2))
+                .saturating_add(callable.bindings.len());
+        }
+        for failures in self.class_failures.values() {
+            nodes = nodes.saturating_add(1).saturating_add(failures.len());
+        }
+        nodes
+    }
+
+    pub(crate) fn enable_capture(&mut self) {
+        self.enable_ownership();
+        self.capture.get_or_insert_with(CaptureFacts::default);
+    }
+
+    pub(crate) fn capture(&self) -> Option<&CaptureFacts> {
+        self.capture.as_ref()
+    }
+
+    pub(crate) fn capture_mut(&mut self) -> Option<&mut CaptureFacts> {
+        self.capture.as_mut()
+    }
+
     pub(crate) fn enable_ownership(&mut self) {
         self.capture_ownership = true;
     }
@@ -225,6 +308,7 @@ impl AnnotationFacts {
     pub(crate) fn new_scope(&self) -> Self {
         Self {
             capture_ownership: self.capture_ownership,
+            capture: self.capture.as_ref().map(|_| CaptureFacts::default()),
             ..Self::default()
         }
     }
@@ -279,6 +363,10 @@ impl AnnotationFacts {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.capture_ownership |= other.capture_ownership;
+        if let Some(other) = other.capture {
+            let capture = self.capture.get_or_insert_with(CaptureFacts::default);
+            capture.observations.extend(other.observations);
+        }
         self.member_owners.extend(other.member_owners);
         self.callables.extend(other.callables);
         self.properties.extend(other.properties);
@@ -320,6 +408,7 @@ impl AnnotationFacts {
     pub(crate) fn recover_property(&mut self, source: &mut Self, original: &str, target: &str) {
         if let Some(observations) = source.properties.remove(original) {
             self.properties.insert(target.to_owned(), observations);
+            self.recover_capture(source, original, target, false);
         }
     }
 
@@ -332,6 +421,7 @@ impl AnnotationFacts {
         if let Some(declaration) = source.type_declarations.remove(original) {
             self.type_declarations
                 .insert(target.to_owned(), declaration);
+            self.recover_capture(source, original, target, false);
         }
     }
 
@@ -348,13 +438,11 @@ impl AnnotationFacts {
         for key in callables {
             if let Some(observations) = source.callables.remove(&key) {
                 let path = format!("{target}{}", &key.path[original.len()..]);
-                self.callables.insert(
-                    CallableKey {
-                        path,
-                        kind: key.kind,
-                    },
-                    observations,
-                );
+                let target_key = CallableKey {
+                    path,
+                    kind: key.kind,
+                };
+                self.callables.insert(target_key, observations);
             }
         }
         fn transfer<T>(
@@ -410,6 +498,7 @@ impl AnnotationFacts {
             &prefix,
             target,
         );
+        self.recover_capture(source, original, target, true);
     }
 
     pub(crate) fn recover_callable(&mut self, source: &mut Self, original: &str, target: &str) {
@@ -423,13 +512,44 @@ impl AnnotationFacts {
                 kind,
             };
             if let Some(observations) = source.callables.remove(&original) {
-                self.callables.insert(
-                    CallableKey {
-                        path: target.to_owned(),
-                        kind,
-                    },
-                    observations,
-                );
+                let target_key = CallableKey {
+                    path: target.to_owned(),
+                    kind,
+                };
+                self.recover_capture(source, &original.path, &target_key.path, false);
+                self.callables.insert(target_key, observations);
+            }
+        }
+    }
+
+    fn recover_capture(
+        &mut self,
+        source: &mut Self,
+        original: &str,
+        target: &str,
+        descendants: bool,
+    ) {
+        if let Some(source) = source.capture_mut() {
+            let capture = self.capture.get_or_insert_with(CaptureFacts::default);
+            let prefix = format!("{original}.");
+            let keys = source
+                .observations
+                .keys()
+                .filter(|key| {
+                    key.path == original || (descendants && key.path.starts_with(&prefix))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                if let Some(observation) = source.observations.remove(&key) {
+                    capture.observations.insert(
+                        CaptureKey {
+                            path: format!("{target}{}", &key.path[original.len()..]),
+                            member: key.member,
+                        },
+                        observation,
+                    );
+                }
             }
         }
     }
@@ -452,7 +572,6 @@ impl AnnotationFacts {
         &self.class_fields[path]
     }
 
-    #[cfg(test)]
     pub(crate) fn class_failures(&self, path: &str) -> &[ClassAnnotationFailure] {
         self.class_failures.get(path).map_or(&[], Vec::as_slice)
     }

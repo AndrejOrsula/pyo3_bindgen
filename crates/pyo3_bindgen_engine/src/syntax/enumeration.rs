@@ -10,10 +10,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct PyEnum {
     pub(crate) name: Path,
-    kind: PyEnumKind,
-    variants: Vec<PyEnumVariant>,
-    aliases: Vec<PyEnumAlias>,
-    docstring: Option<String>,
+    pub(super) kind: PyEnumKind,
+    pub(super) variants: Vec<PyEnumVariant>,
+    pub(super) aliases: Vec<PyEnumAlias>,
+    pub(super) docstring: Option<String>,
     /// Whether Python represents members as bare strings instead of a real enum
     /// class. Captured only by external-IR construction; live enums are always
     /// class-backed regardless of the IR-only config switch.
@@ -22,7 +22,7 @@ pub(crate) struct PyEnum {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
-enum PyEnumKind {
+pub(super) enum PyEnumKind {
     Enum,
     IntEnum,
     StrEnum,
@@ -48,19 +48,19 @@ impl PyEnumKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-struct PyEnumVariant {
-    py_name: String,
+pub(super) struct PyEnumVariant {
+    pub(super) py_name: String,
     rust_ident: Ident,
-    value_repr: String,
+    pub(super) value_repr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-struct PyEnumAlias {
-    py_name: String,
+pub(super) struct PyEnumAlias {
+    pub(super) py_name: String,
     rust_ident: Ident,
-    target_py_name: String,
+    pub(super) target_py_name: String,
     target_rust_ident: Ident,
-    value_repr: String,
+    pub(super) value_repr: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

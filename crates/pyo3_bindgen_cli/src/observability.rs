@@ -7,12 +7,15 @@ fn ansi_enabled(stderr_is_terminal: bool, no_color: bool) -> bool {
 
 /// Install the CLI's structured tracing subscriber.
 ///
-/// `RUST_LOG` controls verbosity. Without it, warnings from the engine remain visible
-/// while informational phase and timing events stay quiet. If an embedding application
+/// `RUST_LOG` controls verbosity. Without it, engine and capture-replay warnings remain
+/// visible while informational phase and timing events stay quiet. If an embedding application
 /// already installed a global subscriber, this function leaves it unchanged.
 pub fn init_observability() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("pyo3_bindgen_cli=off,pyo3_bindgen_engine=warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "pyo3_bindgen_cli=off,pyo3_bindgen_cli::capture_replay=warn,pyo3_bindgen_engine=warn",
+        )
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_span_events(FmtSpan::CLOSE)

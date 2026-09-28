@@ -74,6 +74,11 @@ impl RustArtifact {
         self.text.contents()
     }
 
+    /// Borrow the exact formatted bytes as text, without parsing or copying.
+    pub const fn as_text(&self) -> &TextArtifact {
+        &self.text
+    }
+
     /// Return the formatted Rust source as bytes.
     pub fn bytes(&self) -> &[u8] {
         self.text.bytes()

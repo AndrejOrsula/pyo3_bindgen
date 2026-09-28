@@ -213,6 +213,27 @@ fn resolve_emitted_definition_kind_in_schema(
     }
 }
 
+/// Share the validator's import-chain semantics with capture repair.
+pub(crate) fn resolves_schema_path(
+    modules: &[crate::schema::ModuleIr],
+    path: &str,
+    cfg: &crate::Config,
+) -> Result<bool> {
+    resolve_emitted_definition_kind_in_schema(modules, path, cfg, &mut Vec::new(), &mut Vec::new())
+        .map(|kind| kind.is_some())
+}
+
+/// Check fields that capture repair may remove before whole-schema validation.
+pub(crate) fn validate_capture_edges(module: &crate::schema::ModuleIr) -> Result<()> {
+    validate_prelude(&module.name, &module.prelude)?;
+    for import in &module.imports {
+        validate_dotted_path("import origin", &import.origin)?;
+        validate_dotted_path("import target", &import.target)?;
+        validate_owner("import target", &import.target, "module", &module.name)?;
+    }
+    Ok(())
+}
+
 /// External schema proven safe to lower into syntax modules.
 ///
 /// Validation is centralized here so every IR entry point observes the same
@@ -225,7 +246,7 @@ impl<'a> ValidatedSchema<'a> {
     }
 }
 
-const MAX_SUBMODULE_DEPTH: usize = 256;
+pub(crate) const MAX_SUBMODULE_DEPTH: usize = 256;
 
 pub(crate) fn validate_schema<'a>(
     schema: &'a SchemaIr,

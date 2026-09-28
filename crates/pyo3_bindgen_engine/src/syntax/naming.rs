@@ -250,6 +250,13 @@ impl SymbolTable {
         }
         Ok(())
     }
+
+    pub(crate) fn into_name_allocator(self) -> NameAllocator {
+        NameAllocator {
+            occupied: self.symbols.into_keys().collect(),
+            ..NameAllocator::default()
+        }
+    }
 }
 
 /// Per-Rust-namespace allocator for generated and aliased names.
@@ -309,6 +316,11 @@ impl NameAllocator {
 
     pub(crate) fn reserve_ident(&mut self, ident: &syn::Ident) {
         self.reserve(&ident.to_string());
+    }
+
+    /// Reserve another ordinary member scope before allocating shared helper names.
+    pub(crate) fn reserve_allocator(&mut self, other: &Self) {
+        self.occupied.extend(other.occupied.iter().cloned());
     }
 
     fn reserve(&mut self, name: &str) {

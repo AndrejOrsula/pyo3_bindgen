@@ -28,6 +28,7 @@ pub(crate) struct Signature {
     /// Finalized parameter order; acquisition facts map this to original ordinals.
     pub(crate) parameters: Vec<(syn::Ident, LoweredType)>,
     pub(crate) result: SignatureResult,
+    pub(crate) call_builder: Option<super::super::call_builder::CallShape>,
 }
 
 #[derive(Debug, Clone)]

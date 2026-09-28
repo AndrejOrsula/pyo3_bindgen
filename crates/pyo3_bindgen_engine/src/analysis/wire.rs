@@ -34,6 +34,8 @@ struct Options<'a> {
     mode: &'static str,
     capture_ownership: bool,
     generation: &'a Config,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_builders: Option<bool>,
 }
 
 /// Source options already retained by the operation's identity projection.
@@ -41,6 +43,7 @@ pub(crate) struct AnalysisSource<'a> {
     pub(crate) config: &'a Config,
     pub(crate) kind: &'a str,
     pub(crate) capture_ownership: bool,
+    pub(crate) call_builders: bool,
 }
 
 #[derive(Serialize)]
@@ -461,6 +464,7 @@ pub(crate) fn serialize_analysis(
             mode: "observed",
             capture_ownership: source.capture_ownership,
             generation: &canonical_config,
+            call_builders: source.call_builders.then_some(true),
         },
         rust: RustIdentity {
             sha256: rust_sha256(artifact.bytes(), budget)?,
@@ -523,6 +527,7 @@ mod tests {
                 config: &Config::default(),
                 kind: "external_ir",
                 capture_ownership: false,
+                call_builders: false,
             },
             usize::MAX,
             &budget,

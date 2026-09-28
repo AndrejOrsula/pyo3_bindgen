@@ -38,6 +38,8 @@ pub(crate) struct GenerationStats {
 }
 
 pub(crate) struct GenerationState<'a> {
+    call_builders: bool,
+    builder_names: Option<super::class::BuilderNames>,
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
     inherited_members: &'a HashMap<Path, super::class::InheritedMemberPlan>,
@@ -71,10 +73,18 @@ impl<'a> GenerationState<'a> {
         inherited_members: &'a HashMap<Path, super::class::InheritedMemberPlan>,
     ) -> Self {
         Self {
+            call_builders: false,
+            builder_names: None,
             diagnostics,
             stats,
             inherited_members,
         }
+    }
+
+    pub(crate) fn with_builder_names(mut self, names: Option<super::class::BuilderNames>) -> Self {
+        self.call_builders = names.is_some();
+        self.builder_names = names;
+        self
     }
 }
 
@@ -1119,6 +1129,12 @@ impl Module {
                         submodules_to_process.insert(attr_name.clone());
                     }
                     AttributeVariant::Class => {
+                        crate::live_operation::observe_capture_definition(
+                            &attr,
+                            &attr_name_full,
+                            false,
+                            facts,
+                        );
                         facts.declare_type(
                             attr_name_full.to_py(),
                             crate::annotation::TypeDeclarationKind::Nominal,
@@ -1528,75 +1544,19 @@ impl Module {
         })
     }
 
+    /// Build the exact namespace shared by member lowering and future source selection.
+    /// Imported aliases and generated support retain their separate lookup rules.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate(
+    fn local_types(
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
         all_types: &[(Path, Path)],
-        all_classes: &HashMap<Path, &Class>,
         enum_types: &HashSet<Path>,
         emit_collection_wrapper: bool,
-        import_mode: &ImportMode,
-        state: &mut GenerationState<'_>,
-    ) -> Result<proc_macro2::TokenStream> {
-        let rust_module_path = super::naming::rust_path(&self.name, SymbolKind::Module)
-            .ok_or_else(|| {
-                crate::PyBindgenError::CodegenError(format!(
-                    "module '{}' cannot be represented as a Rust path",
-                    self.name
-                ))
-            })?;
-        let emitted_imports = if cfg.generate_imports {
-            self.emitted_imports(cfg, top_level_modules, import_mode, state.diagnostics)?
-        } else {
-            Vec::new()
-        };
-        self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
-        let mut counts = GeneratedCounts::default();
-        let mut output = proc_macro2::TokenStream::new();
-        let mut signatures = Vec::new();
-        let mut exports = Vec::new();
-        let mut type_aliases = Vec::new();
-
-        // Extra configuration for top-level modules
-        let is_top_level = top_level_modules.contains(self);
-        if is_top_level {
-            output.extend(quote::quote! {
-                #[allow(
-                    clippy::all,
-                    clippy::nursery,
-                    clippy::pedantic,
-                    non_camel_case_types,
-                    non_snake_case,
-                    non_upper_case_globals,
-                    unused
-                )]
-            });
-        }
-
-        // Documentation
-        if cfg.generate_docs {
-            if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
-                output.extend(quote::quote! {
-                    #[doc = #docstring]
-                });
-            }
-        }
-
-        // Get the names of all functions to avoid name clashes
-        let mut scoped_function_names = if cfg.generate_functions {
-            NameAllocator::from_python_names(
-                self.functions.iter().map(|function| function.name.name()),
-                SymbolKind::Function,
-            )
-        } else {
-            NameAllocator::default()
-        };
-        scoped_function_names
-            .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
-
+        rust_module_path: &Path,
+        emitted_imports: &[EmittedImport<'_>],
+    ) -> Result<LocalTypes> {
         // Get all local types mapped to their emitted Rust paths. The *validity* of the
         // emitted Rust path (e.g. that a sanitized raw name like `Self` -> `s_Self`
         // parses) is still decided here, at the same point and in the same iteration
@@ -1619,7 +1579,7 @@ impl Module {
             Result::Ok((python_path, local_type))
         };
         let mut imported_local_types = Vec::new();
-        for emitted_import in &emitted_imports {
+        for emitted_import in emitted_imports {
             let import = emitted_import.import;
             for (python_path, emitted_rust_path) in all_types.iter().filter(|(python_path, _)| {
                 python_path.starts_with(&emitted_import.resolved_python_origin)
@@ -1709,11 +1669,95 @@ impl Module {
                     .map(|(_, local_type)| std::rc::Rc::new(local_type))
             })
             .transpose()?;
-        let local_types = LocalTypes::from_maps(
+        Ok(LocalTypes::from_maps(
             std::rc::Rc::new(local_by_python_path),
             std::rc::Rc::new(global_by_python_path),
             collection_wrapper,
-        );
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate(
+        &self,
+        cfg: &Config,
+        top_level_modules: &[Self],
+        all_types: &[(Path, Path)],
+        all_classes: &HashMap<Path, &Class>,
+        enum_types: &HashSet<Path>,
+        emit_collection_wrapper: bool,
+        import_mode: &ImportMode,
+        state: &mut GenerationState<'_>,
+    ) -> Result<proc_macro2::TokenStream> {
+        let rust_module_path = super::naming::rust_path(&self.name, SymbolKind::Module)
+            .ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "module '{}' cannot be represented as a Rust path",
+                    self.name
+                ))
+            })?;
+        let emitted_imports = if cfg.generate_imports {
+            self.emitted_imports(cfg, top_level_modules, import_mode, state.diagnostics)?
+        } else {
+            Vec::new()
+        };
+        let type_symbols =
+            self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
+        let mut builder_types = state
+            .call_builders
+            .then(|| type_symbols.into_name_allocator());
+        let mut counts = GeneratedCounts::default();
+        let mut output = proc_macro2::TokenStream::new();
+        let mut signatures = Vec::new();
+        let mut exports = Vec::new();
+        let mut type_aliases = Vec::new();
+
+        // Extra configuration for top-level modules
+        let is_top_level = top_level_modules.contains(self);
+        if is_top_level {
+            output.extend(quote::quote! {
+                #[allow(
+                    clippy::all,
+                    clippy::nursery,
+                    clippy::pedantic,
+                    non_camel_case_types,
+                    non_snake_case,
+                    non_upper_case_globals,
+                    unused
+                )]
+            });
+        }
+
+        // Documentation
+        if cfg.generate_docs {
+            if let Some(mut docstring) = self.docstring.clone() {
+                crate::utils::text::format_docstring(&mut docstring);
+                output.extend(quote::quote! {
+                    #[doc = #docstring]
+                });
+            }
+        }
+
+        // Get the names of all functions to avoid name clashes
+        let mut scoped_function_names = if cfg.generate_functions {
+            NameAllocator::from_python_names(
+                self.functions.iter().map(|function| function.name.name()),
+                SymbolKind::Function,
+            )
+        } else {
+            NameAllocator::default()
+        };
+        scoped_function_names
+            .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
+
+        let local_types = self.local_types(
+            cfg,
+            top_level_modules,
+            all_types,
+            enum_types,
+            emit_collection_wrapper,
+            &rust_module_path,
+            &emitted_imports,
+        )?;
 
         // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
@@ -1780,6 +1824,8 @@ impl Module {
                     all_classes,
                     inherited_members,
                     &mut signatures,
+                    builder_types.as_mut(),
+                    state.builder_names.as_ref(),
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
@@ -1796,6 +1842,7 @@ impl Module {
                     &local_types,
                     state.diagnostics,
                     import_mode,
+                    state.call_builders,
                 )?;
                 let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
@@ -1835,6 +1882,37 @@ impl Module {
             }
         }
         scoped_function_names.validate_resolutions()?;
+        if let Some(builder_types) = builder_types.as_mut() {
+            for import in &emitted_imports {
+                if import.kind.is_value() {
+                    scoped_function_names.reserve_ident(&import.alias);
+                }
+            }
+            for observed in &signatures {
+                if !observed.locations.iter().any(|location| {
+                    matches!(
+                        location,
+                        super::common::function_definition::MemberLocation::Module
+                    )
+                }) {
+                    continue;
+                }
+                let signature = &observed.signature;
+                let Some(shape) = &signature.call_builder else {
+                    continue;
+                };
+                let stem = super::call_builder::name_stem(&signature.ident);
+                let entry = scoped_function_names.allocate(&format!("{stem}_builder"));
+                let builder = builder_types.allocate(&format!("{stem}Call"));
+                let super::call_builder::BuilderParts {
+                    definition,
+                    declaration,
+                    body,
+                    ..
+                } = shape.emit(signature, &builder, &entry, None)?;
+                module_content.extend(quote::quote! { #definition pub #declaration { #body } });
+            }
+        }
         // Prelude. Generated after functions/properties so aliases allocated by the
         // naming plan are re-exported instead of their original colliding names.
         if cfg.generate_preludes {
@@ -2270,7 +2348,7 @@ impl Module {
         cfg: &Config,
         rust_module_path: &Path,
         emitted_imports: &[EmittedImport<'_>],
-    ) -> Result<()> {
+    ) -> Result<SymbolTable> {
         let mut symbols = SymbolTable::new("type");
 
         if cfg.generate_classes {
@@ -2327,7 +2405,7 @@ impl Module {
             }
         }
 
-        Ok(())
+        Ok(symbols)
     }
 
     /// Whether this module emits a top-level item (class newtype, mirror enum, or type

@@ -1,0 +1,103 @@
+{
+  "modules": [
+    {
+      "name": "builder_names",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "builder_names.gen",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "type",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": true
+            },
+            {
+              "name": "p_type",
+              "kind": "PositionalOrKeyword",
+              "annotation": "int",
+              "has_default": true
+            }
+          ],
+          "return_type": "int"
+        },
+        {
+          "name": "builder_names.gen_builder",
+          "kind": "Function",
+          "params": [],
+          "return_type": "int"
+        },
+        {
+          "name": "builder_names.unicode_values",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "é",
+              "kind": "KeywordOnly",
+              "annotation": "int",
+              "has_default": true
+            }
+          ],
+          "return_type": "int"
+        }
+      ],
+      "classes": [
+        {
+          "name": "builder_names.genCall",
+          "methods": []
+        },
+        {
+          "name": "builder_names.Carrier",
+          "methods": [
+            {
+              "name": "builder_names.Carrier.value",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "type",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            },
+            {
+              "name": "builder_names.Carrier.value_builder",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                }
+              ],
+              "return_type": "int"
+            }
+          ]
+        },
+        {
+          "name": "builder_names.Carrier_valueCall",
+          "methods": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,221 @@
+{
+  "modules": [
+    {
+      "name": "builder_left",
+      "classes": [
+        {
+          "name": "builder_left.Token",
+          "methods": [
+            {
+              "name": "builder_left.Token.__init__",
+              "kind": {
+                "Method": {
+                  "method_type": "Constructor"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": ""
+            }
+          ],
+          "base_classes": []
+        },
+        {
+          "name": "builder_left.Left",
+          "methods": [
+            {
+              "name": "builder_left.Left.select",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "token",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "Token",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "Token"
+            },
+            {
+              "name": "builder_left.Left.unique",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            }
+          ],
+          "base_classes": []
+        }
+      ],
+      "is_package": false
+    },
+    {
+      "name": "builder_right",
+      "classes": [
+        {
+          "name": "builder_right.Right",
+          "methods": [
+            {
+              "name": "builder_right.Right.select",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "token",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "builder_left.Token",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "builder_left.Token"
+            }
+          ],
+          "base_classes": []
+        }
+      ],
+      "is_package": false
+    },
+    {
+      "name": "builder_child",
+      "classes": [
+        {
+          "name": "builder_child.Diamond",
+          "methods": [],
+          "base_classes": [
+            "builder_left.Left",
+            "builder_right.Right"
+          ]
+        },
+        {
+          "name": "builder_child.Override",
+          "methods": [
+            {
+              "name": "builder_child.Override.select",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "token",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "builder_left.Token",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "builder_left.Token"
+            }
+          ],
+          "base_classes": [
+            "builder_left.Left",
+            "builder_right.Right"
+          ]
+        },
+        {
+          "name": "builder_child.Collision",
+          "methods": [
+            {
+              "name": "builder_child.Collision.select_builder",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "",
+                  "has_default": false
+                },
+                {
+                  "name": "value",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": "int",
+                  "has_default": true
+                }
+              ],
+              "return_type": "int"
+            }
+          ],
+          "base_classes": [
+            "builder_left.Left"
+          ]
+        }
+      ],
+      "is_package": false
+    }
+  ]
+}

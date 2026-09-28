@@ -287,6 +287,7 @@ fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<Strin
             "*".to_owned(),
         ],
         "--check" => vec!["--check".to_owned()],
+        "--call-builders" => vec!["--call-builders".to_owned()],
         "--write-if-changed" => vec![
             "--write-if-changed".to_owned(),
             "--output".to_owned(),

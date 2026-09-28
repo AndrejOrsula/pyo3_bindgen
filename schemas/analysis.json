@@ -79,6 +79,9 @@
         },
         "generation": {
           "$ref": "#/$defs/generation_options"
+        },
+        "call_builders": {
+          "const": true
         }
       }
     },

@@ -44,6 +44,14 @@ stable failure kinds are `precision_empty_selection` and
 fields; raw symbol patterns remain human/debug details, never stable telemetry
 labels. Discovery completeness retains its original meaning on these failures.
 
+The builder option uses the same observation-based identity even when no
+analysis result is requested. Append `generation_options: {"call_builders": true}`
+after the optional precision member only when builders are enabled. Default/false
+options omit this member: ordinary generation keeps the default seed, and existing observed analysis/precision keep their
+exact projection. Include helper bytes
+in the ordinary generated-Rust hash, never in source fingerprints. Sidecars expose
+the enabled option separately; configuring emission alone adds no Python reads.
+
 Analysis sidecar serialization keeps that same identity: requesting sidecar bytes and choosing
 their byte limit change delivery, not source semantics. The document's Rust SHA-256
 is a separate content-integrity association. The new stable generation failure kind
@@ -85,6 +93,41 @@ the compatibility `generate_artifact_with_report` method continues to return onl
 `PyBindgenError`.
 
 ## Event catalog
+
+Capture uses its own `pyo3_bindgen.capture` span. `capture completed` carries
+source/representation/combined completeness, loss and
+discovery-observation counts, canonical schema SHA-256 and raw envelope SHA-256
+and byte count. `capture failed` carries only the stable failure code:
+`capture_failed`, `capture_incomplete`, `capture_byte_limit_exceeded`,
+`resource_limit_exceeded` or `resource_measurement_unavailable`. Capture never
+claims a normalized Rust operation ID or emits `generation completed`. Raw
+metadata, provenance, annotation text, Python paths and exceptions are not stable
+capture event fields. Completion follows successful serialization and final
+resource checks. CLI/publication correlation follows the separate process span below.
+
+Text primary publication uses the existing generic output events and exact text
+byte count/artifact hash. It neither derives a Rust operation ID nor emits a
+generation event. Without an observed generation report, the existing operation
+ID field remains `unavailable`; the capture CLI parent span carries its
+separate capture identity. The artifact's raw SHA-256 remains distinct from the
+ordinary receipt hash.
+
+The capture process uses `pyo3_bindgen.cli.capture` with bounded requested-module
+count, partial/check/conditional/file-output flags and the raw `capture_sha256`
+field once serialization succeeds. `CLI capture completed` and `CLI capture failed` carry exit class and stable operation code. The span nests acquisition,
+capture and generic text-publication events. It never assigns a Rust operation
+ID; raw module arguments, package metadata and provenance are absent from its
+stable fields. Completion follows accepted delivery/check, not serialization
+alone.
+
+Replay interpretation emits bounded events under
+`pyo3_bindgen_cli::capture_replay`. Recognized metadata exposes source and
+representation completeness, grouped observation/loss counts and the checked
+schema digest. Invalid, unsupported or mismatched metadata exposes a stable
+warning code and unknown producer completeness. The application's default filter
+enables warnings for this target alongside existing engine warnings; an explicit
+`RUST_LOG` remains authoritative. Report diagnostics retain the same distinctions
+without replacing the actual generation-completeness fields or identities.
 
 | Event/span | Stable bounded fields |
 |---|---|

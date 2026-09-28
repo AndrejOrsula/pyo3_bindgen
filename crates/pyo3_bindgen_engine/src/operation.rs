@@ -60,6 +60,7 @@ impl OperationId {
         graph: &NormalizedGraph,
         config: &Config,
         precision: Option<&crate::analysis::PrecisionPolicy>,
+        options: &crate::GenerationOptions,
         budget: &crate::resource::BudgetTracker,
     ) -> Result<Self> {
         #[derive(serde::Serialize)]
@@ -71,6 +72,8 @@ impl OperationId {
             observations: &'a crate::annotation::AnnotationFacts,
             #[serde(skip_serializing_if = "Option::is_none")]
             precision: Option<crate::analysis::PrecisionIdentity<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            generation_options: Option<crate::codegen::GenerationIdentity>,
         }
         let seed = AnalysisSeed {
             algorithm: "pyo3_bindgen.operation",
@@ -79,6 +82,7 @@ impl OperationId {
             effective_features: crate::analysis::effective_features(),
             observations: graph.annotations(),
             precision: precision.map(crate::analysis::PrecisionPolicy::identity),
+            generation_options: options.identity(),
         };
         Ok(Self(format!("op:{}", hash_observations(&seed, budget)?)))
     }

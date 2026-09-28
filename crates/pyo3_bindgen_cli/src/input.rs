@@ -3,11 +3,15 @@
 //! Publication owns path identity and revalidation; this module owns the JSON transport
 //! edge and returns the engine's transport-neutral `SchemaIr` value.
 
+mod capture_metadata;
+pub(crate) use capture_metadata::CaptureMetadata;
+
 use crate::outcome::{OperationCode, OperationFailure};
 use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, publication};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, Read},
 };
@@ -19,6 +23,7 @@ pub(crate) struct ExternalIrSnapshot {
     pub(crate) sha256: String,
     pub(crate) byte_limit: usize,
     pub(crate) compatibility_warnings: Vec<String>,
+    pub(crate) capture_metadata: CaptureMetadata,
 }
 
 impl ExternalIrSnapshot {
@@ -103,7 +108,7 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         return Err(ExternalIrInputError::TooLarge { limit });
     }
 
-    let (schema, compatibility_warnings) = decode_wire_document(&raw_bytes)?;
+    let (schema, compatibility_warnings, capture_metadata) = decode_wire_document(&raw_bytes)?;
     let digest = Sha256::digest(&raw_bytes);
     let mut sha256 = String::with_capacity("sha256:".len() + digest.len() * 2);
     sha256.push_str("sha256:");
@@ -118,17 +123,23 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         sha256,
         byte_limit: limit,
         compatibility_warnings,
+        capture_metadata,
     })
 }
 
 fn decode_wire_document(
     raw_bytes: &[u8],
-) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>), ExternalIrInputError> {
+) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>, CaptureMetadata), ExternalIrInputError> {
     let document =
         serde_json::from_slice::<Value>(raw_bytes).map_err(ExternalIrInputError::Parse)?;
     let Some(object) = document.as_object() else {
         return decode_bare_schema(raw_bytes);
     };
+
+    // Preserve raw root-value fields and duplicate keys so envelope extension payloads
+    // keep their exact source spelling while `Value` handles strict schema validation.
+    let raw_object: BTreeMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(raw_bytes).map_err(ExternalIrInputError::Parse)?;
 
     // A bare `SchemaIr` accepts and warns on arbitrary root fields when no root
     // `"schema"` wrapper is present.
@@ -149,12 +160,65 @@ fn decode_wire_document(
 
     validate_current_schema(schema, "schema")?;
     let schema = serde_json::from_value(schema.clone()).map_err(ExternalIrInputError::Parse)?;
-    Ok((schema, Vec::new()))
+    let capture_metadata =
+        CaptureMetadata::read(raw_object.get("extensions").map(Box::as_ref), &schema);
+    Ok((schema, Vec::new(), capture_metadata))
+}
+
+/// Interpret a JSON number using JSON Schema's mathematical `integer` semantics.
+///
+/// `1`, `1.0`, and `1e0` are the same integer in JSON Schema. `serde_json::Number::as_u64`
+/// deliberately preserves lexical representation and therefore rejects the latter two;
+/// normalize the decimal/exponent form exactly instead of rounding through `f64`.
+fn json_unsigned_integer(raw: &str) -> Option<u64> {
+    if raw.starts_with('-') {
+        return None;
+    }
+
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (raw, 0_i64),
+    };
+    let (integer, fraction) = mantissa
+        .split_once('.')
+        .map_or((mantissa, ""), |(integer, fraction)| (integer, fraction));
+    let mut digits = String::with_capacity(integer.len() + fraction.len());
+    digits.push_str(integer);
+    digits.push_str(fraction);
+
+    if digits.bytes().all(|byte| byte == b'0') {
+        return Some(0);
+    }
+
+    let shift = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    if shift >= 0 {
+        let shift = u32::try_from(shift).ok()?;
+        let value = digits.parse::<u64>().ok()?;
+        value.checked_mul(10_u64.checked_pow(shift)?)
+    } else {
+        let discarded = usize::try_from(shift.unsigned_abs()).ok()?;
+        if discarded > digits.len() {
+            return None;
+        }
+        let retained = digits.len() - discarded;
+        if !digits.as_bytes()[retained..]
+            .iter()
+            .all(|byte| *byte == b'0')
+        {
+            return None;
+        }
+        let significant = &digits[..retained];
+        if significant.is_empty() {
+            Some(0)
+        } else {
+            significant.parse::<u64>().ok()
+        }
+    }
 }
 
 fn decode_bare_schema(
     raw_bytes: &[u8],
-) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>), ExternalIrInputError> {
+) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>, CaptureMetadata), ExternalIrInputError> {
     let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
     let mut warnings = Vec::new();
     let schema = serde_ignored::deserialize(&mut deserializer, |path| {
@@ -162,7 +226,7 @@ fn decode_bare_schema(
     })
     .map_err(ExternalIrInputError::Parse)?;
     deserializer.end().map_err(ExternalIrInputError::Parse)?;
-    Ok((schema, warnings))
+    Ok((schema, warnings, CaptureMetadata::Absent))
 }
 
 fn reject_unknown_fields(
@@ -602,6 +666,7 @@ pub(crate) fn read_external_schema_snapshot(
             "bare external IR contains an unknown field"
         );
     }
+    snapshot.capture_metadata.emit_events();
     tracing::debug!(
         bytes = snapshot.raw_bytes.len(),
         sha256 = %snapshot.sha256,

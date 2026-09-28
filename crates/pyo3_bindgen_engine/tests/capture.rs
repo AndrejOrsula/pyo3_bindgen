@@ -1,0 +1,406 @@
+use std::collections::BTreeMap;
+
+use pyo3_bindgen_engine::{
+    Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, SchemaIr,
+    capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn config() -> Config {
+    Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build()
+}
+
+fn empty(
+    options: CaptureOptions,
+) -> Result<CaptureOutput, pyo3_bindgen_engine::capture::CaptureFailure> {
+    Codegen::new(config())
+        .with_capture(options)
+        .unwrap()
+        .module_from_str("", "capture_empty")
+        .unwrap()
+        .capture()
+}
+
+fn validator() -> jsonschema::Validator {
+    let base = "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/";
+    let registry = jsonschema::Registry::new()
+        .add(
+            format!("{base}schema_ir.json"),
+            serde_json::from_str::<Value>(include_str!("../../../schemas/schema_ir.json")).unwrap(),
+        )
+        .unwrap()
+        .add(
+            format!("{base}analysis.json"),
+            serde_json::from_str::<Value>(include_str!("../../../schemas/analysis.json")).unwrap(),
+        )
+        .unwrap()
+        .prepare()
+        .unwrap();
+    jsonschema::options()
+        .with_registry(&registry)
+        .build(
+            &serde_json::from_str::<Value>(include_str!("../../../schemas/capture.json")).unwrap(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn capture_public_envelope_is_deterministic_bounded_and_independently_identified() {
+    let first = empty(CaptureOptions::default()).unwrap();
+    let second = empty(CaptureOptions::default()).unwrap();
+    assert_eq!(first.artifact().bytes(), second.artifact().bytes());
+    assert_eq!(first.raw_sha256(), second.raw_sha256());
+    assert!(first.manifest().assessment().complete());
+    assert!(first.manifest().packages().is_empty());
+    assert!(first.manifest().provenance().is_empty());
+    let wire = first.artifact().bytes();
+    assert!(wire.ends_with(b"}\n"));
+    assert!(!wire[..wire.len() - 1].contains(&b'\n'));
+    assert!(wire.starts_with(b"{\"schema\":{\"modules\":["));
+    let value: Value = serde_json::from_slice(wire).unwrap();
+    validator().validate(&value).unwrap();
+    let expected = concat!(
+        "{\"modules\":[{\"name\":\"capture_empty\",\"docstring\":null,\"is_package\":false,",
+        "\"classes\":[],\"enums\":[],\"functions\":[],\"properties\":[],\"submodules\":[],",
+        "\"prelude\":[],\"imports\":[],\"type_vars\":[]}]}"
+    );
+    assert_eq!(serde_json::to_string(first.schema()).unwrap(), expected);
+    assert_eq!(first.manifest().schema_bytes(), expected.len());
+    assert_eq!(
+        first.manifest().schema_sha256(),
+        format!("{:x}", Sha256::digest(expected.as_bytes()))
+    );
+    assert_eq!(first.raw_sha256(), format!("{:x}", Sha256::digest(wire)));
+    assert_ne!(first.raw_sha256(), first.manifest().schema_sha256());
+    let manifest = &value["extensions"]["pyo3_bindgen.capture"];
+    assert_eq!(
+        manifest["assessment"],
+        json!({"discovery":{"complete":true,"observations":[]},"representation":{"complete":true,"losses":[]},"complete":true})
+    );
+    for forbidden in [
+        "timestamp",
+        "executable",
+        "PYTHONPATH",
+        "source_code",
+        "/home/",
+        "private hierarchy failure",
+    ] {
+        assert!(
+            !std::str::from_utf8(wire).unwrap().contains(forbidden),
+            "{forbidden}"
+        );
+    }
+    assert_eq!(
+        empty(CaptureOptions::default().with_max_bytes(wire.len()))
+            .unwrap()
+            .artifact()
+            .bytes(),
+        wire
+    );
+    for limit in [0, 1, wire.len() - 1] {
+        let failure = empty(CaptureOptions::default().with_max_bytes(limit)).unwrap_err();
+        assert_eq!(failure.kind(), CaptureFailureKind::ByteLimit);
+        assert_eq!(failure.code(), "capture_byte_limit_exceeded");
+        assert_eq!(failure.byte_limit().unwrap().limit(), limit);
+        assert!(failure.byte_limit().unwrap().observed() > limit as u128);
+        assert!(failure.assessment().unwrap().complete());
+    }
+}
+
+#[test]
+fn capture_large_utf8_envelope_limits_count_serialized_bytes() {
+    let provenance = (0..32)
+        .map(|index| (format!("entry_{index:02}"), "☃\n".repeat(1000)))
+        .collect();
+    let options = CaptureOptions::default()
+        .with_provenance(provenance)
+        .unwrap();
+    let captured = empty(options.clone()).unwrap();
+    let bytes = captured.artifact().bytes();
+    assert!(bytes.len() > 131_072);
+    assert_eq!(
+        captured.raw_sha256(),
+        format!("{:x}", Sha256::digest(bytes))
+    );
+    assert_eq!(
+        empty(options.clone().with_max_bytes(bytes.len()))
+            .unwrap()
+            .artifact()
+            .bytes(),
+        bytes
+    );
+    let rejected = empty(options.with_max_bytes(bytes.len() - 1)).unwrap_err();
+    assert_eq!(rejected.byte_limit().unwrap().limit(), bytes.len() - 1);
+    assert!(rejected.assessment().unwrap().complete());
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(text.chars().count() < bytes.len());
+    assert_eq!(
+        captured.manifest().schema_sha256(),
+        empty(CaptureOptions::default())
+            .unwrap()
+            .manifest()
+            .schema_sha256()
+    );
+    validator()
+        .validate(&serde_json::from_slice::<Value>(bytes).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn capture_strict_refuses_representation_losses_and_partial_retains_them() {
+    let source = "async def answer(value: int = 3) -> int: return value";
+    let acquire = |partial| {
+        Codegen::new(config())
+            .with_capture(CaptureOptions::default().with_allow_partial(partial))
+            .unwrap()
+            .module_from_str(source, "capture_async")
+            .unwrap()
+    };
+    let failure = acquire(false).capture().unwrap_err();
+    assert_eq!(failure.kind(), CaptureFailureKind::Incomplete);
+    assert!(failure.assessment().unwrap().discovery().complete());
+    assert!(
+        failure
+            .assessment()
+            .unwrap()
+            .losses()
+            .iter()
+            .any(|loss| loss.reason() == CaptureLossReason::AsyncSemantics)
+    );
+    let partial = acquire(true).capture().unwrap();
+    assert_eq!(
+        failure.assessment().unwrap(),
+        partial.manifest().assessment()
+    );
+    let wire: Value = serde_json::from_slice(partial.artifact().bytes()).unwrap();
+    validator().validate(&wire).unwrap();
+    assert!(wire["extensions"]["pyo3_bindgen.capture"]["assessment"]["representation"]["losses"].as_array().unwrap().contains(&json!({"symbol":"capture_async.answer","position":{"kind":"return"},"reason":"async_semantics"})));
+    Codegen::new(config())
+        .modules_from_ir(partial.schema().clone())
+        .unwrap()
+        .generate()
+        .unwrap();
+}
+
+#[test]
+fn capture_source_uncertainty_is_separate_from_representational_loss() {
+    let source = "def __dir__(): return ['missing']\ndef __getattr__(name):\n    if name == 'missing': raise RuntimeError('private discovery message /secret/path')\n    raise AttributeError(name)";
+    let acquire = |partial| {
+        Codegen::new(config())
+            .with_capture(CaptureOptions::default().with_allow_partial(partial))
+            .unwrap()
+            .module_from_str(source, "capture_unknown_source")
+            .unwrap()
+    };
+    let strict = acquire(false).capture().unwrap_err();
+    assert_eq!(strict.kind(), CaptureFailureKind::Incomplete);
+    let assessment = strict.assessment().unwrap();
+    assert!(!assessment.discovery().complete());
+    assert!(assessment.representation_complete());
+    assert!(
+        assessment
+            .discovery()
+            .observations()
+            .iter()
+            .any(|event| event.code() == "attribute_access_failed")
+    );
+    let partial = acquire(true).capture().unwrap();
+    assert_eq!(partial.manifest().assessment(), assessment);
+    let value: Value = serde_json::from_slice(partial.artifact().bytes()).unwrap();
+    validator().validate(&value).unwrap();
+    let text = std::str::from_utf8(partial.artifact().bytes()).unwrap();
+    assert!(!text.contains("private discovery message"));
+    assert!(!text.contains("/secret/path"));
+}
+
+#[test]
+fn capture_activation_guard_and_existing_budget_are_enforced() {
+    assert!(
+        Codegen::new(config())
+            .module_from_str("", "capture_late")
+            .unwrap()
+            .with_capture(CaptureOptions::default())
+            .is_err()
+    );
+    assert!(
+        Codegen::new(config())
+            .modules_from_ir(SchemaIr {
+                modules: Vec::new()
+            })
+            .unwrap()
+            .with_capture(CaptureOptions::default())
+            .is_err()
+    );
+    assert!(
+        Codegen::new(config())
+            .module_from_str("", "capture_missing_optin")
+            .unwrap()
+            .capture()
+            .is_err()
+    );
+    for (budget, kind) in [
+        (
+            GenerationBudget {
+                max_definitions: 0,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::Definitions,
+        ),
+        (
+            GenerationBudget {
+                max_model_nodes: 0,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::ModelNodes,
+        ),
+        (
+            GenerationBudget {
+                max_output_bytes: 0,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::OutputBytes,
+        ),
+        (
+            GenerationBudget {
+                max_wall_time: std::time::Duration::ZERO,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::WallTime,
+        ),
+    ] {
+        let failure = Codegen::new(config())
+            .with_capture(CaptureOptions::default())
+            .unwrap()
+            .with_budget(budget)
+            .module_from_str("", "capture_budget_public")
+            .unwrap()
+            .capture()
+            .unwrap_err();
+        assert!(
+            matches!(failure.error(), Some(PyBindgenError::ResourceLimitExceeded(error)) if error.kind == kind),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn capture_options_are_canonical_and_do_not_apply_replay_emission_policy() {
+    let options = CaptureOptions::default()
+        .with_distributions(["Missing_Capture..TEST", "missing-capture-test"])
+        .unwrap();
+    assert_eq!(options.distributions(), &["missing-capture-test"]);
+    for invalid in ["", "bad/name", "_bad", "bad-", " café"] {
+        assert!(
+            CaptureOptions::default()
+                .with_distributions([invalid])
+                .is_err()
+        );
+    }
+    assert!(
+        CaptureOptions::default()
+            .with_distributions(std::iter::repeat_n("valid", 257))
+            .is_err()
+    );
+    assert!(
+        CaptureOptions::default()
+            .with_provenance(BTreeMap::from([("x".into(), "x".repeat(4097))]))
+            .is_err()
+    );
+    let options = options
+        .with_provenance(BTreeMap::from([(
+            "revision".into(),
+            "explicit test input".into(),
+        )]))
+        .unwrap();
+    let first = empty(options.clone()).unwrap();
+    assert_eq!(first.manifest().packages()[0].version(), None);
+    let second = Codegen::new(config())
+        .with_generation_options(GenerationOptions::new().with_call_builders(true))
+        .with_capture(options)
+        .unwrap()
+        .module_from_str("", "capture_empty")
+        .unwrap()
+        .capture()
+        .unwrap();
+    assert_eq!(first.artifact().bytes(), second.artifact().bytes());
+    assert_eq!(
+        first.manifest().provenance()["revision"],
+        "explicit test input"
+    );
+}
+
+#[test]
+fn capture_wire_oracle_rejects_unknown_fields_and_inconsistent_completeness() {
+    let valid: Value =
+        serde_json::from_slice(empty(CaptureOptions::default()).unwrap().artifact().bytes())
+            .unwrap();
+    let oracle = validator();
+    for (pointer, replacement) in [
+        (
+            "/extensions/pyo3_bindgen.capture/schema/sha256",
+            json!("wrong"),
+        ),
+        (
+            "/extensions/pyo3_bindgen.capture/assessment/complete",
+            json!(false),
+        ),
+        (
+            "/extensions/pyo3_bindgen.capture/assessment/representation/complete",
+            json!(false),
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!oracle.is_valid(&invalid), "{pointer}");
+    }
+    let mut extra = valid.clone();
+    extra["extensions"]["pyo3_bindgen.capture"]["unknown"] = json!(true);
+    assert!(!oracle.is_valid(&extra));
+    let mut unrelated = valid;
+    unrelated["extensions"]["unrelated"] = json!({"version":47});
+    assert!(oracle.is_valid(&unrelated));
+}
+
+#[test]
+fn capture_nonlive_rejection_does_not_initialize_python() {
+    const TEST: &str = "capture_nonlive_rejection_does_not_initialize_python";
+    const MARKER: &str = "PYO3_BINDGEN_CAPTURE_NO_PYTHON_CHILD";
+    if std::env::var_os(MARKER).is_some() {
+        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        assert!(
+            Codegen::default()
+                .with_capture(CaptureOptions::default())
+                .unwrap()
+                .capture()
+                .is_err()
+        );
+        assert!(
+            Codegen::default()
+                .with_capture(CaptureOptions::default())
+                .unwrap()
+                .modules_from_ir(SchemaIr {
+                    modules: Vec::new()
+                })
+                .unwrap()
+                .capture()
+                .is_err()
+        );
+        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(MARKER, "1")
+        .env("PYTHONHOME", "/definitely/absent/capture-python-home")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

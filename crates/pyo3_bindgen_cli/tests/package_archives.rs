@@ -40,6 +40,7 @@ const CHILD_START_MARKER: &[u8] = b"pyo3-bindgen-package-archives-child-started-
 const CLI_LONG_FLAGS: &[&str] = &[
     "--analysis",
     "--blocklist-name",
+    "--call-builders",
     "--check",
     "--deny-warnings",
     "--enum-class-fallback",
@@ -101,6 +102,106 @@ fn source_workspace() -> Option<(PathBuf, String)> {
     let root = workspace_root()?;
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
     manifest.contains("[workspace]").then_some((root, manifest))
+}
+
+#[test]
+fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
+    let Some((root, _)) = source_workspace() else {
+        eprintln!("SKIP capture tutorial: source workspace unavailable in package archive");
+        return;
+    };
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let section = readme
+        .split_once("### Capturing and replaying Python interfaces\n")
+        .expect("README capture tutorial must exist")
+        .1
+        .split("\n### ")
+        .next()
+        .unwrap();
+    let snippet = |language: &str, index: usize| {
+        section
+            .split(&format!("```{language}\n"))
+            .nth(index + 1)
+            .unwrap_or_else(|| panic!("missing capture tutorial {language} block {index}"))
+            .split_once("\n```")
+            .unwrap()
+            .0
+    };
+    // Execute the documented argument vectors directly, without a shell.
+    let command = |text: &str, directory: &TempDir| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        let mut words = words.as_slice();
+        let python_path = words.first() == Some(&"env");
+        if python_path {
+            assert_eq!(words[1], "PYTHONPATH=.");
+            words = &words[2..];
+        }
+        let mut command = match words[0] {
+            "pyo3_bindgen" => Command::new(env!("CARGO_BIN_EXE_pyo3_bindgen")),
+            "cargo" => Command::new("cargo"),
+            other => panic!("unexpected tutorial executable {other}"),
+        };
+        command
+            .args(&words[1..])
+            .current_dir(directory.path())
+            .env_remove("RUST_LOG")
+            .env_remove("PYTHONHOME");
+        if python_path {
+            command.env("PYTHONPATH", ".");
+        }
+        if words[0] == "cargo" {
+            command.arg("--offline").env_remove("CARGO_TARGET_DIR");
+        }
+        command
+    };
+    for edition in ["2021", "2024"] {
+        let mut directory = TempDir::create(&format!("capture_tutorial_{edition}"));
+        fs::create_dir(directory.path().join("src")).unwrap();
+        fs::write(
+            directory.path().join("captured_tutorial.py"),
+            snippet("py", 0),
+        )
+        .unwrap();
+        fs::write(directory.path().join("src/main.rs"), snippet("rs", 0)).unwrap();
+        fs::write(directory.path().join("Cargo.toml"), format!(
+            "[package]\nname = \"capture_tutorial\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n{}\n",
+            snippet("toml", 0)
+        )).unwrap();
+        for (index, label) in [(0, "documented capture"), (1, "documented replay")] {
+            let mut command = command(snippet("sh", index), &directory);
+            if index == 1 {
+                command.env("PYTHONHOME", directory.path().join("unavailable-python"));
+            }
+            let output = run_or_panic(label, &mut command, CLI_PROCESS_TIMEOUT, &mut directory);
+            assert_eq!(
+                output.status.code(),
+                Some(if cfg!(unix) { 0 } else { 3 }),
+                "{label}: {}",
+                diagnostics(&output)
+            );
+            assert!(output.stdout.is_empty());
+        }
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.path().join("replay-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["complete"], true);
+        assert!(report["python"].is_null());
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["code"] == "capture_manifest")
+        );
+        let mut runtime = command(snippet("sh", 2), &directory);
+        let output = run_or_panic(
+            "documented capture consumer",
+            &mut runtime,
+            CONSUMER_TIMEOUT,
+            &mut directory,
+        );
+        assert_command_succeeds("documented capture consumer", output);
+    }
 }
 
 struct TempDir {
@@ -1044,6 +1145,67 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     );
     assert_eq!(snapshot["linked_runtime"]["initialized"], false);
     assert_eq!(snapshot["inspection"]["status"], "not_requested");
+
+    let mut capture_help = Command::new(&executable);
+    capture_help
+        .args(["capture", "--help"])
+        .current_dir(root.path());
+    let capture_help = run_or_panic(
+        "packaged capture help",
+        &mut capture_help,
+        CLI_PROCESS_TIMEOUT,
+        root,
+    );
+    let capture_help_text = String::from_utf8_lossy(&capture_help.stdout).into_owned();
+    assert_command_succeeds("packaged capture help", capture_help);
+    assert!(capture_help_text.contains("Usage: pyo3_bindgen capture"));
+    assert!(capture_help_text.contains("--allow-partial"));
+    assert!(capture_help_text.contains("--max-capture-bytes"));
+    std::fs::write(
+        root.path().join("packaged_capture.py"),
+        "def answer(value: int = 4) -> int:\n    return value + 1\n",
+    )
+    .unwrap();
+    let mut capture = Command::new(&executable);
+    capture
+        .args([
+            "capture",
+            "-m",
+            "packaged_capture",
+            "--allow-partial",
+            "--no-traverse-submodules",
+        ])
+        .current_dir(root.path())
+        .env("PYTHONPATH", root.path())
+        .env_remove("PYTHONHOME");
+    let capture = run_or_panic("packaged capture", &mut capture, CLI_PROCESS_TIMEOUT, root);
+    let captured: serde_json::Value = serde_json::from_slice(&capture.stdout).unwrap();
+    let capture_path = root.path().join("capture.json");
+    std::fs::write(&capture_path, &capture.stdout).unwrap();
+    assert_command_succeeds("packaged capture", capture);
+    assert!(
+        captured["extensions"]["pyo3_bindgen.capture"].is_object(),
+        "packaged capture should include the capture manifest"
+    );
+    assert_eq!(
+        captured["schema"]["modules"][0]["functions"][0]["name"],
+        "packaged_capture.answer"
+    );
+    let mut replay = Command::new(&executable);
+    replay
+        .arg("--ir")
+        .arg(&capture_path)
+        .arg("--call-builders")
+        .current_dir(root.path())
+        .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+    let replay = run_or_panic(
+        "packaged capture replay",
+        &mut replay,
+        CLI_PROCESS_TIMEOUT,
+        root,
+    );
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("answer_builder"));
+    assert_command_succeeds("packaged capture replay", replay);
 
     let ir = root.path().join("minimal_ir.json");
     std::fs::write(&ir, include_str!("fixtures/minimal_ir.json").as_bytes())

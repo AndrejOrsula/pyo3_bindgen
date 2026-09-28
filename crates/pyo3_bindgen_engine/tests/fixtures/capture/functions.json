@@ -1,0 +1,39 @@
+{
+  "modules": [
+    {
+      "name": "capture_functions",
+      "docstring": "Capture functions with defaults and all parameter kinds.",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "capture_functions.blend",
+          "kind": "Function",
+          "params": [
+            { "name": "first", "kind": "PositionalOnly", "annotation": "builtins.int" },
+            { "name": "label", "kind": "PositionalOrKeyword", "annotation": "builtins.str", "has_default": true },
+            { "name": "args", "kind": "VarPositional" },
+            { "name": "enabled", "kind": "KeywordOnly", "annotation": "builtins.bool", "has_default": true },
+            { "name": "kwargs", "kind": "VarKeyword" }
+          ],
+          "return_type": "builtins.str",
+          "docstring": "Defaults remain owned by the currently imported Python callable."
+        },
+        {
+          "name": "capture_functions.containers",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "builtins.dict[builtins.str, builtins.tuple[builtins.int, builtins.str]]" },
+            { "name": "items", "kind": "PositionalOrKeyword", "annotation": "typing.Optional[builtins.list[builtins.int]]", "has_default": true }
+          ],
+          "return_type": "builtins.list[builtins.int]"
+        },
+        {
+          "name": "capture_functions.unannotated",
+          "kind": "Function",
+          "params": [ { "name": "value", "kind": "PositionalOrKeyword", "annotation": "typing.Any" } ],
+          "return_type": "typing.Any"
+        }
+      ]
+    }
+  ]
+}

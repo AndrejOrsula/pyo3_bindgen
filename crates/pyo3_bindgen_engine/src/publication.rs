@@ -460,6 +460,11 @@ impl PublicationSession {
 
     #[doc(hidden)]
     pub fn check_output(&self, artifact: &RustArtifact) -> Result<ArtifactStatus, String> {
+        self.check_text_output(artifact.as_text())
+    }
+
+    #[doc(hidden)]
+    pub fn check_text_output(&self, artifact: &TextArtifact) -> Result<ArtifactStatus, String> {
         self.revalidate()?;
         let output = self
             .paths
@@ -473,6 +478,11 @@ impl PublicationSession {
 
     #[doc(hidden)]
     pub fn publish_output(&self, artifact: &RustArtifact) -> PublicationAttempt {
+        self.publish_text_output(artifact.as_text())
+    }
+
+    #[doc(hidden)]
+    pub fn publish_text_output(&self, artifact: &TextArtifact) -> PublicationAttempt {
         let span = tracing::info_span!(
             "pyo3_bindgen.publication.output",
             operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
@@ -534,8 +544,17 @@ impl PublicationSession {
         &self,
         artifact: &RustArtifact,
     ) -> (PublicationAttempt, Option<ArtifactUpdate>) {
+        self.publish_text_output_if_changed(artifact.as_text())
+    }
+
+    /// Apply the same conditional output policy to exact text bytes.
+    #[doc(hidden)]
+    pub fn publish_text_output_if_changed(
+        &self,
+        artifact: &TextArtifact,
+    ) -> (PublicationAttempt, Option<ArtifactUpdate>) {
         let Some(output) = self.paths.output.as_ref() else {
-            return (self.publish_output(artifact), None);
+            return (self.publish_text_output(artifact), None);
         };
         let path = output.resolved();
         let rejected = |code, message: String| {
@@ -555,7 +574,7 @@ impl PublicationSession {
         let mut file = match crate::artifact::open_regular_file(path, true) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let attempt = self.publish_output(artifact);
+                let attempt = self.publish_text_output(artifact);
                 let update = matches!(attempt.delivery, DeliveryState::Published(_))
                     .then_some(ArtifactUpdate::Replaced);
                 return (attempt, update);
@@ -574,7 +593,7 @@ impl PublicationSession {
         }
         if !current {
             drop(file);
-            let attempt = self.publish_output(artifact);
+            let attempt = self.publish_text_output(artifact);
             let update = matches!(attempt.delivery, DeliveryState::Published(_))
                 .then_some(ArtifactUpdate::Replaced);
             return (attempt, update);
@@ -2026,7 +2045,44 @@ pub fn artifact_lock_keys(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
 }
 
 struct ArtifactLock {
-    _file: File,
+    file: File,
+    #[cfg(unix)]
+    owner_pid: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ArtifactLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A child may inherit this guard across fork. Only its acquiring process
+        // may unlock the shared open file description; child drop just closes it.
+        if self.owner_pid != std::process::id() {
+            return;
+        }
+        loop {
+            if unsafe {
+                // SAFETY: this guard still owns the live descriptor. LOCK_UN is
+                // a valid non-owning operation, and its return value is checked.
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN)
+            } == 0
+            {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            tracing::warn!(
+                error_kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
+                "artifact lock release failed"
+            );
+            break;
+        }
+        // Explicit unlock prevents fork/exec duplicates from extending this
+        // session's lock lifetime. File drop still closes our own descriptor.
+    }
 }
 
 impl ArtifactLock {
@@ -2035,15 +2091,16 @@ impl ArtifactLock {
         let span = tracing::debug_span!("pyo3_bindgen.publication.artifact_lock");
         let _entered = span.enter();
         let path = artifact_lock_path_inner(identity_key)?;
+        let owner_pid = std::process::id();
         let owner = format!(
             "pid={}\ncreated_unix_ms={}\ntoken={}\nidentity={}\n",
-            std::process::id(),
+            owner_pid,
             unix_time_millis(),
             LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
             identity.display()
         );
 
-        let mut file = open_artifact_lock_inner(&path).map_err(|err| {
+        let file = open_artifact_lock_inner(&path).map_err(|err| {
             if lock_is_contended(&err) {
                 let process = lock_owner_pid(&path)
                     .map(|pid| pid.to_string())
@@ -2073,6 +2130,13 @@ impl ArtifactLock {
                 message
             }
         })?;
+        // Own release before writing metadata: those operations can also fail.
+        let mut lock = Self {
+            file,
+            #[cfg(unix)]
+            owner_pid,
+        };
+        let file = &mut lock.file;
         file.set_len(0)
             .and_then(|()| file.seek(SeekFrom::Start(0)).map(|_| ()))
             .and_then(|()| file.write_all(owner.as_bytes()))
@@ -2090,7 +2154,7 @@ impl ArtifactLock {
             result = "acquired",
             "artifact lock acquired"
         );
-        Ok(Self { _file: file })
+        Ok(lock)
     }
 }
 
@@ -2452,7 +2516,7 @@ fn unsupported_durability_failure(
 fn output_attempt(
     policy: PublicationPolicy,
     path: &Path,
-    artifact: &RustArtifact,
+    artifact: &TextArtifact,
     result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
     write_code: OperationCode,
     uncertain_code: OperationCode,
@@ -2474,7 +2538,7 @@ fn output_attempt(
 fn output_attempt_for_update(
     policy: PublicationPolicy,
     path: &Path,
-    artifact: &RustArtifact,
+    artifact: &TextArtifact,
     result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
     write_code: OperationCode,
     uncertain_code: OperationCode,
@@ -2772,6 +2836,53 @@ mod identity_fold_tests {
 mod interface_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn session_release_unlocks_despite_duplicated_descriptors() {
+        let directory = test_directory();
+        let output = directory.join("inherited.rs");
+        let key = output.as_os_str().as_encoded_bytes();
+        let acquire = || ArtifactLock::acquire(&output, key);
+        let lock = acquire().unwrap();
+        // dup and fork retain the same open file description. Keep duplicates alive
+        // to deterministically model a concurrent child that has not reached exec.
+        let inherited = lock.file.try_clone().unwrap();
+        assert!(
+            acquire().is_err(),
+            "a live session must still exclude writers"
+        );
+        drop(lock);
+        let next = acquire().expect("session release must not wait for an unrelated child");
+        drop(inherited);
+        assert!(
+            acquire().is_err(),
+            "closing old copies must not release the new lock"
+        );
+        drop(next);
+        drop(acquire().unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_guard_does_not_unlock_the_acquiring_process() {
+        let directory = test_directory();
+        let output = directory.join("parent.rs");
+        let key = output.as_os_str().as_encoded_bytes();
+        let parent = ArtifactLock::acquire(&output, key).unwrap();
+        // Model a guard copied by fork: the descriptor is shared, but the
+        // acquiring PID differs from the process dropping the inherited copy.
+        let inherited = ArtifactLock {
+            file: parent.file.try_clone().unwrap(),
+            owner_pid: std::process::id().wrapping_add(1),
+        };
+        drop(inherited);
+        assert!(ArtifactLock::acquire(&output, key).is_err());
+        drop(parent);
+        drop(ArtifactLock::acquire(&output, key).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     fn retained_reference_count(identity: &[u8]) -> usize {
@@ -3220,7 +3331,7 @@ mod interface_tests {
         let attempt = output_attempt(
             PublicationPolicy::Cli,
             Path::new("bindings.rs"),
-            &artifact,
+            artifact.as_text(),
             Ok(crate::artifact::ArtifactWriteReceipt {
                 durability: ArtifactDurability::PlatformUnsupported,
             }),
@@ -3348,7 +3459,7 @@ mod interface_tests {
 /// `internal-test-hooks` feature keeps out of published crates.
 #[cfg(not(feature = "internal-test-hooks"))]
 fn write_output_artifact(
-    artifact: &RustArtifact,
+    artifact: &TextArtifact,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
     artifact.write_detailed(path)
@@ -3393,7 +3504,7 @@ fn write_analysis_artifact(
 
 #[cfg(feature = "internal-test-hooks")]
 mod test_hooks {
-    use super::{ArtifactDurability, ArtifactWriteFailure, Path, RustArtifact, TextArtifact};
+    use super::{ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact};
     use crate::artifact::ArtifactWriteReceipt;
     use std::io;
 
@@ -3451,7 +3562,7 @@ mod test_hooks {
     }
 
     pub(super) fn write_output_artifact(
-        artifact: &RustArtifact,
+        artifact: &TextArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
         output_operation(|| artifact.write_detailed(path))

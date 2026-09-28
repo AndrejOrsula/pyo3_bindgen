@@ -32,6 +32,69 @@ fn json(dir: &TempDir, path: &str) -> Value {
 }
 
 #[test]
+fn builder_option_reaches_plain_analysis_and_precision_generation() {
+    let dir = fixture();
+    let baseline = command(&dir)
+        .args(["--ir", "schema.json"])
+        .assert()
+        .success();
+    assert!(!String::from_utf8_lossy(&baseline.get_output().stdout).contains("missing_builder"));
+    let plain = command(&dir)
+        .env("PYTHONHOME", dir.join("absent-python-home"))
+        .args(["--ir", "schema.json", "--call-builders"])
+        .assert()
+        .success();
+    let rust = &plain.get_output().stdout;
+    assert!(String::from_utf8_lossy(rust).contains("fn missing_builder"));
+    let analyzed = command(&dir)
+        .env("PYTHONHOME", dir.join("absent-python-home"))
+        .args([
+            "--ir",
+            "schema.json",
+            "--call-builders",
+            "--analysis",
+            "analysis.json",
+        ])
+        .assert()
+        .code(if cfg!(unix) { 0 } else { 3 });
+    assert_eq!(&analyzed.get_output().stdout, rust);
+    let analysis = json(&dir, "analysis.json");
+    assert_eq!(analysis["options"]["call_builders"], true);
+    assert_eq!(
+        analysis["rust"]["sha256"],
+        format!("{:x}", Sha256::digest(rust))
+    );
+    let precision = command(&dir)
+        .args([
+            "--ir",
+            "schema.json",
+            "--call-builders",
+            "--precision-budget",
+            "1",
+        ])
+        .assert()
+        .success();
+    assert_eq!(&precision.get_output().stdout, rust);
+    // Check mode compares this enabled surface; the default surface must differ.
+    fs::write(dir.join("bindings.rs"), rust).unwrap();
+    command(&dir)
+        .args([
+            "--ir",
+            "schema.json",
+            "--call-builders",
+            "-o",
+            "bindings.rs",
+            "--check",
+        ])
+        .assert()
+        .success();
+    command(&dir)
+        .args(["--ir", "schema.json", "-o", "bindings.rs", "--check"])
+        .assert()
+        .code(1);
+}
+
+#[test]
 fn sidecar_stdout_preserves_rust_and_associates_exact_bytes() {
     let dir = fixture();
     let baseline = command(&dir)

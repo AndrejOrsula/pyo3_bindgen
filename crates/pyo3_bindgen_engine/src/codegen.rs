@@ -28,6 +28,55 @@ impl SourceMode {
     }
 }
 
+/// Additive emission options, independent of the legacy [`Config`] struct.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GenerationOptions {
+    call_builders: bool,
+}
+
+impl GenerationOptions {
+    /// Preserve ordinary generation without additional call builders.
+    pub const fn new() -> Self {
+        Self {
+            call_builders: false,
+        }
+    }
+
+    /// Enable attachment-bound call builders which can omit Python defaults.
+    ///
+    /// Ordinary callable signatures remain available. Builder entries take required
+    /// arguments; consuming setters supply optional/variadic arguments; `call` invokes
+    /// the current Python callable. Unused setters omit arguments, while a supplied
+    /// Optional `None` becomes Python `None`. Entry/setter conversions may execute
+    /// Python and fail before dispatch. Builders retain owned Python handles and stay
+    /// within the current attachment; they cannot move between threads.
+    ///
+    /// Positional-only values must form a contiguous supplied prefix. Nonempty `*args`
+    /// require all preceding positional slots; ambiguous typed/raw keywords are rejected.
+    /// Helper names gain deterministic numeric suffixes when ordinary names conflict.
+    #[must_use]
+    pub const fn with_call_builders(mut self, enabled: bool) -> Self {
+        self.call_builders = enabled;
+        self
+    }
+
+    /// Whether generation adds the optional call-builder surface.
+    pub const fn call_builders(&self) -> bool {
+        self.call_builders
+    }
+
+    pub(crate) fn identity(&self) -> Option<GenerationIdentity> {
+        self.call_builders.then_some(GenerationIdentity {
+            call_builders: true,
+        })
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct GenerationIdentity {
+    call_builders: bool,
+}
+
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
 ///
 /// # Examples
@@ -66,6 +115,8 @@ impl SourceMode {
 #[derive(Debug, Default, Clone)]
 pub struct Codegen {
     cfg: Config,
+    generation_options: GenerationOptions,
+    capture_options: Option<crate::capture::CaptureOptions>,
     budget: GenerationBudget,
     modules: Vec<Module>,
     /// Source observations remain separate from the serialized/equality/hash model.
@@ -272,6 +323,114 @@ impl Codegen {
     pub fn with_budget(mut self, budget: GenerationBudget) -> Self {
         self.budget = budget;
         self
+    }
+
+    /// Select additive emission policy without repeating source acquisition.
+    #[must_use]
+    pub fn with_generation_options(mut self, options: GenerationOptions) -> Self {
+        self.generation_options = options;
+        self
+    }
+
+    /// Enable trusted live capture before registering any source.
+    ///
+    /// This adds ownership/overload observations during the ordinary acquisition
+    /// pass. A late call fails instead of repeating Python inspection. Strict
+    /// capture is the default; use explicit partial policy to retain a valid subset
+    /// with known losses. Existing generation terminals remain available.
+    pub fn with_capture(mut self, options: crate::capture::CaptureOptions) -> Result<Self> {
+        if self.source_mode != SourceMode::Unset {
+            return Err(PyBindgenError::CodegenError(
+                "with_capture must precede source registration".into(),
+            ));
+        }
+        self.annotation_facts.enable_capture();
+        self.capture_options = Some(options);
+        Ok(self)
+    }
+
+    /// Consume live input as bounded external IR with its capture manifest.
+    ///
+    /// Requires [`Self::with_capture`] before registration. Performs the selected
+    /// dependency pass once, then projects retained data without Rust emission.
+    /// Imports/metadata callbacks execute trusted Python under the ordinary
+    /// main-interpreter contract. Resource tracking starts here, after registration;
+    /// callbacks are cooperative and cannot be preempted. No files are written.
+    pub fn capture(
+        mut self,
+    ) -> std::result::Result<crate::capture::CaptureOutput, crate::capture::CaptureFailure> {
+        let span = tracing::info_span!("pyo3_bindgen.capture");
+        let _entered = span.enter();
+        let result = (|| {
+            if self.source_mode != SourceMode::Live {
+                return Err(PyBindgenError::CodegenError(
+                    "capture requires live source input".into(),
+                )
+                .into());
+            }
+            let options = self.capture_options.take().ok_or_else(|| {
+                PyBindgenError::CodegenError(
+                    "capture observations must be enabled before registration".into(),
+                )
+            })?;
+            let budget = BudgetTracker::new(self.budget);
+            crate::syntax::capture::check_input(
+                &self.modules,
+                &self.annotation_facts,
+                &self.dependency_diagnostics,
+                &budget,
+            )?;
+            budget.check_whole_resource(
+                crate::ResourceKind::ModelNodes,
+                ResourcePhase::Registration,
+                options
+                    .distributions()
+                    .len()
+                    .saturating_add(options.provenance().len())
+                    .saturating_add(self.cfg.blocklist_names.len())
+                    .saturating_add(self.cfg.enum_raw_fallback_paths.len()) as u128,
+            )?;
+            let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
+            let (runtime, packages) = crate::live_operation::with_session(policy, |session| {
+                if self.cfg.generate_dependencies {
+                    let acquired = session.discover_dependencies(
+                        &self.cfg,
+                        &self.modules,
+                        &mut self.annotation_facts,
+                    )?;
+                    self.modules.extend(acquired.modules);
+                    self.dependency_diagnostics.extend(acquired.diagnostics);
+                }
+                crate::syntax::capture::checkpoint(&budget)?;
+                session.capture_environment(options.distributions(), &budget)
+            })?;
+            let projection = crate::syntax::capture::project_metered(
+                &self.modules,
+                &self.annotation_facts,
+                &self.cfg,
+                &self.dependency_diagnostics,
+                &budget,
+            )?;
+            crate::capture::finish(projection, self.cfg, options, runtime, packages, &budget)
+        })();
+        match &result {
+            Ok(output) => {
+                let assessment = output.manifest().assessment();
+                tracing::info!(
+                    discovery_complete = assessment.discovery().complete(),
+                    representation_complete = assessment.representation_complete(),
+                    complete = assessment.complete(),
+                    losses = assessment.losses().len(),
+                    observations = assessment.discovery().observations().len(),
+                    schema_sha256 = output.manifest().schema_sha256(),
+                    raw_sha256 = output.raw_sha256(),
+                    bytes = output.artifact().len(),
+                    "capture completed"
+                );
+            }
+            Err(failure) => tracing::warn!(code = failure.code(), "capture failed"),
+        }
+        result
     }
 
     /// Opt into analysis ownership acquisition before registering any source.
@@ -777,6 +936,7 @@ impl Codegen {
         precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
         analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
     ) -> Result<crate::emission::EmittedBindings> {
+        let policy = policy.with_generation_options(self.generation_options.clone());
         if policy.analysis()
             && self.source_mode == SourceMode::Live
             && !self.cfg.deduplicate_inherited_members
@@ -927,11 +1087,12 @@ impl Codegen {
             };
             normalize(input, &budget)?
         };
-        let operation_id = if policy.analysis() {
+        let operation_id = if policy.analysis() || policy.generation_options().call_builders() {
             crate::operation::OperationId::for_graph_with_analysis(
                 normalized.primary().graph(),
                 &config,
                 policy.precision().map(|value| value.as_ref()),
+                policy.generation_options(),
                 &budget,
             )?
         } else {
@@ -1096,6 +1257,7 @@ impl Codegen {
                             config: &config,
                             kind: source,
                             capture_ownership: emitted.decisions.annotations.captures_ownership(),
+                            call_builders: policy.generation_options().call_builders(),
                         },
                         maximum,
                         &budget,
@@ -1283,6 +1445,49 @@ mod decision_tests;
 #[cfg(test)]
 #[path = "codegen/inventory_tests.rs"]
 mod inventory_tests;
+
+#[cfg(test)]
+#[path = "codegen/capture_tests.rs"]
+mod capture_tests;
+
+#[cfg(test)]
+impl Codegen {
+    /// Test-only capture preparation without public policy, metering or wire output.
+    fn prepare_capture(mut self) -> Result<crate::syntax::capture::Projection> {
+        if self.source_mode != SourceMode::Live {
+            return Err(PyBindgenError::CodegenError(
+                "capture requires live source input".to_owned(),
+            ));
+        }
+        if self.annotation_facts.capture().is_none() {
+            return Err(PyBindgenError::CodegenError(
+                "capture observations must be enabled before registration".to_owned(),
+            ));
+        }
+        let budget = BudgetTracker::new(self.budget);
+        crate::syntax::capture::check_input(
+            &self.modules,
+            &self.annotation_facts,
+            &self.dependency_diagnostics,
+            &budget,
+        )?;
+        if self.cfg.generate_dependencies {
+            let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
+            let acquired = crate::live_operation::with_session(policy, |session| {
+                session.discover_dependencies(&self.cfg, &self.modules, &mut self.annotation_facts)
+            })?;
+            self.modules.extend(acquired.modules);
+            self.dependency_diagnostics.extend(acquired.diagnostics);
+        }
+        crate::syntax::capture::project_metered(
+            &self.modules,
+            &self.annotation_facts,
+            &self.cfg,
+            &self.dependency_diagnostics,
+            &budget,
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {

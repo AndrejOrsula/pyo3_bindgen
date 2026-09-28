@@ -455,6 +455,84 @@ struct GeneratedMembers {
     trait_signatures: Vec<std::rc::Rc<super::common::function_definition::Signature>>,
 }
 
+/// Shared class helper entry names. No type lowering or Python access occurs here.
+#[derive(Default)]
+pub(crate) struct BuilderNames {
+    entries: rustc_hash::FxHashMap<(String, String), syn::Ident>,
+}
+
+impl BuilderNames {
+    pub(crate) fn build(
+        cfg: &Config,
+        all_classes: &rustc_hash::FxHashMap<Path, &Class>,
+        import_mode: &ImportMode,
+    ) -> Result<Self> {
+        let mut names = super::naming::NameAllocator::default();
+        let mut members = std::collections::BTreeSet::new();
+        if cfg.generate_classes {
+            let mut classes = all_classes.values().copied().collect::<Vec<_>>();
+            classes.sort_unstable_by_key(|class| class.name.to_py());
+            for class in classes {
+                if super::naming::rust_ident(class.name.name(), super::naming::SymbolKind::Class)
+                    .is_none()
+                {
+                    continue;
+                }
+                let flat_mode = import_mode.with_flat_live_model();
+                let mode = if class.uses_dedup_model(import_mode) {
+                    import_mode
+                } else {
+                    &flat_mode
+                };
+                let mut scope = class.member_name_allocator(cfg, mode);
+                if cfg.generate_functions {
+                    for method in &class.methods {
+                        method.allocate_names(&mut scope, &mut Vec::new(), mode)?;
+                    }
+                }
+                members.extend(
+                    scope
+                        .resolved_members()
+                        .into_iter()
+                        .map(|(python, rust)| (rust, python)),
+                );
+                if cfg.generate_properties {
+                    for property in &class.properties {
+                        property.plan_module_names(&mut scope);
+                    }
+                }
+                names.reserve_allocator(&scope);
+            }
+        }
+        let entries = members
+            .into_iter()
+            .map(|key| {
+                let stem = key.0.strip_prefix("r#").unwrap_or(&key.0);
+                let entry = names.allocate(&format!("{stem}_builder"));
+                (key, entry)
+            })
+            .collect();
+        Ok(Self { entries })
+    }
+
+    fn entry(
+        &self,
+        signature: &super::common::function_definition::Signature,
+    ) -> Result<&syn::Ident> {
+        self.entries
+            .get(&(
+                signature.ident.to_string(),
+                signature.member.name().as_py().to_owned(),
+            ))
+            .ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(format!(
+                    "call-builder name plan has no entry for '{}' ({})",
+                    signature.member, signature.ident
+                ))
+            })
+    }
+}
+
 /// Candidate-local, token-free selection facts for inherited callable names.
 /// Name allocation and fallible signature lowering remain at their emission sites.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -595,9 +673,9 @@ pub(crate) struct Class {
     /// serialized fingerprint.
     #[serde(skip)]
     member_owners: Vec<(String, Path)>,
-    methods: Vec<Function>,
-    properties: Vec<Property>,
-    docstring: Option<String>,
+    pub(super) methods: Vec<Function>,
+    pub(super) properties: Vec<Property>,
+    pub(super) docstring: Option<String>,
     /// Deduplicated live path only: whether this class participates in in-scope
     /// inheritance (has an in-scope ancestor, or is the ancestor of an in-scope class)
     /// and therefore uses the deduplicated object model. An isolated class stays on the
@@ -894,6 +972,7 @@ impl Class {
                         PropertyOwner::Class,
                         declared_annotation.map(|annotation| &annotation.annotation),
                         diagnostics,
+                        facts,
                     )?;
                     let mut property = parsed_property.property;
                     let mut observations = parsed_property.observations;
@@ -978,13 +1057,15 @@ impl Class {
         // Direct bases are input identity, not generation scratch: capture them under
         // every config so imported-module fingerprints detect MRO-only changes. The
         // transitive MRO/member-owner data remains deduplication-only.
-        let direct_base_classes = Self::capture_live_direct_bases(class)?;
+        let direct_base_classes = Self::capture_live_direct_bases(class, &name, facts)?;
         let (base_classes, member_owners) = if cfg.deduplicate_inherited_members {
             Self::capture_live_hierarchy(
                 class,
                 &methods,
                 &properties,
                 &used_property_annotation_owners,
+                &name,
+                facts,
             )?
         } else {
             (Vec::new(), Vec::new())
@@ -998,6 +1079,8 @@ impl Class {
                 &methods,
                 &properties,
                 &used_property_annotation_owners,
+                &name,
+                facts,
             )?;
             facts.record_owners(&name.to_py(), &owners);
         }
@@ -1109,7 +1192,19 @@ impl Class {
         // Walk the MRO nearest-first so a subclass declaration shadows its base, while
         // annotation-only base fields (which `dir(Subclass)` omits) remain reachable on
         // flat wrappers as well as deduplicated ones.
-        for owner in mro.filter_map(std::result::Result::ok) {
+        for owner in mro {
+            let owner = match owner {
+                Ok(owner) => owner,
+                Err(_) => {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        class_name,
+                        class_name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                    continue;
+                }
+            };
             let owner_path =
                 Self::canonical_live_class_path(&owner).unwrap_or_else(|| class_name.clone());
             let Ok(class_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
@@ -1709,13 +1804,40 @@ impl Class {
             .filter(|path| !path.is_empty())
     }
 
-    fn capture_live_direct_bases(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<Vec<Path>> {
+    fn capture_hierarchy_issue(
+        facts: &mut AnnotationFacts,
+        class: &Path,
+        owner: &Path,
+        issue: ClassAnnotationIssue,
+    ) {
+        if facts.capture().is_some() {
+            facts.class_annotation_failure(class.to_py(), owner.to_py(), issue);
+        }
+    }
+
+    fn capture_live_direct_bases(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        name: &Path,
+        facts: &mut AnnotationFacts,
+    ) -> Result<Vec<Path>> {
         let py = class.py();
         Ok(class
             .getattr(pyo3::intern!(py, "__bases__"))?
             .try_iter()?
-            .filter_map(|base| base.ok())
-            .filter_map(|base| Self::canonical_live_class_path(&base))
+            .filter_map(|base| {
+                let path = base
+                    .ok()
+                    .and_then(|base| Self::canonical_live_class_path(&base));
+                if path.is_none() {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                }
+                path
+            })
             .collect())
     }
 
@@ -1732,6 +1854,8 @@ impl Class {
         methods: &[Function],
         properties: &[Property],
         used_property_annotation_owners: &rustc_hash::FxHashMap<String, Path>,
+        name: &Path,
+        facts: &mut AnnotationFacts,
     ) -> Result<CapturedHierarchy> {
         let py = class.py();
 
@@ -1739,14 +1863,35 @@ impl Class {
         let mro: Vec<pyo3::Bound<pyo3::types::PyAny>> = class
             .getattr(pyo3::intern!(py, "__mro__"))?
             .try_iter()?
-            .filter_map(|typ| typ.ok())
+            .filter_map(|typ| {
+                if typ.is_err() {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                }
+                typ.ok()
+            })
             .collect();
 
         // Ancestor closure: the MRO minus the class head.
         let base_classes: Vec<Path> = mro
             .iter()
             .skip(1)
-            .filter_map(Self::canonical_live_class_path)
+            .filter_map(|typ| {
+                let path = Self::canonical_live_class_path(typ);
+                if path.is_none() {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                }
+                path
+            })
             .collect();
 
         // For each MRO class, its canonical path plus the names it owns directly
@@ -1754,14 +1899,40 @@ impl Class {
         let mro_dicts: Vec<(Path, rustc_hash::FxHashSet<String>)> = mro
             .iter()
             .filter_map(|typ| {
-                let path = Self::canonical_live_class_path(typ)?;
-                let names = typ
+                let Some(path) = Self::canonical_live_class_path(typ) else {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                    return None;
+                };
+                let Ok(keys) = typ
                     .getattr(pyo3::intern!(py, "__dict__"))
-                    .ok()?
-                    .try_iter()
-                    .ok()?
-                    .filter_map(|key| key.ok())
-                    .filter_map(|key| key.extract::<String>().ok())
+                    .and_then(|dict| dict.try_iter())
+                else {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        &path,
+                        ClassAnnotationIssue::OwnerDictionaryUnavailable,
+                    );
+                    return None;
+                };
+                let names = keys
+                    .filter_map(|key| {
+                        let key = key.and_then(|key| key.extract::<String>()).ok();
+                        if key.is_none() {
+                            Self::capture_hierarchy_issue(
+                                facts,
+                                name,
+                                &path,
+                                ClassAnnotationIssue::OwnerDictionaryUnavailable,
+                            );
+                        }
+                        key
+                    })
                     .collect();
                 Some((path, names))
             })
@@ -2032,19 +2203,11 @@ impl Class {
                     .any(super::Property::mentions_collection))
     }
 
-    /// This class's own generated members: inherent `impl` items, trait method
-    /// declarations/bodies, per-type impl bodies, and (external-IR path only) the
-    /// data needed to emit one inherent forwarder per callable name, keyed by the
-    /// member's Python name.
-    fn generate_members(
+    fn member_name_allocator(
         &self,
         cfg: &Config,
-        local_types: &super::LocalTypes,
-        diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
-    ) -> Result<GeneratedMembers> {
-        #[cfg(test)]
-        MEMBER_GENERATION_CALLS.with(|calls| calls.set(calls.get() + 1));
+    ) -> super::naming::NameAllocator {
         // Get the names of all methods to avoid name clashes
         let mut scoped_function_names = if cfg.generate_functions {
             super::naming::NameAllocator::from_python_names(
@@ -2061,6 +2224,25 @@ impl Class {
             // member is renamed instead of shadowing the generic handle/downcast API.
             scoped_function_names.reserve_root_trait_methods();
         }
+
+        scoped_function_names
+    }
+
+    /// This class's own generated members: inherent `impl` items, trait method
+    /// declarations/bodies, per-type impl bodies, and (external-IR path only) the
+    /// data needed to emit one inherent forwarder per callable name, keyed by the
+    /// member's Python name.
+    fn generate_members(
+        &self,
+        cfg: &Config,
+        local_types: &super::LocalTypes,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        import_mode: &ImportMode,
+        call_builders: bool,
+    ) -> Result<GeneratedMembers> {
+        #[cfg(test)]
+        MEMBER_GENERATION_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let mut scoped_function_names = self.member_name_allocator(cfg, import_mode);
 
         let mut struct_impl = proc_macro2::TokenStream::new();
         let mut method_defs = proc_macro2::TokenStream::new();
@@ -2080,6 +2262,7 @@ impl Class {
                     local_types,
                     diagnostics,
                     import_mode,
+                    call_builders,
                 )?;
                 match def {
                     FunctionImplementation::Function(impl_fn, signatures) => {
@@ -2180,6 +2363,7 @@ impl Class {
         cfg: &Config,
         import_mode: &ImportMode,
         inherited_members: &InheritedMemberPlan,
+        call_builders: bool,
     ) -> Result<ValidatedAncestorForwarders> {
         let mut validated = ValidatedAncestorForwarders::default();
         // canonical Rust ident -> (Python name, defining class)
@@ -2226,6 +2410,7 @@ impl Class {
                 &ancestor_local_types,
                 &mut Vec::new(),
                 import_mode,
+                call_builders,
             )?;
             let owner = base.to_py();
             for (python_name, forwarders) in &ancestor_members.forwarders {
@@ -2508,6 +2693,8 @@ impl Class {
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
         inherited_members: &InheritedMemberPlan,
         signatures: &mut Vec<super::common::function_definition::EmittedSignature>,
+        builder_types: Option<&mut super::naming::NameAllocator>,
+        builder_names: Option<&BuilderNames>,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -2706,14 +2893,119 @@ impl Class {
         // Generate this class's own members (methods + properties). Ordered ancestor
         // validation below uses the same lowering and retains its forwarder signatures.
         let GeneratedMembers {
-            struct_impl,
-            method_defs,
-            method_impls,
+            mut struct_impl,
+            mut method_defs,
+            mut method_impls,
             forwarders: member_forwarders,
             resolved_members: member_resolved_members,
             inherent_signatures,
             trait_signatures,
-        } = self.generate_members(cfg, local_types, diagnostics, import_mode)?;
+        } = self.generate_members(
+            cfg,
+            local_types,
+            diagnostics,
+            import_mode,
+            builder_types.is_some(),
+        )?;
+
+        let trait_ident: syn::Ident =
+            Ident::from_py(&format!("{struct_ident}Methods")).try_into()?;
+        let validated = if import_mode.uses_dedup_model() {
+            self.validate_forwarder_ident_collisions(
+                local_types,
+                enum_types,
+                all_classes,
+                cfg,
+                import_mode,
+                inherited_members,
+                builder_types.is_some(),
+            )?
+        } else {
+            ValidatedAncestorForwarders::default()
+        };
+        if let (Some(builder_types), Some(builder_names)) = (builder_types, builder_names) {
+            for (is_trait, signature) in inherent_signatures
+                .iter()
+                .map(|signature| (false, signature))
+                .chain(trait_signatures.iter().map(|signature| (true, signature)))
+            {
+                let Some(shape) = &signature.call_builder else {
+                    continue;
+                };
+                let stem = super::call_builder::name_stem(&signature.ident);
+                let entry = builder_names.entry(signature)?;
+                let builder = builder_types.allocate(&format!(
+                    "{}_{stem}Call",
+                    super::call_builder::name_stem(&struct_ident)
+                ));
+                let super::call_builder::BuilderParts {
+                    definition,
+                    declaration,
+                    body,
+                    params,
+                    args,
+                    result,
+                } = shape.emit(signature, &builder, entry, Some(&struct_ident))?;
+                output.extend(definition);
+                if !is_trait {
+                    struct_impl.extend(quote::quote! { pub #declaration { #body } });
+                } else if import_mode.uses_dedup_model() {
+                    method_defs.extend(quote::quote! { #declaration { #body } });
+                    if cfg.generate_inherent_forwarders {
+                        struct_impl.extend(quote::quote! {
+                            pub fn #entry<'py>(&self, py: ::pyo3::Python<'py>, #params) -> ::pyo3::PyResult<#result> {
+                                <Self as #trait_ident>::#entry(self, py, #args)
+                            }
+                        });
+                    }
+                } else {
+                    method_defs.extend(quote::quote! { #declaration; });
+                    method_impls.extend(quote::quote! { #declaration { #body } });
+                }
+            }
+            if import_mode.uses_dedup_model() && cfg.generate_inherent_forwarders {
+                let winner_members: rustc_hash::FxHashMap<_, _> = validated
+                    .members
+                    .iter()
+                    .flat_map(|(owner, members)| {
+                        members
+                            .iter()
+                            .map(move |(name, forwarders)| ((owner, name.as_str()), forwarders))
+                    })
+                    .collect();
+                for collision in &inherited_members.collisions {
+                    let Some(forwarders) =
+                        winner_members.get(&(&collision.winner, collision.name.as_str()))
+                    else {
+                        // Ordinary forwarder emission owns unresolved-winner diagnostics.
+                        continue;
+                    };
+                    for forwarder in *forwarders {
+                        let signature = &forwarder.signature;
+                        let Some(shape) = &signature.call_builder else {
+                            continue;
+                        };
+                        let entry = builder_names.entry(signature)?;
+                        let stem = super::call_builder::name_stem(&signature.ident);
+                        let builder = builder_types.allocate(&format!(
+                            "{}_{stem}Call",
+                            super::call_builder::name_stem(&struct_ident)
+                        ));
+                        let mut shape = shape.clone();
+                        // This entry is concrete, unlike the ancestor's trait default.
+                        shape.dispatcher = quote::quote!(self.obj.bind(py));
+                        let super::call_builder::BuilderParts {
+                            definition,
+                            declaration,
+                            body,
+                            ..
+                        } = shape.emit(signature, &builder, entry, Some(&struct_ident))?;
+                        output.extend(definition);
+                        struct_impl.extend(quote::quote!(pub #declaration { #body }));
+                    }
+                }
+            }
+        }
 
         // Add the implementation block for the struct
         output.extend(quote::quote! {
@@ -2724,8 +3016,6 @@ impl Class {
         });
 
         // Add the trait and implementation block for bounded struct
-        let trait_ident: syn::Ident =
-            Ident::from_py(&format!("{struct_ident}Methods")).try_into()?;
         let struct_ident_str = struct_ident.to_string();
 
         use super::common::function_definition::MemberLocation;
@@ -2753,15 +3043,6 @@ impl Class {
         }));
 
         if import_mode.uses_dedup_model() {
-            let validated = self.validate_forwarder_ident_collisions(
-                local_types,
-                enum_types,
-                all_classes,
-                cfg,
-                import_mode,
-                inherited_members,
-            )?;
-
             // External-IR path: emit a supertrait hierarchy so a descendant newtype
             // inherits its ancestors' methods/properties. This type's OWN members are
             // carried as default-bodied methods (emitted by `Function::generate` /
@@ -3236,6 +3517,7 @@ mod forwarder_planning_tests {
                 &cfg,
                 &mode,
                 &plan,
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -3275,7 +3557,7 @@ mod forwarder_planning_tests {
             let ancestor = all_classes[winner];
             let scope = local_types.scoped_to(ancestor.name.parent().unwrap_or_default());
             let mut legacy = ancestor
-                .generate_members(&cfg, &scope, &mut Vec::new(), &mode)
+                .generate_members(&cfg, &scope, &mut Vec::new(), &mode, false)
                 .unwrap();
             legacy.forwarders.retain(|(name, _)| {
                 plan.collisions

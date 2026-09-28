@@ -59,6 +59,54 @@ not populate Python runtime metadata. PyO3/libpython may still be a build or lin
 custom `BindingSource` adapter's acquisition work is outside this guarantee until it returns its
 materialized external schema.
 
+## Capture manifest
+
+Live capture adds `pyo3_bindgen.capture` to the envelope document without changing `SchemaIr`;
+see `schemas/capture.json`. JSON Schema cannot express these rules:
+
+- Unsigned counters have `minimum` but no `maximum` because double-based validators cannot
+  represent 2^64 - 1 exactly. Replay parses `u64` and rejects larger values, so schema validation
+  alone may pass a document replay rejects.
+- Manifest options record producer choices, never replay policy. Only explicitly selected packages
+  appear.
+- `Config::generate_docs` controls captured docstrings (`capture --no-docstrings` omits them).
+  Replay separately controls whether retained docs appear in Rust. Omitted docs cannot be recovered.
+- `pyo3_bindgen.schema_ir.serde_json` identifies compact `SchemaIr` serialization in existing
+  field/vector order, without a newline, using SHA-256 and byte length. The envelope ends in one
+  newline; capture returns a separate, unembedded SHA-256.
+- Observations are sorted and grouped. Losses are sorted and deduplicated. Messages, exception text,
+  and implicit host/source paths are excluded. Explicit provenance is caller-selected data.
+- Strict capture returns no document when discovery or representation is incomplete. Explicit
+  partial capture must still validate as IR. Successful generation does not prove complete
+  acquisition.
+
+### Replay interpretation
+
+The reader classifies metadata as absent, recognized, invalid, or schema-mismatched.
+It checks required fields, constraints, completeness/partial consistency, nullable fields, and
+canonical `SchemaIr` length and SHA-256. Unsigned values use exact
+`u64` semantics. Integral spellings `1.0`, `1e0`, and `12.30e1` are accepted. Fractions,
+rounded-to-integer values, negative nonzero values, and values above `u64` fail without
+floating-point conversion. Expansion may add at most 1 MiB. Reader byte limits match the producer
+API because JSON Schema character limits cannot enforce UTF-8 byte limits. Recognition reports
+producer assertions, not authenticated
+source or environment facts.
+
+Valid IR remains readable despite malformed or mismatched metadata, with the
+applicable `capture_manifest_invalid` and `capture_schema_mismatch` warnings. Producer
+completeness is then unknown. Unrelated extensions are ignored. Recognized metadata adds `capture_manifest`
+and, when applicable, `capture_source_incomplete` and `capture_representation_loss`. Diagnostics use
+fixed codes, bounded scalar summaries, and the checked schema digest, never arbitrary metadata text
+or individual losses.
+
+GenerationReport's existing completeness continues describing actual IR
+generation. Its diagnostics expose the separate producer assessment, including
+on generation failure and the analysis route. Interpretation does not change
+lowering or identities for identical input bytes/configuration and cannot choose
+any generation option. Existing transport identity still covers the complete
+envelope, including extension bytes. Existing
+warning policy can reject replay warnings when the caller requests it.
+
 ## Type lowering
 
 `T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are

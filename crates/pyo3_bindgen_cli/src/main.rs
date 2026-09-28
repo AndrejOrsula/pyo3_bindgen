@@ -9,6 +9,14 @@ fn main() -> ExitCode {
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
     let command = raw_args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("capture")) {
+        return ExitCode::from(
+            pyo3_bindgen_cli::run_capture(
+                std::iter::once(std::ffi::OsString::from("pyo3_bindgen capture")).chain(raw_args),
+            )
+            .code(),
+        );
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         return ExitCode::from(
             pyo3_bindgen_cli::run_doctor(

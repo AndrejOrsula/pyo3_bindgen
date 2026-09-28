@@ -1,7 +1,7 @@
 # Generation resource budgets
 
 `GenerationBudget` bounds the canonical generation phase reached by terminal
-`Codegen::generate`, `generate_with_report`, `build`, or `build_with_report`. It does not bound the
+`Codegen::generate`, `generate_with_report`, `build`, `build_with_report`, or `capture`. It does not bound the
 whole `build` call: publication planning, path validation, and publication-session lock acquisition
 (including lock wait) happen before budget tracking, while output and any report-file filesystem
 delivery happen after generation. Pre-generation source acquisition and parser/materialization are
@@ -28,6 +28,52 @@ The boundaries are:
   overhead.
 - **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes. In
   adaptive live generation it is candidate-local: an oversized candidate may lose to one that fits.
+- **Optional call builders:** Enabled emission retains one call-shape
+  record and at most one supplied-value slot per finalized parameter, then emits
+  one builder per callable rather than one per optional-argument subset. Reuse
+  existing lowered types and parameter preprocessing. Extra helper bytes belong
+  to each candidate's ordinary canonical output limit and exact selection. Source
+  definition/model counts and canonical analysis positions keep their existing
+  meanings; generated helper/storage types are not new source definitions. This
+  linear-shape contract is checked with functional counters/AST counts, not a
+  benchmark or a whole-process allocation cap.
+- **Capture acquisition:** Extra observations remain disabled outside the
+  pre-registration capture opt-in. The table retains one key and fixed-size
+  ownership/overload states per observed definition, callable or property accessor.
+  It does not retain overload bodies, qualified-name text or exception messages.
+  Qualified names above 4,096 UTF-8 bytes produce an unavailable observation; this
+  bounds accepted metadata, not Python's allocation or callback cost. Registration
+  remains outside the terminal budget, as for ordinary annotation observations.
+  Preparation also groups retained diagnostic codes/paths and class-read
+  uncertainty by occurrence count. It discards diagnostic messages and unknown
+  code text. Public capture meters these Python-free projection tables as below.
+- **Public capture:** The capture terminal starts a fresh
+  tracker after registration. Check retained graph structure and observation
+  cardinality before dependency work, then again before Python-free projection.
+  Reuse the 256-level explicit-module hard guard even when the configurable limit
+  is raised. Independently bound derived projection bookkeeping (lookup entries,
+  projected schema entities, diagnostic groups, losses and repair entries) before
+  insertion; check wall/RSS at phase boundaries and every 128 projection visits.
+  Retained annotation/ownership entities and metadata selections have independent
+  `max_model_nodes` checks. Check the projected SchemaIr before
+  recursive validation. These are shape limits, not string/allocation caps.
+  Runtime/package metadata follows the bounded selection contract.
+  Serialize/hash with cooperative checks at most every
+  64 KiB. The inclusive `CaptureOptions` maximum defaults to 64 MiB and includes
+  the final newline; reject an append before buffer growth. Existing
+  `max_output_bytes` also limits the capture envelope. Hash SchemaIr through a
+  streaming sink, without retaining a second full serialized schema. Independent
+  byte-cap failures use `capture_byte_limit_exceeded`; existing structural and
+  wall/RSS failures retain typed resource errors. Publication remains outside
+  terminal tracking, and Python callbacks cannot be preempted by these checks.
+- **Capture replay metadata:** Interpretation stays inside the CLI's
+  existing bounded external-IR acquisition, before generation tracking. Metadata
+  shares the raw input-byte limit and JSON parser depth limit; field/cardinality
+  validation applies the producer's byte bounds without claiming an allocator
+  quota. Schema association uses a streaming SHA-256/length sink, retaining no
+  second serialized schema. Keep only bounded scalar summary facts after
+  validation and add at most three report diagnostics, independent of loss count.
+  Unknown/malformed metadata produces one warning, with unknown completeness.
 - **Observed analysis:** The opt-in result is projected once, after selection and strict
   completeness, inside the same terminal-generation tracker. `max_model_nodes` also
   bounds this derived graph independently of the raw/normalized checks: one node per
@@ -73,7 +119,7 @@ does not prove that total process memory stayed below the configured delta.
 | Definitions | 100,000 | Modules, classes, enums, enum variants/aliases, functions, properties, and type variables in the complete graph. Imports and preludes are references, not definitions. |
 | Recursion depth | 32 | Maximum explicit module nesting or dotted-path expansion, parsed type-relation depth, and class-inheritance chain in external IR or live acquisition with inherited-member deduplication enabled. Non-deduplicated live acquisition retains direct-base identity but does not materialize a transitive hierarchy for this limit. Existing parser hard guards remain last-resort ceilings above this default. |
 | Normalized model nodes | 1,000,000 | Domain entities and type-relation nodes in the complete raw or normalized graph; field labels and string bytes are not nodes. |
-| Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes. In adaptive live generation this is candidate-local: an oversized candidate may lose to one that fits. |
+| Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes, or capture's compact JSON envelope including its newline. In adaptive live generation this is candidate-local: an oversized candidate may lose to one that fits. |
 | Wall time | 300 s | Cooperative elapsed time checked at validation, lowering, the terminal live dependency/context checkpoint, normalization, and emission seams. Initial source acquisition/registration precedes this timer. |
 | Peak RSS delta | 2 GiB | Increase in process high-water RSS after the terminal-generation baseline, using `getrusage` on supported Unix targets and `K32GetProcessMemoryInfo` on Windows. |
 

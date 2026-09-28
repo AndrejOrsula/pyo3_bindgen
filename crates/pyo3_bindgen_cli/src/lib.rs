@@ -4,6 +4,7 @@ mod analysis_outcome;
 mod analysis_run;
 mod args;
 mod artifacts;
+mod capture;
 mod doctor;
 mod input;
 mod locking;
@@ -14,6 +15,8 @@ mod reports;
 
 pub use analysis_outcome::{CliOperationCode, CliOperationFailure, CliOutcome, CliRunFailure};
 pub use args::{Args, CliArgs};
+#[doc(hidden)]
+pub use capture::run_capture;
 #[doc(hidden)]
 pub use doctor::run_doctor;
 #[doc(hidden)]
@@ -68,7 +71,14 @@ use std::{
 };
 
 pub fn run(args: Args) -> Result<(), String> {
-    run_with_process_policy(args, args::DEFAULT_MAX_IR_BYTES, false, false).into_legacy_result()
+    run_with_process_policy(
+        args,
+        args::DEFAULT_MAX_IR_BYTES,
+        false,
+        false,
+        pyo3_bindgen::GenerationOptions::new(),
+    )
+    .into_legacy_result()
 }
 
 #[doc(hidden)]
@@ -83,7 +93,8 @@ pub fn run_cli_detailed(args: CliArgs) -> RunOutcome {
 
 /// Run parsed process arguments, retaining analysis receipts and precision failure codes.
 pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
-    let (args, max_ir_bytes, strict_completeness, write_if_changed, analysis) = args.into_parts();
+    let (args, max_ir_bytes, strict_completeness, write_if_changed, analysis, options) =
+        args.into_parts();
     if analysis.enabled() {
         analysis_run::run(
             args,
@@ -91,9 +102,17 @@ pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
             strict_completeness,
             write_if_changed,
             analysis,
+            options,
         )
     } else {
-        run_with_process_policy(args, max_ir_bytes, strict_completeness, write_if_changed).into()
+        run_with_process_policy(
+            args,
+            max_ir_bytes,
+            strict_completeness,
+            write_if_changed,
+            options,
+        )
+        .into()
     }
 }
 
@@ -102,6 +121,7 @@ fn run_with_process_policy(
     max_ir_bytes: usize,
     strict_completeness: bool,
     write_if_changed: bool,
+    options: pyo3_bindgen::GenerationOptions,
 ) -> Outcome {
     let source = if args.ir.is_some() {
         "external_ir"
@@ -118,7 +138,13 @@ fn run_with_process_policy(
     );
     let _entered = span.enter();
     tracing::info!(operation_id = "unavailable", "CLI run started");
-    let outcome = run_inner(args, max_ir_bytes, strict_completeness, write_if_changed);
+    let outcome = run_inner(
+        args,
+        max_ir_bytes,
+        strict_completeness,
+        write_if_changed,
+        options,
+    );
     span.record("operation_id", outcome.operation_id());
     match outcome.failure() {
         None => tracing::info!(
@@ -188,6 +214,7 @@ fn run_inner(
     max_ir_bytes: usize,
     strict_completeness: bool,
     write_if_changed: bool,
+    options: pyo3_bindgen::GenerationOptions,
 ) -> Outcome {
     let requested_output = match args.output_target() {
         Ok(output) => output,
@@ -235,7 +262,7 @@ fn run_inner(
 
     // Generate the bindings either from a pre-built IR file (`--ir`) or by live
     // introspection of the modules specified by `--module-name`.
-    let mut codegen = pyo3_bindgen::Codegen::new(cfg);
+    let mut codegen = pyo3_bindgen::Codegen::new(cfg).with_generation_options(options);
     if let Some(ir_target) = publication.ir_target() {
         let input::ExternalIrSnapshot {
             schema,
@@ -243,6 +270,7 @@ fn run_inner(
             sha256,
             byte_limit,
             compatibility_warnings,
+            capture_metadata,
         } = match input::load_external_schema_snapshot(&mut publication, max_ir_bytes) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
@@ -255,9 +283,15 @@ fn run_inner(
             input_sha256 = %sha256,
             "bounded external IR source acquired"
         );
-        external_ir_source = Some((raw_bytes, sha256, byte_limit, compatibility_warnings));
+        external_ir_source = Some((
+            raw_bytes,
+            sha256,
+            byte_limit,
+            compatibility_warnings,
+            capture_metadata,
+        ));
         let source_context = {
-            let (raw_bytes, sha256, byte_limit, _) = external_ir_source
+            let (raw_bytes, sha256, byte_limit, _, _) = external_ir_source
                 .as_ref()
                 .expect("bounded external IR facts were just retained");
             pyo3_bindgen::ExternalIrSourceContext::bounded(
@@ -276,9 +310,10 @@ fn run_inner(
                     "Failed to build bindings from IR file {}:\n{err}",
                     ir_target.requested_path().display()
                 );
-                let (raw_bytes, sha256, byte_limit, compatibility_warnings) = external_ir_source
-                    .as_ref()
-                    .expect("external IR provenance is retained before lowering");
+                let (raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata) =
+                    external_ir_source
+                        .as_ref()
+                        .expect("external IR provenance is retained before lowering");
                 let mut failure_report = GenerationReport::empty();
                 attach_external_ir_provenance(
                     &mut failure_report,
@@ -287,6 +322,7 @@ fn run_inner(
                     *byte_limit,
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
+                capture_metadata.attach(&mut failure_report);
                 return finish_failure_report(
                     publication,
                     failure_report,
@@ -320,7 +356,7 @@ fn run_inner(
         Err(failure) => {
             let (err, mut failure_report) = failure.into_parts();
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
-            if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings)) =
+            if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata)) =
                 external_ir_source.as_ref()
             {
                 attach_external_ir_provenance(
@@ -330,6 +366,7 @@ fn run_inner(
                     *byte_limit,
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
+                capture_metadata.attach(&mut failure_report);
             }
             publication.observe_report(&failure_report);
             return finish_failure_report(
@@ -354,11 +391,12 @@ fn run_inner(
     );
 
     let mut report = generated.report;
-    if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings)) =
+    if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata)) =
         external_ir_source.as_ref()
     {
         attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256, *byte_limit);
         attach_external_ir_warnings(&mut report, compatibility_warnings);
+        capture_metadata.attach(&mut report);
         tracing::debug!(bytes = raw_bytes.len(), sha256 = %sha256, "external IR provenance attached");
     }
     // CLI reports describe delivered artifacts, not internal generation stages.

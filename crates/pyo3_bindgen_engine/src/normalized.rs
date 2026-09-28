@@ -431,7 +431,7 @@ impl NormalizedGraph {
     }
 }
 
-fn structural_resources(modules: &[Module]) -> crate::resource::StructuralResources {
+pub(crate) fn structural_resources(modules: &[Module]) -> crate::resource::StructuralResources {
     let mut resources = crate::resource::StructuralResources {
         model_nodes: 1,
         recursion_depth: 1,

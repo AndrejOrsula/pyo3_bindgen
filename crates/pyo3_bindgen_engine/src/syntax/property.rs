@@ -14,12 +14,12 @@ use pyo3::prelude::*;
 pub(crate) struct Property {
     pub(crate) name: Path,
     owner: PropertyOwner,
-    has_getter: bool,
-    is_mutable: bool,
-    annotation: Type,
-    setter_annotation: Type,
-    docstring: Option<String>,
-    setter_docstring: Option<String>,
+    pub(super) has_getter: bool,
+    pub(super) is_mutable: bool,
+    pub(super) annotation: Type,
+    pub(super) setter_annotation: Type,
+    pub(super) docstring: Option<String>,
+    pub(super) setter_docstring: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -176,7 +176,7 @@ impl Property {
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let parsed =
-            Self::parse_with_live_annotation(cfg, property, name, owner, None, diagnostics)?;
+            Self::parse_with_live_annotation(cfg, property, name, owner, None, diagnostics, facts)?;
         parsed
             .property
             .record_annotations(facts, parsed.observations);
@@ -190,6 +190,7 @@ impl Property {
         owner: PropertyOwner,
         declared_annotation: Option<&Type>,
         diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
     ) -> Result<ParsedLiveProperty> {
         fn declared_or_unknown(
             declared_annotation: Option<&Type>,
@@ -314,6 +315,13 @@ impl Property {
                                 }
                             };
                         }
+                        crate::live_operation::observe_capture_callable(
+                            &getter,
+                            &name,
+                            true,
+                            crate::annotation::CaptureMember::Getter,
+                            facts,
+                        )?;
                     } else {
                         // A write-only `property(fset=...)` has no readable value.
                         // Retain a declaration only as setter fallback metadata; generation
@@ -441,6 +449,13 @@ impl Property {
                                 setter_docstring.clone_from(&docstring);
                             }
                         }
+                        crate::live_operation::observe_capture_callable(
+                            &setter,
+                            &name,
+                            true,
+                            crate::annotation::CaptureMember::Setter,
+                            facts,
+                        )?;
                     }
                     _ => {
                         // Writable Python `__slots__` entries are
@@ -673,6 +688,7 @@ impl Property {
         let param_type = self.annotation.clone().into_rs_owned_observed(local_types);
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
+            call_builder: None,
             member: self.name.clone(),
             kind: MemberKind::Getter,
             ident: function_ident.clone(),
@@ -794,6 +810,7 @@ impl Property {
             .into_rs_borrowed_observed(local_types);
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
+            call_builder: None,
             member: self.name.clone(),
             kind: MemberKind::Setter,
             ident: function_ident.clone(),

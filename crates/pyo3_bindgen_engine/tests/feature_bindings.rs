@@ -10,7 +10,7 @@ use pyo3_bindgen_engine::{
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-fn generated_function(annotation: &str) -> String {
+fn generated_function(annotation: &str, builders: bool) -> String {
     let module = ModuleIr {
         name: "feature_types".to_owned(),
         docstring: None,
@@ -24,7 +24,7 @@ fn generated_function(annotation: &str) -> String {
                 name: "value".to_owned(),
                 kind: ParameterKindIr::PositionalOrKeyword,
                 annotation: annotation.to_owned(),
-                has_default: false,
+                has_default: builders,
             }],
             return_type: annotation.to_owned(),
             docstring: None,
@@ -36,6 +36,9 @@ fn generated_function(annotation: &str) -> String {
         type_vars: vec![],
     };
     let tokens = Codegen::default()
+        .with_generation_options(
+            pyo3_bindgen_engine::GenerationOptions::new().with_call_builders(builders),
+        )
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
@@ -1471,7 +1474,7 @@ fn assert_generated_crate_checks(name: &str, fixture: &str, generated: &str) {
 #[cfg(feature = "num-complex")]
 #[test]
 fn generated_num_complex_binding_compiles_for_consumers() {
-    let generated = generated_function("complex");
+    let generated = generated_function("complex", false);
     assert!(generated.contains("::num_complex::Complex64"));
     assert_generated_crate_checks(
         "pyo3_bindgen_num_complex_fixture",
@@ -1483,9 +1486,35 @@ fn generated_num_complex_binding_compiles_for_consumers() {
 #[cfg(feature = "numpy")]
 #[test]
 fn generated_numpy_binding_compiles_for_consumers() {
-    let generated = generated_function("numpy.ndarray");
+    let generated = generated_function("numpy.ndarray", false);
     assert!(generated.contains("::numpy::PyUntypedArray"));
     assert_generated_crate_checks("pyo3_bindgen_numpy_fixture", "numpy_consumer", &generated);
+}
+
+#[cfg(feature = "num-complex")]
+#[test]
+fn generated_num_complex_builder_compiles_for_consumers() {
+    let generated = generated_function("complex", true);
+    assert!(generated.contains("pub fn with_value"));
+    assert!(generated.contains("::num_complex::Complex64"));
+    assert_generated_crate_checks(
+        "pyo3_bindgen_complex_builder_fixture",
+        "num_complex_consumer",
+        &generated,
+    );
+}
+
+#[cfg(feature = "numpy")]
+#[test]
+fn generated_numpy_builder_compiles_for_consumers() {
+    let generated = generated_function("numpy.ndarray", true);
+    assert!(generated.contains("pub fn with_value"));
+    assert!(generated.contains("::numpy::PyUntypedArray"));
+    assert_generated_crate_checks(
+        "pyo3_bindgen_numpy_builder_fixture",
+        "numpy_consumer",
+        &generated,
+    );
 }
 
 #[cfg(feature = "numpy")]

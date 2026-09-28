@@ -1,0 +1,463 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/capture.json",
+  "title": "pyo3_bindgen trusted live capture envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "extensions"
+  ],
+  "properties": {
+    "schema": {
+      "$ref": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/schema_ir.json#/$defs/SchemaIr"
+    },
+    "extensions": {
+      "type": "object",
+      "required": [
+        "pyo3_bindgen.capture"
+      ],
+      "properties": {
+        "pyo3_bindgen.capture": {
+          "$ref": "#/$defs/manifest"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generator_version",
+        "effective_features",
+        "runtime",
+        "packages",
+        "options",
+        "schema",
+        "assessment",
+        "provenance"
+      ],
+      "properties": {
+        "generator_version": {
+          "type": "string"
+        },
+        "effective_features": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "numpy",
+              "num-complex",
+              "limited-api",
+              "pypy",
+              "graalpy",
+              "free-threaded",
+              "python>=3.8",
+              "python>=3.9",
+              "python>=3.10",
+              "python>=3.11",
+              "python>=3.12",
+              "python>=3.13",
+              "python>=3.14"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "implementation",
+            "version",
+            "suffix",
+            "free_threaded_build"
+          ],
+          "properties": {
+            "implementation": {
+              "enum": [
+                "cpython",
+                "pypy",
+                "graalpy"
+              ]
+            },
+            "version": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "suffix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9.+_-]*$"
+            },
+            "free_threaded_build": {
+              "type": "boolean"
+            }
+          }
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "distribution",
+              "version"
+            ],
+            "properties": {
+              "distribution": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1,
+                "maxLength": 4096,
+                "pattern": "^[A-Za-z0-9.!+_-]+$"
+              }
+            }
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "acquisition",
+            "allow_partial"
+          ],
+          "properties": {
+            "acquisition": {
+              "$ref": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/analysis.json#/$defs/generation_options"
+            },
+            "allow_partial": {
+              "type": "boolean"
+            }
+          }
+        },
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "algorithm",
+            "sha256",
+            "bytes"
+          ],
+          "properties": {
+            "algorithm": {
+              "const": "pyo3_bindgen.schema_ir.serde_json"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "assessment": {
+          "$ref": "#/$defs/assessment"
+        },
+        "provenance": {
+          "type": "object",
+          "maxProperties": 256,
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "options": {
+                "properties": {
+                  "allow_partial": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "assessment": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "discovery",
+        "representation",
+        "complete"
+      ],
+      "properties": {
+        "discovery": {
+          "$ref": "#/$defs/discovery"
+        },
+        "representation": {
+          "$ref": "#/$defs/representation"
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "discovery": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              },
+              "representation": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "complete",
+        "observations"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "path",
+              "owner",
+              "occurrences"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "occurrences": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "representation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "complete",
+        "losses"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "losses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/loss"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "losses": {
+                "maxItems": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "losses": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "loss": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol",
+        "position",
+        "reason"
+      ],
+      "properties": {
+        "symbol": {
+          "type": "string"
+        },
+        "position": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "definition",
+                    "return",
+                    "getter",
+                    "setter",
+                    "prelude"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "value"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "parameter"
+                },
+                "value": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "value"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "base",
+                    "import",
+                    "diagnostic"
+                  ]
+                },
+                "value": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "reason": {
+          "enum": [
+            "missing_observation",
+            "signature_unavailable",
+            "parameter_rewritten",
+            "async_semantics",
+            "annotation_unavailable",
+            "annotation_not_representable",
+            "annotation_context_changed",
+            "flag_enum",
+            "getter_unavailable",
+            "missing_base",
+            "type_variable_semantics",
+            "nested_ownership",
+            "ownership_unavailable",
+            "overloads",
+            "overloads_unavailable",
+            "overloads_unreadable",
+            "missing_import",
+            "missing_prelude",
+            "acquisition_diagnostic"
+          ]
+        }
+      }
+    }
+  }
+}
