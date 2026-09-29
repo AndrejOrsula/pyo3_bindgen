@@ -65,7 +65,10 @@ pyo3_bindgen = {{ path = {:?} }}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     generate_bindings()?;
     use std::io::Write;
-    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("runs");
+    let out_dir = std::env::var("OUT_DIR")?;
+    let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    std::fs::write(manifest_dir.join("observed-out-dir"), &out_dir)?;
+    let path = std::path::PathBuf::from(out_dir).join("runs");
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(b"x")?;
     Ok(())
 }
@@ -98,13 +101,15 @@ fn run(
 }
 
 fn output_directory(consumer: &bounded_consumer::ConsumerWorkspace) -> PathBuf {
-    let outputs: Vec<PathBuf> = fs::read_dir(consumer.path().join("target/debug/build"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path().join("out"))
-        .filter(|path| path.join("runs").is_file())
-        .collect();
-    assert_eq!(outputs.len(), 1);
-    outputs.into_iter().next().unwrap()
+    // Cargo's build directory layout is private and differs across supported toolchains.
+    let output =
+        PathBuf::from(fs::read_to_string(consumer.path().join("observed-out-dir")).unwrap());
+    assert!(
+        output.is_absolute(),
+        "Cargo must provide an absolute OUT_DIR"
+    );
+    assert!(output.join("runs").is_file());
+    output
 }
 
 fn assert_retained(bindings: &Path, before: &fs::Metadata, bytes: &[u8]) {
