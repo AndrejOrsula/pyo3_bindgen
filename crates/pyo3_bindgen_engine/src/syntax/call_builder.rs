@@ -16,6 +16,15 @@ pub(crate) struct CallParameter {
     pub(crate) preprocessing: TokenStream,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct BuilderParameter {
+    pub(crate) python_name: String,
+    pub(crate) kind: ParameterKind,
+    pub(crate) has_default: bool,
+    pub(crate) required: bool,
+}
+
 impl CallParameter {
     fn required(&self) -> bool {
         !self.has_default
@@ -42,6 +51,7 @@ pub(crate) struct BuilderParts {
     pub(crate) params: TokenStream,
     pub(crate) args: TokenStream,
     pub(crate) result: TokenStream,
+    pub(crate) setters: Vec<syn::Ident>,
 }
 
 pub(crate) fn name_stem(ident: &syn::Ident) -> String {
@@ -50,12 +60,42 @@ pub(crate) fn name_stem(ident: &syn::Ident) -> String {
 }
 
 impl CallShape {
+    /// Number of retained private observation nodes for one emitted builder.
+    ///
+    /// The caller charges this before allocating or cloning the corresponding
+    /// observation vectors. Optional parameters are exactly the setters emitted
+    /// by [`Self::emit`], including any allocator collision suffixes.
+    pub(crate) fn builder_observation_nodes(&self, location_count: usize) -> usize {
+        let setter_count = self
+            .parameters
+            .iter()
+            .filter(|parameter| !parameter.required())
+            .count();
+        1usize
+            .saturating_add(self.parameters.len())
+            .saturating_add(setter_count)
+            .saturating_add(location_count)
+    }
+
+    pub(crate) fn builder_parameters(&self) -> Vec<BuilderParameter> {
+        self.parameters
+            .iter()
+            .map(|parameter| BuilderParameter {
+                python_name: parameter.python_name.clone(),
+                kind: parameter.kind,
+                has_default: parameter.has_default,
+                required: parameter.required(),
+            })
+            .collect()
+    }
+
     pub(crate) fn emit(
         &self,
         signature: &Signature,
         builder: &syn::Ident,
         entry: &syn::Ident,
         class: Option<&syn::Ident>,
+        observe: bool,
     ) -> Result<BuilderParts> {
         if self.parameters.len() != signature.parameters.len() {
             return Err(PyBindgenError::CodegenError(
@@ -135,6 +175,7 @@ impl CallShape {
         let mut setters = TokenStream::new();
         let mut setter_names = super::naming::NameAllocator::default();
         setter_names.reserve_ident(&syn::parse_quote!(call));
+        let mut emitted_setters = Vec::new();
         for ((ident, typ), parameter) in signature.parameters.iter().zip(&self.parameters) {
             if parameter.required() {
                 continue;
@@ -142,6 +183,9 @@ impl CallShape {
             let name = name_stem(ident);
             let name = name.strip_prefix("p_").unwrap_or(&name);
             let setter = setter_names.allocate(&format!("with_{name}"));
+            if observe {
+                emitted_setters.push(setter.clone());
+            }
             let preprocessing = &parameter.preprocessing;
             let mut docs = format!(
                 "Supply Python argument {:?}. Replaces a previous supplied value. Conversion can execute Python now; leaving this setter unused omits the argument.",
@@ -283,6 +327,7 @@ impl CallShape {
             params,
             args,
             result: quote!(#builder<'py>),
+            setters: emitted_setters,
         })
     }
 }

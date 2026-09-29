@@ -2,6 +2,8 @@
 
 mod analysis_outcome;
 mod analysis_run;
+mod compare;
+pub use compare::run_compare;
 mod args;
 mod artifacts;
 mod capture;
@@ -77,6 +79,7 @@ pub fn run(args: Args) -> Result<(), String> {
         false,
         false,
         pyo3_bindgen::GenerationOptions::new(),
+        None,
     )
     .into_legacy_result()
 }
@@ -93,7 +96,7 @@ pub fn run_cli_detailed(args: CliArgs) -> RunOutcome {
 
 /// Run parsed process arguments, retaining analysis receipts and precision failure codes.
 pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
-    let (args, max_ir_bytes, strict_completeness, write_if_changed, analysis, options) =
+    let (args, max_ir_bytes, strict_completeness, write_if_changed, analysis, options, selection) =
         args.into_parts();
     if analysis.enabled() {
         analysis_run::run(
@@ -103,6 +106,7 @@ pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
             write_if_changed,
             analysis,
             options,
+            selection,
         )
     } else {
         run_with_process_policy(
@@ -111,6 +115,7 @@ pub fn run_cli_outcome(args: CliArgs) -> CliOutcome {
             strict_completeness,
             write_if_changed,
             options,
+            selection,
         )
         .into()
     }
@@ -122,6 +127,7 @@ fn run_with_process_policy(
     strict_completeness: bool,
     write_if_changed: bool,
     options: pyo3_bindgen::GenerationOptions,
+    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
 ) -> Outcome {
     let source = if args.ir.is_some() {
         "external_ir"
@@ -144,6 +150,7 @@ fn run_with_process_policy(
         strict_completeness,
         write_if_changed,
         options,
+        selection,
     );
     span.record("operation_id", outcome.operation_id());
     match outcome.failure() {
@@ -215,6 +222,7 @@ fn run_inner(
     strict_completeness: bool,
     write_if_changed: bool,
     options: pyo3_bindgen::GenerationOptions,
+    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
 ) -> Outcome {
     let requested_output = match args.output_target() {
         Ok(output) => output,
@@ -263,6 +271,20 @@ fn run_inner(
     // Generate the bindings either from a pre-built IR file (`--ir`) or by live
     // introspection of the modules specified by `--module-name`.
     let mut codegen = pyo3_bindgen::Codegen::new(cfg).with_generation_options(options);
+    if let Some(selection) = selection {
+        codegen = match codegen.with_selection(selection) {
+            Ok(codegen) => codegen,
+            Err(error) => {
+                return finish_failure_report(
+                    publication,
+                    GenerationReport::empty(),
+                    OperationFailure::new(OperationCode::InvalidArguments, error.to_string()),
+                    "invalid_arguments",
+                    None,
+                );
+            }
+        };
+    }
     if let Some(ir_target) = publication.ir_target() {
         let input::ExternalIrSnapshot {
             schema,

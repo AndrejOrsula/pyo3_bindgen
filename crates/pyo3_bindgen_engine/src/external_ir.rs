@@ -242,12 +242,36 @@ impl ExternalIrState {
 
     /// Validate and lower the complete accumulated graph exactly once at terminal generation.
     pub(crate) fn finish(self, cfg: &Config) -> Result<ExternalIrFinish> {
-        let schema = validate_schema(&self.schema, cfg)?.into_schema();
+        self.finish_observed_fallible(cfg, false, |_| Ok(()))
+            .map(|(finished, ())| finished)
+    }
+
+    /// Capture validated source facts before configuration-dependent lowering can omit them.
+    #[cfg(test)]
+    pub(crate) fn finish_observed<T>(
+        self,
+        cfg: &Config,
+        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> T,
+    ) -> Result<(ExternalIrFinish, T)> {
+        self.finish_observed_fallible(cfg, true, |validated| Ok(observe(validated)))
+    }
+
+    /// Reject exhausted private observation work before any configuration-dependent lowering.
+    pub(crate) fn finish_observed_fallible<T>(
+        self,
+        cfg: &Config,
+        retain_ir_selection: bool,
+        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+    ) -> Result<(ExternalIrFinish, T)> {
+        let validated = validate_schema(&self.schema, cfg)?;
+        let observed = observe(validated)?;
+        let schema = validated.into_schema();
 
         // Prepared once for the whole schema: the mappings it holds are schema-wide, and
         // rebuilding them per module made lowering quadratic in module count.
         let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
         let mut annotations = crate::annotation::AnnotationFacts::default();
+        annotations.retain_ir_selection = retain_ir_selection;
         let modules = schema
             .modules
             .iter()
@@ -256,12 +280,15 @@ impl ExternalIrState {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(ExternalIrFinish {
-            modules,
-            annotations,
-            registration_count: self.registration_count,
-            validation_lowering_passes: 1,
-        })
+        Ok((
+            ExternalIrFinish {
+                modules,
+                annotations,
+                registration_count: self.registration_count,
+                validation_lowering_passes: 1,
+            },
+            observed,
+        ))
     }
 }
 

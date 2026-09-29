@@ -43,6 +43,7 @@ pub(crate) struct GenerationState<'a> {
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
     inherited_members: &'a HashMap<Path, super::class::InheritedMemberPlan>,
+    selected: Option<&'a crate::emission::selected::SelectedEmission>,
 }
 
 struct EmittedImport<'a> {
@@ -78,12 +79,21 @@ impl<'a> GenerationState<'a> {
             diagnostics,
             stats,
             inherited_members,
+            selected: None,
         }
     }
 
     pub(crate) fn with_builder_names(mut self, names: Option<super::class::BuilderNames>) -> Self {
         self.call_builders = names.is_some();
         self.builder_names = names;
+        self
+    }
+
+    pub(crate) fn with_selection(
+        mut self,
+        selected: Option<&'a crate::emission::selected::SelectedEmission>,
+    ) -> Self {
+        self.selected = selected;
         self
     }
 }
@@ -855,14 +865,16 @@ impl Module {
                         function.name
                     )));
                 }
-                Function::from_ir(
+                let function = Function::from_ir(
                     cfg,
                     function,
                     FunctionType::from_ir_kind(&function.kind, None),
                     &mut diagnostics,
                     &local_annotation_types,
                     facts,
-                )
+                )?;
+                function.retain_selected_ir_observation(&name, facts);
+                Ok(function)
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
@@ -873,6 +885,7 @@ impl Module {
                     cfg,
                     property,
                     PropertyOwner::Module,
+                    &name,
                     &local_annotation_types,
                     facts,
                 )
@@ -1007,8 +1020,15 @@ impl Module {
         let is_package = module.hasattr(pyo3::intern!(py, "__path__"))?;
 
         // Extract the list of all submodules for packages
+        let mut discovery_facts = facts.new_scope();
         let mut submodules_to_process = if is_package {
-            Self::extract_submodules(cfg, module, &name, &mut diagnostics.borrow_mut())?
+            Self::extract_submodules_observed(
+                cfg,
+                module,
+                &name,
+                &mut diagnostics.borrow_mut(),
+                Some(&mut discovery_facts),
+            )?
         } else {
             HashSet::default()
         };
@@ -1021,6 +1041,8 @@ impl Module {
         let mut type_vars = Vec::new();
         let mut functions = Vec::new();
         let mut properties = Vec::new();
+        let mut pre_filter_blocked = Vec::new();
+        let selection_enabled = facts.selection().is_some();
         // Extract the list of all attribute names in the module
         attr_names
             .into_iter()
@@ -1030,6 +1052,13 @@ impl Module {
                 // supplied by a hostile module-level __getattr__/descriptor, so even attempting
                 // to fetch it would violate the live-introspection policy.
                 if !cfg.is_name_allowed(&attr_name) {
+                    if selection_enabled {
+                        pre_filter_blocked.push((
+                            name.join(&attr_name.clone().into()),
+                            crate::selection::acquisition::BlockedKind::Disabled,
+                            false,
+                    ));
+                    }
                     return None;
                 }
                 let attr = if let Some(attr) = prelude.resolved_attrs.get(&attr_name) {
@@ -1037,11 +1066,25 @@ impl Module {
                 } else if prelude.failed_names.contains(&attr_name) {
                     // Prelude resolution already emitted the one access diagnostic. Never
                     // execute or report the same failed name again during the `__dir__` walk.
+                    if selection_enabled {
+                        pre_filter_blocked.push((
+                            name.join(&attr_name.clone().into()),
+                            crate::selection::acquisition::BlockedKind::Unacquired,
+                            false,
+                    ));
+                    }
                     return None;
                 } else {
                     match Self::lookup_module_attr(module, attr_name.as_py()) {
                         Ok(attr) => attr,
                         Err(_) => {
+                            if selection_enabled {
+                                pre_filter_blocked.push((
+                                    name.join(&attr_name.clone().into()),
+                                    crate::selection::acquisition::BlockedKind::Unacquired,
+                                    false,
+                            ));
+                            }
                             crate::report::warn(
                                 &mut diagnostics.borrow_mut(),
                                 "attribute_access_failed",
@@ -1070,10 +1113,24 @@ impl Module {
             // Iterate over the remaining attributes and parse them
             .try_for_each(|entry| {
                 let (attr, attr_name, attr_module, attr_type) = entry?;
+                let attr_name_full = name.join(&attr_name.clone().into());
                 if !cfg.is_module_allowed(&attr_module) {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Disabled,
+                            false,
+                        );
+                        if !attr_module.is_empty() {
+                            selection.record_blocked(
+                                attr_module.clone(),
+                                crate::selection::acquisition::BlockedKind::Disabled,
+                                true,
+                            );
+                        }
+                    }
                     return Ok(());
                 }
-                let attr_name_full = name.join(&attr_name.clone().into());
                 match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, true)
                     ?
                 {
@@ -1102,6 +1159,18 @@ impl Module {
                             cfg.is_attr_allowed(attr_name, &attr_module, &attr_type)
                         });
                         if !is_origin_attr_allowed {
+                            if let Some(selection) = facts.selection_mut() {
+                                selection.record_blocked(
+                                    attr_name_full.clone(),
+                                    crate::selection::acquisition::BlockedKind::Disabled,
+                                    false,
+                                );
+                                selection.record_blocked(
+                                    origin.clone(),
+                                    crate::selection::acquisition::BlockedKind::Disabled,
+                                    true,
+                                );
+                            }
                             return Ok(());
                         }
 
@@ -1172,16 +1241,27 @@ impl Module {
                             .enum_raw_fallback_paths
                             .iter()
                             .any(|path| path == &attr_name_full.to_py());
+                        let enum_parse = PyEnum::classify(class_type)?;
+                        if !matches!(enum_parse, PyEnumParse::NotEnum) {
+                            if let Some(selection) = facts.selection_mut() {
+                                selection.record_enum_header(attr_name_full.clone());
+                                if !cfg.generate_enums {
+                                    selection.record_blocked(
+                                        attr_name_full.clone(),
+                                        crate::selection::acquisition::BlockedKind::Disabled,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
                         // `generate_enums` owns every enum-derived output. Classify while the
                         // gate is disabled so an enum cannot fall through to the owning class
                         // fallback; ordinary classes continue through `Class::parse` below.
-                        if !cfg.generate_enums
-                            && !matches!(PyEnum::classify(class_type)?, PyEnumParse::NotEnum)
-                        {
+                        if !cfg.generate_enums && !matches!(enum_parse, PyEnumParse::NotEnum) {
                             return Ok(());
                         }
                         if cfg.generate_enums && !force_raw_enum_fallback {
-                            match PyEnum::classify(class_type)? {
+                            match enum_parse {
                                 PyEnumParse::Supported => {
                                     match PyEnum::parse(cfg, class_type, attr_name_full.clone()) {
                                         Ok(py_enum) => {
@@ -1213,7 +1293,7 @@ impl Module {
                                 PyEnumParse::NotEnum => {}
                             }
                         } else if force_raw_enum_fallback
-                            && matches!(PyEnum::classify(class_type)?, PyEnumParse::Supported)
+                            && matches!(enum_parse, PyEnumParse::Supported)
                         {
                             crate::report::warn(
                                 &mut diagnostics.borrow_mut(),
@@ -1279,6 +1359,30 @@ impl Module {
                 Result::Ok(())
             })?;
 
+        if let Some(selection) = facts.selection_mut() {
+            for (path, kind, descendants) in pre_filter_blocked {
+                selection.record_blocked(path, kind, descendants);
+            }
+        }
+
+        let acquired_binding = |path: &Path| {
+            classes.iter().any(|item| item.name == *path)
+                || enums.iter().any(|item| item.name == *path)
+                || type_vars.iter().any(|item| item.name == *path)
+                || functions.iter().any(|item| item.name == *path)
+                || properties.iter().any(|item| item.name == *path)
+                || imports.iter().any(|item| item.target == *path)
+        };
+        if let (Some(discovery), Some(selection)) =
+            (discovery_facts.selection(), facts.selection_mut())
+        {
+            for (path, blocked) in &discovery.blocked {
+                if !acquired_binding(path) {
+                    selection.record_blocked(path.clone(), blocked.kind, blocked.descendants);
+                }
+            }
+        }
+
         // Process submodules
         let submodules = if cfg.traverse_submodules {
             let mut submodules_to_process = submodules_to_process.into_iter().collect_vec();
@@ -1342,6 +1446,10 @@ impl Module {
                     match recovery {
                         Ok(submodule) => {
                             let mut recovered_items = 0;
+                            let recovered_enum_model = submodule
+                                .enums
+                                .iter()
+                                .any(|py_enum| py_enum.name == conflicting_origin);
                             // It could be any attribute, so all of them need to be checked.
                             if let Some(import) = submodule
                                 .imports
@@ -1383,6 +1491,21 @@ impl Module {
                                 py_enum.name = conflicting_target.clone();
                                 enums.push(py_enum);
                                 recovered_items += 1;
+                            }
+                            if !recovered_enum_model
+                                && recovery_facts.selection().is_some_and(|selection| {
+                                    selection.enum_headers.contains(&conflicting_origin)
+                                })
+                            {
+                                // Disabled enums are intentionally absent from the legacy
+                                // model, but their already-classified header still belongs to
+                                // the recovered alias. Rebind that sidecar fact without
+                                // inventing a model item or changing recovery diagnostics.
+                                facts.recover_type_declaration(
+                                    &mut recovery_facts,
+                                    &conflicting_origin.to_py(),
+                                    &conflicting_target.to_py(),
+                                );
                             }
                             if let Some(mut type_var) = submodule
                                 .type_vars
@@ -1442,6 +1565,15 @@ impl Module {
                                     ),
                                 )
                             };
+                            if recovered_items == 0 {
+                                if let Some(selection) = facts.selection_mut() {
+                                    selection.record_blocked(
+                                        full_submodule_name.clone(),
+                                        crate::selection::acquisition::BlockedKind::Disabled,
+                                        true,
+                                    );
+                                }
+                            }
                             diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                                 code,
                                 full_submodule_name_py,
@@ -1449,6 +1581,13 @@ impl Module {
                             ));
                         }
                         Err(error) => {
+                            if let Some(selection) = facts.selection_mut() {
+                                selection.record_blocked(
+                                    full_submodule_name.clone(),
+                                    crate::selection::acquisition::BlockedKind::Unacquired,
+                                    true,
+                                );
+                            }
                             diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                                 "discovery_submodule_failed",
                                 full_submodule_name_py,
@@ -1481,6 +1620,13 @@ impl Module {
                 let submodule = match submodule {
                     Ok(submodule) => submodule,
                     Err(error) => {
+                        if let Some(selection) = facts.selection_mut() {
+                            selection.record_blocked(
+                                full_submodule_name.clone(),
+                                crate::selection::acquisition::BlockedKind::Unacquired,
+                                true,
+                            );
+                        }
                         diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                             "discovery_submodule_failed",
                             full_submodule_name_py,
@@ -1500,6 +1646,13 @@ impl Module {
                         ));
                     }
                     Err(error) => {
+                        if let Some(selection) = facts.selection_mut() {
+                            selection.record_blocked(
+                                full_submodule_name.clone(),
+                                crate::selection::acquisition::BlockedKind::Unacquired,
+                                true,
+                            );
+                        }
                         diagnostics.borrow_mut().push(DomainDiagnostic::warning(
                             "discovery_submodule_failed",
                             full_submodule_name_py,
@@ -1512,6 +1665,22 @@ impl Module {
             }
             parsed_submodules
         } else {
+            if let Some(selection) = facts.selection_mut() {
+                for submodule_name in &submodules_to_process {
+                    let path = name.join(&submodule_name.clone().into());
+                    // A filesystem discovery address is not necessarily the package's
+                    // current attribute binding. Preserve an already acquired direct
+                    // binding (or import route) when its spelling also names a child file.
+                    if acquired_binding(&path) {
+                        continue;
+                    }
+                    selection.record_blocked(
+                        path,
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        true,
+                    );
+                }
+            }
             Vec::default()
         };
 
@@ -1551,11 +1720,12 @@ impl Module {
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
-        all_types: &[(Path, Path)],
+        all_types: &[crate::planning::TypeBinding],
         enum_types: &HashSet<Path>,
         emit_collection_wrapper: bool,
         rust_module_path: &Path,
         emitted_imports: &[EmittedImport<'_>],
+        selected: Option<&crate::emission::selected::SelectedEmission>,
     ) -> Result<LocalTypes> {
         // Get all local types mapped to their emitted Rust paths. The *validity* of the
         // emitted Rust path (e.g. that a sanitized raw name like `Self` -> `s_Self`
@@ -1567,8 +1737,12 @@ impl Module {
         // the first (rare) read of `LocalType::rust_path`; only the rest is parsed
         // eagerly here. This closure runs `all_types.len()` times per module -- M x T,
         // ~56k for numpy -- so skipping the tokenizer on the common path is the win.
-        let resolve_local_type = |python_path: Path, relative_path: Path, is_enum: bool| {
-            let local_type = LocalType::try_from_path(relative_path.clone(), is_enum).map_err(
+        let resolve_local_type =
+            |python_path: Path,
+             relative_path: Path,
+             is_enum: bool,
+             definition: Option<std::rc::Rc<Path>>| {
+                let mut local_type = LocalType::try_from_path(relative_path.clone(), is_enum).map_err(
                 |error| {
                     crate::PyBindgenError::CodegenError(format!(
                         "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
@@ -1576,20 +1750,26 @@ impl Module {
                     ))
                 },
             )?;
-            Result::Ok((python_path, local_type))
-        };
+                if let Some(definition) = definition {
+                    local_type = local_type.with_definition(definition);
+                }
+                Result::Ok((python_path, local_type))
+            };
         let mut imported_local_types = Vec::new();
         for emitted_import in emitted_imports {
             let import = emitted_import.import;
-            for (python_path, emitted_rust_path) in all_types.iter().filter(|(python_path, _)| {
-                python_path.starts_with(&emitted_import.resolved_python_origin)
+            let export = std::rc::Rc::new(import.target.clone());
+            for binding in all_types.iter().filter(|binding| {
+                binding.python_path.starts_with(&emitted_import.resolved_python_origin)
                     // `all_types` also contains global qualified aliases. Expand only
                     // canonical definitions here, or a module alias rooted under its
                     // own origin could recursively manufacture `alias.alias.*` keys.
                     && top_level_modules
                         .iter()
-                        .any(|module| module.emitted_rust_path(python_path, cfg).is_some())
+                        .any(|module| module.emitted_rust_path(&binding.python_path, cfg).is_some())
             }) {
+                let python_path = &binding.python_path;
+                let emitted_rust_path = &binding.rust_path;
                 let suffix_len = python_path.len() - emitted_import.resolved_python_origin.len();
                 let python_suffix =
                     Path::from(&python_path[emitted_import.resolved_python_origin.len()..]);
@@ -1618,16 +1798,20 @@ impl Module {
                 let relative_path = rust_module_path.relative_to(&imported_rust_path, false);
                 // Both aliases re-export the same origin type, so they share its kind.
                 let origin_is_enum = enum_types.contains(python_path);
-                imported_local_types.push(resolve_local_type(
+                let (lookup, local_type) = resolve_local_type(
                     short_python_path,
                     relative_path.clone(),
                     origin_is_enum,
-                )?);
-                imported_local_types.push(resolve_local_type(
+                    Some(binding.definition.clone()),
+                )?;
+                imported_local_types.push((lookup, local_type.with_export(export.clone())));
+                let (lookup, local_type) = resolve_local_type(
                     qualified_python_path,
                     relative_path,
                     origin_is_enum,
-                )?);
+                    Some(binding.definition.clone()),
+                )?;
+                imported_local_types.push((lookup, local_type.with_export(export.clone())));
             }
         }
         // Preserve the fully-qualified global namespace separately from the merged
@@ -1636,11 +1820,15 @@ impl Module {
         // annotation authored in the ancestor module.
         let global_by_python_path = all_types
             .iter()
-            .cloned()
-            .map(|(python_path, rust_path)| {
-                let relative_path = rust_module_path.relative_to(&rust_path, false);
-                let is_enum = enum_types.contains(&python_path);
-                resolve_local_type(python_path, relative_path, is_enum)
+            .map(|binding| {
+                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let is_enum = enum_types.contains(&binding.python_path);
+                resolve_local_type(
+                    binding.python_path.clone(),
+                    relative_path,
+                    is_enum,
+                    Some(binding.definition.clone()),
+                )
             })
             .collect::<Result<HashMap<_, _>>>()?;
         let local_by_python_path = all_types
@@ -1649,12 +1837,17 @@ impl Module {
             // than `package.module.User`. Register unqualified aliases only for
             // definitions directly owned by this module; sibling submodule types stay
             // qualified, avoiding ambiguous short-name capture.
-            .filter(|(python_path, _)| python_path.parent().as_ref() == Some(&self.name))
-            .map(|(python_path, rust_path)| {
-                let short_python_path = Path::from(python_path.name().clone());
-                let relative_path = rust_module_path.relative_to(rust_path, false);
-                let is_enum = enum_types.contains(python_path);
-                resolve_local_type(short_python_path, relative_path, is_enum)
+            .filter(|binding| binding.python_path.parent().as_ref() == Some(&self.name))
+            .map(|binding| {
+                let short_python_path = Path::from(binding.python_path.name().clone());
+                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let is_enum = enum_types.contains(&binding.python_path);
+                resolve_local_type(
+                    short_python_path,
+                    relative_path,
+                    is_enum,
+                    Some(binding.definition.clone()),
+                )
             })
             .chain(imported_local_types.into_iter().map(Result::Ok))
             .collect::<Result<HashMap<_, _>>>()?;
@@ -1665,15 +1858,28 @@ impl Module {
             .then(|| {
                 let wrapper_name = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
                 let relative_path = rust_module_path.relative_to(&wrapper_name, false);
-                resolve_local_type(wrapper_name, relative_path, false)
+                resolve_local_type(wrapper_name, relative_path, false, None)
                     .map(|(_, local_type)| std::rc::Rc::new(local_type))
             })
             .transpose()?;
-        Ok(LocalTypes::from_maps(
-            std::rc::Rc::new(local_by_python_path),
-            std::rc::Rc::new(global_by_python_path),
+        let local_by_python_path = std::rc::Rc::new(local_by_python_path);
+        let global_by_python_path = std::rc::Rc::new(global_by_python_path);
+        let types = LocalTypes::from_maps(
+            local_by_python_path.clone(),
+            global_by_python_path.clone(),
             collection_wrapper,
-        ))
+        )
+        .in_module(self.name.clone());
+        Ok(if let Some(selected) = selected {
+            selected.complete_namespace(
+                &self.name,
+                &local_by_python_path,
+                &global_by_python_path,
+                types,
+            )?
+        } else {
+            types
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1681,7 +1887,7 @@ impl Module {
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
-        all_types: &[(Path, Path)],
+        all_types: &[crate::planning::TypeBinding],
         all_classes: &HashMap<Path, &Class>,
         enum_types: &HashSet<Path>,
         emit_collection_wrapper: bool,
@@ -1695,11 +1901,35 @@ impl Module {
                     self.name
                 ))
             })?;
-        let emitted_imports = if cfg.generate_imports {
-            self.emitted_imports(cfg, top_level_modules, import_mode, state.diagnostics)?
+        let prepared = state
+            .selected
+            .and_then(|selected| selected.module(&self.name));
+        if let Some(selected) = state.selected {
+            selected.charge(1)?;
+            if let Some(prepared) = &prepared {
+                selected.charge(prepared.imports.len())?;
+            }
+        }
+        let mut import_diagnostics = Vec::new();
+        let emitted_imports = if let Some(prepared) = &prepared {
+            import_diagnostics.clone_from(&prepared.import_diagnostics);
+            prepared
+                .imports
+                .iter()
+                .map(|import| EmittedImport {
+                    import: &import.import,
+                    resolved_python_origin: import.resolved_python_origin.clone(),
+                    emitted_origin: import.emitted_origin.clone(),
+                    alias: import.alias.clone(),
+                    kind: import.kind,
+                })
+                .collect()
+        } else if cfg.generate_imports {
+            self.emitted_imports(cfg, top_level_modules, import_mode, &mut import_diagnostics)?
         } else {
             Vec::new()
         };
+        state.diagnostics.extend(import_diagnostics.iter().cloned());
         let type_symbols =
             self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
         let mut builder_types = state
@@ -1708,6 +1938,7 @@ impl Module {
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
         let mut signatures = Vec::new();
+        let mut builder_decisions = Vec::new();
         let mut exports = Vec::new();
         let mut type_aliases = Vec::new();
 
@@ -1749,20 +1980,53 @@ impl Module {
         scoped_function_names
             .reserve_generated_module_values(cfg.generate_provenance, self.source_code.is_some());
 
-        let local_types = self.local_types(
-            cfg,
-            top_level_modules,
-            all_types,
-            enum_types,
-            emit_collection_wrapper,
-            &rust_module_path,
-            &emitted_imports,
-        )?;
+        let local_types = if let Some(prepared) = &prepared {
+            prepared.local_types.clone()
+        } else {
+            self.local_types(
+                cfg,
+                top_level_modules,
+                all_types,
+                enum_types,
+                emit_collection_wrapper,
+                &rust_module_path,
+                &emitted_imports,
+                state.selected,
+            )?
+        };
+        if let Some(selected) = state.selected {
+            if prepared.is_none() {
+                selected.charge(emitted_imports.len().saturating_add(1))?;
+                selected.remember_module(
+                    self.name.clone(),
+                    crate::emission::selected::PreparedModule {
+                        imports: emitted_imports
+                            .iter()
+                            .map(|import| crate::emission::selected::PreparedImport {
+                                import: import.import.clone(),
+                                resolved_python_origin: import.resolved_python_origin.clone(),
+                                emitted_origin: import.emitted_origin.clone(),
+                                alias: import.alias.clone(),
+                                kind: import.kind,
+                            })
+                            .collect(),
+                        import_diagnostics,
+                        local_types: local_types.clone(),
+                    },
+                );
+            }
+        }
 
         // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
         // Imports
         for emitted_import in &emitted_imports {
+            if state
+                .selected
+                .is_some_and(|selected| !selected.members.retains(&emitted_import.import.target))
+            {
+                continue;
+            }
             let generated = emitted_import.import.generate(
                 &rust_module_path,
                 &emitted_import.emitted_origin,
@@ -1783,6 +2047,12 @@ impl Module {
         // Type variables
         if cfg.generate_type_vars {
             for type_var in &self.type_vars {
+                if state
+                    .selected
+                    .is_some_and(|selected| !selected.members.retains(&type_var.name))
+                {
+                    continue;
+                }
                 let generated = type_var.generate(cfg, state.diagnostics, &mut type_aliases)?;
                 if !generated.is_empty() {
                     counts.type_vars += 1;
@@ -1793,6 +2063,12 @@ impl Module {
         // Enums
         if cfg.generate_enums {
             for py_enum in &self.enums {
+                if state
+                    .selected
+                    .is_some_and(|selected| !selected.members.retains(&py_enum.name))
+                {
+                    continue;
+                }
                 let generated = py_enum.generate(cfg, import_mode, state.diagnostics)?;
                 if !generated.is_empty() {
                     counts.enums += 1;
@@ -1826,6 +2102,8 @@ impl Module {
                     &mut signatures,
                     builder_types.as_mut(),
                     state.builder_names.as_ref(),
+                    state.selected.map(|selected| &selected.members),
+                    state.selected.map(|_| &mut builder_decisions),
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
@@ -1836,14 +2114,27 @@ impl Module {
         // Functions
         if cfg.generate_functions {
             for function in &self.functions {
-                let generated = function.generate(
-                    cfg,
-                    &mut scoped_function_names,
-                    &local_types,
-                    state.diagnostics,
-                    import_mode,
-                    state.call_builders,
-                )?;
+                let generated = if let Some(selected) = state.selected {
+                    selected.members.function(
+                        function,
+                        None,
+                        cfg,
+                        &mut scoped_function_names,
+                        &local_types,
+                        state.diagnostics,
+                        import_mode,
+                        state.call_builders,
+                    )?
+                } else {
+                    function.generate(
+                        cfg,
+                        &mut scoped_function_names,
+                        &local_types,
+                        state.diagnostics,
+                        import_mode,
+                        state.call_builders,
+                    )?
+                };
                 let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
                 };
@@ -1861,12 +2152,18 @@ impl Module {
         // Properties
         if cfg.generate_properties {
             for property in &self.properties {
-                let generated = property.generate(
-                    cfg,
-                    &mut scoped_function_names,
-                    &local_types,
-                    import_mode,
-                )?;
+                let generated = if let Some(selected) = state.selected {
+                    selected.members.property(
+                        property,
+                        &self.name,
+                        cfg,
+                        &mut scoped_function_names,
+                        &local_types,
+                        import_mode,
+                    )?
+                } else {
+                    property.generate(cfg, &mut scoped_function_names, &local_types, import_mode)?
+                };
                 let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
                 };
@@ -1888,6 +2185,18 @@ impl Module {
                     scoped_function_names.reserve_ident(&import.alias);
                 }
             }
+            let mut selected_builder_names = std::collections::BTreeMap::new();
+            if state.selected.is_some() && cfg.generate_functions {
+                for function in &self.functions {
+                    let Some(ident) = scoped_function_names.resolved(function.name.name()) else {
+                        continue;
+                    };
+                    let stem = super::call_builder::name_stem(&ident);
+                    let entry = scoped_function_names.allocate(&format!("{stem}_builder"));
+                    let builder = builder_types.allocate(&format!("{stem}Call"));
+                    selected_builder_names.insert(function.name.clone(), (entry, builder));
+                }
+            }
             for observed in &signatures {
                 if !observed.locations.iter().any(|location| {
                     matches!(
@@ -1901,15 +2210,49 @@ impl Module {
                 let Some(shape) = &signature.call_builder else {
                     continue;
                 };
-                let stem = super::call_builder::name_stem(&signature.ident);
-                let entry = scoped_function_names.allocate(&format!("{stem}_builder"));
-                let builder = builder_types.allocate(&format!("{stem}Call"));
+                if let Some(selected) = state.selected {
+                    // Charge the selected candidate before retaining any builder facts.
+                    selected
+                        .members
+                        .charge(shape.builder_observation_nodes(1))?;
+                }
+                let (entry, builder) = if state.selected.is_some() {
+                    selected_builder_names
+                        .get(&signature.member)
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::PyBindgenError::CodegenError(format!(
+                                "selected module builder has no full name reservation for '{}'",
+                                signature.member
+                            ))
+                        })?
+                } else {
+                    let stem = super::call_builder::name_stem(&signature.ident);
+                    (
+                        scoped_function_names.allocate(&format!("{stem}_builder")),
+                        builder_types.allocate(&format!("{stem}Call")),
+                    )
+                };
                 let super::call_builder::BuilderParts {
                     definition,
                     declaration,
                     body,
+                    setters,
                     ..
-                } = shape.emit(signature, &builder, &entry, None)?;
+                } = shape.emit(signature, &builder, &entry, None, state.selected.is_some())?;
+                if state.selected.is_some() {
+                    builder_decisions.push(super::common::function_definition::BuilderDecision {
+                        bound_member: observed.bound_member.clone(),
+                        signature: signature.clone(),
+                        type_ident: builder.clone(),
+                        entry_ident: entry.clone(),
+                        class: None,
+                        locations: vec![super::common::function_definition::MemberLocation::Module],
+                        setters,
+                        parameters: shape.builder_parameters(),
+                        dispatcher: shape.dispatcher.clone(),
+                    });
+                }
                 module_content.extend(quote::quote! { #definition pub #declaration { #body } });
             }
         }
@@ -1922,6 +2265,7 @@ impl Module {
                 &emitted_imports,
                 &rust_module_path,
                 &mut exports,
+                state.selected.map(|selected| &selected.members),
             )?);
         }
         // Submodules
@@ -1942,6 +2286,13 @@ impl Module {
                     module_content.extend(generated);
                 }
             }
+        }
+
+        if state
+            .selected
+            .is_some_and(|selected| !selected.members.retains(&self.name))
+        {
+            return Ok(proc_macro2::TokenStream::new());
         }
 
         // Embed the source code if the module was parsed directly from source code
@@ -2060,6 +2411,7 @@ impl Module {
             .push(super::common::function_definition::ModuleSignatures {
                 module: rust_module_path,
                 signatures,
+                builders: builder_decisions,
                 exports,
                 type_aliases,
             });
@@ -2174,6 +2526,27 @@ impl Module {
         resolving: &mut Vec<Path>,
         applied_targets: &mut Vec<Path>,
     ) -> Result<Option<(Path, Path, SymbolKind)>> {
+        Self::resolve_emitted_rust_path_observed(
+            top_level_modules,
+            path,
+            cfg,
+            import_mode,
+            resolving,
+            applied_targets,
+            &mut |_, _, _| {},
+        )
+    }
+
+    /// Observe actual import rewrites without adding another alias resolver.
+    pub(crate) fn resolve_emitted_rust_path_observed(
+        top_level_modules: &[Self],
+        path: &Path,
+        cfg: &Config,
+        import_mode: &ImportMode,
+        resolving: &mut Vec<Path>,
+        applied_targets: &mut Vec<Path>,
+        observe: &mut impl FnMut(&Path, &Path, &Path),
+    ) -> Result<Option<(Path, Path, SymbolKind)>> {
         if let Some((rust_path, kind)) = top_level_modules
             .iter()
             .find_map(|module| module.emitted_rust_path(path, cfg))
@@ -2228,15 +2601,17 @@ impl Module {
                         "import cycle while resolving '{path}': {cycle}"
                     )));
                 }
+                observe(path, &import.target, &rewritten);
                 resolving.push(path.clone());
                 applied_targets.push(import.target.clone());
-                let resolved = Self::resolve_emitted_rust_path(
+                let resolved = Self::resolve_emitted_rust_path_observed(
                     top_level_modules,
                     &rewritten,
                     cfg,
                     import_mode,
                     resolving,
                     applied_targets,
+                    observe,
                 );
                 applied_targets.pop();
                 resolving.pop();
@@ -2502,13 +2877,25 @@ impl Module {
         Ok(crate::report::stable_hash(bytes))
     }
 
+    #[cfg(test)]
     fn extract_submodules(
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         module_name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<HashSet<Ident>> {
+        Self::extract_submodules_observed(cfg, module, module_name, diagnostics, None)
+    }
+
+    fn extract_submodules_observed(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module_name: &Path,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: Option<&mut crate::annotation::AnnotationFacts>,
+    ) -> Result<HashSet<Ident>> {
         let py = module.py();
+        let mut facts = facts;
 
         // Extract the paths of the module
         let module_paths = module
@@ -2545,6 +2932,15 @@ impl Module {
                 }
                 Ok(submodule_name) => {
                     let full_submodule_name = module_name.join(&submodule_name.clone().into());
+                    if let Some(facts) = facts.as_deref_mut() {
+                        if let Some(selection) = facts.selection_mut() {
+                            selection.record_blocked(
+                                full_submodule_name.clone(),
+                                crate::selection::acquisition::BlockedKind::Disabled,
+                                true,
+                            );
+                        }
+                    }
                     diagnostics.push(DomainDiagnostic::info(
                         "discovery_submodule_attempted",
                         full_submodule_name.to_py(),
@@ -2741,6 +3137,7 @@ impl Module {
         emitted_imports: &[EmittedImport<'_>],
         rust_module_path: &Path,
         decisions: &mut Vec<super::common::function_definition::ExportDecision>,
+        selected: Option<&super::selected::SelectedMembers>,
     ) -> Result<proc_macro2::TokenStream> {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
@@ -2751,6 +3148,11 @@ impl Module {
         let export_idents = self
             .prelude
             .iter()
+            .filter(|ident| {
+                selected.is_none_or(|selected| {
+                    selected.retains(&self.name.concat(&Path::from((*ident).clone())))
+                })
+            })
             .filter_map(|ident| self.prelude_rust_ident(ident, cfg, name_plan, emitted_imports))
             .collect::<Vec<_>>();
         let exports = export_idents

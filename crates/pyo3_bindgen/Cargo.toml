@@ -16,6 +16,10 @@ pyo3 = { workspace = true }
 pyo3_bindgen_engine = { workspace = true }
 pyo3_bindgen_macros = { workspace = true, optional = true }
 
+[dev-dependencies]
+# Offline README consumers use PyO3's default macros; fetch them with the test graph.
+pyo3 = { workspace = true, features = ["macros"] }
+
 [features]
 default = []
 # Enables `import_python!` macro from `pyo3_bindgen_macros` crate

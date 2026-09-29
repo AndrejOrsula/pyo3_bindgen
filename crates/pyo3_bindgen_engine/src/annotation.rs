@@ -240,10 +240,18 @@ pub(crate) struct AnnotationFacts {
     capture_ownership: bool,
     #[serde(skip)]
     capture: Option<CaptureFacts>,
+    #[serde(skip)]
+    selection: Option<crate::selection::acquisition::LiveSelectionFacts>,
     member_owners: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_callables")]
     callables: BTreeMap<CallableKey, CallableObservations>,
     properties: BTreeMap<String, PropertyObservations>,
+    #[serde(skip)]
+    ir_properties: BTreeMap<String, PropertyObservations>,
+    #[serde(skip)]
+    ir_callables: BTreeMap<CallableKey, CallableObservations>,
+    #[serde(skip)]
+    pub(crate) retain_ir_selection: bool,
     class_fields: BTreeMap<String, ClassFieldObservation>,
     class_failures: BTreeMap<String, Vec<ClassAnnotationFailure>>,
     type_declarations: BTreeMap<String, TypeDeclaration>,
@@ -289,6 +297,23 @@ impl AnnotationFacts {
         self.capture.get_or_insert_with(CaptureFacts::default);
     }
 
+    /// Enable the private live-selection observation path before registration.
+    pub(crate) fn enable_selection(&mut self) {
+        self.enable_ownership();
+        self.selection
+            .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default);
+    }
+
+    pub(crate) fn selection(&self) -> Option<&crate::selection::acquisition::LiveSelectionFacts> {
+        self.selection.as_ref()
+    }
+
+    pub(crate) fn selection_mut(
+        &mut self,
+    ) -> Option<&mut crate::selection::acquisition::LiveSelectionFacts> {
+        self.selection.as_mut()
+    }
+
     pub(crate) fn capture(&self) -> Option<&CaptureFacts> {
         self.capture.as_ref()
     }
@@ -309,6 +334,10 @@ impl AnnotationFacts {
         Self {
             capture_ownership: self.capture_ownership,
             capture: self.capture.as_ref().map(|_| CaptureFacts::default()),
+            selection: self
+                .selection
+                .as_ref()
+                .map(|_| crate::selection::acquisition::LiveSelectionFacts::default()),
             ..Self::default()
         }
     }
@@ -345,6 +374,95 @@ impl AnnotationFacts {
         self.properties.get(path)
     }
 
+    pub(crate) fn get_selected_callable(
+        &self,
+        path: &str,
+        kind: CallableKind,
+    ) -> Option<&CallableObservations> {
+        self.ir_callables
+            .get(&CallableKey {
+                path: path.to_owned(),
+                kind,
+            })
+            .or_else(|| self.get_callable(path, kind))
+    }
+
+    pub(crate) fn qualify_ir_callable(
+        &mut self,
+        original: &str,
+        qualified: String,
+        kind: CallableKind,
+    ) {
+        if let Some(mut observation) = self.get_callable(original, kind).cloned() {
+            observation.source_member.clone_from(&qualified);
+            self.ir_callables.insert(
+                CallableKey {
+                    path: qualified,
+                    kind,
+                },
+                observation,
+            );
+        }
+    }
+
+    pub(crate) fn get_emitted_callable(
+        &self,
+        member: &crate::syntax::common::function_definition::EmittedSignature,
+        kind: CallableKind,
+    ) -> Option<&CallableObservations> {
+        let bound = member.bound_member.to_py();
+        if self.retain_ir_selection {
+            let declared = member.declaring_class.as_ref().map_or_else(
+                || bound.clone(),
+                |owner| {
+                    format!(
+                        "{}.{}",
+                        owner.to_py(),
+                        member.signature.member.name().as_py()
+                    )
+                },
+            );
+            return self.get_selected_callable(&declared, kind);
+        }
+        self.get_callable(&bound, kind)
+    }
+
+    pub(crate) fn get_selected_property(&self, path: &str) -> Option<&PropertyObservations> {
+        self.ir_properties
+            .get(path)
+            .or_else(|| self.get_property(path))
+    }
+
+    pub(crate) fn get_emitted_property(
+        &self,
+        member: &crate::syntax::common::function_definition::EmittedSignature,
+    ) -> Option<&PropertyObservations> {
+        let bound = member.bound_member.to_py();
+        if self.retain_ir_selection {
+            let declared = member.declaring_class.as_ref().map_or_else(
+                || bound.clone(),
+                |owner| {
+                    format!(
+                        "{}.{}",
+                        owner.to_py(),
+                        member.signature.member.name().as_py()
+                    )
+                },
+            );
+            return self.get_selected_property(&declared);
+        }
+        self.get_property(&bound)
+    }
+
+    pub(crate) fn insert_ir_property(
+        &mut self,
+        path: String,
+        mut observation: PropertyObservations,
+    ) {
+        observation.source_member.clone_from(&path);
+        self.ir_properties.insert(path, observation);
+    }
+
     pub(crate) fn get_class_field(&self, path: &str) -> Option<&ClassFieldObservation> {
         self.class_fields.get(path)
     }
@@ -367,9 +485,16 @@ impl AnnotationFacts {
             let capture = self.capture.get_or_insert_with(CaptureFacts::default);
             capture.observations.extend(other.observations);
         }
+        if let Some(other) = other.selection {
+            self.selection
+                .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default)
+                .extend(other);
+        }
         self.member_owners.extend(other.member_owners);
         self.callables.extend(other.callables);
         self.properties.extend(other.properties);
+        self.ir_properties.extend(other.ir_properties);
+        self.ir_callables.extend(other.ir_callables);
         self.class_fields.extend(other.class_fields);
         self.class_failures.extend(other.class_failures);
         self.type_declarations.extend(other.type_declarations);
@@ -409,6 +534,7 @@ impl AnnotationFacts {
         if let Some(observations) = source.properties.remove(original) {
             self.properties.insert(target.to_owned(), observations);
             self.recover_capture(source, original, target, false);
+            self.recover_selection(source, original, target, false);
         }
     }
 
@@ -422,6 +548,7 @@ impl AnnotationFacts {
             self.type_declarations
                 .insert(target.to_owned(), declaration);
             self.recover_capture(source, original, target, false);
+            self.recover_selection(source, original, target, false);
         }
     }
 
@@ -499,6 +626,7 @@ impl AnnotationFacts {
             target,
         );
         self.recover_capture(source, original, target, true);
+        self.recover_selection(source, original, target, true);
     }
 
     pub(crate) fn recover_callable(&mut self, source: &mut Self, original: &str, target: &str) {
@@ -517,6 +645,7 @@ impl AnnotationFacts {
                     kind,
                 };
                 self.recover_capture(source, &original.path, &target_key.path, false);
+                self.recover_selection(source, &original.path, &target_key.path, false);
                 self.callables.insert(target_key, observations);
             }
         }
@@ -554,6 +683,27 @@ impl AnnotationFacts {
         }
     }
 
+    fn recover_selection(
+        &mut self,
+        source: &mut Self,
+        original: &str,
+        target: &str,
+        descendants: bool,
+    ) {
+        let Some(source_selection) = source.selection.as_mut() else {
+            return;
+        };
+        let selection = self
+            .selection
+            .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default);
+        selection.recover(
+            source_selection,
+            &crate::planning::Path::from_py(original),
+            &crate::planning::Path::from_py(target),
+            descendants,
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn callable(&self, path: &str, kind: CallableKind) -> &CallableObservations {
         &self.callables[&CallableKey {
@@ -579,5 +729,65 @@ impl AnnotationFacts {
     #[cfg(test)]
     pub(crate) fn type_declaration(&self, path: &str) -> &TypeDeclaration {
         &self.type_declarations[path]
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::planning::Path;
+    use crate::selection::acquisition::BlockedKind;
+
+    #[test]
+    fn selection_scope_commits_only_after_child_success() {
+        let mut facts = AnnotationFacts::default();
+        facts.enable_selection();
+        let mut child = facts.new_scope();
+        child
+            .selection_mut()
+            .expect("selection must be enabled in a child scope")
+            .record_blocked(Path::from_py("pkg.child"), BlockedKind::Unacquired, true);
+        assert!(
+            facts
+                .selection()
+                .expect("selection enabled")
+                .blocked
+                .is_empty()
+        );
+        facts.extend(child);
+        assert_eq!(
+            facts.selection().expect("selection enabled").blocked[&Path::from_py("pkg.child")].kind,
+            BlockedKind::Unacquired
+        );
+    }
+
+    #[test]
+    fn selection_recovery_rebinds_sidecar_with_type_declaration() {
+        let mut destination = AnnotationFacts::default();
+        destination.enable_selection();
+        let mut source = AnnotationFacts::default();
+        source.enable_selection();
+        source.declare_type("pkg.source.Mode".to_owned(), TypeDeclarationKind::Nominal);
+        source
+            .selection_mut()
+            .expect("selection must be enabled in a source scope")
+            .record_enum_header(Path::from_py("pkg.source.Mode"));
+
+        destination.recover_type_declaration(&mut source, "pkg.source.Mode", "pkg.bound.Mode");
+
+        assert!(
+            source
+                .selection()
+                .expect("selection enabled")
+                .enum_headers
+                .is_empty()
+        );
+        assert!(
+            destination
+                .selection()
+                .expect("selection enabled")
+                .enum_headers
+                .contains(&Path::from_py("pkg.bound.Mode"))
+        );
     }
 }

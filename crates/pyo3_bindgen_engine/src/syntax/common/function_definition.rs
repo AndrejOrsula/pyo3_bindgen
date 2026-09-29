@@ -97,10 +97,44 @@ pub(crate) struct ModuleSignatures {
     /// The actual sanitized Rust module path already computed by module emission.
     pub(crate) module: Path,
     pub(crate) signatures: Vec<EmittedSignature>,
+    /// Builder records retained only for the private semantic-manifest collector.
+    ///
+    /// These are appended at the successful builder-emission sites, after helper and
+    /// entry identifiers have been allocated and `CallShape::emit` has accepted the
+    /// finalized signature. Reservations and validation-only ancestor walks do not enter
+    /// this list.
+    pub(crate) builders: Vec<BuilderDecision>,
     pub(crate) exports: Vec<ExportDecision>,
     pub(crate) type_aliases: Vec<TypeAliasDecision>,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct BuilderDecision {
+    /// Python member identity bound by this emitted builder.
+    pub(crate) bound_member: Path,
+    /// Finalized source signature. The call shape retains Python parameter kinds/defaults.
+    pub(crate) signature: Rc<Signature>,
+    /// Allocated helper struct identifier.
+    pub(crate) type_ident: syn::Ident,
+    /// Allocated builder entry function identifier.
+    pub(crate) entry_ident: syn::Ident,
+    /// Concrete class owning the entry, or `None` for a module function.
+    pub(crate) class: Option<syn::Ident>,
+    /// Actual trait/inherent/module exposures emitted for the entry.
+    pub(crate) locations: Vec<MemberLocation>,
+    /// Allocated setter identifiers, including collision suffixes.
+    pub(crate) setters: Vec<syn::Ident>,
+    /// Python parameter shape used by the builder, including requiredness after
+    /// variadic/default handling.
+    pub(crate) parameters: Vec<super::super::call_builder::BuilderParameter>,
+    /// Dispatcher used by the actual emitted builder body. Inherited concrete
+    /// forwarders retain their rewritten receiver dispatcher here without changing
+    /// the shared source signature.
+    pub(crate) dispatcher: proc_macro2::TokenStream,
+}
+
+#[derive(Clone)]
 pub(crate) enum FunctionImplementation {
     Function(proc_macro2::TokenStream, Vec<Rc<Signature>>),
     Method(TraitMethod),
@@ -116,6 +150,7 @@ impl FunctionImplementation {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TraitMethod {
     pub(crate) trait_fn: proc_macro2::TokenStream,
     pub(crate) impl_fn: proc_macro2::TokenStream,
@@ -146,6 +181,7 @@ impl TraitMethod {
 /// these per callable name makes a call unambiguous no matter how many `*Methods`
 /// traits the caller imports. The body is pure `<Self as SomeMethods>::ident(...)`
 /// and never names the generic root accessor, so it is sound in a concrete impl.
+#[derive(Clone)]
 pub(crate) struct Forwarder {
     /// The Rust method identifier, identical to the trait method it forwards to.
     pub(crate) ident: syn::Ident,

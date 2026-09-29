@@ -60,7 +60,10 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--precision-budget",
     "--precision-reason",
     "--precision-symbol",
+    "--referenced-types",
     "--report",
+    "--root",
+    "--semantic-manifest",
     "--strict-completeness",
     "--version",
     "--warning-budget",
@@ -940,6 +943,7 @@ fn assert_library_consumer(archives: &[PackagedArchive], package: &str, source: 
 fn engine_consumer_source() -> &'static str {
     r#"
 use pyo3_bindgen_engine::{Codegen, Config, SchemaIr};
+use pyo3_bindgen_engine::selection::{ReferencedTypes, SelectedArtifact, SelectionOptions};
 
 pub fn public_probe() {
     let _ = Codegen::default();
@@ -948,6 +952,28 @@ pub fn public_probe() {
     let build = pyo3_bindgen_engine::environment::build_info();
     let _: &pyo3_bindgen_engine::environment::PythonBuildInfo = build.python();
 }
+
+pub fn selection_probe(schema: SchemaIr, roots: &[&str]) -> Result<SelectedArtifact, pyo3_bindgen_engine::PyBindgenError> {
+    Codegen::default()
+        .with_selection(SelectionOptions::new(roots.iter().copied())
+            .with_referenced_types(ReferencedTypes::Dynamic))?
+        .modules_from_ir(schema)?
+        .generate_artifact_with_selection()
+}
+
+pub fn delivery_probe(codegen: Codegen) -> Result<pyo3_bindgen_engine::selection::SelectionOutput, pyo3_bindgen_engine::selection::SelectionOutputFailure> {
+    codegen.generate_artifact_with_selection_output(
+        pyo3_bindgen_engine::selection::SelectionOutputOptions::default()
+            .with_analysis(pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default())
+            .with_producer(pyo3_bindgen_engine::selection::ProducerAssessment::absent())
+    )
+}
+
+pub fn comparison_probe(old: &[u8], new: &[u8]) -> Result<pyo3_bindgen_engine::comparison::Comparison, pyo3_bindgen_engine::comparison::ComparisonError> {
+    use pyo3_bindgen_engine::comparison::{compare, Manifest, ComparisonOptions};
+    let options = ComparisonOptions::default();
+    compare(&Manifest::from_slice(old, &options)?, &Manifest::from_slice(new, &options)?, &options)
+}
 "#
 }
 
@@ -955,6 +981,7 @@ fn facade_consumer_source() -> &'static str {
     r#"
 use pyo3_bindgen::{import_python, Codegen, Config, SchemaIr};
 use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, Request};
+use pyo3_bindgen::selection::{SelectedArtifact, SelectionOptions};
 
 import_python!("math");
 
@@ -969,6 +996,34 @@ pub fn public_probe(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<f64> {
     );
     assert_eq!(outcome.exit_class(), ExitClass::Failure);
     math::pi(py)
+}
+
+pub fn selection_probe(schema: SchemaIr, roots: &[&str]) -> Result<SelectedArtifact, pyo3_bindgen::PyBindgenError> {
+    Codegen::default()
+        .with_selection(SelectionOptions::new(roots.iter().copied()))?
+        .modules_from_ir(schema)?
+        .generate_artifact_with_selection_detailed()
+        .map_err(|failure| failure.into_parts().0)
+}
+
+pub fn delivery_probe(output: &pyo3_bindgen::selection::SelectionOutput, root: &std::path::Path) {
+    let request = Request::new(None, Some(root.join("bindings.rs")), None, true)
+        .with_semantic_manifest(root.join("semantic.json"))
+        .with_analysis(root.join("analysis.json"));
+    if let Ok(mut session) = request.start() {
+        let _ = session.check_output(output, true);
+        let outcome = session.finish();
+        let _ = outcome.semantic_delivery();
+        let _ = outcome.analysis_delivery();
+        let _ = outcome.into_legacy_outcome();
+    }
+}
+
+pub fn comparison_probe(bytes: &[u8]) -> Result<pyo3_bindgen::TextArtifact, pyo3_bindgen::comparison::ComparisonError> {
+    use pyo3_bindgen::comparison::{compare, Manifest, ComparisonOptions, FailurePolicy};
+    let options = ComparisonOptions::default();
+    let manifest = Manifest::from_slice(bytes, &options)?;
+    compare(&manifest, &manifest, &options)?.json(FailurePolicy::Any)
 }
 "#
 }
@@ -1163,7 +1218,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     assert!(capture_help_text.contains("--max-capture-bytes"));
     std::fs::write(
         root.path().join("packaged_capture.py"),
-        "def answer(value: int = 4) -> int:\n    return value + 1\n",
+        "def answer(value: int = 4) -> int:\n    return value + 1\n\ndef omit() -> int:\n    return 99\n",
     )
     .unwrap();
     let mut capture = Command::new(&executable);
@@ -1207,9 +1262,114 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     assert!(String::from_utf8_lossy(&replay.stdout).contains("answer_builder"));
     assert_command_succeeds("packaged capture replay", replay);
 
+    let mut selected = Command::new(&executable);
+    selected
+        .arg("--ir")
+        .arg(&capture_path)
+        .args([
+            "--root",
+            "packaged_capture.answer",
+            "--referenced-types",
+            "dynamic",
+            "--call-builders",
+        ])
+        .current_dir(root.path())
+        .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+    let selected = run_or_panic(
+        "packaged selected replay",
+        &mut selected,
+        CLI_PROCESS_TIMEOUT,
+        root,
+    );
+    let selected_text = String::from_utf8_lossy(&selected.stdout);
+    assert!(selected_text.contains("pub fn answer"));
+    assert!(selected_text.contains("answer_builder"));
+    assert!(!selected_text.contains("pub fn omit"));
+    assert_command_succeeds("packaged selected replay", selected);
+
     let ir = root.path().join("minimal_ir.json");
     std::fs::write(&ir, include_str!("fixtures/minimal_ir.json").as_bytes())
         .expect("packaged CLI IR fixture should be writable");
+
+    #[cfg(unix)]
+    {
+        let semantic = root.path().join("semantic.json");
+        let analysis = root.path().join("selected-analysis.json");
+        let mut delivery = Command::new(&executable);
+        delivery
+            .arg("--ir")
+            .arg(&capture_path)
+            .args(["--root", "packaged_capture.answer", "--semantic-manifest"])
+            .arg(&semantic)
+            .arg("--analysis")
+            .arg(&analysis)
+            .current_dir(root.path())
+            .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+        let delivered = run_or_panic(
+            "packaged semantic delivery",
+            &mut delivery,
+            CLI_PROCESS_TIMEOUT,
+            root,
+        );
+        assert_command_succeeds("packaged semantic delivery", delivered);
+        let mut compare = Command::new(&executable);
+        compare
+            .arg("compare")
+            .arg(&semantic)
+            .arg(&semantic)
+            .args(["--format", "json", "--fail-on", "any"])
+            .current_dir(root.path())
+            .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+        let compared = run_or_panic(
+            "packaged semantic comparison",
+            &mut compare,
+            CLI_PROCESS_TIMEOUT,
+            root,
+        );
+        let document: serde_json::Value = serde_json::from_slice(&compared.stdout).unwrap();
+        // Older Python profiles cannot observe overload metadata. A successful
+        // partial capture remains incomplete even when compared with itself.
+        let capture_complete =
+            captured["extensions"]["pyo3_bindgen.capture"]["assessment"]["complete"]
+                .as_bool()
+                .expect("capture must report its assessment");
+        if capture_complete {
+            assert_eq!(document["changes"], serde_json::json!([]));
+            assert_command_succeeds("packaged captured semantic comparison", compared);
+        } else {
+            assert_eq!(compared.status.code(), Some(2), "{compared:?}");
+            assert_eq!(document["status"], "invalid");
+            assert_eq!(document["code"], "comparison_incomplete");
+        }
+
+        // Independently authored IR supplies a complete observed graph on every
+        // interpreter profile; do not discard a capture's partial assessment.
+        let mut delivery = Command::new(&executable);
+        delivery
+            .arg("--ir")
+            .arg(&ir)
+            .args(["--root", "mymod.greet", "--semantic-manifest"])
+            .arg(&semantic)
+            .current_dir(root.path())
+            .env("PYTHONHOME", root.path().join("unavailable-python-home"));
+        let delivered = run_or_panic(
+            "packaged independent IR semantic delivery",
+            &mut delivery,
+            CLI_PROCESS_TIMEOUT,
+            root,
+        );
+        assert_command_succeeds("packaged independent IR semantic delivery", delivered);
+        let compared = run_or_panic(
+            "packaged independent IR semantic comparison",
+            &mut compare,
+            CLI_PROCESS_TIMEOUT,
+            root,
+        );
+        let document: serde_json::Value = serde_json::from_slice(&compared.stdout).unwrap();
+        assert_eq!(document["changes"], serde_json::json!([]));
+        assert_command_succeeds("packaged semantic comparison", compared);
+    }
+
     let output_path = root.path().join("generated.rs");
     let report_path = root.path().join("generation-report.json");
     let mut generate = Command::new(&executable);

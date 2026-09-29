@@ -375,10 +375,28 @@ impl<'py> LiveSession<'py> {
             let origin_path = Path::from_py(origin);
             let resolved = match self.resolve_dependency(config, &origin_path) {
                 DependencyResolution::Failed(detail) => {
+                    #[cfg(test)]
+                    record_selection_boundary(
+                        facts,
+                        &origin_path,
+                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        true,
+                    );
                     diagnostics.push(dependency_outcome(origin, DiscoveryOutcome::Failed, detail));
                     continue;
                 }
                 DependencyResolution::Skipped(detail) => {
+                    #[cfg(test)]
+                    record_selection_boundary(
+                        facts,
+                        &origin_path,
+                        if detail.contains("excluded by configuration policy") {
+                            crate::selection::acquisition::BlockedKind::Disabled
+                        } else {
+                            crate::selection::acquisition::BlockedKind::Unacquired
+                        },
+                        true,
+                    );
                     diagnostics.push(dependency_outcome(
                         origin,
                         DiscoveryOutcome::Skipped,
@@ -392,19 +410,37 @@ impl<'py> LiveSession<'py> {
             let module_name = resolved.module_name;
             if let Some(previous_failure) = resolved_modules.get(&module_name) {
                 match previous_failure {
-                    Some(detail) => diagnostics.push(dependency_outcome(
-                        origin,
-                        DiscoveryOutcome::Failed,
-                        format!(
-                            "Dependency module '{module_name}' previously failed to parse: {detail}"
-                        ),
-                    )),
-                    None => match resolved.truncation {
-                        Some(detail) => diagnostics.push(dependency_outcome(
+                    Some(detail) => {
+                        #[cfg(test)]
+                        record_selection_boundary(
+                            facts,
+                            &Path::from_py(&module_name),
+                            crate::selection::acquisition::BlockedKind::Unacquired,
+                            true,
+                        );
+                        diagnostics.push(dependency_outcome(
                             origin,
-                            DiscoveryOutcome::Truncated,
-                            detail,
-                        )),
+                            DiscoveryOutcome::Failed,
+                            format!(
+                                "Dependency module '{module_name}' previously failed to parse: {detail}"
+                            ),
+                        ));
+                    }
+                    None => match resolved.truncation {
+                        Some(detail) => {
+                            #[cfg(test)]
+                            record_selection_boundary(
+                                facts,
+                                &origin_path,
+                                crate::selection::acquisition::BlockedKind::Unacquired,
+                                true,
+                            );
+                            diagnostics.push(dependency_outcome(
+                                origin,
+                                DiscoveryOutcome::Truncated,
+                                detail,
+                            ));
+                        }
                         None => diagnostics.push(dependency_outcome(
                             origin,
                             DiscoveryOutcome::Emitted,
@@ -422,11 +458,20 @@ impl<'py> LiveSession<'py> {
                     modules.push(module);
                     resolved_modules.insert(module_name.clone(), None);
                     match resolved.truncation {
-                        Some(detail) => diagnostics.push(dependency_outcome(
-                            origin,
-                            DiscoveryOutcome::Truncated,
-                            detail,
-                        )),
+                        Some(detail) => {
+                            #[cfg(test)]
+                            record_selection_boundary(
+                                facts,
+                                &origin_path,
+                                crate::selection::acquisition::BlockedKind::Unacquired,
+                                true,
+                            );
+                            diagnostics.push(dependency_outcome(
+                                origin,
+                                DiscoveryOutcome::Truncated,
+                                detail,
+                            ));
+                        }
                         None => diagnostics.push(dependency_outcome(
                             origin,
                             DiscoveryOutcome::Emitted,
@@ -437,6 +482,13 @@ impl<'py> LiveSession<'py> {
                     }
                 }
                 Err(error) => {
+                    #[cfg(test)]
+                    record_selection_boundary(
+                        facts,
+                        &Path::from_py(&module_name),
+                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        true,
+                    );
                     let detail =
                         format!("Could not parse dependency module '{module_name}': {error}");
                     resolved_modules.insert(module_name, Some(detail.clone()));
@@ -566,6 +618,21 @@ pub(crate) fn observe_capture_definition(
             overloads: None,
         },
     );
+}
+
+#[cfg(test)]
+fn record_selection_boundary(
+    facts: &mut crate::annotation::AnnotationFacts,
+    path: &Path,
+    kind: crate::selection::acquisition::BlockedKind,
+    descendants: bool,
+) {
+    if path.is_empty() {
+        return;
+    }
+    if let Some(selection) = facts.selection_mut() {
+        selection.record_blocked(path.clone(), kind, descendants);
+    }
 }
 
 fn capture_qualified_ownership(

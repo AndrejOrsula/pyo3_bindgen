@@ -5,9 +5,14 @@
 //! delivery, and typed outcomes stay here.
 
 mod analysis;
+mod semantic;
 pub use analysis::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
     AnalysisOperationFailure, AnalysisPublicationAttempt,
+};
+pub use semantic::{
+    SemanticDeliveryReceipt, SemanticDeliveryState, SemanticOperationCode,
+    SemanticOperationFailure, SemanticPublicationAttempt,
 };
 
 use crate::{
@@ -440,7 +445,8 @@ impl PublicationSession {
         let target_count = usize::from(targets.ir().is_some())
             + usize::from(targets.output().is_some())
             + usize::from(targets.report().is_some())
-            + usize::from(targets.analysis().is_some());
+            + usize::from(targets.analysis().is_some())
+            + usize::from(targets.semantic().is_some());
         tracing::debug!(
             operation_id = self.operation_id.as_deref().unwrap_or("unavailable"),
             target_count,
@@ -455,7 +461,17 @@ impl PublicationSession {
         let Some(path) = self.paths.ir.as_ref() else {
             return Err(IrArtifactOpenError::NoPath);
         };
-        open_ir_artifact_file_inner(path)
+        open_ir_artifact_file_inner(path, false)
+    }
+
+    /// Open the snapshotted input as regular text, rejecting final symlinks and FIFOs.
+    pub fn open_text_input(&self) -> Result<File, IrArtifactOpenError> {
+        let Some(path) = self.paths.ir.as_ref() else {
+            return Err(IrArtifactOpenError::Revalidation(
+                "publication request has no input path".to_owned(),
+            ));
+        };
+        open_ir_artifact_file_inner(path, true)
     }
 
     #[doc(hidden)]
@@ -713,6 +729,7 @@ pub struct PublicationTargets<'a> {
     output: Option<PublicationTarget<'a>>,
     report: Option<PublicationTarget<'a>>,
     analysis: Option<&'a Path>,
+    semantic: Option<&'a Path>,
 }
 
 impl<'a> PublicationTargets<'a> {
@@ -722,6 +739,7 @@ impl<'a> PublicationTargets<'a> {
             output: paths.output.as_ref().map(PublicationTarget::from_path),
             report: paths.report.as_ref().map(PublicationTarget::from_path),
             analysis: paths.analysis.as_ref().map(ArtifactPath::resolved),
+            semantic: paths.semantic.as_ref().map(ArtifactPath::resolved),
         }
     }
 
@@ -743,6 +761,11 @@ impl<'a> PublicationTargets<'a> {
     /// The frozen analysis destination, with the same write-path policy as Rust/report targets.
     pub const fn analysis(self) -> Option<&'a Path> {
         self.analysis
+    }
+
+    /// The frozen semantic-manifest destination under the complete write-path policy.
+    pub const fn semantic(self) -> Option<&'a Path> {
+        self.semantic
     }
 }
 
@@ -1004,6 +1027,7 @@ pub struct ArtifactPaths {
     output: Option<ArtifactPath>,
     report: Option<ArtifactPath>,
     analysis: Option<ArtifactPath>,
+    semantic: Option<ArtifactPath>,
 }
 
 impl ArtifactPaths {
@@ -1012,7 +1036,7 @@ impl ArtifactPaths {
         output: Option<&Path>,
         report: Option<&Path>,
     ) -> Result<Self, String> {
-        Self::snapshot_all(ir, output, report, None)
+        Self::snapshot_all(ir, output, report, None, None)
     }
 
     fn snapshot_all(
@@ -1020,6 +1044,7 @@ impl ArtifactPaths {
         output: Option<&Path>,
         report: Option<&Path>,
         analysis: Option<&Path>,
+        semantic: Option<&Path>,
     ) -> Result<Self, String> {
         let invocation_directory = std::env::current_dir()
             .map_err(|err| format!("Failed to resolve artifact paths: {err}"))?;
@@ -1044,6 +1069,16 @@ impl ArtifactPaths {
                     ArtifactPath::snapshot_named(
                         ArtifactPathKind::Output,
                         "analysis",
+                        path,
+                        &invocation_directory,
+                    )
+                })
+                .transpose()?,
+            semantic: semantic
+                .map(|path| {
+                    ArtifactPath::snapshot_named(
+                        ArtifactPathKind::Output,
+                        "semantic manifest",
                         path,
                         &invocation_directory,
                     )
@@ -1074,6 +1109,19 @@ impl ArtifactPaths {
                 reject_artifact_collision(other, analysis)?;
             }
         }
+        if let Some(semantic) = &self.semantic {
+            for other in [
+                self.ir.as_ref(),
+                self.output.as_ref(),
+                self.report.as_ref(),
+                self.analysis.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                reject_artifact_collision(other, semantic)?;
+            }
+        }
         Ok(())
     }
 
@@ -1084,6 +1132,7 @@ impl ArtifactPaths {
             self.output.as_ref(),
             self.report.as_ref(),
             self.analysis.as_ref(),
+            self.semantic.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1123,6 +1172,10 @@ impl ArtifactPaths {
         }
         if let (Some(analysis), Some(analysis_path)) = (analysis.as_ref(), self.analysis.as_ref()) {
             reject_current_artifact_collision(analysis, &report_current, analysis_path, report)?;
+        }
+        if let Some(semantic_path) = self.semantic.as_ref() {
+            let semantic = semantic_path.current_identity()?;
+            reject_current_artifact_collision(&semantic, &report_current, semantic_path, report)?;
         }
         Ok(())
     }
@@ -1205,8 +1258,16 @@ fn validate_ir_artifact_file(path: &Path, allow_missing: bool) -> Result<(), Str
 
 /// Open the IR path and prove that the opened regular file is the snapshotted file.
 #[doc(hidden)]
-fn open_ir_artifact_file_inner(path: &ArtifactPath) -> Result<File, IrArtifactOpenError> {
-    let file = File::open(path.absolute()).map_err(|error| {
+fn open_ir_artifact_file_inner(
+    path: &ArtifactPath,
+    regular_text: bool,
+) -> Result<File, IrArtifactOpenError> {
+    let file = if regular_text {
+        crate::artifact::open_regular_file(path.absolute(), false)
+    } else {
+        File::open(path.absolute())
+    }
+    .map_err(|error| {
         if path.snapshot_file_identity.is_some()
             && matches!(
                 error.kind(),
@@ -1962,7 +2023,8 @@ impl ArtifactLockSet {
     fn acquire(paths: &ArtifactPaths) -> Result<Self, String> {
         let requested_targets = usize::from(paths.output.is_some())
             + usize::from(paths.report.is_some())
-            + usize::from(paths.analysis.is_some());
+            + usize::from(paths.analysis.is_some())
+            + usize::from(paths.semantic.is_some());
         let span =
             tracing::debug_span!("pyo3_bindgen.publication.artifact_locks", requested_targets,);
         let _entered = span.enter();
@@ -1972,6 +2034,7 @@ impl ArtifactLockSet {
             paths.output.as_ref(),
             paths.report.as_ref(),
             paths.analysis.as_ref(),
+            paths.semantic.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -3502,6 +3565,14 @@ fn write_analysis_artifact(
     artifact.write_detailed(path)
 }
 
+#[cfg(not(feature = "internal-test-hooks"))]
+fn write_semantic_artifact(
+    artifact: &TextArtifact,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    artifact.write_detailed(path)
+}
+
 #[cfg(feature = "internal-test-hooks")]
 mod test_hooks {
     use super::{ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact};
@@ -3524,6 +3595,8 @@ mod test_hooks {
             const { std::cell::Cell::new(None) };
         static INJECT_ANALYSIS_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
             const { std::cell::Cell::new(None) };
+        static INJECT_SEMANTIC_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
+            const { std::cell::Cell::new(None) };
     }
 
     #[doc(hidden)]
@@ -3539,6 +3612,11 @@ mod test_hooks {
     #[doc(hidden)]
     pub fn inject_analysis_publication_failure_once(failure: TestPublicationFailure) {
         INJECT_ANALYSIS_FAILURE.with(|slot| slot.set(Some(failure)));
+    }
+
+    #[doc(hidden)]
+    pub fn inject_semantic_publication_failure_once(failure: TestPublicationFailure) {
+        INJECT_SEMANTIC_FAILURE.with(|slot| slot.set(Some(failure)));
     }
 
     fn injected(
@@ -3600,13 +3678,34 @@ mod test_hooks {
                 |failure| injected(failure, || artifact.write_detailed(path), "analysis"),
             )
     }
+
+    pub(super) fn write_semantic_artifact(
+        artifact: &TextArtifact,
+        path: &Path,
+    ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
+        INJECT_SEMANTIC_FAILURE
+            .with(std::cell::Cell::take)
+            .map_or_else(
+                || artifact.write_detailed(path),
+                |failure| {
+                    injected(
+                        failure,
+                        || artifact.write_detailed(path),
+                        "semantic manifest",
+                    )
+                },
+            )
+    }
 }
 
 #[cfg(feature = "internal-test-hooks")]
 pub use test_hooks::{
     TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
+    inject_semantic_publication_failure_once,
 };
 
 #[cfg(feature = "internal-test-hooks")]
-use test_hooks::{write_analysis_artifact, write_output_artifact, write_report_artifact};
+use test_hooks::{
+    write_analysis_artifact, write_output_artifact, write_report_artifact, write_semantic_artifact,
+};

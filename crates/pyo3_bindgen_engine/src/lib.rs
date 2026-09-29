@@ -3,8 +3,12 @@
 pub mod analysis;
 mod annotation;
 mod artifact;
+#[cfg(test)]
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
 pub mod capture;
 mod codegen;
+pub mod comparison;
 mod config;
 mod emission;
 pub mod environment;
@@ -19,8 +23,7 @@ mod resource;
 mod runtime_sentinels;
 mod schema;
 mod schema_validation;
-#[cfg(test)]
-mod selection;
+pub mod selection;
 mod source;
 mod syntax;
 mod typing;
@@ -42,7 +45,9 @@ pub use codegen::{
 pub use config::Config;
 pub use publication::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
-    AnalysisOperationFailure, AnalysisPublicationAttempt,
+    AnalysisOperationFailure, AnalysisPublicationAttempt, SemanticDeliveryReceipt,
+    SemanticDeliveryState, SemanticOperationCode, SemanticOperationFailure,
+    SemanticPublicationAttempt,
 };
 
 pub use syntax::naming::EnumVariantPlan;
@@ -82,6 +87,7 @@ pub use publication::{
 pub use publication::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
+    inject_semantic_publication_failure_once,
 };
 #[cfg(windows)]
 #[doc(hidden)]

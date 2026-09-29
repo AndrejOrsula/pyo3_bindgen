@@ -116,6 +116,7 @@ pub(crate) struct GenerationIdentity {
 pub struct Codegen {
     cfg: Config,
     generation_options: GenerationOptions,
+    selection_request: Option<std::sync::Arc<crate::selection::Request>>,
     capture_options: Option<crate::capture::CaptureOptions>,
     budget: GenerationBudget,
     modules: Vec<Module>,
@@ -450,6 +451,41 @@ impl Codegen {
         Ok(self)
     }
 
+    /// Select exact Python symbol roots before registering any source.
+    ///
+    /// Live input still executes trusted Python during ordinary acquisition. This
+    /// option retains ownership facts in that pass; late activation fails instead
+    /// of repeating inspection. External IR remains execution-free. All generation
+    /// terminals honor selection; the semantic terminal also returns its manifest.
+    pub fn with_selection(mut self, options: crate::selection::SelectionOptions) -> Result<Self> {
+        if self.source_mode != SourceMode::Unset {
+            return Err(PyBindgenError::CodegenError(
+                "with_selection must precede source registration".into(),
+            ));
+        }
+        self.annotation_facts.enable_selection();
+        self.selection_request = Some(std::sync::Arc::new(options.into_request()));
+        Ok(self)
+    }
+
+    /// Compatibility shorthand for private source fixtures.
+    #[cfg(test)]
+    pub(crate) fn with_live_selection(
+        self,
+        roots: &[&str],
+        referenced_types: crate::selection::ReferencedTypes,
+    ) -> Result<Self> {
+        self.with_selection(
+            crate::selection::SelectionOptions::new(roots.iter().copied())
+                .with_referenced_types(referenced_types),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_selected_fixture(self) -> Result<crate::emission::EmittedBindings> {
+        self.generate_with_report_unemitted(EmissionPolicy::new(false), None)
+    }
+
     /// Snapshot stdlib identities used by live introspection.
     ///
     /// [`Self::module_name`] and [`Self::module_from_str`] call this automatically
@@ -735,6 +771,160 @@ impl Codegen {
             .map_err(|failure| failure.error)
     }
 
+    /// Generate selected Rust and its bounded semantic manifest in memory.
+    ///
+    /// Requires [`Self::with_selection`] before source registration. Does not publish
+    /// files. Missing/disabled roots and dependencies fail without a successful artifact.
+    pub fn generate_artifact_with_selection(self) -> Result<crate::selection::SelectedArtifact> {
+        self.generate_artifact_with_selection_detailed()
+            .map_err(|failure| failure.error)
+    }
+
+    /// Generate a semantic result while retaining established operation correlation on failure.
+    pub fn generate_artifact_with_selection_detailed(
+        self,
+    ) -> std::result::Result<crate::selection::SelectedArtifact, GeneratedArtifactFailure> {
+        if self.selection_request.is_none() {
+            return Err(GeneratedArtifactFailure::new(
+                PyBindgenError::CodegenError(
+                    "semantic generation requires with_selection before source registration".into(),
+                ),
+                None,
+            ));
+        }
+        let mut operation_id = None;
+        let emitted = self
+            .generate_with_report_unemitted(EmissionPolicy::new(false), Some(&mut operation_id))
+            .map_err(|error| GeneratedArtifactFailure::new(error, operation_id.clone()))?;
+        let work = emitted.work();
+        let (manifest, bytes) = emitted
+            .semantic
+            .zip(emitted.semantic_bytes)
+            .ok_or_else(|| {
+                GeneratedArtifactFailure::new(
+                    PyBindgenError::CodegenError(
+                        "selected generation did not retain its semantic manifest".into(),
+                    ),
+                    operation_id.clone(),
+                )
+            })?;
+        let contents = String::from_utf8(bytes).map_err(|error| {
+            GeneratedArtifactFailure::new(
+                PyBindgenError::CodegenError(format!("invalid semantic manifest UTF-8: {error}")),
+                operation_id,
+            )
+        })?;
+        crate::report::emit_warnings(&emitted.generated.report);
+        Ok(crate::selection::SelectedArtifact {
+            generated: GeneratedArtifact {
+                artifact: emitted.artifact,
+                report: emitted.generated.report,
+                work,
+            },
+            manifest: crate::selection::SemanticManifest(manifest),
+            manifest_artifact: crate::TextArtifact::new(contents),
+        })
+    }
+
+    /// Generate the semantic manifest and optional analysis from one selected emission.
+    ///
+    /// Requires selection before registration. Producer assessments remain separate from
+    /// graph completeness. All serialization and precision checks precede returning this
+    /// immutable bundle; no files are written.
+    pub fn generate_artifact_with_selection_output(
+        self,
+        options: crate::selection::SelectionOutputOptions,
+    ) -> std::result::Result<
+        crate::selection::SelectionOutput,
+        crate::selection::SelectionOutputFailure,
+    > {
+        use crate::analysis::AnalysisOutputFailure;
+        use crate::selection::{
+            SelectedArtifact, SelectionOutput, SelectionOutputFailure, SemanticManifest,
+        };
+
+        if self.selection_request.is_none() {
+            return Err(SelectionOutputFailure(AnalysisOutputFailure::generation(
+                GeneratedArtifactFailure::new(
+                    PyBindgenError::CodegenError(
+                        "semantic generation requires with_selection before source registration"
+                            .into(),
+                    ),
+                    None,
+                ),
+            )));
+        }
+        let (maximum, precision, producer) = options.into_parts();
+        let mut policy = EmissionPolicy::new(false).with_semantic_producer(producer);
+        if let Some(maximum) = maximum {
+            policy = policy.with_analysis_output(
+                crate::analysis::AnalysisOutputOptions::default().with_max_bytes(maximum),
+            );
+        }
+        if let Some(precision) = precision {
+            policy = policy.with_precision(precision);
+        }
+        let mut operation_id = None;
+        let mut precision_failure = None;
+        let mut analysis_failure = None;
+        let emitted = self
+            .generate_with_report_unemitted_policy(
+                policy,
+                Some(&mut operation_id),
+                Some(&mut precision_failure),
+                Some(&mut analysis_failure),
+            )
+            .map_err(|error| {
+                SelectionOutputFailure(
+                    analysis_failure
+                        .or_else(|| precision_failure.map(AnalysisOutputFailure::precision))
+                        .unwrap_or_else(|| {
+                            AnalysisOutputFailure::generation(GeneratedArtifactFailure::new(
+                                error,
+                                operation_id.clone(),
+                            ))
+                        }),
+                )
+            })?;
+        let work = emitted.work();
+        let failure = |message: String| {
+            SelectionOutputFailure(AnalysisOutputFailure::generation(
+                GeneratedArtifactFailure::new(
+                    PyBindgenError::CodegenError(message),
+                    operation_id.clone(),
+                ),
+            ))
+        };
+        let (manifest, bytes) = emitted
+            .semantic
+            .zip(emitted.semantic_bytes)
+            .ok_or_else(|| {
+                failure("selected generation did not retain its semantic manifest".into())
+            })?;
+        let contents = String::from_utf8(bytes)
+            .map_err(|error| failure(format!("invalid semantic manifest UTF-8: {error}")))?;
+        if maximum.is_some() != emitted.analysis_output.is_some() {
+            return Err(failure(
+                "selected generation did not retain requested analysis bytes".into(),
+            ));
+        }
+        crate::report::emit_warnings(&emitted.generated.report);
+        Ok(SelectionOutput {
+            selected: SelectedArtifact {
+                generated: GeneratedArtifact {
+                    artifact: emitted.artifact,
+                    report: emitted.generated.report,
+                    work,
+                },
+                manifest: SemanticManifest(manifest),
+                manifest_artifact: crate::TextArtifact::new(contents),
+            },
+            analysis: emitted.analysis,
+            assessment: emitted.precision,
+            analysis_artifact: emitted.analysis_output,
+        })
+    }
+
     /// Generate one canonical artifact while preserving report correlation on failure.
     pub fn generate_artifact_with_report_detailed(
         self,
@@ -937,6 +1127,11 @@ impl Codegen {
         analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
     ) -> Result<crate::emission::EmittedBindings> {
         let policy = policy.with_generation_options(self.generation_options.clone());
+        let policy = if let Some(selection) = &self.selection_request {
+            policy.with_selection(selection.clone())
+        } else {
+            policy
+        };
         if policy.analysis()
             && self.source_mode == SourceMode::Live
             && !self.cfg.deduplicate_inherited_members
@@ -970,6 +1165,8 @@ impl Codegen {
         tracing::info!(operation_id = "unavailable", "generation started");
 
         let mut validation_lowering_passes = 0;
+        let mut selection_inventory = None;
+        let mut selection_enum_sources = Vec::new();
         if self.source_mode == SourceMode::ExternalIr {
             if let Some(state) = self.external_ir_state.take() {
                 let pending_modules = state.pending_module_count();
@@ -984,7 +1181,27 @@ impl Codegen {
                 budget.check_structure(ResourcePhase::Validation, state.resources()?)?;
                 budget.checkpoint_wall(ResourcePhase::Validation)?;
                 budget.checkpoint_peak_rss_delta(ResourcePhase::Validation)?;
-                let finish = state.finish(&self.cfg)?;
+                let finish = if self.selection_request.is_some() {
+                    let (finish, (inventory, enum_sources)) = state.finish_observed_fallible(
+                        &self.cfg,
+                        true,
+                        |validated| {
+                            let mut meter = crate::selection::meter::SelectionMeter::new(
+                                &budget, ResourcePhase::Validation,
+                            );
+                            let inventory = crate::selection::source::SourceInventory::from_validated_metered(
+                                validated, &mut meter,
+                            ).map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                            let enum_sources = crate::selection::enum_facts::EnumSourceFacts::from_validated(validated, &budget)?;
+                            Ok((inventory, enum_sources))
+                        },
+                    )?;
+                    selection_inventory = Some(inventory);
+                    selection_enum_sources = enum_sources;
+                    finish
+                } else {
+                    state.finish(&self.cfg)?
+                };
                 validation_lowering_passes += finish.validation_lowering_passes;
                 tracing::debug!(
                     pending_modules,
@@ -1044,6 +1261,7 @@ impl Codegen {
                 }),
             ),
         };
+        let acquisition = acquisition.with_selection_inventory(selection_inventory);
         let mut modules = std::mem::take(&mut self.modules);
         let (live_parents, live_import_prefixes, python_metadata) = match source_kind {
             SourceKind::ExternalIr => (Vec::new(), None, None),
@@ -1087,7 +1305,23 @@ impl Codegen {
             };
             normalize(input, &budget)?
         };
-        let operation_id = if policy.analysis() || policy.generation_options().call_builders() {
+        let selected_operation_id = self
+            .selection_request
+            .as_ref()
+            .map(|request| {
+                crate::operation::OperationId::for_graph_with_selection(
+                    normalized.primary().graph(),
+                    &config,
+                    policy.precision().map(|value| value.as_ref()),
+                    policy.generation_options(),
+                    request,
+                    &budget,
+                )
+            })
+            .transpose()?;
+        let operation_id = if let Some(selected) = selected_operation_id {
+            selected
+        } else if policy.analysis() || policy.generation_options().call_builders() {
             crate::operation::OperationId::for_graph_with_analysis(
                 normalized.primary().graph(),
                 &config,
@@ -1279,6 +1513,33 @@ impl Codegen {
                 }
                 emitted.analysis = Some(projected.analysis);
             }
+            if let Some(request) = &self.selection_request {
+                let winner = if emitted.selected_model == "flat" {
+                    normalized.flat().unwrap_or(normalized.primary())
+                } else {
+                    normalized.primary()
+                };
+                let selection = emitted.selection.as_ref().ok_or_else(|| {
+                    PyBindgenError::CodegenError("selected emission lost its source facts".into())
+                })?;
+                let precision = crate::selection::precision::SelectionPrecision::from_selected(
+                    &emitted.decisions,
+                    selection,
+                    &budget,
+                )?;
+                let semantic = crate::selection::manifest::SemanticManifest::from_selected(
+                    &emitted,
+                    request,
+                    &config,
+                    winner.graph(),
+                    &selection_enum_sources,
+                    &policy,
+                    &budget,
+                )?
+                .with_precision(precision);
+                emitted.semantic_bytes = Some(semantic.canonical_bytes(&budget)?);
+                emitted.semantic = Some(semantic);
+            }
             Ok(emitted)
         });
 
@@ -1445,6 +1706,10 @@ mod decision_tests;
 #[cfg(test)]
 #[path = "codegen/inventory_tests.rs"]
 mod inventory_tests;
+
+#[cfg(test)]
+#[path = "codegen/live_baseline_tests.rs"]
+mod live_baseline_tests;
 
 #[cfg(test)]
 #[path = "codegen/capture_tests.rs"]

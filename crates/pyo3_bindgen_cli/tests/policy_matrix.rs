@@ -241,6 +241,7 @@ fn expected_applicability_exit_code(control: &str) -> i32 {
         | "--report"
         | "--write-if-changed"
         | "--analysis"
+        | "--semantic-manifest"
         | "--max-analysis-bytes" => expected_file_publication_exit_code(),
         _ => 0,
     }
@@ -288,6 +289,20 @@ fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<Strin
         ],
         "--check" => vec!["--check".to_owned()],
         "--call-builders" => vec!["--call-builders".to_owned()],
+        "--root" | "--referenced-types" | "--semantic-manifest" => {
+            let root = match mode {
+                SourceMode::Live => "sys.version",
+                SourceMode::ExternalIr => "policy_fixture.answer",
+            };
+            let mut args = vec!["--root".to_owned(), root.to_owned()];
+            if control == "--referenced-types" {
+                args.extend(["--referenced-types".to_owned(), "dynamic".to_owned()]);
+            }
+            if control == "--semantic-manifest" {
+                args.extend(["--semantic-manifest".to_owned(), artifact("semantic.json")]);
+            }
+            args
+        }
         "--write-if-changed" => vec![
             "--write-if-changed".to_owned(),
             "--output".to_owned(),

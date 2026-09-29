@@ -184,6 +184,7 @@ enum PeakRssBaseline {
 }
 
 /// Tracks one operation's start point and performs cooperative resource checkpoints.
+#[derive(Clone)]
 pub(crate) struct BudgetTracker {
     budget: GenerationBudget,
     started_at: std::time::Instant,

@@ -1,0 +1,462 @@
+//! Selected-member emission state.
+//!
+//! Selection can discover additional required members while an emission pass is
+//! walking the hierarchy.  This context keeps that set monotonic and lets the
+//! hierarchy validation pass reuse a member lowered for the same Rust namespace.
+
+use super::{
+    Function, FunctionImplementation, FunctionType, ImportMode, LocalTypes, Path, Property,
+    PropertyOwner,
+};
+use crate::{Config, Result, report::DomainDiagnostic};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+};
+
+/// A live lookup can dispatch through a descendant while its annotations belong to an
+/// ancestor. These acquired facts never replace the function's runtime dispatch path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemberScope {
+    pub(crate) source_member: Path,
+    pub(crate) annotation_scope: Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    member: Path,
+    source_member: Path,
+    emitting_module: Option<Path>,
+    lookup_scope: Option<Path>,
+    annotation_scope: Option<Path>,
+    dispatch: Option<FunctionType>,
+    deduplicated: bool,
+    builders: bool,
+}
+
+impl CacheKey {
+    fn new(
+        member: &Path,
+        local_types: &LocalTypes,
+        import_mode: &ImportMode,
+        builders: bool,
+        source_member: &Path,
+        dispatch: Option<FunctionType>,
+    ) -> Self {
+        let (emitting_module, lookup_scope) = local_types.namespace_key();
+        Self {
+            member: member.clone(),
+            source_member: source_member.clone(),
+            emitting_module,
+            lookup_scope,
+            annotation_scope: local_types.annotation_scope().as_deref().cloned(),
+            dispatch,
+            deduplicated: import_mode.uses_dedup_model(),
+            builders,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedFunction {
+    implementation: FunctionImplementation,
+    diagnostics: Vec<DomainDiagnostic>,
+}
+
+/// Validated IR class members may use an unqualified leaf spelling.
+pub(crate) fn qualified_member(owner: &Path, member: &Path) -> Path {
+    if member.len() == 1 {
+        owner.concat(member)
+    } else {
+        member.clone()
+    }
+}
+
+/// Shared retained-member state for one fixed generation configuration.
+///
+/// The retained set is intentionally grow-only.  The cache is per namespace and
+/// object model so a relative type path lowered in one module cannot be replayed in
+/// another module.  Interior mutability is limited to this emission-local cache;
+/// callers can pass the same context through class ancestor validation and final
+/// assembly without cloning or rerunning type lowering.
+pub(crate) struct SelectedMembers {
+    retained: RefCell<BTreeSet<Path>>,
+    scopes: BTreeMap<Path, MemberScope>,
+    functions: RefCell<HashMap<CacheKey, CachedFunction>>,
+    properties: RefCell<HashMap<CacheKey, FunctionImplementation>>,
+    accounting: Option<Rc<crate::emission::selected::SelectionAccounting>>,
+}
+
+impl SelectedMembers {
+    pub(crate) fn new(retained: BTreeSet<Path>) -> Self {
+        Self {
+            retained: RefCell::new(retained),
+            scopes: BTreeMap::new(),
+            functions: RefCell::new(HashMap::new()),
+            properties: RefCell::new(HashMap::new()),
+            accounting: None,
+        }
+    }
+
+    pub(crate) fn with_accounting(
+        mut self,
+        accounting: Rc<crate::emission::selected::SelectionAccounting>,
+    ) -> Self {
+        self.accounting = Some(accounting);
+        self
+    }
+
+    pub(crate) fn charge(&self, amount: usize) -> Result<()> {
+        if let Some(accounting) = &self.accounting {
+            accounting.charge(amount)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_scopes(mut self, scopes: BTreeMap<Path, MemberScope>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    /// Add newly discovered members without removing anything already retained.
+    pub(crate) fn update_retained(&self, retained: BTreeSet<Path>) {
+        self.retained.borrow_mut().extend(retained);
+    }
+
+    pub(crate) fn retains(&self, path: &Path) -> bool {
+        self.retained.borrow().contains(path)
+    }
+
+    fn replay_function_names(
+        function: &Function,
+        name_allocator: &mut super::naming::NameAllocator,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        import_mode: &ImportMode,
+    ) -> Result<()> {
+        // Name allocation is deliberately replayed even when the lowered result is
+        // cached or the member is omitted.  The allocator's full reservation state
+        // must remain identical to an unselected generation. Omitted members keep
+        // their naming diagnostics; cache hits discard this replay's diagnostics
+        // and use the cached complete set exactly once.
+        function
+            .allocate_names(name_allocator, diagnostics, import_mode)
+            .map(|_| ())
+    }
+
+    fn empty_function(function: &Function) -> FunctionImplementation {
+        match function.typ {
+            FunctionType::Method {
+                typ:
+                    super::MethodType::InstanceMethod
+                    | super::MethodType::Callable
+                    | super::MethodType::Unknown,
+                ..
+            } => FunctionImplementation::empty_method(),
+            FunctionType::Function | FunctionType::Closure | FunctionType::Method { .. } => {
+                FunctionImplementation::empty_function()
+            }
+        }
+    }
+
+    /// Generate or replay one selected function.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn function(
+        &self,
+        function: &Function,
+        bound_owner: Option<&Path>,
+        cfg: &Config,
+        name_allocator: &mut super::naming::NameAllocator,
+        local_types: &LocalTypes,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        import_mode: &ImportMode,
+        call_builders: bool,
+    ) -> Result<FunctionImplementation> {
+        self.charge(1)?;
+        let member = match (bound_owner, &function.typ) {
+            (Some(owner), _) => owner.concat(&Path::from(function.name.name().clone())),
+            (None, FunctionType::Method { class_path, .. }) => {
+                qualified_member(class_path, &function.name)
+            }
+            _ => function.name.clone(),
+        };
+        if !self.retains(&member) {
+            Self::replay_function_names(function, name_allocator, diagnostics, import_mode)?;
+            return Ok(Self::empty_function(function));
+        }
+
+        let scope = self.scopes.get(&member);
+        let scoped_types = scope
+            .filter(|scope| {
+                local_types.annotation_scope().as_deref() != Some(&scope.annotation_scope)
+            })
+            .map(|scope| local_types.scoped_to(scope.annotation_scope.clone()));
+        let local_types = scoped_types.as_ref().unwrap_or(local_types);
+        let key = CacheKey::new(
+            &member,
+            local_types,
+            import_mode,
+            call_builders,
+            scope.map_or(&member, |scope| &scope.source_member),
+            Some(function.typ.clone()),
+        );
+
+        if let Some(cached) = self.functions.borrow().get(&key).cloned() {
+            Self::replay_function_names(function, name_allocator, &mut Vec::new(), import_mode)?;
+            diagnostics.extend(cached.diagnostics);
+            return Ok(cached.implementation);
+        }
+
+        self.charge(1)?;
+        let mut member_diagnostics = Vec::new();
+        let function = if member == function.name {
+            std::borrow::Cow::Borrowed(function)
+        } else {
+            let mut function = function.clone();
+            function.name = member;
+            std::borrow::Cow::Owned(function)
+        };
+        let result = function.generate(
+            cfg,
+            name_allocator,
+            local_types,
+            &mut member_diagnostics,
+            import_mode,
+            call_builders,
+        );
+        diagnostics.extend(member_diagnostics.iter().cloned());
+        let implementation = result?;
+        self.functions.borrow_mut().insert(
+            key,
+            CachedFunction {
+                implementation: implementation.clone(),
+                diagnostics: member_diagnostics,
+            },
+        );
+        Ok(implementation)
+    }
+
+    /// Generate or replay one selected property.  Properties do not currently
+    /// produce name diagnostics, but they still replay the complete allocator plan
+    /// before using a cached implementation.
+    pub(crate) fn property(
+        &self,
+        property: &Property,
+        owner: &Path,
+        cfg: &Config,
+        name_allocator: &mut super::naming::NameAllocator,
+        local_types: &LocalTypes,
+        import_mode: &ImportMode,
+    ) -> Result<FunctionImplementation> {
+        self.charge(1)?;
+        let member = owner.concat(&Path::from(property.name.name().clone()));
+        if !self.retains(&member) {
+            property.plan_module_names(name_allocator);
+            return Ok(match property.owner() {
+                PropertyOwner::Module => FunctionImplementation::empty_function(),
+                PropertyOwner::Class => FunctionImplementation::empty_method(),
+            });
+        }
+
+        let scope = self.scopes.get(&member);
+        let scoped_types = scope
+            .filter(|scope| {
+                local_types.annotation_scope().as_deref() != Some(&scope.annotation_scope)
+            })
+            .map(|scope| local_types.scoped_to(scope.annotation_scope.clone()));
+        let local_types = scoped_types.as_ref().unwrap_or(local_types);
+        let key = CacheKey::new(
+            &member,
+            local_types,
+            import_mode,
+            false,
+            scope.map_or(&member, |scope| &scope.source_member),
+            None,
+        );
+
+        if let Some(cached) = self.properties.borrow().get(&key).cloned() {
+            property.plan_module_names(name_allocator);
+            return Ok(cached);
+        }
+
+        self.charge(1)?;
+        let property = if member == property.name {
+            std::borrow::Cow::Borrowed(property)
+        } else {
+            let mut property = property.clone();
+            property.name = member;
+            std::borrow::Cow::Owned(property)
+        };
+        let implementation = property.generate(cfg, name_allocator, local_types, import_mode)?;
+        self.properties
+            .borrow_mut()
+            .insert(key, implementation.clone());
+        Ok(implementation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        planning::Type,
+        syntax::{MethodType, naming::NameAllocator},
+    };
+
+    fn local_types() -> LocalTypes {
+        LocalTypes::default().in_module(Path::from_py("selected_test"))
+    }
+
+    fn function(path: &str, typ: FunctionType) -> Function {
+        Function {
+            name: Path::from_py(path),
+            typ,
+            parameters: Vec::new(),
+            return_annotation: Type::PyInt,
+            docstring: None,
+        }
+    }
+
+    #[test]
+    fn recovered_method_retention_uses_bound_class_without_rewriting_dispatch() {
+        let original = Path::from_py("selected_test.original.C");
+        let bound = Path::from_py("selected_test.C");
+        let member = Path::from_py("selected_test.C.value");
+        let function = function(
+            "selected_test.original.C.value",
+            FunctionType::Method {
+                class_path: original.clone(),
+                typ: super::super::MethodType::InstanceMethod,
+            },
+        );
+        let selected = SelectedMembers::new(BTreeSet::from([member.clone()]));
+        let implementation = selected
+            .function(
+                &function,
+                Some(&bound),
+                &Config::default(),
+                &mut NameAllocator::default(),
+                &local_types(),
+                &mut Vec::new(),
+                &ImportMode::Static(rustc_hash::FxHashSet::default()),
+                false,
+            )
+            .unwrap();
+        let FunctionImplementation::Method(method) = implementation else {
+            panic!("instance method");
+        };
+        assert_eq!(method.signatures.len(), 1);
+        assert_eq!(method.signatures[0].member, member);
+        assert_eq!(
+            function.typ,
+            FunctionType::Method {
+                class_path: original,
+                typ: super::super::MethodType::InstanceMethod
+            }
+        );
+    }
+
+    #[test]
+    fn omitted_function_does_not_run_lowering_or_unknown_diagnostics() {
+        let path = Path::from_py("selected_test.unknown");
+        let function = function(
+            "selected_test.unknown",
+            FunctionType::Method {
+                class_path: Path::from_py("selected_test.Owner"),
+                typ: MethodType::Unknown,
+            },
+        );
+        let selected = SelectedMembers::new(BTreeSet::new());
+        let mut diagnostics = Vec::new();
+        let implementation = selected
+            .function(
+                &function,
+                None,
+                &Config::default(),
+                &mut NameAllocator::default(),
+                &local_types(),
+                &mut diagnostics,
+                &ImportMode::Static(rustc_hash::FxHashSet::default()),
+                true,
+            )
+            .unwrap();
+        assert!(diagnostics.is_empty());
+        assert!(matches!(implementation, FunctionImplementation::Method(_)));
+        assert!(!selected.retains(&path));
+    }
+
+    #[test]
+    fn retained_function_cache_replays_warning_and_tokens_once() {
+        let function = function("selected_test.Self", FunctionType::Function);
+        let path = function.name.clone();
+        let selected = SelectedMembers::new(BTreeSet::from([path.clone()]));
+        let cfg = Config::default();
+        let mode = ImportMode::Static(rustc_hash::FxHashSet::default());
+
+        let mut first_diagnostics = Vec::new();
+        let first = selected
+            .function(
+                &function,
+                None,
+                &cfg,
+                &mut NameAllocator::default(),
+                &local_types(),
+                &mut first_diagnostics,
+                &mode,
+                true,
+            )
+            .unwrap();
+        let mut second_diagnostics = Vec::new();
+        let second = selected
+            .function(
+                &function,
+                None,
+                &cfg,
+                &mut NameAllocator::default(),
+                &local_types(),
+                &mut second_diagnostics,
+                &mode,
+                true,
+            )
+            .unwrap();
+
+        match (first, second) {
+            (
+                FunctionImplementation::Function(first_tokens, first_signatures),
+                FunctionImplementation::Function(second_tokens, second_signatures),
+            ) => {
+                assert_eq!(first_tokens.to_string(), second_tokens.to_string());
+                assert_eq!(first_signatures.len(), second_signatures.len());
+            }
+            _ => panic!("module function cache changed implementation kind"),
+        }
+        assert_eq!(first_diagnostics.len(), 1);
+        assert_eq!(first_diagnostics, second_diagnostics);
+    }
+
+    #[test]
+    fn omitted_function_preserves_full_namespace_warning() {
+        let function = function("selected_test.Self", FunctionType::Function);
+        let selected = SelectedMembers::new(BTreeSet::new());
+        let mut diagnostics = Vec::new();
+        let implementation = selected
+            .function(
+                &function,
+                None,
+                &Config::default(),
+                &mut NameAllocator::default(),
+                &local_types(),
+                &mut diagnostics,
+                &ImportMode::Static(rustc_hash::FxHashSet::default()),
+                false,
+            )
+            .unwrap();
+        let FunctionImplementation::Function(tokens, signatures) = implementation else {
+            panic!("module function must remain a function");
+        };
+        assert!(tokens.is_empty());
+        assert!(signatures.is_empty());
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].path.as_deref(), Some("selected_test.Self"));
+    }
+}

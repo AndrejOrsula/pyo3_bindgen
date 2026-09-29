@@ -7,6 +7,7 @@
 
 use itertools::Itertools;
 use rustc_hash::FxHashMap as HashMap;
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct Ident {
@@ -762,11 +763,34 @@ impl Type {
     }
 }
 
+/// One generated lookup address and its canonical Python definition. Re-export aliases
+/// retain the definition identity while carrying their existing lookup spelling/Rust path.
+#[derive(Clone)]
+pub(crate) struct TypeBinding {
+    pub(crate) python_path: Path,
+    pub(crate) definition: std::rc::Rc<Path>,
+    pub(crate) rust_path: Path,
+}
+
+impl TypeBinding {
+    pub(crate) fn definition(python_path: Path, rust_path: Path) -> Self {
+        Self {
+            definition: std::rc::Rc::new(python_path.clone()),
+            python_path,
+            rust_path,
+        }
+    }
+}
+
 /// One local Python type resolved to its internal path representation, alongside a lazily
 /// materialized Rust syntax path.
 #[derive(Clone)]
 pub(crate) struct LocalType {
     pub(crate) path: Path,
+    /// Generated support is deliberately outside the Python definition namespace.
+    pub(crate) definition: Option<std::rc::Rc<Path>>,
+    /// Exact generated re-export used by this Rust path, if it goes through an alias.
+    pub(crate) via_export: Option<std::rc::Rc<Path>>,
     rust_path: std::cell::OnceCell<syn::Path>,
     pub(crate) is_enum: bool,
 }
@@ -785,9 +809,21 @@ impl LocalType {
         };
         Ok(Self {
             path,
+            definition: None,
+            via_export: None,
             rust_path,
             is_enum,
         })
+    }
+
+    pub(crate) fn with_definition(mut self, definition: std::rc::Rc<Path>) -> Self {
+        self.definition = Some(definition);
+        self
+    }
+
+    pub(crate) fn with_export(mut self, export: std::rc::Rc<Path>) -> Self {
+        self.via_export = Some(export);
+        self
     }
 
     pub(crate) fn rust_path(&self) -> &syn::Path {
@@ -799,12 +835,98 @@ impl LocalType {
     }
 }
 
-#[derive(Default)]
+/// Configuration availability of one complete source-namespace type header.
+///
+/// This is kept separate from whether a candidate emits a Rust path.  Selection can therefore
+/// retain the original local identity when a disabled or unsupported header has to lower to a
+/// dynamic handle.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KnownTypeAvailability {
+    Enabled,
+    Disabled,
+    Unsupported,
+}
+
+/// The candidate policy applied after the original namespace lookup is frozen.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectedTypePolicy {
+    Include,
+    Dynamic,
+}
+
+/// Complete source identity plus the optional emitted Rust path for one Python type lookup.
+#[derive(Clone)]
+pub(crate) struct KnownType {
+    pub(crate) definition: Rc<Path>,
+    pub(crate) via_export: Option<Rc<Path>>,
+    pub(crate) is_enum: bool,
+    pub(crate) emitted: Option<LocalType>,
+    pub(crate) availability: KnownTypeAvailability,
+}
+
+impl KnownType {
+    #[cfg(test)]
+    pub(crate) fn new(
+        definition: Rc<Path>,
+        via_export: Option<Rc<Path>>,
+        is_enum: bool,
+        emitted: Option<LocalType>,
+        availability: KnownTypeAvailability,
+    ) -> Self {
+        Self {
+            definition,
+            via_export,
+            is_enum,
+            emitted,
+            availability,
+        }
+    }
+}
+
+/// Result of the frozen complete-namespace classification used by both lowering passes.
+#[derive(Clone)]
+pub(crate) enum KnownTypeResolution {
+    Local(Rc<KnownType>),
+    External,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OriginalLookupKey {
+    lookup_scope: Option<Path>,
+    spelling: String,
+    base: String,
+}
+
+struct SelectionContext {
+    known_local: Rc<HashMap<Path, KnownType>>,
+    known_global: Rc<HashMap<Path, KnownType>>,
+    policy: SelectedTypePolicy,
+    retained: Rc<BTreeSet<Path>>,
+    original_memo: RefCell<HashMap<OriginalLookupKey, KnownTypeResolution>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SelectionView {
+    #[default]
+    Selected,
+    Original,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct LocalTypes {
     local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
     global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
     lookup_scope: Option<Path>,
+    annotation_scope: Option<std::rc::Rc<Path>>,
+    /// Stable module identity used by emission caches. `scoped_to` changes annotation and lookup
+    /// scope while preserving this original emitting module.
+    emission_scope: Option<std::rc::Rc<Path>>,
     collection_wrapper: Option<std::rc::Rc<LocalType>>,
+    selection: Option<Rc<SelectionContext>>,
+    selection_view: SelectionView,
 }
 
 impl LocalTypes {
@@ -817,7 +939,76 @@ impl LocalTypes {
             local_by_python_path,
             global_by_python_path,
             lookup_scope: None,
+            annotation_scope: None,
+            emission_scope: None,
             collection_wrapper,
+            selection: None,
+            selection_view: SelectionView::Selected,
+        }
+    }
+
+    /// Record this module's annotation scope without changing its local lookup rules.
+    pub(crate) fn in_module(mut self, module: Path) -> Self {
+        let module = std::rc::Rc::new(module);
+        self.annotation_scope = Some(std::rc::Rc::clone(&module));
+        self.emission_scope = Some(module);
+        self
+    }
+
+    pub(crate) fn annotation_scope(&self) -> Option<std::rc::Rc<Path>> {
+        self.annotation_scope.clone()
+    }
+
+    /// Stable cache identity for the emitting module and its current lookup scope.
+    pub(crate) fn namespace_key(&self) -> (Option<Path>, Option<Path>) {
+        (
+            self.emission_scope.as_deref().cloned(),
+            self.lookup_scope.clone(),
+        )
+    }
+
+    /// Add complete source headers used to freeze original type identity before candidate
+    /// availability is applied. The ordinary maps/get path remains unchanged when absent.
+    pub(crate) fn with_selection(
+        mut self,
+        known_local: HashMap<Path, KnownType>,
+        known_global: HashMap<Path, KnownType>,
+        policy: SelectedTypePolicy,
+        retained: std::rc::Rc<BTreeSet<Path>>,
+    ) -> Self {
+        self.selection = Some(Rc::new(SelectionContext {
+            known_local: Rc::new(known_local),
+            known_global: Rc::new(known_global),
+            policy,
+            retained,
+            original_memo: RefCell::new(HashMap::default()),
+        }));
+        self.selection_view = SelectionView::Selected;
+        self
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// Clone this namespace view for the original lowering pass. It shares the selection context
+    /// and memo, so the selected pass cannot rebind an omitted name or reclassify an external one.
+    pub(crate) fn original_view(&self) -> Self {
+        let mut original = self.clone_view();
+        original.selection_view = SelectionView::Original;
+        original
+    }
+
+    fn clone_view(&self) -> Self {
+        Self {
+            local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
+            global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
+            lookup_scope: self.lookup_scope.clone(),
+            annotation_scope: self.annotation_scope.clone(),
+            emission_scope: self.emission_scope.clone(),
+            collection_wrapper: self.collection_wrapper.clone(),
+            selection: self.selection.clone(),
+            selection_view: self.selection_view,
         }
     }
 
@@ -834,12 +1025,86 @@ impl LocalTypes {
         }
     }
 
-    pub(crate) fn contains_key(&self, path: &Path) -> bool {
-        self.get(path).is_some()
-    }
-
     pub(crate) fn collection_wrapper(&self) -> Option<&LocalType> {
         self.collection_wrapper.as_deref()
+    }
+
+    /// Freeze the complete original lookup classification for one annotation spelling. The
+    /// cache is shared by `original_view` and the selected view across recursive/container
+    /// lowering and later passes on the same namespace context.
+    pub(crate) fn classify_original(
+        &self,
+        path: &Path,
+        spelling: &str,
+        base: &str,
+        external: impl FnOnce() -> bool,
+    ) -> Option<KnownTypeResolution> {
+        let selection = self.selection.as_ref()?;
+        let key = OriginalLookupKey {
+            lookup_scope: self.lookup_scope.clone(),
+            spelling: spelling.to_owned(),
+            base: base.to_owned(),
+        };
+        if let Some(classification) = selection.original_memo.borrow().get(&key) {
+            return Some(classification.clone());
+        }
+        let classification = if let Some(scope) = &self.lookup_scope {
+            selection
+                .known_global
+                .get(&scope.concat(path))
+                .or_else(|| selection.known_global.get(path))
+                .map(|known| KnownTypeResolution::Local(Rc::new(known.clone())))
+        } else {
+            selection
+                .known_local
+                .get(path)
+                .or_else(|| selection.known_global.get(path))
+                .map(|known| KnownTypeResolution::Local(Rc::new(known.clone())))
+        }
+        .unwrap_or_else(|| {
+            // External adapters are part of the frozen classification too. The caller supplies
+            // the feature-specific result while the complete local maps remain owned here.
+            if external() {
+                KnownTypeResolution::External
+            } else {
+                KnownTypeResolution::Unresolved
+            }
+        });
+        selection
+            .original_memo
+            .borrow_mut()
+            .insert(key, classification.clone());
+        Some(classification)
+    }
+
+    pub(crate) fn selected_local<'a>(&self, known: &'a KnownType) -> Option<&'a LocalType> {
+        let selection = self.selection.as_ref()?;
+        match self.selection_view {
+            SelectionView::Original => known.emitted.as_ref(),
+            SelectionView::Selected => {
+                let enabled = known.availability == KnownTypeAvailability::Enabled;
+                let retained = selection.policy == SelectedTypePolicy::Include
+                    || selection.retained.contains(known.definition.as_ref());
+                if enabled && retained {
+                    known.emitted.as_ref()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn selected_is_enum(&self, known: &KnownType) -> bool {
+        self.selected_local(known)
+            .is_some_and(|local| local.is_enum && known.is_enum)
+    }
+
+    pub(crate) fn is_original_view(&self) -> bool {
+        self.selection.is_some() && self.selection_view == SelectionView::Original
+    }
+
+    pub(crate) fn original_is_enum(&self, known: &KnownType) -> bool {
+        self.is_original_view() && known.is_enum
     }
 
     /// View this module's emitted Rust paths through another Python module's annotation
@@ -848,8 +1113,12 @@ impl LocalTypes {
         Self {
             local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
             global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
+            annotation_scope: Some(std::rc::Rc::new(scope.clone())),
             lookup_scope: Some(scope),
+            emission_scope: self.emission_scope.clone(),
             collection_wrapper: self.collection_wrapper.clone(),
+            selection: self.selection.clone(),
+            selection_view: self.selection_view,
         }
     }
 }
@@ -926,6 +1195,16 @@ mod tests {
         assert_eq!(
             resolved.rust_path().to_token_stream().to_string(),
             "self :: pkg :: Widget"
+        );
+
+        let emitting = local_types.clone().in_module(Path::from_py("root"));
+        assert_eq!(
+            emitting.namespace_key(),
+            (Some(Path::from_py("root")), None)
+        );
+        assert_eq!(
+            emitting.scoped_to(Path::from_py("pkg")).namespace_key(),
+            (Some(Path::from_py("root")), Some(Path::from_py("pkg")))
         );
     }
 }

@@ -8,14 +8,20 @@ use pyo3_bindgen_engine as engine;
 use std::{fs::File, io::Write, path::PathBuf};
 
 pub use engine::{
-    AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure,
+    AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
+    AnalysisOperationFailure, SemanticDeliveryReceipt, SemanticDeliveryState,
+    SemanticOperationCode, SemanticOperationFailure,
 };
 use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact, TextArtifact};
 pub use engine::{ExitClass, IrArtifactOpenError, OperationCode, OperationFailure, RunFailure};
 
 mod analysis;
+mod semantic;
 pub use analysis::{
     AnalysisCheck, AnalysisOutcome, AnalysisRequest, AnalysisRunFailure, AnalysisSession,
+};
+pub use semantic::{
+    SemanticCheck, SemanticOutcome, SemanticRequest, SemanticRunFailure, SemanticSession,
 };
 
 /// An owned command request, before path validation or lock acquisition.
@@ -56,6 +62,11 @@ impl Request {
     /// Select any conditional Rust-file policy before calling this method.
     pub fn with_analysis(self, path: impl Into<PathBuf>) -> AnalysisRequest {
         AnalysisRequest::new(self, path.into())
+    }
+
+    /// Deliver a checked semantic bundle; optional analysis can be added to the returned request.
+    pub fn with_semantic_manifest(self, path: impl Into<PathBuf>) -> SemanticRequest {
+        SemanticRequest::new(self, path.into())
     }
 
     fn validate(&self) -> Result<(), OperationFailure> {
@@ -266,6 +277,11 @@ impl Session {
     /// Open the captured input with the engine's identity checks.
     pub fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.inner.open_ir()
+    }
+
+    /// Open the frozen input role for text comparison, rejecting final symlinks and FIFOs.
+    pub fn open_text_input(&self) -> Result<File, IrArtifactOpenError> {
+        self.inner.open_text_input()
     }
 
     /// Check output bytes. Record verification only when the caller's other policies accept it.

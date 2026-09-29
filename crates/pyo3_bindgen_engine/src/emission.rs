@@ -19,6 +19,16 @@ use crate::{
     syntax::{GenerationState, GenerationStats},
 };
 
+pub(crate) mod selected;
+
+#[cfg(test)]
+#[path = "emission/reference_tests.rs"]
+mod reference_tests;
+
+#[cfg(test)]
+#[path = "emission/candidate_observation.rs"]
+pub(crate) mod candidate_observation;
+
 pub(crate) struct EmittedBindings {
     pub(crate) generated: GeneratedBindings,
     pub(crate) artifact: crate::RustArtifact,
@@ -31,6 +41,9 @@ pub(crate) struct EmittedBindings {
     pub(crate) analysis: Option<crate::analysis::GenerationAnalysis>,
     pub(crate) precision: Option<crate::analysis::PrecisionAssessment>,
     pub(crate) analysis_output: Option<crate::TextArtifact>,
+    pub(crate) selection: Option<crate::selection::source::SourceSelection>,
+    pub(crate) semantic: Option<crate::selection::manifest::SemanticManifest>,
+    pub(crate) semantic_bytes: Option<Vec<u8>>,
 }
 
 /// Observations from exactly one successfully emitted candidate.
@@ -66,6 +79,8 @@ fn select_live_candidate<T>(
     measure: impl Fn(&T) -> Result<usize>,
 ) -> Result<T> {
     let (candidate, flat) = match (candidate, flat) {
+        (Err(error), _) if operation_global_resource_failure(&error) => return Err(error),
+        (_, Err(error)) if operation_global_resource_failure(&error) => return Err(error),
         (Ok(candidate), Ok(flat)) => (candidate, flat),
         (Ok(candidate), Err(error)) => {
             tracing::debug!(
@@ -94,6 +109,8 @@ fn select_live_candidate<T>(
     };
 
     match (measure(&candidate), measure(&flat)) {
+        (Err(error), _) if operation_global_resource_failure(&error) => Err(error),
+        (_, Err(error)) if operation_global_resource_failure(&error) => Err(error),
         (Ok(candidate_size), Ok(flat_size)) if candidate_size < flat_size => {
             tracing::debug!(
                 selected_model = "deduplicated",
@@ -141,6 +158,17 @@ fn select_live_candidate<T>(
     }
 }
 
+fn operation_global_resource_failure(error: &crate::PyBindgenError) -> bool {
+    match error {
+        crate::PyBindgenError::ResourceLimitExceeded(error) => matches!(
+            error.kind,
+            ResourceKind::WallTime | ResourceKind::PeakRssDeltaBytes
+        ),
+        crate::PyBindgenError::ResourceMeasurementUnavailable(_) => true,
+        _ => false,
+    }
+}
+
 /// Immutable choices that affect canonical emission or report metadata.
 ///
 /// The policy contains no source adapter state, Python objects, wire DTOs, token streams, or
@@ -155,6 +183,8 @@ pub(crate) struct EmissionPolicy {
     analysis: bool,
     precision: Option<std::sync::Arc<crate::analysis::PrecisionPolicy>>,
     analysis_max_bytes: Option<usize>,
+    selection: Option<std::sync::Arc<crate::selection::Request>>,
+    semantic_producer: Option<std::sync::Arc<crate::selection::ProducerAssessment>>,
 }
 
 impl EmissionPolicy {
@@ -167,11 +197,25 @@ impl EmissionPolicy {
             analysis: false,
             precision: None,
             analysis_max_bytes: None,
+            selection: None,
+            semantic_producer: None,
         }
     }
 
     pub(crate) fn token_stream_metadata(&self) -> bool {
         self.token_stream_metadata
+    }
+
+    pub(crate) fn with_semantic_producer(
+        mut self,
+        producer: crate::selection::ProducerAssessment,
+    ) -> Self {
+        self.semantic_producer = Some(std::sync::Arc::new(producer));
+        self
+    }
+
+    pub(crate) fn semantic_producer(&self) -> Option<&crate::selection::ProducerAssessment> {
+        self.semantic_producer.as_deref()
     }
 
     pub(crate) fn with_generation_options(mut self, options: crate::GenerationOptions) -> Self {
@@ -217,6 +261,14 @@ impl EmissionPolicy {
         self.analysis_max_bytes
     }
 
+    pub(crate) fn with_selection(
+        mut self,
+        selection: std::sync::Arc<crate::selection::Request>,
+    ) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
     pub(crate) fn with_python_metadata(mut self, metadata: Option<PythonMetadata>) -> Self {
         self.python_metadata = metadata;
         self
@@ -251,42 +303,55 @@ pub(crate) fn emit_candidates(
         operation_id = policy.operation_id(),
     );
     let _selection = selection_span.enter();
-    let emit_candidate =
-        |candidate: &NormalizedCandidate, policy: &EmissionPolicy, selected_model| {
-            NormalizedPlan::build(
-                candidate.graph(),
-                candidate.config(),
-                live_import_prefixes.clone(),
-            )
-            .and_then(|plan| emit_plan(&plan, policy))
-            .and_then(
-                |PlanEmission {
-                     generated,
-                     decisions,
-                 }| {
-                    let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
-                    canonical_renders.set(canonical_renders.get() + 1);
-                    budget.check_whole_resource(
-                        ResourceKind::OutputBytes,
-                        ResourcePhase::Emission,
-                        artifact.len() as u128,
-                    )?;
-                    Ok(EmittedBindings {
-                        generated,
-                        artifact,
-                        selected_model,
-                        canonical_renders: canonical_renders.get(),
-                        module_tree_clones: candidates.module_tree_clones(),
-                        validation_lowering_passes: 0,
-                        normalization_passes: 0,
-                        decisions,
-                        analysis: None,
-                        precision: None,
-                        analysis_output: None,
-                    })
-                },
-            )
-        };
+    let emit_candidate = |candidate: &NormalizedCandidate,
+                          policy: &EmissionPolicy,
+                          selected_model| {
+        let emitted = NormalizedPlan::build(
+            candidate.graph(),
+            candidate.config(),
+            live_import_prefixes.clone(),
+        )
+        .and_then(|plan| {
+            if let Some(request) = &policy.selection {
+                return crate::selection::emission::emit_candidate(&plan, request, policy, budget)
+                    .map(|(emitted, selection)| (emitted, Some(selection)));
+            }
+            emit_plan(&plan, policy).map(|emitted| (emitted, None))
+        })
+        .and_then(|emission| {
+            let (emission, selection) = emission;
+            let PlanEmission {
+                generated,
+                decisions,
+            } = emission;
+            let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
+            canonical_renders.set(canonical_renders.get() + 1);
+            budget.check_whole_resource(
+                ResourceKind::OutputBytes,
+                ResourcePhase::Emission,
+                artifact.len() as u128,
+            )?;
+            Ok(EmittedBindings {
+                generated,
+                artifact,
+                selected_model,
+                canonical_renders: canonical_renders.get(),
+                module_tree_clones: candidates.module_tree_clones(),
+                validation_lowering_passes: 0,
+                normalization_passes: 0,
+                decisions,
+                analysis: None,
+                precision: None,
+                analysis_output: None,
+                selection,
+                semantic: None,
+                semantic_bytes: None,
+            })
+        });
+        #[cfg(test)]
+        candidate_observation::record(selected_model, &emitted);
+        emitted
+    };
     let candidate = emit_candidate(
         candidates.primary(),
         policy,
@@ -304,6 +369,11 @@ pub(crate) fn emit_candidates(
             .with_generation_options(policy.generation_options().clone())
             .with_python_metadata(policy.python_metadata())
             .with_operation_id(policy.operation_id());
+        let flat_policy = if let Some(request) = &policy.selection {
+            flat_policy.with_selection(request.clone())
+        } else {
+            flat_policy
+        };
         let flat = emit_candidate(flat, &flat_policy, "flat");
         select_live_candidate(candidate, flat, |emitted| Ok(emitted.artifact.len())).map(
             |mut emitted| {
@@ -329,6 +399,22 @@ pub(crate) fn emit_plan(
     plan: &NormalizedPlan<'_>,
     policy: &EmissionPolicy,
 ) -> Result<PlanEmission> {
+    emit_plan_with_selection(plan, policy, None)
+}
+
+pub(crate) fn emit_selected_plan(
+    plan: &NormalizedPlan<'_>,
+    policy: &EmissionPolicy,
+    selected: &selected::SelectedEmission,
+) -> Result<PlanEmission> {
+    emit_plan_with_selection(plan, policy, Some(selected))
+}
+
+fn emit_plan_with_selection(
+    plan: &NormalizedPlan<'_>,
+    policy: &EmissionPolicy,
+    selected: Option<&selected::SelectedEmission>,
+) -> Result<PlanEmission> {
     let graph = plan.graph();
     let cfg = plan.config();
     graph.source().trace(policy.operation_id());
@@ -350,6 +436,7 @@ pub(crate) fn emit_plan(
             &mut generation_stats,
             plan.inherited_members(),
         )
+        .with_selection(selected)
         .with_builder_names(if policy.generation_options().call_builders() {
             Some(crate::syntax::class::BuilderNames::build(
                 cfg,
@@ -540,6 +627,61 @@ fn report_for_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_selection_preserves_operation_global_resource_failures() {
+        for kind in [ResourceKind::WallTime, ResourceKind::PeakRssDeltaBytes] {
+            let failure = || {
+                crate::PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
+                    kind,
+                    phase: ResourcePhase::Emission,
+                    observed: 2,
+                    limit: 1,
+                })
+            };
+            for (first, second) in [(Err(failure()), Ok(1)), (Ok(1), Err(failure()))] {
+                assert!(matches!(
+                    select_live_candidate(first, second, |_| Ok(1)),
+                    Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == kind
+                ));
+            }
+            for failed in [0, 1] {
+                assert!(matches!(
+                    select_live_candidate(Ok(0), Ok(1), |value| {
+                        if *value == failed { Err(failure()) } else { Ok(1) }
+                    }),
+                    Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == kind
+                ));
+            }
+        }
+        let unavailable = || {
+            crate::PyBindgenError::ResourceMeasurementUnavailable(
+                crate::ResourceMeasurementUnavailable {
+                    kind: ResourceKind::PeakRssDeltaBytes,
+                    phase: ResourcePhase::Emission,
+                    limit: 1,
+                },
+            )
+        };
+        for (first, second) in [(Err(unavailable()), Ok(1)), (Ok(1), Err(unavailable()))] {
+            assert!(matches!(
+                select_live_candidate(first, second, |_| Ok(1)),
+                Err(crate::PyBindgenError::ResourceMeasurementUnavailable(_))
+            ));
+        }
+        for failed in [0, 1] {
+            assert!(matches!(
+                select_live_candidate(Ok(0), Ok(1), |value| {
+                    if *value == failed {
+                        Err(unavailable())
+                    } else {
+                        Ok(1)
+                    }
+                }),
+                Err(crate::PyBindgenError::ResourceMeasurementUnavailable(_))
+            ));
+        }
+    }
     use crate::{
         Config,
         normalized::NormalizedGraph,

@@ -8,6 +8,7 @@ pub(crate) mod import;
 pub(crate) mod module;
 pub(crate) mod naming;
 pub(crate) mod property;
+pub(crate) mod selected;
 pub(crate) mod type_var;
 
 pub(crate) use class::Class;
@@ -22,4 +23,5 @@ pub(crate) use module::{
     GenerationState, GenerationStats, IrAnnotationTypes, IrSchemaAnnotations, LocalTypes,
 };
 pub(crate) use property::{Property, PropertyOwner};
+pub(crate) use selected::SelectedMembers;
 pub(crate) use type_var::TypeVar;

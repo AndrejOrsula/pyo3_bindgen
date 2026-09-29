@@ -318,6 +318,88 @@ Positional-only arguments must form a contiguous supplied prefix; nonempty
 fail before the target call. See the [builder contract](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-call-builders)
 for inheritance and naming rules.
 
+### Selecting Python symbols
+
+Use the live tutorial's dependencies and select exact Python names before adding
+source. Create `tutorial.py`:
+
+```py
+def keep(value: int) -> int:
+    return value + 1
+
+
+def omit() -> int:
+    return 99
+```
+
+Create `build.rs`:
+
+```rs
+use pyo3_bindgen::{Codegen, Config, selection::SelectionOptions};
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=tutorial.py");
+    for name in ["PYO3_PYTHON", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    let selected = Codegen::new(Config::builder()
+        .generate_dependencies(false).traverse_submodules(false).build())
+        .with_selection(SelectionOptions::new(["tutorial.keep"]))?
+        .module_from_str(&std::fs::read_to_string("tutorial.py")?, "tutorial")?
+        .generate_artifact_with_selection()?;
+    assert_eq!(selected.manifest().roots(), ["tutorial.keep"]);
+    assert!(!selected.generated().artifact.contents().contains("pub fn omit"));
+    selected.generated().artifact.write(output)?;
+    Ok(())
+}
+```
+
+Use `src/main.rs`, then run `cargo run`:
+
+```rs
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::keep(py, 41)?, 42);
+        Ok(())
+    })
+}
+```
+
+Selection retains required owners, ancestors, aliases and referenced local types.
+Use `SelectionOptions::with_referenced_types(ReferencedTypes::Dynamic)` from the
+same `selection` module to allow explained dynamic mappings for omitted type
+references. A module or class root selects its available surface; properties and
+enums stay atomic. Empty, missing or disabled roots fail. Roots are exact Python
+names, including `__init__` and `__call__`; they are not patterns or generated Rust
+helper names. Activate selection before live or external-IR source registration.
+
+The CLI uses `--root tutorial.keep`, with repeatable roots and optional
+`--referenced-types dynamic`. For example, with `tutorial.py` in the current
+directory: `PYTHONPATH=. pyo3_bindgen -m tutorial --root tutorial.keep -o bindings.rs`.
+Selection follows full acquisition: live imports and source execution still occur.
+External IR uses the same options and remains execution-free during generation.
+
+`selected.manifest_artifact()` contains bounded semantic-manifest JSON,
+associated with the exact Rust SHA-256 and byte length. It describes the actual
+surface and explains retained symbols and dynamic fallback. The manifest is
+returned in memory. To deliver the manifest with separate advisory producer
+completeness, add `--semantic-manifest semantic.json`. `--analysis analysis.json` may accompany it. Rust, manifest and
+analysis come from one selected generation.
+All requested generated files participate in `--check`. The facade equivalent is
+`generate_artifact_with_selection_output(SelectionOutputOptions::default())`,
+followed by `publication::Request::with_semantic_manifest(path)`. Semantic
+comparison uses `pyo3_bindgen compare old.json new.json --format json`; its default
+policy rejects breaking changes in either Rust or Python calling requirements.
+`--fail-on review`, `any`, or `none` adjusts valid-comparison CI policy. Different generation policies or explicitly incomplete inputs are errors.
+The comparison describes observed APIs, not Python runtime equivalence. Existing generation/build, analysis and precision terminals also
+honor selection. See the [selection contract](docs/CONFIG_CLI_POLICY_MATRIX.md#symbol-selection-and-semantic-manifest).
+
 ### <a href="#-option-2-procedural-macros-experimental"><img src="https://www.svgrepo.com/show/269868/lab.svg" width="16" height="16"></a> Option 2: Procedural macros (experimental)
 
 As an alternative to build scripts, you can use procedural macros to generate the bindings in-place. First, add `pyo3_bindgen` as a **regular dependency** to your [`Cargo.toml`](https://doc.rust-lang.org/cargo/reference/manifest.html) manifest and enable the `macros` feature. Add `pyo3` directly because the generated paths refer to that crate.

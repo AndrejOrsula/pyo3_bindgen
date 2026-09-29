@@ -12,6 +12,8 @@ mod precision;
 mod projection;
 mod wire;
 
+pub(crate) use projection::canonical_member;
+
 pub use output::{
     AnalysisByteLimitExceeded, AnalysisOutput, AnalysisOutputFailure, AnalysisOutputFailureKind,
     AnalysisOutputOptions,

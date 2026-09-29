@@ -1,0 +1,749 @@
+use super::{Change, ComparisonError, ComparisonOptions, Impact, reader};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
+
+struct Changes<'a> {
+    values: Vec<Change>,
+    options: &'a ComparisonOptions,
+    encoded_bytes: usize,
+}
+
+impl Changes<'_> {
+    fn push(
+        &mut self,
+        path: &str,
+        category: &'static str,
+        detail: &str,
+        impacts: (Impact, Impact),
+        before: &Value,
+        after: &Value,
+    ) -> Result<(), ComparisonError> {
+        if before == after {
+            return Ok(());
+        }
+        if self.values.len() >= self.options.max_changes {
+            return Err(ComparisonError::new(
+                "comparison_change_limit",
+                "comparison exceeds its change-count limit",
+            ));
+        }
+        // Measure borrowed fields before cloning any retained change payload.
+        let mut counter = Counter {
+            bytes: self.encoded_bytes,
+            maximum: self.options.max_output_bytes,
+        };
+        for value in [before, after] {
+            serde_json::to_writer(&mut counter, value).map_err(|_| super::output_limit())?;
+        }
+        for value in [path, detail, category] {
+            serde_json::to_writer(&mut counter, value).map_err(|_| super::output_limit())?;
+        }
+        self.encoded_bytes = counter.bytes;
+        self.values.push(Change {
+            path: path.to_owned(),
+            category,
+            detail: detail.to_owned(),
+            rust: impacts.0,
+            python: impacts.1,
+            before: before.clone(),
+            after: after.clone(),
+        });
+        Ok(())
+    }
+}
+
+struct Counter {
+    bytes: usize,
+    maximum: usize,
+}
+impl Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.maximum.saturating_sub(self.bytes) {
+            return Err(io::Error::other("comparison output cap"));
+        }
+        self.bytes += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Index<'a> = BTreeMap<Vec<String>, &'a Value>;
+fn index<'a>(values: &'a Value, fields: &[&str]) -> Index<'a> {
+    values
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| (reader::key(item, fields), item))
+        .collect()
+}
+fn path<'a>(value: &'a Value, field: &str) -> &'a str {
+    value[field].as_str().unwrap_or("")
+}
+fn stripped_docs(value: &Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.iter().map(stripped_docs).collect()),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .filter(|(key, _)| key.as_str() != "docs")
+                .map(|(key, value)| (key.clone(), stripped_docs(value)))
+                .collect(),
+        ),
+        value => value.clone(),
+    }
+}
+fn sorted_strings(value: &Value) -> Value {
+    let mut values = value.as_array().cloned().unwrap_or_default();
+    values.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+    values.dedup();
+    Value::Array(values)
+}
+fn lost_strings(old: &Value, new: &Value) -> bool {
+    let old: BTreeSet<_> = old
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let new: BTreeSet<_> = new
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    !old.is_subset(&new)
+}
+
+pub(super) fn compare(
+    old: &Value,
+    new: &Value,
+    options: &ComparisonOptions,
+) -> Result<Vec<Change>, ComparisonError> {
+    let mut changes = Changes {
+        values: Vec::new(),
+        options,
+        encoded_bytes: 0,
+    };
+    for field in ["generator_version", "selected_model"] {
+        changes.push(
+            "",
+            "generation_observation",
+            field,
+            (Impact::None, Impact::None),
+            &old[field],
+            &new[field],
+        )?;
+    }
+    interfaces(old, new, &mut changes)?;
+    for (name, keys, identity) in [
+        ("wrappers", &["python_path"][..], "python_path"),
+        ("enums", &["python_path"][..], "python_path"),
+        ("properties", &["python_path"][..], "python_path"),
+        ("callables", &["python_path", "kind"][..], "python_path"),
+        ("builders", &["path"][..], "path"),
+        ("exports", &["origin", "kind", "target"][..], "origin"),
+        ("aliases", &["path"][..], "path"),
+    ] {
+        let left = index(&old[name], keys);
+        let right = index(&new[name], keys);
+        let identities: BTreeSet<_> = left.keys().chain(right.keys()).collect();
+        for key in identities {
+            match (left.get(key), right.get(key)) {
+                (Some(before), Some(after)) => match name {
+                    "callables" => callable(before, after, &mut changes)?,
+                    "builders" => builder(before, after, &mut changes)?,
+                    "wrappers" => wrapper(before, after, &mut changes)?,
+                    "enums" => enum_surface(before, after, &mut changes)?,
+                    "properties" => property(before, after, &mut changes)?,
+                    "aliases" => {
+                        changes.push(
+                            path(before, identity),
+                            "type_alias",
+                            "target",
+                            (Impact::Breaking, Impact::None),
+                            &before["target"],
+                            &after["target"],
+                        )?;
+                        changes.push(
+                            path(before, identity),
+                            "documentation",
+                            "alias docs",
+                            (Impact::None, Impact::None),
+                            &before["docs"],
+                            &after["docs"],
+                        )?;
+                        for field in ["python_path", "visibility"] {
+                            changes.push(
+                                path(before, identity),
+                                "type_alias",
+                                field,
+                                (Impact::Review, Impact::None),
+                                &before[field],
+                                &after[field],
+                            )?;
+                        }
+                    }
+                    _ => changes.push(
+                        path(before, identity),
+                        "export",
+                        "export mapping",
+                        (Impact::Breaking, Impact::Review),
+                        before,
+                        after,
+                    )?,
+                },
+                (Some(before), None) => changes.push(
+                    path(before, identity),
+                    "removal",
+                    name,
+                    (
+                        Impact::Breaking,
+                        if name == "callables" {
+                            Impact::Breaking
+                        } else {
+                            Impact::Review
+                        },
+                    ),
+                    before,
+                    &Value::Null,
+                )?,
+                (None, Some(after)) => changes.push(
+                    path(after, identity),
+                    "addition",
+                    name,
+                    (Impact::Compatible, Impact::Compatible),
+                    &Value::Null,
+                    after,
+                )?,
+                _ => {}
+            }
+        }
+    }
+    let left = fallback_index(&old["precision"]["fallbacks"]);
+    let right = fallback_index(&new["precision"]["fallbacks"]);
+    for (key, value) in &right {
+        if !left.contains_key(key) {
+            changes.push(
+                path(&value["position"], "symbol"),
+                "precision_loss",
+                "selection fallback added",
+                (Impact::Review, Impact::None),
+                &Value::Null,
+                value,
+            )?;
+        }
+    }
+    for (key, value) in &left {
+        if !right.contains_key(key) {
+            changes.push(
+                path(&value["position"], "symbol"),
+                "precision_gain",
+                "selection fallback removed",
+                (Impact::Compatible, Impact::None),
+                value,
+                &Value::Null,
+            )?;
+        }
+    }
+    changes
+        .values
+        .sort_by(|a, b| (&a.path, a.category, &a.detail).cmp(&(&b.path, b.category, &b.detail)));
+    Ok(changes.values)
+}
+
+fn fallback_index(value: &Value) -> BTreeMap<String, &Value> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| (item.to_string(), item))
+        .collect()
+}
+
+fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(), ComparisonError> {
+    let left: Index<'_> = old["interfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| (reader::interface_key(item), item))
+        .collect();
+    let right: Index<'_> = new["interfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| (reader::interface_key(item), item))
+        .collect();
+    for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+        match (left.get(key), right.get(key)) {
+            (Some(before), Some(after)) => {
+                let name = path(before, "path");
+                let bare_before = stripped_docs(before);
+                let bare_after = stripped_docs(after);
+                if bare_before == bare_after {
+                    changes.push(
+                        name,
+                        "documentation",
+                        "Rust declaration docs",
+                        (Impact::None, Impact::None),
+                        before,
+                        after,
+                    )?;
+                    continue;
+                }
+                for field in [
+                    "signature",
+                    "visibility",
+                    "fields",
+                    "tuple_shape",
+                    "value",
+                    "variants",
+                    "repr",
+                    "target",
+                ] {
+                    let category = match field {
+                        "signature" => "signature",
+                        "value" | "variants" | "repr" => "value_or_enum",
+                        "visibility" => "availability",
+                        _ => "type_or_layout",
+                    };
+                    changes.push(
+                        name,
+                        category,
+                        field,
+                        (Impact::Breaking, Impact::None),
+                        &bare_before[field],
+                        &bare_after[field],
+                    )?;
+                }
+                for field in ["exposure", "derives", "supertraits"] {
+                    let impact = if lost_strings(&before[field], &after[field]) {
+                        Impact::Breaking
+                    } else {
+                        Impact::Review
+                    };
+                    changes.push(
+                        name,
+                        "availability",
+                        field,
+                        (impact, Impact::None),
+                        &sorted_strings(&before[field]),
+                        &sorted_strings(&after[field]),
+                    )?;
+                }
+                changes.push(
+                    name,
+                    "documentation",
+                    "Rust declaration docs",
+                    (Impact::None, Impact::None),
+                    &before["docs"],
+                    &after["docs"],
+                )?;
+            }
+            (Some(before), None) => changes.push(
+                path(before, "path"),
+                "removal",
+                "Rust declaration",
+                (Impact::Breaking, Impact::None),
+                before,
+                &Value::Null,
+            )?,
+            (None, Some(after)) => {
+                let impact =
+                    if ["trait_fn", "trait_type", "trait_const"].contains(&path(after, "kind")) {
+                        Impact::Breaking
+                    } else {
+                        Impact::Compatible
+                    };
+                changes.push(
+                    path(after, "path"),
+                    "addition",
+                    "Rust declaration",
+                    (impact, Impact::None),
+                    &Value::Null,
+                    after,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn callable(
+    before: &Value,
+    after: &Value,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let name = path(before, "python_path");
+    let old_paths = sorted_strings(&before["rust_paths"]);
+    let new_paths = sorted_strings(&after["rust_paths"]);
+    let rename = old_paths.as_array().is_some_and(|values| values.len() == 1)
+        && new_paths.as_array().is_some_and(|values| values.len() == 1);
+    changes.push(
+        name,
+        if rename { "rename" } else { "availability" },
+        "Rust callable paths",
+        (
+            if lost_strings(&old_paths, &new_paths) {
+                Impact::Breaking
+            } else {
+                Impact::Review
+            },
+            Impact::None,
+        ),
+        &old_paths,
+        &new_paths,
+    )?;
+    for field in ["signature_readable", "source_member", "exposures"] {
+        let (left, right) = if field == "exposures" {
+            (
+                sorted_strings(&before[field]),
+                sorted_strings(&after[field]),
+            )
+        } else {
+            (before[field].clone(), after[field].clone())
+        };
+        changes.push(
+            name,
+            "calling_requirements",
+            field,
+            (Impact::Review, Impact::Review),
+            &left,
+            &right,
+        )?;
+    }
+    parameters(
+        name,
+        &before["parameters"],
+        &after["parameters"],
+        false,
+        changes,
+    )
+}
+
+fn required(parameter: &Value) -> bool {
+    parameter["has_default"] == false
+        && !["VarPositional", "VarKeyword"].contains(&path(parameter, "kind"))
+}
+fn parameters(
+    name: &str,
+    before: &Value,
+    after: &Value,
+    builder: bool,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let names = |value: &Value| -> Value {
+        Value::Array(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| item["python_name"].clone())
+                .collect(),
+        )
+    };
+    let old_names = names(before);
+    let new_names = names(after);
+    if sorted_strings(&old_names) == sorted_strings(&new_names) {
+        changes.push(
+            name,
+            if builder {
+                "builder_requirement"
+            } else {
+                "calling_requirements"
+            },
+            "parameter order",
+            (
+                if builder {
+                    Impact::Breaking
+                } else {
+                    Impact::None
+                },
+                Impact::Breaking,
+            ),
+            &old_names,
+            &new_names,
+        )?;
+    }
+    let left = index(before, &["python_name"]);
+    let right = index(after, &["python_name"]);
+    for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+        match (left.get(key), right.get(key)) {
+            (Some(old), Some(new)) => {
+                for field in if builder {
+                    &["kind", "has_default", "required"][..]
+                } else {
+                    &[
+                        "kind",
+                        "has_default",
+                        "ordinal",
+                        "original_ordinal",
+                        "rust_name",
+                    ][..]
+                } {
+                    let detail = format!("{} {field}", path(old, "python_name"));
+                    let impact = if (*field == "has_default" && new[*field] == true)
+                        || (*field == "required" && new[*field] == false)
+                    {
+                        Impact::Compatible
+                    } else {
+                        Impact::Breaking
+                    };
+                    changes.push(
+                        name,
+                        if builder {
+                            "builder_requirement"
+                        } else if *field == "has_default" {
+                            "default_presence"
+                        } else {
+                            "calling_requirements"
+                        },
+                        &detail,
+                        (
+                            if builder { impact } else { Impact::None },
+                            if *field == "rust_name" {
+                                Impact::None
+                            } else {
+                                impact
+                            },
+                        ),
+                        &old[*field],
+                        &new[*field],
+                    )?;
+                }
+            }
+            (None, Some(new)) => {
+                let impact = if required(new) {
+                    Impact::Breaking
+                } else {
+                    Impact::Compatible
+                };
+                changes.push(
+                    name,
+                    if builder {
+                        "builder_requirement"
+                    } else if required(new) {
+                        "required_argument_added"
+                    } else {
+                        "optional_argument_added"
+                    },
+                    path(new, "python_name"),
+                    (if builder { impact } else { Impact::None }, impact),
+                    &Value::Null,
+                    new,
+                )?;
+            }
+            (Some(old), None) => changes.push(
+                name,
+                if builder {
+                    "builder_requirement"
+                } else {
+                    "argument_removed"
+                },
+                path(old, "python_name"),
+                (
+                    if builder {
+                        Impact::Breaking
+                    } else {
+                        Impact::None
+                    },
+                    Impact::Breaking,
+                ),
+                old,
+                &Value::Null,
+            )?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn builder(
+    before: &Value,
+    after: &Value,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let name = path(before, "path");
+    parameters(
+        name,
+        &before["parameters"],
+        &after["parameters"],
+        true,
+        changes,
+    )?;
+    for field in [
+        "rust_type",
+        "visibility",
+        "entry_functions",
+        "setters",
+        "call",
+        "exposures",
+        "python_path",
+        "source_member",
+        "class",
+        "dispatcher",
+    ] {
+        let sequence = ["entry_functions", "setters", "exposures"].contains(&field);
+        let (left, right) = if sequence {
+            (
+                sorted_strings(&before[field]),
+                sorted_strings(&after[field]),
+            )
+        } else {
+            (before[field].clone(), after[field].clone())
+        };
+        changes.push(
+            name,
+            "builder_surface",
+            field,
+            (
+                if sequence && !lost_strings(&left, &right) {
+                    Impact::Review
+                } else {
+                    Impact::Breaking
+                },
+                Impact::Review,
+            ),
+            &left,
+            &right,
+        )?;
+    }
+    Ok(())
+}
+fn wrapper(
+    before: &Value,
+    after: &Value,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let name = path(before, "python_path");
+    changes.push(
+        name,
+        "rename",
+        "Rust wrapper path",
+        (Impact::Breaking, Impact::None),
+        &before["rust_path"],
+        &after["rust_path"],
+    )?;
+    for field in [
+        "direct_bases",
+        "ancestors",
+        "hierarchy_complete",
+        "actual_supertraits",
+    ] {
+        let (left, right) = if field == "actual_supertraits" {
+            (
+                sorted_strings(&before[field]),
+                sorted_strings(&after[field]),
+            )
+        } else {
+            (before[field].clone(), after[field].clone())
+        };
+        changes.push(
+            name,
+            "wrapper_inheritance",
+            field,
+            (
+                if field == "actual_supertraits" && lost_strings(&left, &right) {
+                    Impact::Breaking
+                } else {
+                    Impact::Review
+                },
+                Impact::Review,
+            ),
+            &left,
+            &right,
+        )?;
+    }
+    Ok(())
+}
+fn enum_surface(
+    before: &Value,
+    after: &Value,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let name = path(before, "python_path");
+    for field in [
+        "rust_path",
+        "kind",
+        "string_backed",
+        "variants",
+        "aliases",
+        "value_semantics",
+        "repr",
+        "ordered",
+        "source",
+    ] {
+        let impact = if field == "rust_path"
+            || field == "repr"
+            || (field == "variants" && before["value_semantics"] == "named_enum")
+        {
+            Impact::Breaking
+        } else {
+            Impact::Review
+        };
+        changes.push(
+            name,
+            if field == "rust_path" {
+                "rename"
+            } else {
+                "enum_semantics"
+            },
+            field,
+            (impact, Impact::Review),
+            &before[field],
+            &after[field],
+        )?;
+    }
+    Ok(())
+}
+fn property(
+    before: &Value,
+    after: &Value,
+    changes: &mut Changes<'_>,
+) -> Result<(), ComparisonError> {
+    let name = path(before, "python_path");
+    for field in ["getters", "setters", "mutable", "exposures"] {
+        let (left, right, impact) = if field == "mutable" {
+            (
+                before[field].clone(),
+                after[field].clone(),
+                if after[field] == false {
+                    Impact::Breaking
+                } else {
+                    Impact::Compatible
+                },
+            )
+        } else {
+            (
+                sorted_strings(&before[field]),
+                sorted_strings(&after[field]),
+                if lost_strings(&before[field], &after[field]) {
+                    Impact::Breaking
+                } else {
+                    Impact::Compatible
+                },
+            )
+        };
+        changes.push(
+            name,
+            "property_access",
+            field,
+            (
+                impact,
+                if field == "mutable" {
+                    impact
+                } else {
+                    Impact::None
+                },
+            ),
+            &left,
+            &right,
+        )?;
+    }
+    Ok(())
+}

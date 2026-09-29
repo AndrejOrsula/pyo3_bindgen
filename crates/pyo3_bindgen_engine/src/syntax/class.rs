@@ -1,6 +1,6 @@
 use super::{
     AttributeVariant, Function, FunctionImplementation, FunctionType, Ident, ImportMode,
-    MethodType, Path, Property, PropertyOwner,
+    MethodType, Path, Property, PropertyOwner, SelectedMembers,
 };
 use crate::{
     Config, Result,
@@ -726,6 +726,16 @@ impl Class {
         paths
     }
 
+    /// Read-only live acquisition view used by the private source inventory.
+    pub(crate) fn acquired_methods(&self) -> &[Function] {
+        &self.methods
+    }
+
+    /// Read-only live acquisition view used by the private source inventory.
+    pub(crate) fn acquired_properties(&self) -> &[Property] {
+        &self.properties
+    }
+
     pub(crate) fn parse(
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
@@ -772,6 +782,13 @@ impl Class {
             // every other attribute rejected by name alone is dropped before dynamic access.
             let is_constructor_or_callable = ["__init__", "__call__"].contains(&attr_name.as_py());
             if !is_constructor_or_callable && !cfg.is_name_allowed(&attr_name) {
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        name.join(&attr_name.clone().into()),
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        false,
+                    );
+                }
                 continue;
             }
 
@@ -795,6 +812,13 @@ impl Class {
             };
             let Ok(attr) = attr else {
                 let attr_name_full = name.join(&attr_name.clone().into());
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        attr_name_full.clone(),
+                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        false,
+                    );
+                }
                 crate::report::warn(
                     diagnostics,
                     "class_attribute_inaccessible",
@@ -818,6 +842,7 @@ impl Class {
             let attr_type = attr.get_type();
             let runtime_variant =
                 AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)?;
+            let attr_name_full = name.join(&attr_name.clone().into());
             let partialmethod_type = matches!(
                 runtime_variant,
                 AttributeVariant::Function | AttributeVariant::Method | AttributeVariant::Closure
@@ -845,6 +870,13 @@ impl Class {
                 let runtime_override_wins = annotation_order.is_some()
                     && (runtime_is_callable || runtime_is_property_object);
                 if !runtime_override_wins {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            false,
+                        );
+                    }
                     continue;
                 }
             }
@@ -869,10 +901,23 @@ impl Class {
                 && !annotation_declares_effective_field
                 && !cfg.is_module_allowed(&attr_module)
             {
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        attr_name_full.clone(),
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        false,
+                    );
+                    if !attr_module.is_empty() {
+                        selection.record_blocked(
+                            attr_module.clone(),
+                            crate::selection::acquisition::BlockedKind::Disabled,
+                            true,
+                        );
+                    }
+                }
                 continue;
             }
 
-            let attr_name_full = name.join(&attr_name.clone().into());
             // An own instance-field declaration is authoritative over the class/default
             // value's runtime category. This matters for dataclass fields whose default is
             // a function/class/module and for fields shadowing an inherited callable:
@@ -893,6 +938,13 @@ impl Class {
             };
             match variant {
                 AttributeVariant::Import => {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            false,
+                        );
+                    }
                     crate::report::warn(
                         diagnostics,
                         "class_import_skipped",
@@ -903,6 +955,13 @@ impl Class {
                     );
                 }
                 AttributeVariant::Module => {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            true,
+                        );
+                    }
                     crate::report::warn(
                         diagnostics,
                         "class_submodule_skipped",
@@ -913,6 +972,13 @@ impl Class {
                     );
                 }
                 AttributeVariant::Class => {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            true,
+                        );
+                    }
                     // let subclass = Self::parse(cfg, attr.cast()?, attr_name_full)?;
                     // subclasses.push(subclass);
                     crate::report::warn(
@@ -945,6 +1011,13 @@ impl Class {
                     methods.push(method);
                 }
                 AttributeVariant::Closure => {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            false,
+                        );
+                    }
                     crate::report::warn(
                         diagnostics,
                         "class_closure_skipped",
@@ -955,6 +1028,13 @@ impl Class {
                     );
                 }
                 AttributeVariant::TypeVar => {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            attr_name_full.clone(),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            false,
+                        );
+                    }
                     crate::report::warn(
                         diagnostics,
                         "class_type_var_skipped",
@@ -1030,7 +1110,19 @@ impl Class {
         // after ordinary attributes, preserving annotation order while avoiding duplicate
         // accessors for descriptors/default values already handled above.
         for annotation in annotations {
-            if !annotation.is_instance_field || dir_names.contains(annotation.name.as_py()) {
+            if !annotation.is_instance_field {
+                if !dir_names.contains(annotation.name.as_py()) {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            name.join(&annotation.name.clone().into()),
+                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            false,
+                        );
+                    }
+                }
+                continue;
+            }
+            if dir_names.contains(annotation.name.as_py()) {
                 continue;
             }
             used_property_annotation_owners
@@ -1058,7 +1150,18 @@ impl Class {
         // every config so imported-module fingerprints detect MRO-only changes. The
         // transitive MRO/member-owner data remains deduplication-only.
         let direct_base_classes = Self::capture_live_direct_bases(class, &name, facts)?;
-        let (base_classes, member_owners) = if cfg.deduplicate_inherited_members {
+        let (observed_mro, observed_member_owners) = if cfg.deduplicate_inherited_members {
+            Self::capture_live_hierarchy(
+                class,
+                &methods,
+                &properties,
+                &used_property_annotation_owners,
+                &name,
+                facts,
+            )?
+        } else if facts.captures_ownership() {
+            // Selection and analysis share this existing ownership read. Keep the returned
+            // hierarchy in their sidecar while leaving the legacy flat class model unchanged.
             Self::capture_live_hierarchy(
                 class,
                 &methods,
@@ -1070,20 +1173,36 @@ impl Class {
         } else {
             (Vec::new(), Vec::new())
         };
+        let selection_mro = facts.selection().is_some().then(|| observed_mro.clone());
+        let selection_owners = facts
+            .selection()
+            .is_some()
+            .then(|| observed_member_owners.clone());
         if cfg.deduplicate_inherited_members {
-            facts.record_owners(&name.to_py(), &member_owners);
+            facts.record_owners(&name.to_py(), &observed_member_owners);
         } else if facts.captures_ownership() {
             // Explicit analysis acquisition must not alter the legacy flat class model.
-            let (_, owners) = Self::capture_live_hierarchy(
-                class,
-                &methods,
-                &properties,
-                &used_property_annotation_owners,
-                &name,
-                facts,
-            )?;
-            facts.record_owners(&name.to_py(), &owners);
+            facts.record_owners(&name.to_py(), &observed_member_owners);
         }
+        if let Some(selection) = facts.selection_mut() {
+            let owners = selection_owners
+                .expect("selection hierarchy owners were not captured")
+                .into_iter()
+                .collect();
+            selection.record_hierarchy(
+                name.clone(),
+                direct_base_classes.clone(),
+                selection_mro.expect("selection hierarchy MRO was not captured"),
+                owners,
+            );
+        }
+        let (base_classes, member_owners) = if cfg.deduplicate_inherited_members {
+            (observed_mro, observed_member_owners)
+        } else {
+            // Keep ownership observations outside the legacy flat class model. The sidecar
+            // above receives the same result without changing serialized/equality fields.
+            (Vec::new(), Vec::new())
+        };
 
         Ok(Self {
             name,
@@ -1183,6 +1302,9 @@ impl Class {
                 class_name.to_py(),
                 ClassAnnotationIssue::HierarchyUnavailable,
             );
+            if let Some(selection) = facts.selection_mut() {
+                selection.mark_hierarchy_incomplete(class_name.clone());
+            }
             return Vec::new();
         };
 
@@ -1347,7 +1469,17 @@ impl Class {
                     );
                     continue;
                 };
-                if !seen.insert(raw_name) || !cfg.is_name_allowed(&name) {
+                if !seen.insert(raw_name) {
+                    continue;
+                }
+                if !cfg.is_name_allowed(&name) {
+                    if let Some(selection) = facts.selection_mut() {
+                        selection.record_blocked(
+                            class_name.join(&name.clone().into()),
+                            crate::selection::acquisition::BlockedKind::Disabled,
+                            false,
+                        );
+                    }
                     continue;
                 }
 
@@ -1813,6 +1945,12 @@ impl Class {
         if facts.capture().is_some() {
             facts.class_annotation_failure(class.to_py(), owner.to_py(), issue);
         }
+        if facts.selection().is_some() {
+            facts
+                .selection_mut()
+                .expect("selection sidecar disappeared during hierarchy capture")
+                .mark_hierarchy_incomplete(class.clone());
+        }
     }
 
     fn capture_live_direct_bases(
@@ -2156,7 +2294,16 @@ impl Class {
             .iter()
             .map(|method| {
                 let typ = FunctionType::from_ir_kind(&method.kind, Some(&name));
-                Function::from_ir(cfg, method, typ, diagnostics, local_annotation_types, facts)
+                let function = Function::from_ir(
+                    cfg,
+                    method,
+                    typ,
+                    diagnostics,
+                    local_annotation_types,
+                    facts,
+                )?;
+                function.retain_selected_ir_observation(&name, facts);
+                Ok(function)
             })
             .collect::<Result<Vec<_>>>()?;
         let properties = ir
@@ -2167,6 +2314,7 @@ impl Class {
                     cfg,
                     property,
                     PropertyOwner::Class,
+                    &name,
                     local_annotation_types,
                     facts,
                 )
@@ -2239,6 +2387,7 @@ impl Class {
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
         call_builders: bool,
+        selected: Option<&SelectedMembers>,
     ) -> Result<GeneratedMembers> {
         #[cfg(test)]
         MEMBER_GENERATION_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -2256,14 +2405,27 @@ impl Class {
         // Methods
         if cfg.generate_functions {
             for method in &self.methods {
-                let def = method.generate(
-                    cfg,
-                    &mut scoped_function_names,
-                    local_types,
-                    diagnostics,
-                    import_mode,
-                    call_builders,
-                )?;
+                let def = if let Some(selected) = selected {
+                    selected.function(
+                        method,
+                        Some(&self.name),
+                        cfg,
+                        &mut scoped_function_names,
+                        local_types,
+                        diagnostics,
+                        import_mode,
+                        call_builders,
+                    )?
+                } else {
+                    method.generate(
+                        cfg,
+                        &mut scoped_function_names,
+                        local_types,
+                        diagnostics,
+                        import_mode,
+                        call_builders,
+                    )?
+                };
                 match def {
                     FunctionImplementation::Function(impl_fn, signatures) => {
                         struct_impl.extend(impl_fn);
@@ -2283,8 +2445,18 @@ impl Class {
         // Properties
         if cfg.generate_properties {
             for property in &self.properties {
-                let def =
-                    property.generate(cfg, &mut scoped_function_names, local_types, import_mode)?;
+                let def = if let Some(selected) = selected {
+                    selected.property(
+                        property,
+                        &self.name,
+                        cfg,
+                        &mut scoped_function_names,
+                        local_types,
+                        import_mode,
+                    )?
+                } else {
+                    property.generate(cfg, &mut scoped_function_names, local_types, import_mode)?
+                };
                 match def {
                     FunctionImplementation::Function(impl_fn, signatures) => {
                         struct_impl.extend(impl_fn);
@@ -2315,6 +2487,152 @@ impl Class {
         })
     }
 
+    /// Reserve the complete member name surface without lowering any annotation.
+    /// Selected classes still participate in namespace validation even when their
+    /// class body is omitted from the output.
+    fn validate_member_names_only(
+        &self,
+        cfg: &Config,
+        import_mode: &ImportMode,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+    ) -> Result<()> {
+        let mut names = self.member_name_allocator(cfg, import_mode);
+        if cfg.generate_functions {
+            for method in &self.methods {
+                let mut member_diagnostics = Vec::new();
+                method.allocate_names(&mut names, &mut member_diagnostics, import_mode)?;
+                diagnostics.extend(member_diagnostics);
+            }
+        }
+        if cfg.generate_properties {
+            for property in &self.properties {
+                property.plan_module_names(&mut names);
+            }
+        }
+        names.validate_resolutions()
+    }
+
+    /// Reserve helper types from the complete member namespace in the ordinary
+    /// inherent-then-trait order, including omitted members and classes.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_selected_builder_types(
+        &self,
+        cfg: &Config,
+        import_mode: &ImportMode,
+        builder_types: &mut super::naming::NameAllocator,
+        struct_ident: &syn::Ident,
+        local_types: &super::LocalTypes,
+        enum_types: &rustc_hash::FxHashSet<Path>,
+        all_classes: &rustc_hash::FxHashMap<Path, &Class>,
+        inherited_members: &InheritedMemberPlan,
+    ) -> Result<rustc_hash::FxHashMap<Path, syn::Ident>> {
+        let mut reserved = rustc_hash::FxHashMap::default();
+        if !cfg.generate_functions {
+            return Ok(reserved);
+        }
+        let mut names = self.member_name_allocator(cfg, import_mode);
+        let mut inherent = Vec::new();
+        let mut trait_methods = Vec::new();
+        for method in &self.methods {
+            let mut ignored = Vec::new();
+            let Some((_, method_ident)) =
+                method.allocate_names(&mut names, &mut ignored, import_mode)?
+            else {
+                continue;
+            };
+            if matches!(
+                &method.typ,
+                FunctionType::Method {
+                    typ: MethodType::Unknown,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let target = match &method.typ {
+                FunctionType::Method {
+                    typ: MethodType::InstanceMethod | MethodType::Callable,
+                    ..
+                } => &mut trait_methods,
+                FunctionType::Function | FunctionType::Closure | FunctionType::Method { .. } => {
+                    &mut inherent
+                }
+            };
+            target.push((&method.name, method_ident));
+        }
+        let class_stem = super::call_builder::name_stem(struct_ident);
+        for (member, method_ident) in inherent.into_iter().chain(trait_methods) {
+            let stem = super::call_builder::name_stem(&method_ident);
+            reserved.insert(
+                super::selected::qualified_member(&self.name, member),
+                builder_types.allocate(&format!("{class_stem}_{stem}Call")),
+            );
+        }
+
+        // Inherited diamond forwarders consume helper types after the class's own
+        // methods.  The selected surface may omit either the whole class or the
+        // canonical winner member, but the ordinary allocator still reserves that
+        // synthetic slot so later classes and module functions keep their planned
+        // names.  Build each winner's member-name plan once; scanning an ancestor
+        // again for every collision would make wide diamonds quadratic.
+        if !cfg.generate_inherent_forwarders || !import_mode.uses_dedup_model() {
+            return Ok(reserved);
+        }
+        let mut winner_idents: rustc_hash::FxHashMap<
+            Path,
+            rustc_hash::FxHashMap<String, syn::Ident>,
+        > = rustc_hash::FxHashMap::default();
+        for winner in inherited_members.winners.keys() {
+            let Some(ancestor) = all_classes.get(winner) else {
+                continue;
+            };
+            if methods_trait_path(winner, local_types, enum_types).is_none() {
+                continue;
+            }
+            let mut names = ancestor.member_name_allocator(cfg, import_mode);
+            let mut members = rustc_hash::FxHashMap::default();
+            for method in &ancestor.methods {
+                let mut ignored = Vec::new();
+                let Some((_, method_ident)) =
+                    method.allocate_names(&mut names, &mut ignored, import_mode)?
+                else {
+                    continue;
+                };
+                if matches!(
+                    &method.typ,
+                    FunctionType::Method {
+                        typ: MethodType::InstanceMethod | MethodType::Callable,
+                        ..
+                    }
+                ) {
+                    members.insert(method.name.name().as_py().to_owned(), method_ident);
+                }
+            }
+            winner_idents.insert(winner.clone(), members);
+        }
+        for collision in &inherited_members.collisions {
+            let Some(method_ident) = winner_idents
+                .get(&collision.winner)
+                .and_then(|members| members.get(&collision.name))
+            else {
+                continue;
+            };
+            let member = super::selected::qualified_member(
+                &collision.winner,
+                &Path::from(Ident::from_py(&collision.name)),
+            );
+            let stem = super::call_builder::name_stem(method_ident);
+            reserved.insert(
+                member,
+                builder_types.allocate(&format!(
+                    "{}_{stem}Call",
+                    super::call_builder::name_stem(struct_ident)
+                )),
+            );
+        }
+        Ok(reserved)
+    }
+
     fn signature_owners(&self) -> rustc_hash::FxHashMap<&str, &Path> {
         // Index once per emission pass; a linear scan for every signature would add
         // quadratic work to wide live classes. Preserve the existing first owner.
@@ -2342,6 +2660,34 @@ impl Class {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Mirrors the finalized builder observation fields.
+    fn record_builder(
+        decisions: &mut Option<&mut Vec<super::common::function_definition::BuilderDecision>>,
+        bound_member: Path,
+        signature: &std::rc::Rc<super::common::function_definition::Signature>,
+        type_ident: &syn::Ident,
+        entry_ident: &syn::Ident,
+        class: Option<&syn::Ident>,
+        locations: Vec<super::common::function_definition::MemberLocation>,
+        setters: Vec<syn::Ident>,
+        parameters: Vec<super::call_builder::BuilderParameter>,
+        dispatcher: proc_macro2::TokenStream,
+    ) {
+        if let Some(decisions) = decisions.as_mut() {
+            decisions.push(super::common::function_definition::BuilderDecision {
+                bound_member,
+                signature: signature.clone(),
+                type_ident: type_ident.clone(),
+                entry_ident: entry_ident.clone(),
+                class: class.cloned(),
+                locations,
+                setters,
+                parameters,
+                dispatcher,
+            });
+        }
+    }
+
     /// Reject an inherited trait surface on which two distinct Python members become
     /// the same Rust method after rustc's Unicode NFC/raw-identifier canonicalization.
     ///
@@ -2364,6 +2710,7 @@ impl Class {
         import_mode: &ImportMode,
         inherited_members: &InheritedMemberPlan,
         call_builders: bool,
+        selected: Option<&SelectedMembers>,
     ) -> Result<ValidatedAncestorForwarders> {
         let mut validated = ValidatedAncestorForwarders::default();
         // canonical Rust ident -> (Python name, defining class)
@@ -2395,6 +2742,13 @@ impl Class {
             if methods_trait_path(base, local_types, enum_types).is_none() {
                 continue;
             }
+            if selected.is_some_and(|selected| !selected.retains(base)) {
+                // A selected descendant may still carry the complete source class
+                // registry for type and hierarchy planning.  An omitted ancestor has
+                // no emitted trait surface, so it cannot contribute collision facts or
+                // a missing winner-signature invariant to this pass.
+                continue;
+            }
             let Some(ancestor) = all_classes.get(base) else {
                 continue;
             };
@@ -2411,6 +2765,7 @@ impl Class {
                 &mut Vec::new(),
                 import_mode,
                 call_builders,
+                selected,
             )?;
             let owner = base.to_py();
             for (python_name, forwarders) in &ancestor_members.forwarders {
@@ -2423,14 +2778,12 @@ impl Class {
             // the generated trait bodies can be dropped immediately.
             if cfg.generate_inherent_forwarders {
                 if let Some(names) = inherited_members.winners.get(base) {
-                    validated.members.insert(
-                        base.clone(),
-                        ancestor_members
-                            .forwarders
-                            .into_iter()
-                            .filter(|(name, _)| names.contains(name))
-                            .collect(),
-                    );
+                    let retained = ancestor_members
+                        .forwarders
+                        .into_iter()
+                        .filter(|(name, _)| names.contains(name))
+                        .collect::<Vec<_>>();
+                    validated.members.insert(base.clone(), retained);
                 }
             }
         }
@@ -2478,6 +2831,7 @@ impl Class {
         enum_types: &rustc_hash::FxHashSet<Path>,
         inherited_members: &InheritedMemberPlan,
         validated: &ValidatedAncestorForwarders,
+        selected: Option<&SelectedMembers>,
         diagnostics: &mut Vec<DomainDiagnostic>,
         signatures: &mut Vec<super::common::function_definition::EmittedSignature>,
     ) -> Result<proc_macro2::TokenStream> {
@@ -2549,6 +2903,16 @@ impl Class {
         for collision in &inherited_members.collisions {
             let name = &collision.name;
             let winner_base = &collision.winner;
+            if let Some(selected) = selected {
+                let winner_member = winner_base.join(&Path::from(Ident::from_py(name)));
+                let lookup = self.name.join(&Path::from(Ident::from_py(name)));
+                if !selected.retains(winner_base)
+                    || !selected.retains(&winner_member)
+                    || !selected.retains(&lookup)
+                {
+                    continue;
+                }
+            }
             let Some(winner_trait_path) = methods_trait_path(winner_base, local_types, enum_types)
             else {
                 // A genuine multi-ancestor collision whose MRO-nearest declarer
@@ -2655,10 +3019,21 @@ impl Class {
     fn detect_ambiguous_without_forwarders(
         &self,
         inherited_members: &InheritedMemberPlan,
+        selected: Option<&SelectedMembers>,
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) {
         for collision in &inherited_members.collisions {
             let name = &collision.name;
+            if let Some(selected) = selected {
+                let winner_member = collision.winner.join(&Path::from(Ident::from_py(name)));
+                let lookup = self.name.join(&Path::from(Ident::from_py(name)));
+                if !selected.retains(&collision.winner)
+                    || !selected.retains(&winner_member)
+                    || !selected.retains(&lookup)
+                {
+                    continue;
+                }
+            }
             crate::report::warn(
                 diagnostics,
                 "class_ambiguous_without_forwarders",
@@ -2693,8 +3068,12 @@ impl Class {
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
         inherited_members: &InheritedMemberPlan,
         signatures: &mut Vec<super::common::function_definition::EmittedSignature>,
-        builder_types: Option<&mut super::naming::NameAllocator>,
+        mut builder_types: Option<&mut super::naming::NameAllocator>,
         builder_names: Option<&BuilderNames>,
+        selected: Option<&SelectedMembers>,
+        mut builder_decisions: Option<
+            &mut Vec<super::common::function_definition::BuilderDecision>,
+        >,
     ) -> Result<proc_macro2::TokenStream> {
         let mut output = proc_macro2::TokenStream::new();
 
@@ -2759,6 +3138,27 @@ impl Class {
                 return Ok(proc_macro2::TokenStream::new());
             }
         };
+
+        if let Some(selected) = selected {
+            if !selected.retains(&self.name) {
+                self.validate_member_names_only(cfg, import_mode, diagnostics)?;
+                if builder_names.is_some() {
+                    if let Some(builder_types) = builder_types.as_deref_mut() {
+                        self.reserve_selected_builder_types(
+                            cfg,
+                            import_mode,
+                            builder_types,
+                            &struct_ident,
+                            local_types,
+                            enum_types,
+                            all_classes,
+                            inherited_members,
+                        )?;
+                    }
+                }
+                return Ok(proc_macro2::TokenStream::new());
+            }
+        }
         let object_name = self.name.to_py();
         let object_import = import_mode.resolve(&self.name)?;
 
@@ -2906,6 +3306,7 @@ impl Class {
             diagnostics,
             import_mode,
             builder_types.is_some(),
+            selected,
         )?;
 
         let trait_ident: syn::Ident =
@@ -2919,11 +3320,26 @@ impl Class {
                 import_mode,
                 inherited_members,
                 builder_types.is_some(),
+                selected,
             )?
         } else {
             ValidatedAncestorForwarders::default()
         };
         if let (Some(builder_types), Some(builder_names)) = (builder_types, builder_names) {
+            let selected_builder_types = if selected.is_some() {
+                Some(self.reserve_selected_builder_types(
+                    cfg,
+                    import_mode,
+                    builder_types,
+                    &struct_ident,
+                    local_types,
+                    enum_types,
+                    all_classes,
+                    inherited_members,
+                )?)
+            } else {
+                None
+            };
             for (is_trait, signature) in inherent_signatures
                 .iter()
                 .map(|signature| (false, signature))
@@ -2932,12 +3348,33 @@ impl Class {
                 let Some(shape) = &signature.call_builder else {
                     continue;
                 };
+                let builder_location_count = if !is_trait {
+                    1
+                } else if import_mode.uses_dedup_model() {
+                    1 + usize::from(cfg.generate_inherent_forwarders)
+                } else {
+                    2
+                };
+                if builder_decisions.is_some() {
+                    if let Some(selected) = selected {
+                        selected.charge(shape.builder_observation_nodes(builder_location_count))?;
+                    }
+                }
                 let stem = super::call_builder::name_stem(&signature.ident);
                 let entry = builder_names.entry(signature)?;
-                let builder = builder_types.allocate(&format!(
-                    "{}_{stem}Call",
-                    super::call_builder::name_stem(&struct_ident)
-                ));
+                let builder = if let Some(reserved) = &selected_builder_types {
+                    reserved.get(&signature.member).cloned().ok_or_else(|| {
+                        crate::PyBindgenError::CodegenError(format!(
+                            "selected class builder has no full name reservation for '{}'",
+                            signature.member
+                        ))
+                    })?
+                } else {
+                    builder_types.allocate(&format!(
+                        "{}_{stem}Call",
+                        super::call_builder::name_stem(&struct_ident)
+                    ))
+                };
                 let super::call_builder::BuilderParts {
                     definition,
                     declaration,
@@ -2945,7 +3382,60 @@ impl Class {
                     params,
                     args,
                     result,
-                } = shape.emit(signature, &builder, entry, Some(&struct_ident))?;
+                    setters,
+                } = shape.emit(
+                    signature,
+                    &builder,
+                    entry,
+                    Some(&struct_ident),
+                    builder_decisions.is_some(),
+                )?;
+                if builder_decisions.is_some() {
+                    let builder_locations = if !is_trait {
+                        vec![
+                            super::common::function_definition::MemberLocation::Inherent {
+                                class: struct_ident.clone(),
+                                delegate: None,
+                            },
+                        ]
+                    } else if import_mode.uses_dedup_model() {
+                        let mut locations =
+                            vec![super::common::function_definition::MemberLocation::Trait(
+                                trait_ident.clone(),
+                            )];
+                        if cfg.generate_inherent_forwarders {
+                            locations.push(
+                                super::common::function_definition::MemberLocation::Inherent {
+                                    class: struct_ident.clone(),
+                                    delegate: Some(quote::quote!(#trait_ident)),
+                                },
+                            );
+                        }
+                        locations
+                    } else {
+                        vec![
+                        super::common::function_definition::MemberLocation::Trait(
+                            trait_ident.clone(),
+                        ),
+                        super::common::function_definition::MemberLocation::TraitImplementation {
+                            class: struct_ident.clone(),
+                            trait_ident: trait_ident.clone(),
+                        },
+                    ]
+                    };
+                    Self::record_builder(
+                        &mut builder_decisions,
+                        self.name.join(&Path::from(signature.member.name().clone())),
+                        signature,
+                        &builder,
+                        entry,
+                        Some(&struct_ident),
+                        builder_locations,
+                        setters,
+                        shape.builder_parameters(),
+                        shape.dispatcher.clone(),
+                    );
+                }
                 output.extend(definition);
                 if !is_trait {
                     struct_impl.extend(quote::quote! { pub #declaration { #body } });
@@ -2953,10 +3443,10 @@ impl Class {
                     method_defs.extend(quote::quote! { #declaration { #body } });
                     if cfg.generate_inherent_forwarders {
                         struct_impl.extend(quote::quote! {
-                            pub fn #entry<'py>(&self, py: ::pyo3::Python<'py>, #params) -> ::pyo3::PyResult<#result> {
-                                <Self as #trait_ident>::#entry(self, py, #args)
-                            }
-                        });
+                                pub fn #entry<'py>(&self, py: ::pyo3::Python<'py>, #params) -> ::pyo3::PyResult<#result> {
+                                    <Self as #trait_ident>::#entry(self, py, #args)
+                                }
+                            });
                     }
                 } else {
                     method_defs.extend(quote::quote! { #declaration; });
@@ -2974,6 +3464,12 @@ impl Class {
                     })
                     .collect();
                 for collision in &inherited_members.collisions {
+                    if selected.is_some_and(|selected| {
+                        !selected
+                            .retains(&self.name.join(&Path::from(Ident::from_py(&collision.name))))
+                    }) {
+                        continue;
+                    }
                     let Some(forwarders) =
                         winner_members.get(&(&collision.winner, collision.name.as_str()))
                     else {
@@ -2985,12 +3481,26 @@ impl Class {
                         let Some(shape) = &signature.call_builder else {
                             continue;
                         };
+                        if builder_decisions.is_some() {
+                            if let Some(selected) = selected {
+                                selected.charge(shape.builder_observation_nodes(1))?;
+                            }
+                        }
                         let entry = builder_names.entry(signature)?;
                         let stem = super::call_builder::name_stem(&signature.ident);
-                        let builder = builder_types.allocate(&format!(
-                            "{}_{stem}Call",
-                            super::call_builder::name_stem(&struct_ident)
-                        ));
+                        let builder = if let Some(reserved) = &selected_builder_types {
+                            reserved.get(&signature.member).cloned().ok_or_else(|| {
+                                crate::PyBindgenError::CodegenError(format!(
+                                    "selected inherited class builder has no full name reservation for '{}'",
+                                    signature.member
+                                ))
+                            })?
+                        } else {
+                            builder_types.allocate(&format!(
+                                "{}_{stem}Call",
+                                super::call_builder::name_stem(&struct_ident)
+                            ))
+                        };
                         let mut shape = shape.clone();
                         // This entry is concrete, unlike the ancestor's trait default.
                         shape.dispatcher = quote::quote!(self.obj.bind(py));
@@ -2998,8 +3508,36 @@ impl Class {
                             definition,
                             declaration,
                             body,
+                            setters,
                             ..
-                        } = shape.emit(signature, &builder, entry, Some(&struct_ident))?;
+                        } = shape.emit(
+                            signature,
+                            &builder,
+                            entry,
+                            Some(&struct_ident),
+                            builder_decisions.is_some(),
+                        )?;
+                        if builder_decisions.is_some() {
+                            Self::record_builder(
+                                &mut builder_decisions,
+                                collision
+                                    .winner
+                                    .join(&Path::from(signature.member.name().clone())),
+                                signature,
+                                &builder,
+                                entry,
+                                Some(&struct_ident),
+                                vec![
+                                    super::common::function_definition::MemberLocation::Inherent {
+                                        class: struct_ident.clone(),
+                                        delegate: None,
+                                    },
+                                ],
+                                setters,
+                                shape.builder_parameters(),
+                                shape.dispatcher.clone(),
+                            );
+                        }
                         output.extend(definition);
                         struct_impl.extend(quote::quote!(pub #declaration { #body }));
                     }
@@ -3178,6 +3716,7 @@ impl Class {
                     enum_types,
                     inherited_members,
                     &validated,
+                    selected,
                     diagnostics,
                     signatures,
                 )?;
@@ -3195,7 +3734,7 @@ impl Class {
                 // `*Methods` trait. Run a detection-only pass that warns per such name.
                 // Byte-neutral by construction: it emits no tokens (the branch's value is
                 // the empty stream below), only appends diagnostics.
-                self.detect_ambiguous_without_forwarders(inherited_members, diagnostics);
+                self.detect_ambiguous_without_forwarders(inherited_members, selected, diagnostics);
                 proc_macro2::TokenStream::new()
             };
 
@@ -3297,6 +3836,7 @@ mod forwarder_planning_tests {
         ClassIr, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr,
         SchemaIr,
     };
+    use std::collections::BTreeSet;
 
     fn fixture(method_count: usize) -> ModuleIr {
         let classes = ["A", "B", "C"]
@@ -3478,6 +4018,107 @@ mod forwarder_planning_tests {
     }
 
     #[test]
+    fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
+        let cfg = Config::default();
+        let module = super::super::Module::from_ir(&cfg, &fixture(3)).unwrap();
+        let all_classes = module
+            .classes
+            .iter()
+            .map(|class| (class.name.clone(), class))
+            .collect();
+        let class = &module.classes[2];
+        let plan = InheritedMemberPlan::build(class, &all_classes);
+        let global = std::rc::Rc::new(
+            module
+                .classes
+                .iter()
+                .map(|class| {
+                    (
+                        class.name.clone(),
+                        crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                            .unwrap(),
+                    )
+                })
+                .collect(),
+        );
+        let local_types =
+            super::super::LocalTypes::from_maps(std::rc::Rc::clone(&global), global, None);
+        let mode = ImportMode::Static([module.name.clone()].into_iter().collect());
+        let enum_types = rustc_hash::FxHashSet::default();
+        let mut retained = BTreeSet::from([module.name.clone()]);
+        for class in &module.classes {
+            retained.insert(class.name.clone());
+            retained.extend(class.methods.iter().map(|method| method.name.clone()));
+            retained.extend(
+                class
+                    .properties
+                    .iter()
+                    .map(|property| property.name.clone()),
+            );
+        }
+        // A full class surface includes each inherited lookup address as well as
+        // the canonical ancestor members that supply its implementation.
+        retained.extend(plan.collisions.iter().map(|collision| {
+            class
+                .name
+                .join(&Path::from(Ident::from_py(&collision.name)))
+        }));
+        let selected = SelectedMembers::new(retained);
+
+        let mut selected_signatures = Vec::new();
+        let selected_first = class
+            .generate(
+                &cfg,
+                &local_types,
+                &enum_types,
+                &mut Vec::new(),
+                &mode,
+                &all_classes,
+                &plan,
+                &mut selected_signatures,
+                None,
+                None,
+                Some(&selected),
+                None,
+            )
+            .unwrap();
+        let selected_second = class
+            .generate(
+                &cfg,
+                &local_types,
+                &enum_types,
+                &mut Vec::new(),
+                &mode,
+                &all_classes,
+                &plan,
+                &mut Vec::new(),
+                None,
+                None,
+                Some(&selected),
+                None,
+            )
+            .unwrap();
+        let legacy = class
+            .generate(
+                &cfg,
+                &local_types,
+                &enum_types,
+                &mut Vec::new(),
+                &mode,
+                &all_classes,
+                &plan,
+                &mut Vec::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(selected_first.to_string(), selected_second.to_string());
+        assert_eq!(selected_first.to_string(), legacy.to_string());
+    }
+
+    #[test]
     fn validated_signatures_match_legacy_winner_replay() {
         let cfg = Config::default();
         let mut ir = fixture(3);
@@ -3518,6 +4159,7 @@ mod forwarder_planning_tests {
                 &mode,
                 &plan,
                 false,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -3557,7 +4199,7 @@ mod forwarder_planning_tests {
             let ancestor = all_classes[winner];
             let scope = local_types.scoped_to(ancestor.name.parent().unwrap_or_default());
             let mut legacy = ancestor
-                .generate_members(&cfg, &scope, &mut Vec::new(), &mode, false)
+                .generate_members(&cfg, &scope, &mut Vec::new(), &mode, false, None)
                 .unwrap();
             legacy.forwarders.retain(|(name, _)| {
                 plan.collisions
@@ -3581,6 +4223,7 @@ mod forwarder_planning_tests {
                 &enum_types,
                 &plan,
                 &validated,
+                None,
                 &mut Vec::new(),
                 &mut Vec::new(),
             )

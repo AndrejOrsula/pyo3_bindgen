@@ -259,7 +259,7 @@ impl Builder<'_> {
             MemberKind::Callable(kind) => {
                 let observed = self
                     .facts
-                    .get_callable(&bound, kind)
+                    .get_emitted_callable(member, kind)
                     .ok_or_else(|| invariant("missing callable"))?;
                 if observed.bindings.len() != signature.parameters.len() {
                     return Err(invariant("parameter association count"));
@@ -341,7 +341,7 @@ impl Builder<'_> {
             MemberKind::Getter | MemberKind::Setter => {
                 let property = self
                     .facts
-                    .get_property(&bound)
+                    .get_emitted_property(member)
                     .ok_or_else(|| invariant("missing property"))?;
                 let (source, owner) = canonical_member(self.facts, member, &property.source_member);
                 if !self.selection.matches(&source)? {
@@ -489,7 +489,7 @@ impl Builder<'_> {
     }
 }
 
-fn canonical_member(
+pub(crate) fn canonical_member(
     facts: &AnnotationFacts,
     member: &EmittedSignature,
     source: &str,

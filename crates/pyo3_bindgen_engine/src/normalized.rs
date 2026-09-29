@@ -7,7 +7,7 @@
 
 use crate::{
     Config, Result,
-    planning::ImportPrefixes,
+    planning::{ImportPrefixes, TypeBinding},
     report::{DiagnosticCode, DiscoveryOutcome, DomainDiagnostic},
     syntax::{Class, Import, ImportMode, Module, Path},
 };
@@ -44,6 +44,7 @@ pub(crate) struct AcquisitionFacts {
     provenance: Vec<String>,
     transport: SourceTransport,
     annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
+    selection_inventory: Option<std::sync::Arc<crate::selection::source::SourceInventory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,12 +59,21 @@ enum SourceTransport {
 }
 
 impl AcquisitionFacts {
+    pub(crate) fn with_selection_inventory(
+        mut self,
+        inventory: Option<crate::selection::source::SourceInventory>,
+    ) -> Self {
+        self.selection_inventory = inventory.map(std::sync::Arc::new);
+        self
+    }
+
     pub(crate) fn live(provenance: Vec<String>) -> Self {
         Self {
             kind: SourceKind::Live,
             provenance,
             transport: SourceTransport::LiveInspection,
             annotations: std::sync::Arc::default(),
+            selection_inventory: None,
         }
     }
 
@@ -75,6 +85,7 @@ impl AcquisitionFacts {
             kind: SourceKind::ExternalIr,
             provenance,
             annotations: std::sync::Arc::default(),
+            selection_inventory: None,
             transport: bounded.map_or(SourceTransport::MaterializedExternalIr, |facts| {
                 SourceTransport::BoundedExternalIr {
                     sha256: facts.0.to_owned(),
@@ -295,9 +306,14 @@ pub(crate) struct NormalizedGraph {
     source: SourceContext,
     diagnostics: Vec<DomainDiagnostic>,
     annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
+    selection_inventory: Option<std::sync::Arc<crate::selection::source::SourceInventory>>,
 }
 
 impl NormalizedGraph {
+    pub(crate) fn selection_inventory(&self) -> Option<&crate::selection::source::SourceInventory> {
+        self.selection_inventory.as_deref()
+    }
+
     pub(crate) fn annotations(&self) -> &crate::annotation::AnnotationFacts {
         &self.annotations
     }
@@ -402,6 +418,7 @@ impl NormalizedGraph {
             source,
             diagnostics,
             annotations: acquisition.annotations,
+            selection_inventory: acquisition.selection_inventory,
         })
     }
 
@@ -629,6 +646,25 @@ pub(crate) fn normalize(
         );
         let _entered = phase.enter();
         snapshot_input_hashes(&modules)?
+    };
+
+    let acquisition = {
+        let mut acquisition = acquisition;
+        if source == SourceKind::Live && acquisition.annotations.selection().is_some() {
+            let mut meter = crate::selection::meter::SelectionMeter::new(
+                budget,
+                crate::ResourcePhase::Normalization,
+            );
+            acquisition.selection_inventory =
+                crate::selection::source::SourceInventory::from_live_metered(
+                    &modules,
+                    &acquisition.annotations,
+                    &mut meter,
+                )
+                .map_err(crate::selection::meter::SelectionResourceError::into_generation)?
+                .map(std::sync::Arc::new);
+        }
+        acquisition
     };
 
     // Preserve the canonical flat model before the adaptive live pass mutates class hierarchies.
@@ -1327,7 +1363,7 @@ pub(crate) struct NormalizedPlan<'graph> {
     graph: &'graph NormalizedGraph,
     config: Config,
     import_mode: ImportMode,
-    all_types: Vec<(Path, Path)>,
+    all_types: Vec<TypeBinding>,
     non_newtype_paths: HashSet<Path>,
     all_classes: HashMap<Path, &'graph Class>,
     inherited_members: HashMap<Path, crate::syntax::class::InheritedMemberPlan>,
@@ -1426,7 +1462,7 @@ impl<'graph> NormalizedPlan<'graph> {
         }
     }
 
-    pub(crate) fn all_types(&self) -> &[(Path, Path)] {
+    pub(crate) fn all_types(&self) -> &[TypeBinding] {
         &self.all_types
     }
 
@@ -1454,7 +1490,7 @@ impl<'graph> NormalizedPlan<'graph> {
 }
 
 struct GeneratedTypeIndex {
-    paths: Vec<(Path, Path)>,
+    paths: Vec<TypeBinding>,
     non_newtype_paths: HashSet<Path>,
 }
 
@@ -1529,8 +1565,8 @@ fn collect_module_paths(modules: &[Module]) -> HashSet<Path> {
     paths
 }
 
-fn get_all_types(modules: &[Module], config: &Config) -> Vec<(Path, Path)> {
-    fn collect(input: &[Module], config: &Config) -> Vec<(Path, Path)> {
+fn get_all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
+    fn collect(input: &[Module], config: &Config) -> Vec<TypeBinding> {
         let mut types = Vec::new();
         for module in input {
             if config.generate_classes {
@@ -1539,7 +1575,7 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<(Path, Path)> {
                         &class.name,
                         crate::syntax::naming::SymbolKind::Class,
                     )
-                    .map(|rust_path| (class.name.clone(), rust_path))
+                    .map(|rust_path| TypeBinding::definition(class.name.clone(), rust_path))
                 }));
             }
             if config.generate_enums {
@@ -1548,7 +1584,7 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<(Path, Path)> {
                         &py_enum.name,
                         crate::syntax::naming::SymbolKind::Enum,
                     )
-                    .map(|rust_path| (py_enum.name.clone(), rust_path))
+                    .map(|rust_path| TypeBinding::definition(py_enum.name.clone(), rust_path))
                 }));
             }
             if config.traverse_submodules {
@@ -1559,7 +1595,7 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<(Path, Path)> {
     }
     collect(modules, config)
         .into_iter()
-        .unique_by(|(python_path, _)| python_path.clone())
+        .unique_by(|binding| binding.python_path.clone())
         .collect()
 }
 
@@ -1635,10 +1671,14 @@ fn get_all_types_with_import_aliases(
         else {
             continue;
         };
-        for (python_path, rust_path) in &direct_types {
-            if python_path.starts_with(&canonical_origin) {
-                let suffix = Path::from(&python_path[canonical_origin.len()..]);
-                all_types.push((import.target.concat(&suffix), rust_path.clone()));
+        for binding in &direct_types {
+            if binding.python_path.starts_with(&canonical_origin) {
+                let suffix = Path::from(&binding.python_path[canonical_origin.len()..]);
+                all_types.push(TypeBinding {
+                    python_path: import.target.concat(&suffix),
+                    definition: binding.definition.clone(),
+                    rust_path: binding.rust_path.clone(),
+                });
             }
         }
         for python_path in &direct_non_newtypes {
@@ -1651,7 +1691,7 @@ fn get_all_types_with_import_aliases(
     Ok(GeneratedTypeIndex {
         paths: all_types
             .into_iter()
-            .unique_by(|(python_path, _)| python_path.clone())
+            .unique_by(|binding| binding.python_path.clone())
             .collect(),
         non_newtype_paths: all_non_newtypes,
     })

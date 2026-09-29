@@ -71,6 +71,16 @@ pub(crate) enum PyEnumParse {
 }
 
 impl PyEnum {
+    /// Whether this external-IR enum represents members as plain Python strings.
+    ///
+    /// This is a read-only view of the already captured IR fact.  It deliberately performs no
+    /// Python access and has no effect on live enum acquisition (which always leaves the fact
+    /// disabled).
+    #[allow(dead_code)]
+    pub(crate) const fn is_string_backed(&self) -> bool {
+        self.string_backed
+    }
+
     pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
         let nodes = 1 + self.variants.len() + self.aliases.len();
         crate::resource::StructuralResources {

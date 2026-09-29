@@ -9,7 +9,7 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
     author,
     version,
     about,
-    after_help = "Trusted capture: pyo3_bindgen capture saves a portable external-IR envelope; see pyo3_bindgen capture --help for strict/partial policy and text delivery.\n\nEnvironment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
+    after_help = "API comparison: pyo3_bindgen compare OLD NEW compares semantic manifests without Python; see pyo3_bindgen compare --help for output and CI policy.\n\nTrusted capture: pyo3_bindgen capture saves a portable external-IR envelope; see pyo3_bindgen capture --help for strict/partial policy and text delivery.\n\nEnvironment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
 )]
 pub struct CliArgs {
     #[command(flatten)]
@@ -26,6 +26,12 @@ pub struct CliArgs {
     #[arg(long)]
     /// Add typed call builders whose unused optional arguments keep Python defaults
     call_builders: bool,
+    #[arg(long, action = clap::ArgAction::Append)]
+    /// Select an exact qualified Python symbol; repeat for more roots (after full acquisition)
+    root: Vec<String>,
+    #[arg(long, requires = "root", value_enum)]
+    /// Handle referenced local types by inclusion (default) or explained dynamic fallback
+    referenced_types: Option<ReferencedTypeArg>,
     #[command(flatten)]
     analysis: AnalysisArgs,
 }
@@ -40,6 +46,7 @@ impl CliArgs {
         bool,
         AnalysisArgs,
         pyo3_bindgen::GenerationOptions,
+        Option<pyo3_bindgen::selection::SelectionOptions>,
     ) {
         (
             self.args,
@@ -48,13 +55,34 @@ impl CliArgs {
             self.write_if_changed,
             self.analysis,
             pyo3_bindgen::GenerationOptions::new().with_call_builders(self.call_builders),
+            (!self.root.is_empty()).then(|| {
+                pyo3_bindgen::selection::SelectionOptions::new(self.root).with_referenced_types(
+                    match self.referenced_types.unwrap_or(ReferencedTypeArg::Include) {
+                        ReferencedTypeArg::Include => {
+                            pyo3_bindgen::selection::ReferencedTypes::Include
+                        }
+                        ReferencedTypeArg::Dynamic => {
+                            pyo3_bindgen::selection::ReferencedTypes::Dynamic
+                        }
+                    },
+                )
+            }),
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ReferencedTypeArg {
+    Include,
+    Dynamic,
 }
 
 /// Process-only controls; reusable `Args` struct literals remain compatible.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct AnalysisArgs {
+    #[arg(long, requires = "root")]
+    /// Write the semantic manifest to this file; may accompany analysis output
+    pub(crate) semantic_manifest: Option<std::path::PathBuf>,
     #[arg(long)]
     /// Write the version-1 analysis sidecar to this file; stdout remains Rust only
     pub(crate) analysis: Option<std::path::PathBuf>,
@@ -74,7 +102,9 @@ pub(crate) struct AnalysisArgs {
 
 impl AnalysisArgs {
     pub(crate) fn enabled(&self) -> bool {
-        self.analysis.is_some() || self.precision_budget.is_some()
+        self.analysis.is_some()
+            || self.precision_budget.is_some()
+            || self.semantic_manifest.is_some()
     }
 
     pub(crate) fn policy(

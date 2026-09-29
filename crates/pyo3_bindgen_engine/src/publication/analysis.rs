@@ -170,7 +170,7 @@ impl PublicationPlan {
         }
         Ok(Self {
             policy,
-            paths: ArtifactPaths::snapshot_all(ir, output, report, Some(analysis))?,
+            paths: ArtifactPaths::snapshot_all(ir, output, report, Some(analysis), None)?,
         })
     }
 }

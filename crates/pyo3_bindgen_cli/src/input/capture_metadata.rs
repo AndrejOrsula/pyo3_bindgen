@@ -31,6 +31,28 @@ pub(crate) enum CaptureMetadata {
 }
 
 impl CaptureMetadata {
+    pub(crate) fn producer_assessment(
+        &self,
+    ) -> Result<pyo3_bindgen::selection::ProducerAssessment, String> {
+        use pyo3_bindgen::selection::ProducerAssessment;
+        Ok(match self {
+            Self::Absent => ProducerAssessment::absent(),
+            Self::Invalid => ProducerAssessment::invalid(),
+            Self::SchemaMismatch => ProducerAssessment::schema_mismatch(),
+            Self::Recognized {
+                source_complete,
+                representation_complete,
+                schema_sha256,
+                ..
+            } => ProducerAssessment::recognized(
+                *source_complete,
+                *representation_complete,
+                schema_sha256.clone(),
+            )
+            .map_err(|error| error.to_string())?,
+        })
+    }
+
     pub(super) fn read(extensions: Option<&RawValue>, schema: &SchemaIr) -> Self {
         let Some(extensions) = extensions else {
             return Self::Absent;

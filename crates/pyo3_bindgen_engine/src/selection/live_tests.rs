@@ -1,0 +1,361 @@
+//! End-to-end private live selection; acquisition executes Python exactly as ordinary live
+//! generation does. These tests never round-trip through captured external IR.
+
+use super::*;
+use crate::{Codegen, Config, GenerationOptions, emission::EmittedBindings};
+
+fn config(deduplicate: bool) -> Config {
+    Config {
+        generate_dependencies: false,
+        traverse_submodules: false,
+        generate_provenance: false,
+        generate_preludes: false,
+        deduplicate_inherited_members: deduplicate,
+        ..Config::default()
+    }
+}
+
+fn selected(
+    module: &str,
+    source: &str,
+    roots: &[&str],
+    referenced: ReferencedTypes,
+    deduplicate: bool,
+    builders: bool,
+) -> crate::Result<EmittedBindings> {
+    Codegen::new(config(deduplicate))
+        .with_generation_options(GenerationOptions::new().with_call_builders(builders))
+        .with_live_selection(roots, referenced)?
+        .module_from_str(source, module)?
+        .generate_selected_fixture()
+}
+
+#[test]
+fn live_selection_retains_only_requested_function_and_original_type_dependency() {
+    let source = "class Item: pass\ndef keep(value: 'Item') -> 'Item': return value\ndef omit() -> int: return 9\n";
+    for policy in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
+        let emitted = selected(
+            "fx_live_first",
+            source,
+            &["fx_live_first.keep"],
+            policy,
+            false,
+            false,
+        )
+        .unwrap();
+        let output = emitted.artifact.contents();
+        assert!(output.contains("pub fn keep"));
+        assert!(!output.contains("pub fn omit"));
+        assert_eq!(
+            output.contains("pub struct Item"),
+            policy == ReferencedTypes::Include
+        );
+        let selection = emitted.selection.unwrap();
+        let expected = if policy == ReferencedTypes::Include {
+            vec!["fx_live_first", "fx_live_first.Item", "fx_live_first.keep"]
+        } else {
+            vec!["fx_live_first", "fx_live_first.keep"]
+        };
+        assert_eq!(
+            selection
+                .selection
+                .retained
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            selection.selection.fallbacks.len(),
+            usize::from(policy == ReferencedTypes::Dynamic)
+        );
+    }
+}
+
+#[test]
+fn live_selection_full_roots_preserve_same_scope_bytes_and_report() {
+    let source = "class Item:\n    def __init__(self, value: int = 2): self.value = value\n    def get(self) -> int: return self.value\ndef identity(value: 'Item') -> 'Item': return value\n";
+    for deduplicate in [false, true] {
+        for builders in [false, true] {
+            let ordinary = Codegen::new(config(deduplicate))
+                .with_generation_options(GenerationOptions::new().with_call_builders(builders))
+                .module_from_str(source, "fx_live_full")
+                .unwrap()
+                .generate_artifact_with_report()
+                .unwrap();
+            let selected = selected(
+                "fx_live_full",
+                source,
+                &["fx_live_full"],
+                ReferencedTypes::Include,
+                deduplicate,
+                builders,
+            )
+            .unwrap();
+            assert_eq!(selected.artifact.contents(), ordinary.artifact.contents());
+            // Builders opt into observation identity; ownership activation is intentional
+            // here.
+            let mut report = selected.generated.report;
+            report
+                .operation_id
+                .clone_from(&ordinary.report.operation_id);
+            assert_eq!(
+                serde_json::to_value(report).unwrap(),
+                serde_json::to_value(ordinary.report).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn live_selection_reports_missing_disabled_and_empty_roots() {
+    let source =
+        "from enum import Enum\nclass Mode(Enum): A = 1\ndef visible(): return 1\n_hidden = 3\n";
+    for (roots, expected) in [
+        (vec![], "NoRoots"),
+        (vec!["fx_live_errors.missing"], "MissingRoot"),
+        (vec!["fx_live_errors._hidden"], "DisabledRoot"),
+    ] {
+        let error = selected(
+            "fx_live_errors",
+            source,
+            &roots,
+            ReferencedTypes::Include,
+            false,
+            false,
+        )
+        .err()
+        .expect("invalid root must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let mut cfg = config(false);
+    cfg.generate_enums = false;
+    let error = Codegen::new(cfg)
+        .with_live_selection(&["fx_live_disabled_enum.Mode"], ReferencedTypes::Include)
+        .unwrap()
+        .module_from_str(source, "fx_live_disabled_enum")
+        .unwrap()
+        .generate_selected_fixture()
+        .err()
+        .expect("disabled enum root must fail");
+    assert!(error.to_string().contains("DisabledRoot"), "{error}");
+}
+
+#[test]
+fn live_selection_rejects_late_activation() {
+    let codegen = Codegen::new(config(false))
+        .module_from_str("def keep(): return 1\n", "fx_live_late")
+        .unwrap();
+    assert!(
+        codegen
+            .with_live_selection(&["fx_live_late.keep"], ReferencedTypes::Include)
+            .unwrap_err()
+            .to_string()
+            .contains("must precede source registration")
+    );
+}
+
+#[test]
+fn live_selection_rejects_unproven_property_scope_atomically() {
+    let source = "class Item: pass\nclass A:\n    @property\n    def value(self) -> 'Item': return Item()\n    @value.setter\n    def value(self, value: 'Item'): pass\n";
+    for policy in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
+        for deduplicate in [false, true] {
+            for (root, expected) in [
+                ("fx_live_property_scope.A.value", "UnacquiredRoot"),
+                ("fx_live_property_scope.A", "UnacquiredDependency"),
+            ] {
+                let error = selected(
+                    "fx_live_property_scope",
+                    source,
+                    &[root],
+                    policy,
+                    deduplicate,
+                    false,
+                )
+                .err()
+                .expect("named accessor has no acquired defining scope");
+                assert!(error.to_string().contains(expected), "{error}");
+                assert!(
+                    error.to_string().contains("fx_live_property_scope.A.value"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    // A generation-policy exclusion stays disabled even when the excluded member's
+    // annotation owner was not acquired.
+    let mut cfg = config(false);
+    cfg.generate_properties = false;
+    let error = Codegen::new(cfg)
+        .with_live_selection(
+            &["fx_live_property_scope_disabled.A.value"],
+            ReferencedTypes::Include,
+        )
+        .unwrap()
+        .module_from_str(source, "fx_live_property_scope_disabled")
+        .unwrap()
+        .generate_selected_fixture()
+        .err()
+        .expect("property generation is disabled");
+    assert!(error.to_string().contains("DisabledRoot"), "{error}");
+}
+
+#[test]
+fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
+    let source = "def keep() -> int: return 1\ndef __dir__(): return ['keep', 'broken']\ndef __getattr__(name):\n    if name == 'broken': raise RuntimeError('unreadable fixture attribute')\n    raise AttributeError(name)\n";
+    let ordinary = Codegen::new(config(false))
+        .module_from_str(source, "fx_live_diagnostics")
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let emitted = selected(
+        "fx_live_diagnostics",
+        source,
+        &["fx_live_diagnostics.keep"],
+        ReferencedTypes::Include,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(!ordinary.report.diagnostics.is_empty());
+    assert_eq!(
+        emitted.generated.report.diagnostics,
+        ordinary.report.diagnostics
+    );
+    assert_eq!(emitted.generated.report.complete, ordinary.report.complete);
+    let error = selected(
+        "fx_live_diagnostics",
+        source,
+        &["fx_live_diagnostics.broken"],
+        ReferencedTypes::Include,
+        false,
+        false,
+    )
+    .err()
+    .expect("failed attribute read must remain unavailable");
+    assert!(error.to_string().contains("UnacquiredRoot"), "{error}");
+}
+
+#[test]
+fn live_selection_mixed_property_accessors_do_not_share_descriptor_owner_scope() {
+    let source = include_str!("../../tests/fixtures/selection/live_mixed_owner_property.py")
+        .replace("live_baseline_property_pkg", "fx_live_mixed_property");
+    crate::live_operation::with_attached(
+        crate::live_operation::LivePolicy::from_config(&Config::default()),
+        |py| {
+            let source = std::ffi::CString::new(source).unwrap();
+            pyo3::types::PyModule::from_code(
+                py,
+                source.as_c_str(),
+                c"fx_mixed_setup.py",
+                c"fx_mixed_setup",
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    for deduplicate in [false, true] {
+        let mut cfg = config(deduplicate);
+        cfg.traverse_submodules = true;
+        let error = Codegen::new(cfg)
+            .with_live_selection(
+                &["fx_live_mixed_property.b.B.value"],
+                ReferencedTypes::Include,
+            )
+            .unwrap()
+            .module_names(["fx_live_mixed_property.a", "fx_live_mixed_property.b"])
+            .unwrap()
+            .generate_selected_fixture()
+            .err()
+            .expect("different named accessor scopes are unproven");
+        assert!(error.to_string().contains("UnacquiredRoot"), "{error}");
+    }
+}
+
+#[test]
+fn live_selection_alias_with_unacquired_origin_is_not_an_unsupported_declaration() {
+    let error = selected("fx_live_unacquired_alias", "import sys, types\n_child = types.ModuleType('fx_live_unacquired_alias.child')\nexec('class Item: pass', _child.__dict__)\nsys.modules[_child.__name__] = _child\nfrom fx_live_unacquired_alias.child import Item as Number\n", &["fx_live_unacquired_alias.Number"], ReferencedTypes::Include, false, false)
+        .err().expect("dependency discovery is disabled");
+    assert!(error.to_string().contains("UnacquiredRoot"), "{error}");
+}
+
+#[test]
+fn live_selection_repeated_terminals_do_not_reinspect_owners_or_accessors() {
+    use pyo3::types::PyAnyMethods;
+    let source = r#"
+_reads = {'class_metadata': 0, 'accessors': 0}
+class _Meta(type):
+    def __getattribute__(cls, name):
+        if name in {'__bases__', '__mro__', '__dict__', '__annotations__', '__annotate__'}:
+            _reads['class_metadata'] += 1
+        return super().__getattribute__(name)
+class _Property(property):
+    def __getattribute__(self, name):
+        if name in {'fget', 'fset'}:
+            _reads['accessors'] += 1
+        return super().__getattribute__(name)
+class A(metaclass=_Meta):
+    field: int
+    @_Property
+    def value(self) -> int: return 7
+"#;
+    let reads = || {
+        crate::live_operation::with_attached(
+            crate::live_operation::LivePolicy::from_config(&Config::default()),
+            |py| {
+                Ok(py
+                    .import("fx_live_no_reinspection")?
+                    .getattr("_reads")?
+                    .extract::<BTreeMap<String, usize>>()?)
+            },
+        )
+        .unwrap()
+    };
+    for deduplicate in [false, true] {
+        let registered = Codegen::new(config(deduplicate))
+            .with_live_selection(&["fx_live_no_reinspection.A"], ReferencedTypes::Include)
+            .unwrap()
+            .module_from_str(source, "fx_live_no_reinspection")
+            .unwrap();
+        let acquired = reads();
+        assert!(acquired["class_metadata"] > 0);
+        assert!(acquired["accessors"] > 0);
+        let first = registered.clone().generate_selected_fixture().unwrap();
+        let second = registered.generate_selected_fixture().unwrap();
+        assert_eq!(first.artifact.contents(), second.artifact.contents());
+        assert_eq!(
+            reads(),
+            acquired,
+            "selected projection/emission reread Python metadata"
+        );
+    }
+}
+
+#[test]
+fn live_selection_cannot_hide_full_source_definition_budget_failures() {
+    let source = "def keep() -> int: return 1\ndef omitted_a() -> int: return 2\ndef omitted_b() -> int: return 3\n";
+    let (result, attempts) = crate::emission::candidate_observation::observe(|| {
+        Codegen::new(config(true))
+            .with_budget(crate::GenerationBudget {
+                max_definitions: 2,
+                ..Default::default()
+            })
+            .with_live_selection(&["fx_live_source_budget.keep"], ReferencedTypes::Include)
+            .unwrap()
+            .module_from_str(source, "fx_live_source_budget")
+            .unwrap()
+            .generate_selected_fixture()
+    });
+    let crate::PyBindgenError::ResourceLimitExceeded(limit) =
+        result.err().expect("full source exceeds the budget")
+    else {
+        panic!("source budget must retain its typed failure");
+    };
+    assert_eq!(limit.kind, crate::ResourceKind::Definitions);
+    assert_eq!(limit.limit, 2);
+    assert!(limit.observed > limit.limit);
+    assert!(
+        attempts.is_empty(),
+        "source-wide failure must precede candidate emission"
+    );
+}

@@ -80,6 +80,199 @@ explicit empty conflict or dependency entry.
 | DEP-003 | consumer-dependency | `feature:num-complex -> ::num_complex::Complex64` | none | With generator feature `num-complex`, map Python `complex` annotations to `::num_complex::Complex64`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `num-complex = "0.4"` directly in the consumer and PyO3 feature `num-complex` |
 | INT-001 | workspace-internal | `feature:internal-test-hooks` | none | Workspace-internal only, and unsupported for consumers: it exposes publication fault injection and the lock-owner counter, so enabling it lets a caller fail the next real publication on its thread. A default build compiles neither the hooks nor their state. The CLI requests it through a dev-dependency on the facade, which keeps it out of the binary the CLI publishes. | `pyo3_bindgen_engine::publication`; re-exported by `pyo3_bindgen` | feature disabled | both | none | none; never enable it in a consumer |
 
+## Symbol selection and semantic manifest
+
+The engine and facade expose `selection::SelectionOptions::new(roots)` and
+`ReferencedTypes::{Include, Dynamic}`. `with_referenced_types(policy)` replaces the
+inclusion default; `roots()` and `referenced_types()` inspect the requested values.
+`Codegen::with_selection(options)` must precede **all** source registration,
+including external IR. Replacing options before registration is allowed; late
+activation fails. Root validation and metering occur during terminal generation.
+The process CLI uses repeatable `--root` and `--referenced-types include|dynamic`.
+Reusable `Args`, `Config`, budget/report/artifact structs and existing exhaustive
+enums remain compatible. Macros keep their existing full-generation behavior.
+
+Roots are exact qualified Python lookup names. Duplicates and permutations have
+the same canonical selection identity. An explicitly empty set is an error;
+absence of selection options keeps full generation. Supported roots are modules,
+classes, functions, methods, properties, resolvable in-tree aliases, type variables
+and enums. A module/class requests its available surface under configuration;
+properties and enums are atomic. Constructors/callable objects use `__init__` and
+`__call__`. Wildcards, Rust `new`/`call`, builder helpers and individual enum members
+are not independent roots. Missing, disabled, unsupported and unacquired roots or
+required dependencies fail; missing refers to the acquired inventory.
+
+Owners, ancestors, exports, alias targets and required own shadows remain in the
+closure. Inclusion follows local type dependencies retained by the actual lowering.
+Dynamic policy preserves already-retained targets and explains omitted/disabled
+local targets; it cannot replace required structural dependencies. Configuration
+always governs availability. Selection follows full acquisition and validation;
+it does not avoid live imports, suppress omitted-source diagnostics or prove
+complete discovery. External IR does not initialize or execute Python.
+For materialized `SchemaIr`, completeness describes the supplied validated graph;
+it cannot establish how fully that graph represents an earlier Python environment.
+Recognized capture metadata supplies separate advisory producer-discovery and
+representation assessments. Existing replay attaches those facts to report
+diagnostics without changing analysis or IR-generation completeness. A successful
+IR generation does not establish either producer assessment. Typed producer facts need a separate
+representation; the semantic-manifest schema and its completeness meaning remain unchanged.
+Unproven named live property-accessor scopes fail explicitly. Candidate projections
+preserve original declaring scopes and actual dispatch, then use exact canonical
+Rust bytes to select the adaptive winner. Full namespaces continue reserving names.
+
+All existing generation, build, analysis and precision terminals honor selection.
+`generate_artifact_with_selection()` and its `_detailed()` variant additionally
+return `SelectedArtifact`, with `generated()`, `manifest()`, `manifest_artifact()`
+and consuming `into_parts()`. They require prior selection activation and return
+no files. The detailed failure retains established operation correlation through
+the existing `GeneratedArtifactFailure`. `SemanticManifest` has stable summary
+accessors; complete semantic data is in its JSON artifact. Both result types have
+private fields. The [README example](../README.md#selecting-python-symbols) executes
+through the facade in both supported consumer editions.
+
+The closed [semantic-manifest schema](../schemas/semantic_manifest.json)
+defines the wire format. `generator_version` identifies the writer. Key fields:
+
+- `requested` holds canonical roots, referenced-type policy, canonical `Config`,
+  and call-builder policy. Resource and delivery limits are not identity.
+- `source` hashes the complete acquired input, `operation_id` is the operation identity,
+  and `rust` identifies exact Rust bytes.
+- `interfaces` records actual Rust paths, signatures (lifetimes, generics, and
+  where clauses), visibility, and trait/inherent exposure. It excludes function
+  bodies and keeps docs separate from signatures.
+- Callable `parameters` describes the ordinary signature. Correlated overloads
+  remain in overload records and type positions.
+- Python-facing records retain declared and actual Rust exposure. Unknown source
+  facts are `null`. Generated support aliases lack Python identity.
+- `selection` causes use `(symbol, extent)` keys. Roots have null predecessors.
+  dependencies record predecessor symbol and extent.
+- `precision` counts each canonical position once. Aliases and repeated or inherited
+  Rust exposure do not multiply counts. Parameters, returns, and accessors stay
+  distinct.
+
+Serialization produces compact UTF-8 JSON without a newline, capped at 64 MiB
+inclusive and independently of Rust output size. It checks the cap before growth
+and shares generation wall/RSS budgets. Oversize output is a generation error.
+Wall/RSS failures keep their resource error. Fields follow the DTO. Roots
+and set-like values are sorted, while parameter order, MRO, and positional fields
+retain their meaning. Generator-version or adaptive-winner changes alone do not break
+interface compatibility.
+
+Selection alone uses the analysis/selection operation ID seed with the `op:` prefix.
+Selection causes and counts appear only in the semantic manifest, not the analysis
+document. The result stays in memory. Coordinated delivery is described below.
+
+### Coordinated semantic-manifest delivery
+
+`Codegen::generate_artifact_with_selection_output(SelectionOutputOptions)` returns
+one checked `SelectionOutput`: the selected Rust/manifest pair, optional observed
+analysis and precision assessment, and optional analysis bytes. Selection must
+already be active. `with_analysis(AnalysisOutputOptions)` requests analysis;
+`with_precision(PrecisionPolicy)` applies policy even without analysis and takes
+precedence over a policy nested in analysis options. All generation, precision and
+serialization checks finish before a publishable bundle exists. The typed failure
+retains the operation report and generation, precision or analysis-cap cause.
+
+The closed [semantic-manifest schema](../schemas/semantic_manifest.json)
+requires `producer`: `status`, `source_complete`, `representation_complete` and
+`schema_sha256`. Default status is `not_supplied`; `absent`, `invalid` and
+`schema_mismatch` also have three null facts. `ProducerAssessment::recognized`
+requires a lowercase 64-digit SHA-256 and two booleans, after callers validate the
+metadata shape and schema association. These claims are advisory, not authenticated.
+The CLI validates capture and stub metadata separately. A recognized stub
+`complete` claim supplies both booleans; `false` makes both incomplete. When both
+producer manifests are recognized, schema-associated booleans combine with AND.
+Each recognized manifest keeps its claims; invalid status from the
+other stays in its diagnostics. Unchecked metadata never supplies completeness.
+Without recognized metadata, capture status takes precedence; otherwise stub status
+applies. An absent stub keeps capture-only behavior. `acquisition.complete` and
+`complete()` describe only acquisition/generation of the supplied graph; successful
+IR generation proves neither assessment. Producer claims do not change Rust,
+analysis bytes, operation identity or policy. The 64 MiB cap and operation
+wall/RSS budget also apply.
+
+`publication::Request::with_semantic_manifest(path)` creates `SemanticRequest`;
+its optional `with_analysis(path)` requests both sidecars. `SemanticSession` accepts
+only the checked bundle with matching requested analysis presence. The engine
+snapshots IR, Rust, report, analysis and semantic paths together, rejects every
+pairwise alias and symlink, locks the complete set in order and revalidates it before
+each operation. Delivery proceeds through Rust, semantic manifest, optional analysis,
+then report; a failure stops subsequent generated-artifact writes. Recovery reports
+retain complete-set safety checks. There is no multi-file rollback.
+
+`SemanticOutcome` and `CliOutcome` retain both sidecar receipts. Semantic failures
+use `semantic_manifest_check_failed`, `semantic_manifest_write_failed`,
+`semantic_manifest_publication_uncertain` or `semantic_manifest_durability_failed`.
+Legacy conversion preserves exit class, operation identity, Rust/report state and
+ordered failures while mapping sidecar codes to legacy output codes and omitting
+the extra receipts. Successful earlier delivery followed by failure is exit 3.
+
+The process flag `--semantic-manifest PATH` requires `--root`, accepts optional
+`--analysis` and precision controls, and leaves stdout as Rust only. With `--check`,
+all requested generated files must be current and policy-accepted before any gets
+a verified receipt. `semantic_manifest_drift` identifies unequal manifest bytes.
+No generated file is written in check mode; the report remains independent.
+`--write-if-changed` retains equal Rust and still delivers the requested sidecars.
+
+### Semantic comparison
+
+The engine/facade `comparison` module exposes `Manifest::from_slice`,
+`ComparisonOptions`, `compare`, private-field `Comparison`/`Change` results, and
+`FailurePolicy`. It does not initialize Python. Its closed reader validates required
+nullable fields, vocabulary, digests, precision counts, and unique identities.
+Duplicate JSON keys fail. Identical split `impl` headers
+combine. Different headers stay separate. Set-valued policies ignore order, while
+parameter, field, and inheritance order matters.
+
+Inputs must agree on manifest/selection/lowering versions, requested roots,
+reference policy, complete configuration, builders, effective features and source
+kind. Explicit incomplete acquisition or recognized incomplete producer assessments
+fail. Unknown producer status is retained in result scope; no producer claim is
+authenticated. Generator versions and adaptive winners are informational changes.
+Hashes identify inputs and never substitute for comparing the actual interface.
+
+Each change separately classifies Rust source and Python calling impact as `none`,
+`compatible`, `review` or `breaking`. Categories distinguish additions, removals,
+renames backed by stable Python identity, signatures/types/layout, trait/inherent
+availability, wrapper inheritance, property access, enum values/representation,
+default presence, required/optional arguments, builders, selection precision and
+documentation. Closed-enum growth affects exhaustive matches. Default removal is
+a Python requirement change even when the direct Rust signature stays the same;
+builder requirements also affect Rust. Uncertain effects require review. The
+observable scope excludes function bodies and Python runtime equivalence.
+
+Changing a positional-only parameter to positional-or-keyword broadens Python
+calls compatibly when the old signature has no `**kwargs` parameter. If the old
+signature accepts `**kwargs`, a formerly accepted keyword may instead duplicate
+the positional binding, so this transition remains breaking. The generated Rust
+builder interface is unchanged by this kind transition alone. Other simultaneous
+changes retain their separate impacts, reverse narrowing remains breaking, and
+uncertain Python effects still require review.
+
+`pyo3_bindgen compare OLD NEW` reads two regular files and writes a human report to
+stdout. `--format json` selects the closed [comparison schema](../schemas/semantic_comparison.json).
+The opener rejects final symlinks, directories and FIFOs. The command accepts no
+generation flags or output paths and never changes its inputs. Human output escapes
+paths and values from the documents. Argument and formatting errors go to stderr as
+one escaped `ERROR[code]: ...` line. Stdout contains only the human report or JSON,
+including JSON errors.
+
+`--fail-on breaking` (default) rejects either breaking axis; `review` also rejects
+review concerns, `any` rejects every recorded change, and `none` permits valid
+changes. Exit codes: 0 accepted, 1 rejected by policy, 2 invalid arguments or
+invalid/incompatible/incomplete/resource-limited input, 3 failed output delivery
+with a possible visible prefix. Input errors never become success under `none`.
+JSON errors have `status: invalid` and a stable `comparison_*` code; valid results
+include input identities, producer statuses and changes ordered by path/category/detail.
+
+Inclusive defaults are 64 MiB per input, one million JSON nodes per input including
+object keys, 100,000 changes, and 64 MiB output including its newline. Options and
+CLI `--max-input-bytes`, `--max-nodes`, `--max-changes`, `--max-output-bytes` may lower
+these caps. Engine options clamp larger limits; CLI rejects them. JSON nesting stays
+within serde_json's bounded parser. Output is fully bounded before stdout delivery;
+if even an error document exceeds the cap, stderr carries `comparison_output_limit`
+and stdout remains empty. Existing generation `--check` still compares exact bytes.
+
 ## Optional call builders
 
 `GenerationOptions::new()` and `default()` disable call builders.

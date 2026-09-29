@@ -35,6 +35,79 @@ pub(crate) struct ParsedLiveProperty {
 }
 
 impl Property {
+    pub(crate) fn owner(&self) -> PropertyOwner {
+        self.owner.clone()
+    }
+
+    /// Prove the annotation namespace required by a selected live property.
+    ///
+    /// Selection cannot resolve a property annotation again: the getter and setter may have
+    /// different defining functions even when the acquired property has one dispatch owner.
+    /// This proof therefore accepts only the scope already established by a class declaration
+    /// and treats a setter that falls back to the getter as sharing that proven scope.
+    pub(crate) fn selection_annotation_scope(
+        &self,
+        bound_member: &Path,
+        facts: &AnnotationFacts,
+    ) -> std::result::Result<Option<Path>, &'static str> {
+        const UNPROVEN_SCOPE: &str = "property annotation scope is unproven";
+        const DISTINCT_SCOPES: &str = "property accessors require distinct annotation scopes";
+
+        let observations = facts
+            .get_property(&bound_member.to_py())
+            .or_else(|| facts.get_property(&self.name.to_py()));
+        let field_scope = observations.and_then(|observations| {
+            if !matches!(
+                observations.getter_origin,
+                PropertyTypeOrigin::ClassDeclaration
+            ) && !matches!(
+                observations.setter_origin,
+                PropertyTypeOrigin::ClassDeclaration
+            ) {
+                return None;
+            }
+            class_declaration_scope(bound_member, &self.name, observations, facts)
+        });
+
+        let origin = |accessor: Accessor| {
+            observations.map_or(PropertyTypeOrigin::Unknown, |observations| match accessor {
+                Accessor::Getter => observations.getter_origin,
+                Accessor::Setter => observations.setter_origin,
+            })
+        };
+
+        let getter_scope = if self.has_getter && type_requires_annotation_scope(&self.annotation) {
+            match origin(Accessor::Getter) {
+                PropertyTypeOrigin::ClassDeclaration => {
+                    Some(field_scope.clone().ok_or(UNPROVEN_SCOPE)?)
+                }
+                _ => return Err(UNPROVEN_SCOPE),
+            }
+        } else {
+            None
+        };
+
+        let setter_scope =
+            if self.is_mutable && type_requires_annotation_scope(&self.setter_annotation) {
+                match origin(Accessor::Setter) {
+                    PropertyTypeOrigin::ClassDeclaration => {
+                        Some(field_scope.clone().ok_or(UNPROVEN_SCOPE)?)
+                    }
+                    PropertyTypeOrigin::Getter => Some(getter_scope.clone().ok_or(UNPROVEN_SCOPE)?),
+                    _ => return Err(UNPROVEN_SCOPE),
+                }
+            } else {
+                None
+            };
+
+        match (getter_scope, setter_scope) {
+            (None, None) => Ok(None),
+            (Some(scope), None) | (None, Some(scope)) => Ok(Some(scope)),
+            (Some(getter), Some(setter)) if getter == setter => Ok(Some(getter)),
+            (Some(_), Some(_)) => Err(DISTINCT_SCOPES),
+        }
+    }
+
     pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
         let (getter_nodes, getter_depth) = self.annotation.resource_shape();
         let (setter_nodes, setter_depth) = self.setter_annotation.resource_shape();
@@ -502,6 +575,7 @@ impl Property {
         _cfg: &Config,
         ir: &crate::schema::PropertyIr,
         owner: PropertyOwner,
+        owner_path: &Path,
         local_annotation_types: &super::IrAnnotationTypes,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
@@ -559,6 +633,17 @@ impl Property {
             docstring,
             setter_docstring,
         };
+        if facts.retain_ir_selection {
+            let qualified = if ir.name.contains('.') {
+                property.name.clone()
+            } else {
+                owner_path.concat(&property.name)
+            };
+            let mut qualified_observation = observations.clone();
+            qualified_observation.has_getter = property.has_getter;
+            qualified_observation.has_setter = property.is_mutable;
+            facts.insert_ir_property(qualified.to_py(), qualified_observation);
+        }
         property.record_annotations(facts, observations);
         Ok(property)
     }
@@ -798,16 +883,17 @@ impl Property {
         // Use the setter's own annotation (the live path derives it from `fset`; the IR
         // path from `setter_type`, falling back to the getter type when absent) so the
         // accepted value type matches the property's actual setter, not the getter.
-        let param_preprocessing = self.setter_annotation.preprocess_borrowed(
-            &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
-            local_types,
-            // A property setter value is never the synthetic `**kwargs` parameter.
-            false,
-        );
         let param_type = self
             .setter_annotation
             .clone()
             .into_rs_borrowed_observed(local_types);
+        // Preprocessing must consume the finalized lowering decision. Resolving the
+        // annotation a second time can select a different local alias after selection
+        // has changed the retained namespace.
+        let param_preprocessing = param_type.decision.preprocess_borrowed(
+            &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
+            false,
+        );
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
             call_builder: None,
@@ -884,6 +970,180 @@ impl Property {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Accessor {
+    Getter,
+    Setter,
+}
+
+fn class_declaration_scope(
+    bound_member: &Path,
+    property_name: &Path,
+    observations: &PropertyObservations,
+    facts: &AnnotationFacts,
+) -> Option<Path> {
+    let source_member = Path::from_py(&observations.source_member);
+    [bound_member, property_name, &source_member]
+        .iter()
+        .filter_map(|path| facts.get_class_field(&path.to_py()))
+        .find(|field| field.is_instance_field)
+        .and_then(|field| {
+            Path::from_py(&field.source_member)
+                .parent()
+                .and_then(|owner| owner.parent())
+                .filter(|scope| !scope.is_empty())
+        })
+}
+
+fn type_requires_annotation_scope(ty: &Type) -> bool {
+    match ty {
+        Type::PyAny
+        | Type::Unknown
+        | Type::PyNone
+        | Type::Union(_)
+        | Type::PyFrozenSet(_)
+        | Type::PyFunction { .. }
+        | Type::PyDelta
+        | Type::PyEllipsis => false,
+        Type::Other(_) => true,
+        Type::Optional(inner)
+        | Type::FixedArray(inner, _)
+        | Type::PyList(inner)
+        | Type::Collection(inner) => type_requires_annotation_scope(inner),
+        Type::PyDict {
+            key_type,
+            value_type,
+        } => {
+            if dictionary_lowering_erases_children(key_type, value_type) {
+                false
+            } else {
+                type_requires_annotation_scope(key_type)
+                    || type_requires_annotation_scope(value_type)
+            }
+        }
+        Type::PySet(inner) => {
+            if definitely_hashable_key(inner) {
+                type_requires_annotation_scope(inner)
+            } else if matches!(inner.as_ref(), Type::Other(_)) {
+                // An Other may be a generated enum, which keeps the set typed. Without
+                // the candidate's namespace this branch cannot be proven erased.
+                true
+            } else {
+                false
+            }
+        }
+        Type::PyTuple(inner_types) => {
+            if inner_types.len() < 2
+                || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
+            {
+                false
+            } else {
+                inner_types.iter().any(type_requires_annotation_scope)
+            }
+        }
+        Type::PyBool
+        | Type::PyByteArray
+        | Type::PyBytes
+        | Type::PyFloat
+        | Type::PyInt
+        | Type::PyString
+        | Type::IpV4Addr
+        | Type::IpV6Addr
+        | Type::Path
+        | Type::PySlice
+        | Type::PyComplex
+        | Type::PyCapsule
+        | Type::PyCFunction
+        | Type::PyModule
+        | Type::PyTraceback
+        | Type::PyType => false,
+        #[cfg(not(Py_LIMITED_API))]
+        Type::PyDate | Type::PyDateTime | Type::PyTime | Type::PyTzInfo | Type::PyCode => false,
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
+        Type::PyFrame => false,
+        #[cfg(not(PyPy))]
+        Type::PySuper => false,
+    }
+}
+
+fn dictionary_lowering_erases_children(key_type: &Type, value_type: &Type) -> bool {
+    guaranteed_dynamic_mapping(value_type) || !possibly_hashable_key(key_type)
+}
+
+fn possibly_hashable_key(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::PyBool
+            | Type::PyBytes
+            | Type::IpV4Addr
+            | Type::IpV6Addr
+            | Type::Path
+            | Type::PyInt
+            | Type::PyString
+            | Type::Other(_)
+    )
+}
+
+fn definitely_hashable_key(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::PyBool
+            | Type::PyBytes
+            | Type::IpV4Addr
+            | Type::IpV6Addr
+            | Type::Path
+            | Type::PyInt
+            | Type::PyString
+    )
+}
+
+fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
+    match ty {
+        Type::PyAny | Type::Unknown | Type::PyNone | Type::Union(_) | Type::PyDelta => true,
+        Type::Optional(inner) | Type::FixedArray(inner, _) | Type::PyList(inner) => {
+            guaranteed_dynamic_mapping(inner)
+        }
+        Type::PyTuple(inner_types) => {
+            if inner_types.len() < 2
+                || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
+            {
+                false
+            } else {
+                inner_types.iter().any(guaranteed_dynamic_mapping)
+            }
+        }
+        Type::Collection(inner) => guaranteed_dynamic_mapping(inner),
+        Type::Other(_)
+        | Type::PyDict { .. }
+        | Type::PyFrozenSet(_)
+        | Type::PySet(_)
+        | Type::PyFunction { .. }
+        | Type::PyEllipsis
+        | Type::PyBool
+        | Type::PyByteArray
+        | Type::PyBytes
+        | Type::PyFloat
+        | Type::PyInt
+        | Type::PyString
+        | Type::IpV4Addr
+        | Type::IpV6Addr
+        | Type::Path
+        | Type::PySlice
+        | Type::PyComplex
+        | Type::PyCapsule
+        | Type::PyCFunction
+        | Type::PyModule
+        | Type::PyTraceback
+        | Type::PyType => false,
+        #[cfg(not(Py_LIMITED_API))]
+        Type::PyDate | Type::PyDateTime | Type::PyTime | Type::PyTzInfo | Type::PyCode => false,
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
+        Type::PyFrame => false,
+        #[cfg(not(PyPy))]
+        Type::PySuper => false,
+    }
+}
+
 fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> Result<bool> {
     // `types.MemberDescriptorType` is writable; use the canonical C type while
     // retaining subclasses through `PyObject_TypeCheck`.
@@ -952,4 +1212,181 @@ fn mangle_slot_name(slot_name: &str, owner_name: &str) -> String {
         }
     }
     slot_name.to_owned()
+}
+
+#[cfg(test)]
+mod selection_annotation_scope_tests {
+    use super::*;
+    use crate::annotation::{AnnotationForm, AnnotationOutcome, ClassFieldObservation, ParseFacts};
+
+    fn property(getter: Type, setter: Type, has_getter: bool, is_mutable: bool) -> Property {
+        Property {
+            name: Path::from_py("pkg.B.value"),
+            owner: PropertyOwner::Class,
+            has_getter,
+            is_mutable,
+            annotation: getter,
+            setter_annotation: setter,
+            docstring: None,
+            setter_docstring: None,
+        }
+    }
+
+    fn observations(
+        getter_origin: PropertyTypeOrigin,
+        setter_origin: PropertyTypeOrigin,
+    ) -> PropertyObservations {
+        let mut observations = PropertyObservations::new("pkg.B.value".to_owned());
+        observations.getter_origin = getter_origin;
+        observations.setter_origin = setter_origin;
+        observations.has_getter = true;
+        observations.has_setter = true;
+        observations
+    }
+
+    fn declared_field(facts: &mut AnnotationFacts) {
+        facts.insert_class_field(
+            "pkg.B.value".to_owned(),
+            ClassFieldObservation {
+                source_member: "pkg.a.A.value".to_owned(),
+                annotation: AnnotationObservation::Declared {
+                    form: AnnotationForm::Text,
+                    spelling: Some("Item".to_owned()),
+                    outcome: AnnotationOutcome::Parsed,
+                    parse_facts: ParseFacts::default(),
+                },
+                is_instance_field: true,
+            },
+        );
+    }
+
+    #[test]
+    fn intrinsic_and_untyped_accessors_need_no_scope() {
+        let property = property(Type::PyInt, Type::PyAny, true, true);
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::Annotation,
+                PropertyTypeOrigin::Annotation,
+            ),
+        );
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn named_accessor_without_proven_scope_is_rejected() {
+        let property = property(
+            Type::Other("Item".to_owned()),
+            Type::Other("pkg.b.Item".to_owned()),
+            true,
+            true,
+        );
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::Annotation,
+                PropertyTypeOrigin::Annotation,
+            ),
+        );
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Err("property annotation scope is unproven")
+        );
+    }
+
+    #[test]
+    fn annotated_field_proves_common_declaring_module_scope() {
+        let property = property(
+            Type::Other("Item".to_owned()),
+            Type::Other("Item".to_owned()),
+            true,
+            true,
+        );
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::ClassDeclaration,
+                PropertyTypeOrigin::ClassDeclaration,
+            ),
+        );
+        declared_field(&mut facts);
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Ok(Some(Path::from_py("pkg.a")))
+        );
+    }
+
+    #[test]
+    fn getter_fallback_reuses_the_proven_getter_scope() {
+        let property = property(
+            Type::Other("Item".to_owned()),
+            Type::Other("Item".to_owned()),
+            true,
+            true,
+        );
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::ClassDeclaration,
+                PropertyTypeOrigin::Getter,
+            ),
+        );
+        declared_field(&mut facts);
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Ok(Some(Path::from_py("pkg.a")))
+        );
+    }
+
+    #[test]
+    fn absent_accessor_does_not_require_a_scope() {
+        let property = property(Type::Other("Item".to_owned()), Type::PyInt, false, true);
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::Annotation,
+                PropertyTypeOrigin::Annotation,
+            ),
+        );
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn erased_unions_and_handles_need_no_scope() {
+        let property = property(
+            Type::Union(vec![Type::Other("Item".to_owned()), Type::PyInt]),
+            Type::PyFrozenSet(Box::new(Type::Other("Item".to_owned()))),
+            true,
+            true,
+        );
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::Annotation,
+                PropertyTypeOrigin::Annotation,
+            ),
+        );
+
+        assert_eq!(
+            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            Ok(None)
+        );
+    }
 }

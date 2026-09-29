@@ -1,0 +1,143 @@
+{
+  "modules": [
+    {
+      "name": "retention",
+      "is_package": false,
+      "classes": [
+        { "name": "retention.ItemA" },
+        { "name": "retention.ItemB", "base_classes": ["retention.ItemA"] },
+        {
+          "name": "retention.A",
+          "methods": [
+            {
+              "name": "retention.A.foo",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false },
+                { "name": "value", "kind": "PositionalOrKeyword", "annotation": "ItemA", "has_default": false }
+              ],
+              "return_type": "ItemA"
+            }
+          ]
+        },
+        {
+          "name": "retention.B",
+          "base_classes": ["retention.A"],
+          "methods": [
+            {
+              "name": "retention.B.foo",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false },
+                { "name": "value", "kind": "PositionalOrKeyword", "annotation": "ItemB", "has_default": false }
+              ],
+              "return_type": "ItemB"
+            },
+            {
+              "name": "bar",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false }
+              ],
+              "return_type": "int"
+            },
+            {
+              "name": "retention.B.unrelated",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false }
+              ],
+              "return_type": "int"
+            }
+          ],
+          "properties": [
+            {
+              "name": "value",
+              "py_type": "int",
+              "setter_type": "int",
+              "readonly": false
+            }
+          ]
+        }
+      ],
+      "enums": [
+        {
+          "name": "retention.Key",
+          "kind": "IntEnum",
+          "variants": [
+            { "py_name": "FIRST", "value_repr": "1" },
+            { "py_name": "SECOND", "value_repr": "2" }
+          ]
+        }
+      ],
+      "functions": [
+        {
+          "name": "retention.echo_optional",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "Optional[list[ItemA]]", "has_default": false }
+          ],
+          "return_type": "Optional[list[ItemA]]"
+        },
+        {
+          "name": "retention.echo_dict",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "dict[Key, ItemA]", "has_default": false }
+          ],
+          "return_type": "dict[Key, ItemA]"
+        },
+        {
+          "name": "retention.echo_optional_dict",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "Optional[dict[Key, ItemA]]", "has_default": false }
+          ],
+          "return_type": "Optional[dict[Key, ItemA]]"
+        },
+        {
+          "name": "retention.echo_set",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "set[Key]", "has_default": false }
+          ],
+          "return_type": "set[Key]"
+        },
+        {
+          "name": "retention.echo_kwargs",
+          "kind": "Function",
+          "params": [
+            { "name": "kwargs", "kind": "VarKeyword", "annotation": "", "has_default": false }
+          ],
+          "return_type": "Any"
+        }
+      ]
+    },
+    {
+      "name": "retention_api",
+      "is_package": false,
+      "imports": [
+        { "origin": "retention.ItemA", "target": "retention_api.PublicItem" },
+        { "origin": "retention", "target": "retention_api.public" }
+      ],
+      "functions": [
+        {
+          "name": "retention_api.echo",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "PublicItem", "has_default": false }
+          ],
+          "return_type": "PublicItem"
+        },
+        {
+          "name": "retention_api.via_module",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "public.ItemA", "has_default": false }
+          ],
+          "return_type": "public.ItemA"
+        }
+      ]
+    }
+  ]
+}

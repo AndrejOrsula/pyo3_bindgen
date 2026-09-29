@@ -238,6 +238,7 @@ pub(crate) fn validate_capture_edges(module: &crate::schema::ModuleIr) -> Result
 ///
 /// Validation is centralized here so every IR entry point observes the same
 /// invariants before `Path::from_py` can normalize malformed input.
+#[derive(Clone, Copy)]
 pub(crate) struct ValidatedSchema<'a>(&'a SchemaIr);
 
 impl<'a> ValidatedSchema<'a> {

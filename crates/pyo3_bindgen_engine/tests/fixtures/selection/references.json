@@ -1,0 +1,88 @@
+{
+  "modules": [
+    {
+      "name": "pkg.a",
+      "is_package": false,
+      "classes": [
+        { "name": "pkg.a.Item" },
+        {
+          "name": "pkg.a.A",
+          "methods": [
+            {
+              "name": "pkg.a.A.foo",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false },
+                { "name": "value", "kind": "PositionalOrKeyword", "annotation": "Item", "has_default": false }
+              ],
+              "return_type": "Item"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "pkg.b",
+      "is_package": false,
+      "classes": [
+        { "name": "pkg.b.Item" },
+        {
+          "name": "pkg.b.B",
+          "base_classes": ["pkg.a.A"],
+          "methods": [
+            {
+              "name": "pkg.b.B.bar",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false },
+                { "name": "value", "kind": "PositionalOrKeyword", "annotation": "Item", "has_default": false }
+              ],
+              "return_type": "Item"
+            }
+          ]
+        },
+        {
+          "name": "pkg.b.C",
+          "methods": [
+            {
+              "name": "pkg.b.C.foo",
+              "kind": { "Method": { "method_type": "Instance" } },
+              "params": [
+                { "name": "self", "kind": "PositionalOrKeyword", "annotation": "", "has_default": false },
+                { "name": "value", "kind": "PositionalOrKeyword", "annotation": "Item", "has_default": false }
+              ],
+              "return_type": "Item"
+            }
+          ]
+        },
+        { "name": "pkg.b.D", "base_classes": ["pkg.b.B", "pkg.b.C"] }
+      ]
+    },
+    {
+      "name": "pkg.exports",
+      "is_package": false,
+      "imports": [
+        { "origin": "pkg.a.Item", "target": "pkg.exports.PublicItem" },
+        { "origin": "pkg.a", "target": "pkg.exports.public" }
+      ],
+      "functions": [
+        {
+          "name": "pkg.exports.echo",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "PublicItem", "has_default": false }
+          ],
+          "return_type": "PublicItem"
+        },
+        {
+          "name": "pkg.exports.via_module",
+          "kind": "Function",
+          "params": [
+            { "name": "value", "kind": "PositionalOrKeyword", "annotation": "public.Item", "has_default": false }
+          ],
+          "return_type": "public.Item"
+        }
+      ]
+    }
+  ]
+}

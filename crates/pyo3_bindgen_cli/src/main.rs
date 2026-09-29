@@ -9,6 +9,11 @@ fn main() -> ExitCode {
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
     let command = raw_args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("compare")) {
+        return ExitCode::from(pyo3_bindgen_cli::run_compare(
+            std::iter::once(std::ffi::OsString::from("pyo3_bindgen compare")).chain(raw_args),
+        ));
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("capture")) {
         return ExitCode::from(
             pyo3_bindgen_cli::run_capture(

@@ -5,7 +5,8 @@ use pyo3_bindgen::{
     ArtifactUpdate,
     publication::{
         AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure, AnalysisOutcome,
-        Outcome,
+        Outcome, SemanticDeliveryState, SemanticOperationCode, SemanticOperationFailure,
+        SemanticOutcome,
     },
 };
 
@@ -14,6 +15,7 @@ use pyo3_bindgen::{
 #[non_exhaustive]
 pub enum CliOperationCode {
     Publication(AnalysisOperationCode),
+    SemanticPublication(SemanticOperationCode),
     InvalidPrecisionPolicy,
     PrecisionEmptySelection,
     PrecisionLimitExceeded,
@@ -24,6 +26,7 @@ impl CliOperationCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Publication(code) => code.as_str(),
+            Self::SemanticPublication(code) => code.as_str(),
             Self::InvalidPrecisionPolicy => "invalid_precision_policy",
             Self::PrecisionEmptySelection => "precision_empty_selection",
             Self::PrecisionLimitExceeded => "precision_limit_exceeded",
@@ -35,6 +38,7 @@ impl CliOperationCode {
     pub const fn legacy_code(self) -> OperationCode {
         match self {
             Self::Publication(code) => code.legacy_code(),
+            Self::SemanticPublication(code) => code.legacy_code(),
             Self::InvalidPrecisionPolicy | Self::PrecisionEmptySelection => {
                 OperationCode::InvalidArguments
             }
@@ -59,6 +63,18 @@ pub struct CliOperationFailure {
 }
 
 impl CliOperationFailure {
+    pub(crate) fn semantic_publication(&self) -> SemanticOperationFailure {
+        match self.code {
+            CliOperationCode::SemanticPublication(code) => {
+                SemanticOperationFailure::new(code, self.message.clone())
+            }
+            CliOperationCode::Publication(code) => SemanticOperationFailure::new(
+                SemanticOperationCode::Analysis(code),
+                self.message.clone(),
+            ),
+            _ => self.legacy().into(),
+        }
+    }
     pub(crate) fn new(code: CliOperationCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -92,6 +108,15 @@ impl From<OperationFailure> for CliOperationFailure {
 impl From<AnalysisOperationFailure> for CliOperationFailure {
     fn from(value: AnalysisOperationFailure) -> Self {
         Self::new(CliOperationCode::Publication(value.code()), value.message())
+    }
+}
+
+impl From<SemanticOperationFailure> for CliOperationFailure {
+    fn from(value: SemanticOperationFailure) -> Self {
+        Self::new(
+            CliOperationCode::SemanticPublication(value.code()),
+            value.message(),
+        )
     }
 }
 
@@ -129,6 +154,7 @@ pub struct CliOutcome {
 struct OutcomeData {
     legacy: RunOutcome,
     analysis: AnalysisDeliveryState,
+    semantic: SemanticDeliveryState,
     output_update: Option<ArtifactUpdate>,
     failure: Option<CliRunFailure>,
 }
@@ -144,6 +170,7 @@ impl From<Outcome> for CliOutcome {
             inner: Box::new(OutcomeData {
                 legacy: outcome.into(),
                 analysis: AnalysisDeliveryState::NotRequested,
+                semantic: SemanticDeliveryState::NotRequested,
                 output_update,
                 failure,
             }),
@@ -163,6 +190,7 @@ impl From<AnalysisOutcome> for CliOutcome {
             inner: Box::new(OutcomeData {
                 legacy: outcome.into_legacy_outcome(),
                 analysis,
+                semantic: SemanticDeliveryState::NotRequested,
                 output_update,
                 failure,
             }),
@@ -171,6 +199,9 @@ impl From<AnalysisOutcome> for CliOutcome {
 }
 
 impl CliOutcome {
+    pub fn semantic_delivery(&self) -> &SemanticDeliveryState {
+        &self.inner.semantic
+    }
     // Only replace the process category of the exact failure passed to the facade.
     // The facade remains authoritative for ordering, delivery and exit classification.
     pub(crate) fn with_primary(mut self, primary: CliOperationFailure) -> Self {
@@ -204,5 +235,26 @@ impl CliOutcome {
     /// Keep exit class and existing receipts; omit the extra receipt and reduce new codes.
     pub fn into_legacy_outcome(self) -> RunOutcome {
         self.inner.legacy
+    }
+}
+
+impl From<SemanticOutcome> for CliOutcome {
+    fn from(outcome: SemanticOutcome) -> Self {
+        let failure = outcome.failure().map(|failure| CliRunFailure {
+            primary: failure.primary().clone().into(),
+            related: failure.related().iter().cloned().map(Into::into).collect(),
+        });
+        let analysis = outcome.analysis_delivery().clone();
+        let semantic = outcome.semantic_delivery().clone();
+        let output_update = outcome.output_update();
+        Self {
+            inner: Box::new(OutcomeData {
+                legacy: outcome.into_legacy_outcome(),
+                analysis,
+                semantic,
+                output_update,
+                failure,
+            }),
+        }
     }
 }

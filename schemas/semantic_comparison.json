@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pyo3_bindgen semantic comparison",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "policy",
+        "status",
+        "code",
+        "old",
+        "new",
+        "changes"
+      ],
+      "properties": {
+        "scope": {
+          "const": "observed_api_only"
+        },
+        "policy": {
+          "enum": [
+            "breaking",
+            "review",
+            "any",
+            "none"
+          ]
+        },
+        "status": {
+          "enum": [
+            "accepted",
+            "rejected"
+          ]
+        },
+        "code": {
+          "enum": [
+            null,
+            "comparison_policy_rejected"
+          ]
+        },
+        "old": {
+          "$ref": "#/$defs/identity"
+        },
+        "new": {
+          "$ref": "#/$defs/identity"
+        },
+        "changes": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {
+            "$ref": "#/$defs/change"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "accepted"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "code": {
+                "const": "comparison_policy_rejected"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "policy",
+        "status",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "scope": {
+          "const": "observed_api_only"
+        },
+        "policy": {
+          "enum": [
+            "breaking",
+            "review",
+            "any",
+            "none"
+          ]
+        },
+        "status": {
+          "const": "invalid"
+        },
+        "code": {
+          "enum": [
+            "comparison_input_read_failed",
+            "comparison_invalid_limits",
+            "comparison_invalid_manifest",
+            "comparison_incompatible",
+            "comparison_incomplete",
+            "comparison_input_limit",
+            "comparison_node_limit",
+            "comparison_change_limit",
+            "comparison_output_limit",
+            "comparison_encoding"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation_id",
+        "rust_sha256",
+        "producer_status"
+      ],
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "pattern": "^op:fnv1a64:[0-9a-f]{16}$"
+        },
+        "rust_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "producer_status": {
+          "enum": [
+            "not_supplied",
+            "absent",
+            "invalid",
+            "schema_mismatch",
+            "recognized"
+          ]
+        }
+      }
+    },
+    "impact": {
+      "enum": [
+        "none",
+        "compatible",
+        "review",
+        "breaking"
+      ]
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "category",
+        "detail",
+        "rust",
+        "python",
+        "before",
+        "after"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "generation_observation",
+            "signature",
+            "value_or_enum",
+            "availability",
+            "type_or_layout",
+            "documentation",
+            "type_alias",
+            "export",
+            "removal",
+            "addition",
+            "precision_loss",
+            "precision_gain",
+            "rename",
+            "calling_requirements",
+            "builder_requirement",
+            "default_presence",
+            "required_argument_added",
+            "optional_argument_added",
+            "argument_removed",
+            "builder_surface",
+            "wrapper_inheritance",
+            "enum_semantics",
+            "property_access"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "rust": {
+          "$ref": "#/$defs/impact"
+        },
+        "python": {
+          "$ref": "#/$defs/impact"
+        },
+        "before": {},
+        "after": {}
+      }
+    }
+  }
+}

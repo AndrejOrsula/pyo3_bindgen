@@ -8,8 +8,7 @@ const SHADOW: &str = include_str!("../../tests/fixtures/capture/shadow.py");
 const GRAPH_DEFINITIONS: &str = include_str!("../../tests/fixtures/capture/graph_definitions.py");
 const GRAPH_EXPORTS: &str = include_str!("../../tests/fixtures/capture/graph_exports.py");
 
-#[path = "../../test_support/bounded_consumer.rs"]
-mod bounded_consumer;
+use crate::bounded_consumer;
 
 fn config() -> Config {
     Config::builder()

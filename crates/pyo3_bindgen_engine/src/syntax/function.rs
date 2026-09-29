@@ -1434,6 +1434,25 @@ impl Function {
         Ok(function)
     }
 
+    /// Preserve each selected IR owner even when its authored callable spelling is short.
+    pub(crate) fn retain_selected_ir_observation(&self, owner: &Path, facts: &mut AnnotationFacts) {
+        if !facts.retain_ir_selection {
+            return;
+        }
+        let path = self.name.to_py();
+        let qualified = if path.contains('.') {
+            path.clone()
+        } else {
+            owner.concat(&self.name).to_py()
+        };
+        let kind = match self.typ {
+            FunctionType::Function => CallableKind::Function,
+            FunctionType::Method { .. } => CallableKind::Method,
+            FunctionType::Closure => CallableKind::Closure,
+        };
+        facts.qualify_ir_callable(&path, qualified, kind);
+    }
+
     pub(crate) fn ir_annotation_observation(
         spelling: &str,
         parsed: &Type,
@@ -2095,19 +2114,10 @@ impl Function {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        // Pre-process parameters that require it
-        let param_preprocessing: Vec<proc_macro2::TokenStream> = self
-            .parameters
-            .iter()
-            .zip(param_idents.iter())
-            .map(|(param, param_ident)| {
-                param.annotation.preprocess_borrowed(
-                    param_ident,
-                    local_types,
-                    param.kind == ParameterKind::VarKeyword,
-                )
-            })
-            .collect();
+        // Lower each parameter once, then derive preprocessing from that finalized
+        // decision. Re-resolving the original annotation here can cross a selected
+        // alias/namespace boundary and leave the body conversion inconsistent with
+        // the emitted signature.
         let param_types: Vec<_> = self
             .parameters
             .iter()
@@ -2116,6 +2126,17 @@ impl Function {
                     .annotation
                     .clone()
                     .into_rs_borrowed_observed(local_types)
+            })
+            .collect();
+        let param_preprocessing: Vec<proc_macro2::TokenStream> = self
+            .parameters
+            .iter()
+            .zip(param_idents.iter())
+            .zip(param_types.iter())
+            .map(|((param, param_ident), lowered)| {
+                lowered
+                    .decision
+                    .preprocess_borrowed(param_ident, param.kind == ParameterKind::VarKeyword)
             })
             .collect();
         let return_type = self

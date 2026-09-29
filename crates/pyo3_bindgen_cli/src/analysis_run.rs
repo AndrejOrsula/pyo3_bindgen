@@ -10,13 +10,18 @@ use pyo3_bindgen::{
     ArtifactStatus, Codegen, GeneratedArtifact, GenerationReport, IrArtifactOpenError,
     OutputMetadata,
     analysis::{AnalysisOutput, AnalysisOutputOptions},
-    publication::{AnalysisOperationCode, AnalysisSession, IrTarget, Request, Session},
+    publication::{
+        AnalysisOperationCode, AnalysisSession, IrTarget, Request, SemanticOperationCode,
+        SemanticSession, Session,
+    },
+    selection::{SelectionOutput, SelectionOutputOptions},
 };
 use std::{fs::File, path::PathBuf};
 
 enum Publication {
     Ordinary(Session),
     Analysis(AnalysisSession),
+    Semantic(SemanticSession),
 }
 
 impl IrInputSession for Publication {
@@ -24,24 +29,38 @@ impl IrInputSession for Publication {
         match self {
             Self::Ordinary(session) => session.ir_target(),
             Self::Analysis(session) => session.ir_target(),
+            Self::Semantic(session) => session.ir_target(),
         }
     }
     fn revalidate(&self) -> Result<(), String> {
         match self {
             Self::Ordinary(session) => session.revalidate(),
             Self::Analysis(session) => session.revalidate(),
+            Self::Semantic(session) => session.revalidate(),
         }
     }
     fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         match self {
             Self::Ordinary(session) => session.open_ir(),
             Self::Analysis(session) => session.open_ir(),
+            Self::Semantic(session) => session.open_ir(),
         }
     }
 }
 
 impl Publication {
-    fn start(request: Request, analysis: Option<PathBuf>) -> Result<Self, CliOutcome> {
+    fn start(
+        request: Request,
+        analysis: Option<PathBuf>,
+        semantic: Option<PathBuf>,
+    ) -> Result<Self, CliOutcome> {
+        if let Some(path) = semantic {
+            let mut request = request.with_semantic_manifest(path);
+            if let Some(path) = analysis {
+                request = request.with_analysis(path);
+            }
+            return request.start().map(Self::Semantic).map_err(Into::into);
+        }
         match analysis {
             Some(path) => request
                 .with_analysis(path)
@@ -55,30 +74,43 @@ impl Publication {
         match self {
             Self::Ordinary(session) => session.observe_report(report),
             Self::Analysis(session) => session.observe_report(report),
+            Self::Semantic(session) => session.observe_report(report),
         }
     }
     fn output_path(&self) -> Option<PathBuf> {
         match self {
             Self::Ordinary(session) => session.output_path(),
             Self::Analysis(session) => session.output_path(),
+            Self::Semantic(session) => session.output_path(),
         }
     }
     fn analysis_path(&self) -> Option<PathBuf> {
         match self {
             Self::Ordinary(_) => None,
             Self::Analysis(session) => session.analysis_path(),
+            Self::Semantic(session) => session.analysis_path(),
+        }
+    }
+    fn semantic_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Semantic(session) => session.semantic_path(),
+            _ => None,
         }
     }
     fn output_published(&self) -> bool {
         match self {
             Self::Ordinary(session) => session.output_published(),
             Self::Analysis(session) => session.output_published(),
+            Self::Semantic(session) => session.output_published(),
         }
     }
     fn finish_failure(self, primary: CliOperationFailure, report: GenerationReport) -> CliOutcome {
         let outcome: CliOutcome = match self {
             Self::Ordinary(session) => session.finish_failure(primary.legacy(), report).into(),
             Self::Analysis(session) => session.finish_failure(primary.publication(), report).into(),
+            Self::Semantic(session) => session
+                .finish_failure(primary.semantic_publication(), report)
+                .into(),
         };
         outcome.with_primary(primary)
     }
@@ -100,26 +132,39 @@ impl Publication {
         match self {
             Self::Ordinary(session) => session.finish(Vec::new()).into(),
             Self::Analysis(session) => session.finish().into(),
+            Self::Semantic(session) => session.finish().into(),
         }
     }
     fn publish_report(&mut self, report: &GenerationReport) -> Option<CliOperationFailure> {
         match self {
             Self::Ordinary(session) => session.publish_report(report).map(Into::into),
             Self::Analysis(session) => session.publish_report(report).map(Into::into),
+            Self::Semantic(session) => session.publish_report(report).map(Into::into),
         }
     }
     fn check(
         &mut self,
         artifacts: &Artifacts,
-    ) -> Result<(ArtifactStatus, Option<ArtifactStatus>), CliOperationFailure> {
+    ) -> Result<
+        (
+            ArtifactStatus,
+            Option<ArtifactStatus>,
+            Option<ArtifactStatus>,
+        ),
+        CliOperationFailure,
+    > {
         match (self, artifacts) {
             (Self::Ordinary(session), Artifacts::Rust(output)) => session
                 .check_output(&output.artifact, true)
-                .map(|status| (status, None))
+                .map(|status| (status, None, None))
                 .map_err(Into::into),
             (Self::Analysis(session), Artifacts::Analysis(output)) => session
                 .check_output(output, true)
-                .map(|status| (status.output(), Some(status.analysis())))
+                .map(|status| (status.output(), Some(status.analysis()), None))
+                .map_err(Into::into),
+            (Self::Semantic(session), Artifacts::Semantic(output)) => session
+                .check_output(output, true)
+                .map(|status| (status.output(), status.analysis(), Some(status.semantic())))
                 .map_err(Into::into),
             _ => unreachable!("generation and publication use the same sidecar request"),
         }
@@ -150,6 +195,14 @@ impl Publication {
                 }
                 .map_err(Into::into)
             }
+            (Self::Semantic(session), Artifacts::Semantic(output)) => {
+                if session.output_path().is_some() {
+                    session.publish_output(output)
+                } else {
+                    session.write_stdout(output, &mut std::io::stdout())
+                }
+                .map_err(Into::into)
+            }
             _ => unreachable!("generation and publication use the same sidecar request"),
         }
     }
@@ -158,6 +211,7 @@ impl Publication {
 enum Artifacts {
     Rust(GeneratedArtifact),
     Analysis(AnalysisOutput),
+    Semantic(Box<SelectionOutput>),
 }
 
 impl Artifacts {
@@ -165,13 +219,29 @@ impl Artifacts {
         match self {
             Self::Rust(output) => output,
             Self::Analysis(output) => output.analyzed().generated(),
+            Self::Semantic(output) => output.selected().generated(),
         }
     }
 }
 
-fn reject(request: Request, analysis: Option<PathBuf>, failure: CliOperationFailure) -> CliOutcome {
+fn reject(
+    request: Request,
+    analysis: Option<PathBuf>,
+    semantic: Option<PathBuf>,
+    failure: CliOperationFailure,
+) -> CliOutcome {
     let mut report = GenerationReport::empty();
     report.push_error(failure.code().as_str(), None, failure.message().to_owned());
+    if let Some(path) = semantic {
+        let mut request = request.with_semantic_manifest(path);
+        if let Some(path) = analysis {
+            request = request.with_analysis(path);
+        }
+        let outcome: CliOutcome = request
+            .reject_with_report(failure.semantic_publication(), report)
+            .into();
+        return outcome.with_primary(failure);
+    }
     let outcome: CliOutcome = match analysis {
         Some(path) => request
             .with_analysis(path)
@@ -227,6 +297,7 @@ pub(crate) fn run(
     write_if_changed: bool,
     analysis: AnalysisArgs,
     options: pyo3_bindgen::GenerationOptions,
+    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
 ) -> CliOutcome {
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
@@ -240,6 +311,7 @@ pub(crate) fn run(
         output_requested = args.output.is_some() || args.output_dir.is_some(),
         report_requested = args.report.is_some(),
         analysis_requested = analysis.analysis.is_some(),
+        semantic_requested = analysis.semantic_manifest.is_some(),
         precision_requested = analysis.precision_budget.is_some(),
     );
     let _entered = span.enter();
@@ -251,6 +323,7 @@ pub(crate) fn run(
         write_if_changed,
         analysis,
         options,
+        selection,
     );
     span.record("operation_id", outcome.operation_id());
     let code = outcome
@@ -293,6 +366,7 @@ fn run_inner(
     write_if_changed: bool,
     analysis: AnalysisArgs,
     options: pyo3_bindgen::GenerationOptions,
+    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
 ) -> CliOutcome {
     let output = match args.output_target() {
         Ok(output) => output,
@@ -300,6 +374,7 @@ fn run_inner(
             return reject(
                 Request::new(args.ir, None, args.report, args.check),
                 analysis.analysis,
+                analysis.semantic_manifest,
                 OperationFailure::new(OperationCode::InvalidArguments, message).into(),
             );
         }
@@ -320,6 +395,7 @@ fn run_inner(
         return reject(
             request,
             analysis.analysis,
+            analysis.semantic_manifest,
             OperationFailure::new(
                 OperationCode::InvalidArguments,
                 format!("{flag} requires --output or --output-dir"),
@@ -329,16 +405,39 @@ fn run_inner(
     }
     let policy = match analysis.policy() {
         Ok(policy) => policy,
-        Err(failure) => return reject(request, analysis.analysis, failure),
+        Err(failure) => {
+            return reject(
+                request,
+                analysis.analysis,
+                analysis.semantic_manifest,
+                failure,
+            );
+        }
     };
     let sidecar = analysis.analysis.is_some();
-    let mut publication = match Publication::start(request, analysis.analysis) {
-        Ok(publication) => publication,
-        Err(outcome) => return outcome,
-    };
+    let semantic = analysis.semantic_manifest.is_some();
+    let mut publication =
+        match Publication::start(request, analysis.analysis, analysis.semantic_manifest) {
+            Ok(publication) => publication,
+            Err(outcome) => return outcome,
+        };
     let mut config = args.config();
     config.strict_completeness = strict;
     let mut codegen = Codegen::new(config).with_generation_options(options);
+    if let Some(selection) = selection {
+        codegen = match codegen.with_selection(selection) {
+            Ok(codegen) => codegen,
+            Err(error) => {
+                return publication.fail(
+                    GenerationReport::empty(),
+                    OperationFailure::new(OperationCode::InvalidArguments, error.to_string())
+                        .into(),
+                    "invalid_arguments",
+                    None,
+                );
+            }
+        };
+    }
     let mut input = None;
     if let Some(target) = publication.ir_target() {
         let snapshot = match input::read_external_schema_snapshot(&publication, max_ir_bytes) {
@@ -425,7 +524,41 @@ fn run_inner(
                 };
         }
     }
-    let generated = if sidecar {
+    let generated = if semantic {
+        let mut options = SelectionOutputOptions::default();
+        if sidecar {
+            let mut analysis_options = AnalysisOutputOptions::default();
+            if let Some(maximum) = analysis.max_analysis_bytes {
+                analysis_options = analysis_options.with_max_bytes(maximum);
+            }
+            options = options.with_analysis(analysis_options);
+        }
+        if let Some(policy) = policy {
+            options = options.with_precision(policy);
+        }
+        if let Some(input) = input.as_ref() {
+            match input.capture_metadata.producer_assessment() {
+                Ok(producer) => options = options.with_producer(producer),
+                Err(message) => {
+                    return publication.fail(
+                        GenerationReport::empty(),
+                        OperationFailure::new(OperationCode::GenerationFailed, message).into(),
+                        "generation_failed",
+                        None,
+                    );
+                }
+            }
+        }
+        codegen
+            .generate_artifact_with_selection_output(options)
+            .map(|output| Artifacts::Semantic(Box::new(output)))
+            .map_err(|failure| {
+                (
+                    generation_failure(failure.code(), failure.report(), failure.to_string()),
+                    failure.report().clone(),
+                )
+            })
+    } else if sidecar {
         let mut options = AnalysisOutputOptions::default();
         if let Some(maximum) = analysis.max_analysis_bytes {
             options = options.with_max_bytes(maximum);
@@ -509,7 +642,7 @@ fn run_inner(
     };
     if args.check {
         match publication.check(&artifacts) {
-            Ok((rust, sidecar)) => {
+            Ok((rust, sidecar, semantic)) => {
                 if rust == ArtifactStatus::Drifted {
                     report.push_error(
                         "output_drift",
@@ -526,8 +659,21 @@ fn run_inner(
                         "generated analysis output drift detected",
                     );
                 }
+                if semantic == Some(ArtifactStatus::Drifted) {
+                    report.push_error(
+                        "semantic_manifest_drift",
+                        publication
+                            .semantic_path()
+                            .map(|path| path.display().to_string()),
+                        "generated semantic manifest drift detected",
+                    );
+                }
                 let code = if rust == ArtifactStatus::Drifted {
                     Some(OperationCode::OutputCheckFailed.into())
+                } else if semantic == Some(ArtifactStatus::Drifted) {
+                    Some(CliOperationCode::SemanticPublication(
+                        SemanticOperationCode::CheckFailed,
+                    ))
                 } else if sidecar == Some(ArtifactStatus::Drifted) {
                     Some(CliOperationCode::Publication(
                         AnalysisOperationCode::CheckFailed,

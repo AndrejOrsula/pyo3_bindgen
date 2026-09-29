@@ -1,0 +1,1564 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pyo3_bindgen semantic manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "generator_version",
+    "requested",
+    "selected_model",
+    "effective_features",
+    "acquisition",
+    "source",
+    "operation_id",
+    "rust",
+    "interfaces",
+    "wrappers",
+    "enums",
+    "properties",
+    "callables",
+    "builders",
+    "exports",
+    "aliases",
+    "selection",
+    "precision",
+    "producer"
+  ],
+  "properties": {
+    "generator_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requested": {
+      "$ref": "#/$defs/profile"
+    },
+    "selected_model": {
+      "enum": [
+        "single",
+        "flat",
+        "deduplicated"
+      ]
+    },
+    "effective_features": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "numpy",
+          "num-complex",
+          "limited-api",
+          "pypy",
+          "graalpy",
+          "free-threaded",
+          "python>=3.8",
+          "python>=3.9",
+          "python>=3.10",
+          "python>=3.11",
+          "python>=3.12",
+          "python>=3.13",
+          "python>=3.14"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "acquisition": {
+      "$ref": "#/$defs/acquisition"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "operation_id": {
+      "type": "string",
+      "pattern": "^op:fnv1a64:[0-9a-f]{16}$"
+    },
+    "rust": {
+      "$ref": "#/$defs/rust"
+    },
+    "interfaces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/interface"
+      }
+    },
+    "wrappers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/wrapper"
+      }
+    },
+    "enums": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/enum"
+      }
+    },
+    "properties": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/property"
+      }
+    },
+    "callables": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/callable"
+      }
+    },
+    "builders": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/builder"
+      }
+    },
+    "exports": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/export"
+      }
+    },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/alias"
+      }
+    },
+    "selection": {
+      "$ref": "#/$defs/selection"
+    },
+    "precision": {
+      "$ref": "#/$defs/precision"
+    },
+    "producer": {
+      "$ref": "#/$defs/producer"
+    }
+  },
+  "$defs": {
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "traverse_submodules",
+        "generate_preludes",
+        "generate_imports",
+        "generate_classes",
+        "generate_enums",
+        "enum_raw_fallback_paths",
+        "enum_ir_class_fallback",
+        "enum_ir_string_backed",
+        "generate_type_vars",
+        "generate_functions",
+        "generate_properties",
+        "generate_docs",
+        "generate_provenance",
+        "blocklist_names",
+        "include_private",
+        "deduplicate_inherited_members",
+        "generate_inherent_forwarders",
+        "lenient_external_ir",
+        "generate_dependencies",
+        "strict_completeness",
+        "suppress_python_stdout",
+        "suppress_python_stderr"
+      ],
+      "properties": {
+        "traverse_submodules": {
+          "type": "boolean"
+        },
+        "generate_preludes": {
+          "type": "boolean"
+        },
+        "generate_imports": {
+          "type": "boolean"
+        },
+        "generate_classes": {
+          "type": "boolean"
+        },
+        "generate_enums": {
+          "type": "boolean"
+        },
+        "enum_raw_fallback_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "enum_ir_class_fallback": {
+          "type": "boolean"
+        },
+        "enum_ir_string_backed": {
+          "type": "boolean"
+        },
+        "generate_type_vars": {
+          "type": "boolean"
+        },
+        "generate_functions": {
+          "type": "boolean"
+        },
+        "generate_properties": {
+          "type": "boolean"
+        },
+        "generate_docs": {
+          "type": "boolean"
+        },
+        "generate_provenance": {
+          "type": "boolean"
+        },
+        "blocklist_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "include_private": {
+          "type": "boolean"
+        },
+        "deduplicate_inherited_members": {
+          "type": "boolean"
+        },
+        "generate_inherent_forwarders": {
+          "type": "boolean"
+        },
+        "lenient_external_ir": {
+          "type": "boolean"
+        },
+        "generate_dependencies": {
+          "type": "boolean"
+        },
+        "strict_completeness": {
+          "type": "boolean"
+        },
+        "suppress_python_stdout": {
+          "type": "boolean"
+        },
+        "suppress_python_stderr": {
+          "type": "boolean"
+        }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "roots",
+        "referenced_types",
+        "config",
+        "call_builders"
+      ],
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "referenced_types": {
+          "enum": [
+            "include",
+            "dynamic"
+          ]
+        },
+        "config": {
+          "$ref": "#/$defs/config"
+        },
+        "call_builders": {
+          "type": "boolean"
+        }
+      }
+    },
+    "acquisition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "complete",
+        "source_kind",
+        "provenance"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "source_kind": {
+          "enum": [
+            "live",
+            "external_ir"
+          ]
+        },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_hashes",
+        "transport_sha256",
+        "transport_bytes"
+      ],
+      "properties": {
+        "input_hashes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "hash"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "hash": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "transport_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transport_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "rust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "visibility",
+        "ty",
+        "docs"
+      ],
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "ty": {
+          "type": "string"
+        },
+        "docs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "variant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "discriminant",
+        "fields",
+        "tuple_shape",
+        "docs"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "discriminant": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/field"
+          }
+        },
+        "tuple_shape": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "docs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "interface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "visibility",
+        "signature",
+        "docs",
+        "exposure",
+        "fields",
+        "tuple_shape",
+        "value",
+        "variants",
+        "derives",
+        "repr",
+        "impl_self",
+        "impl_trait",
+        "supertraits",
+        "target"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "module",
+            "trait",
+            "trait_fn",
+            "trait_type",
+            "trait_const",
+            "impl",
+            "impl_fn",
+            "impl_type",
+            "impl_const",
+            "fn",
+            "struct",
+            "enum",
+            "const",
+            "static",
+            "type_alias",
+            "use"
+          ]
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "signature": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "docs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exposure": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/field"
+          }
+        },
+        "tuple_shape": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/variant"
+          }
+        },
+        "derives": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "repr": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "impl_self": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "impl_trait": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supertraits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "wrapper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_path",
+        "rust_path",
+        "direct_bases",
+        "ancestors",
+        "hierarchy_complete",
+        "actual_supertraits"
+      ],
+      "properties": {
+        "python_path": {
+          "type": "string"
+        },
+        "rust_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direct_bases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ancestors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hierarchy_complete": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_supertraits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "enum_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "is_flag",
+        "is_open",
+        "string_backed",
+        "plain_mirror",
+        "variants",
+        "aliases"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "Enum",
+            "IntEnum",
+            "StrEnum"
+          ]
+        },
+        "is_flag": {
+          "type": "boolean"
+        },
+        "is_open": {
+          "type": "boolean"
+        },
+        "string_backed": {
+          "type": "boolean"
+        },
+        "plain_mirror": {
+          "type": "boolean"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "py_name",
+              "value_repr"
+            ],
+            "properties": {
+              "py_name": {
+                "type": "string"
+              },
+              "value_repr": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "py_name",
+              "target_py_name",
+              "value_repr"
+            ],
+            "properties": {
+              "py_name": {
+                "type": "string"
+              },
+              "target_py_name": {
+                "type": "string"
+              },
+              "value_repr": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "enum": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_path",
+        "rust_path",
+        "kind",
+        "string_backed",
+        "variants",
+        "aliases",
+        "value_semantics",
+        "repr",
+        "ordered",
+        "source"
+      ],
+      "properties": {
+        "python_path": {
+          "type": "string"
+        },
+        "rust_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "Enum",
+            "IntEnum",
+            "StrEnum",
+            "Flag",
+            "IntFlag",
+            "unknown"
+          ]
+        },
+        "string_backed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "python_name",
+              "rust_name",
+              "value_repr",
+              "discriminant"
+            ],
+            "properties": {
+              "python_name": {
+                "type": "string"
+              },
+              "rust_name": {
+                "type": "string"
+              },
+              "value_repr": {
+                "type": "string"
+              },
+              "discriminant": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "python_name",
+              "rust_name",
+              "target_python_name",
+              "target_rust_name",
+              "value_repr"
+            ],
+            "properties": {
+              "python_name": {
+                "type": "string"
+              },
+              "rust_name": {
+                "type": "string"
+              },
+              "target_python_name": {
+                "type": "string"
+              },
+              "target_rust_name": {
+                "type": "string"
+              },
+              "value_repr": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "value_semantics": {
+          "enum": [
+            "flag_value_newtype",
+            "named_enum",
+            "class_wrapper"
+          ]
+        },
+        "repr": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ordered": {
+          "type": "boolean"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/enum_source"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "property": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_path",
+        "getters",
+        "setters",
+        "mutable",
+        "exposures"
+      ],
+      "properties": {
+        "python_path": {
+          "type": "string"
+        },
+        "getters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "setters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mutable": {
+          "type": "boolean"
+        },
+        "exposures": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ordinal",
+        "original_ordinal",
+        "python_name",
+        "rust_name",
+        "kind",
+        "has_default"
+      ],
+      "properties": {
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "original_ordinal": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "python_name": {
+          "type": "string"
+        },
+        "rust_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "PositionalOnly",
+            "PositionalOrKeyword",
+            "VarPositional",
+            "KeywordOnly",
+            "VarKeyword",
+            "synthetic"
+          ]
+        },
+        "has_default": {
+          "type": "boolean"
+        }
+      }
+    },
+    "callable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_path",
+        "kind",
+        "signature_readable",
+        "parameters",
+        "rust_paths",
+        "source_member",
+        "exposures"
+      ],
+      "properties": {
+        "python_path": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "function",
+            "method",
+            "closure",
+            "instance_method",
+            "class_method",
+            "static_method",
+            "constructor",
+            "callable",
+            "unknown"
+          ]
+        },
+        "signature_readable": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "rust_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source_member": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exposures": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "builder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rust_type",
+        "path",
+        "visibility",
+        "entry_functions",
+        "setters",
+        "call",
+        "exposures",
+        "python_path",
+        "source_member",
+        "class",
+        "dispatcher",
+        "parameters"
+      ],
+      "properties": {
+        "rust_type": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "entry_functions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "setters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "call": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exposures": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "python_path": {
+          "type": "string"
+        },
+        "source_member": {
+          "type": "string"
+        },
+        "class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dispatcher": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "python_name",
+              "kind",
+              "has_default",
+              "required"
+            ],
+            "properties": {
+              "python_name": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "PositionalOnly",
+                  "PositionalOrKeyword",
+                  "VarPositional",
+                  "KeywordOnly",
+                  "VarKeyword"
+                ]
+              },
+              "has_default": {
+                "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "export": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "target",
+        "kind",
+        "rust_path"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "import",
+            "prelude"
+          ]
+        },
+        "rust_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "alias": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_path",
+        "path",
+        "visibility",
+        "target",
+        "docs"
+      ],
+      "properties": {
+        "python_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "docs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "retained",
+        "causes",
+        "fallbacks"
+      ],
+      "properties": {
+        "retained": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "symbol",
+              "extent"
+            ],
+            "properties": {
+              "symbol": {
+                "type": "string"
+              },
+              "extent": {
+                "enum": [
+                  "structure",
+                  "surface"
+                ]
+              }
+            }
+          }
+        },
+        "causes": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "symbol",
+                  "extent",
+                  "cause",
+                  "from",
+                  "from_extent",
+                  "edge"
+                ],
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "extent": {
+                    "enum": [
+                      "structure",
+                      "surface"
+                    ]
+                  },
+                  "cause": {
+                    "const": "root"
+                  },
+                  "from": {
+                    "type": "null"
+                  },
+                  "from_extent": {
+                    "type": "null"
+                  },
+                  "edge": {
+                    "type": "null"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "symbol",
+                  "extent",
+                  "cause",
+                  "from",
+                  "from_extent",
+                  "edge"
+                ],
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "extent": {
+                    "enum": [
+                      "structure",
+                      "surface"
+                    ]
+                  },
+                  "cause": {
+                    "const": "dependency"
+                  },
+                  "from": {
+                    "type": "string"
+                  },
+                  "from_extent": {
+                    "enum": [
+                      "structure",
+                      "surface"
+                    ]
+                  },
+                  "edge": {
+                    "enum": [
+                      "alias",
+                      "ancestor",
+                      "export",
+                      "inherited_member",
+                      "owner",
+                      "scope_member",
+                      "shadow",
+                      "type_reference"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source",
+              "target",
+              "reason"
+            ],
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "not_selected",
+                  "disabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "precision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "affected_positions",
+        "omitted_targets",
+        "fallbacks"
+      ],
+      "properties": {
+        "affected_positions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "omitted_targets": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "position",
+              "target",
+              "reason"
+            ],
+            "properties": {
+              "position": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "symbol",
+                  "symbol_kind",
+                  "kind"
+                ],
+                "properties": {
+                  "symbol": {
+                    "type": "string"
+                  },
+                  "symbol_kind": {
+                    "enum": [
+                      "function",
+                      "method",
+                      "closure",
+                      "property",
+                      "type_alias"
+                    ]
+                  },
+                  "kind": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "ordinal"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "parameter",
+                              "synthetic_parameter"
+                            ]
+                          },
+                          "ordinal": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "return",
+                              "getter",
+                              "setter",
+                              "setter_result",
+                              "type_alias"
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              "target": {
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "not_selected",
+                  "disabled"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "source_complete",
+        "representation_complete",
+        "schema_sha256"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "not_supplied",
+            "absent",
+            "unsupported",
+            "invalid",
+            "schema_mismatch",
+            "recognized"
+          ]
+        },
+        "source_complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "representation_complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "schema_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "recognized"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_complete": {
+                "type": "boolean"
+              },
+              "representation_complete": {
+                "type": "boolean"
+              },
+              "schema_sha256": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source_complete": {
+                "type": "null"
+              },
+              "representation_complete": {
+                "type": "null"
+              },
+              "schema_sha256": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "generator_version": "0.6.0",
+  "requested": {
+    "roots": [
+      "api"
+    ],
+    "referenced_types": "include",
+    "config": {
+      "traverse_submodules": true,
+      "generate_preludes": true,
+      "generate_imports": true,
+      "generate_classes": true,
+      "generate_enums": true,
+      "enum_raw_fallback_paths": [],
+      "enum_ir_class_fallback": false,
+      "enum_ir_string_backed": false,
+      "generate_type_vars": true,
+      "generate_functions": true,
+      "generate_properties": true,
+      "generate_docs": true,
+      "generate_provenance": true,
+      "blocklist_names": [],
+      "include_private": false,
+      "deduplicate_inherited_members": true,
+      "generate_inherent_forwarders": true,
+      "lenient_external_ir": false,
+      "generate_dependencies": false,
+      "strict_completeness": false,
+      "suppress_python_stdout": true,
+      "suppress_python_stderr": true
+    },
+    "call_builders": false
+  },
+  "selected_model": "single",
+  "effective_features": [
+    "python>=3.8"
+  ],
+  "acquisition": {
+    "complete": true,
+    "source_kind": "external_ir",
+    "provenance": []
+  },
+  "producer": {
+    "status": "absent",
+    "source_complete": null,
+    "representation_complete": null,
+    "schema_sha256": null
+  },
+  "source": {
+    "input_hashes": [],
+    "transport_sha256": null,
+    "transport_bytes": null
+  },
+  "operation_id": "op:fnv1a64:0000000000000002",
+  "rust": {
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "bytes": 200
+  },
+  "interfaces": [
+    {
+      "path": "api::keep",
+      "kind": "fn",
+      "visibility": "pub",
+      "signature": "pub fn keep(value: u64) -> i64",
+      "docs": [
+        "Existing documentation."
+      ],
+      "exposure": [],
+      "fields": [],
+      "tuple_shape": null,
+      "value": null,
+      "variants": [],
+      "derives": [],
+      "repr": null,
+      "impl_self": null,
+      "impl_trait": null,
+      "supertraits": [],
+      "target": null
+    }
+  ],
+  "wrappers": [],
+  "enums": [],
+  "properties": [],
+  "callables": [
+    {
+      "python_path": "api.keep",
+      "kind": "function",
+      "signature_readable": true,
+      "parameters": [
+        {
+          "ordinal": 0,
+          "original_ordinal": 0,
+          "python_name": "value",
+          "rust_name": "value",
+          "kind": "PositionalOrKeyword",
+          "has_default": true
+        }
+      ],
+      "rust_paths": [
+        "api::keep"
+      ],
+      "source_member": null,
+      "exposures": []
+    }
+  ],
+  "builders": [],
+  "exports": [],
+  "aliases": [],
+  "selection": {
+    "retained": [
+      {
+        "symbol": "api",
+        "extent": "surface"
+      }
+    ],
+    "causes": [
+      {
+        "symbol": "api",
+        "extent": "surface",
+        "cause": "root",
+        "from": null,
+        "from_extent": null,
+        "edge": null
+      }
+    ],
+    "fallbacks": []
+  },
+  "precision": {
+    "affected_positions": 0,
+    "omitted_targets": 0,
+    "fallbacks": []
+  }
+}

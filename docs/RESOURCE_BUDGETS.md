@@ -102,6 +102,36 @@ The boundaries are:
   or `ResourceKind` variant changes: `analysis_byte_limit_exceeded` has its own typed
   attempted-size/limit receipt. Existing wall/RSS failures keep their typed generation
   errors. Filesystem publication remains outside generation tracking.
+- **Selected generation:** The opt-in selection route
+  retains all ordinary source definitions/depth/model checks. Roots and derived
+  source inventories, candidate projections, closure states, reference edges and
+  finite predecessor explanations have independent `max_model_nodes` accounting.
+  Check before insertion or bulk copying and checkpoint wall/RSS at entry, every
+  128 visits and completion. Inventory uses validation/normalization phases;
+  candidate work and semantic results use emission. Each candidate has its own
+  derived counter; both share the terminal wall/RSS tracker. A candidate-specific
+  structural/output failure may allow another candidate to win. Wall/RSS and
+  unavailable resource measurements fail the operation even if another candidate
+  is valid. Persistent selected namespaces, member caches and replay visits have
+  their own model-node counter; they share the original terminal start time and
+  RSS baseline. These counters measure cumulative derived work and table entries,
+  including repeated projection passes, rather than peak live allocation.
+  Registration-time root construction and live sidecar acquisition stay
+  outside the terminal budget, as for ordinary source and capture observations;
+  their complete retained cardinality is checked before terminal copying.
+  The winner's semantic result has separate bounded construction and deterministic
+  encoding. Its compact JSON bytes have an independent inclusive 64 MiB ceiling,
+  checked before buffer growth; serialization and artifact hashing checkpoint at
+  most every 64 KiB. These are work/shape and serialized-byte limits, not an allocator cap.
+  Public budget fields, defaults and resource variants remain unchanged.
+- **Semantic comparison:** This separate read-only operation uses `ComparisonOptions`,
+  not a new generation budget. Defaults cap each input at 64 MiB and one million
+  JSON nodes including object keys, retained changes at 100,000, and encoded output
+  at 64 MiB including its newline. Callers may lower limits. The parser rejects
+  duplicate keys and keeps serde_json's recursion bound. Change payload sizes are
+  measured before retaining clones; final human/JSON output is checked before
+  delivery. These are cooperative input/work/output bounds, not wall-time or RSS
+  measurements and not whole-process isolation.
 - **RSS:** The peak-RSS baseline is sampled when terminal generation starts, after pre-generation
   source loading and external-IR decoding/materialization. The delta therefore measures later
   process high-water growth from work performed inside terminal generation. A live module may have

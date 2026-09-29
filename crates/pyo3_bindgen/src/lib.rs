@@ -143,7 +143,9 @@ pub mod publication;
 
 pub use pyo3_bindgen_engine::analysis;
 pub use pyo3_bindgen_engine::capture;
+pub use pyo3_bindgen_engine::comparison;
 pub use pyo3_bindgen_engine::environment;
+pub use pyo3_bindgen_engine::selection;
 
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
@@ -180,6 +182,7 @@ pub use pyo3_bindgen_engine::{
 pub use pyo3_bindgen_engine::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
+    inject_semantic_publication_failure_once,
 };
 
 #[cfg(windows)]
