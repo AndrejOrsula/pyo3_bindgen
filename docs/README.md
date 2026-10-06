@@ -9,5 +9,6 @@
 - [Schema migration pointer](EXTERNAL_IR_SCHEMA_ADDITIONS.md): retained downstream link; definitions live in the IR contract.
 
 Repository entry points: [README](../README.md), ,
-[package map](../crates/README.md), [security policy](../SECURITY.md).
+[package map](../crates/README.md), [security policy](../SECURITY.md),
+[browser playground](../examples/playground/README.md).
 Code/tests govern behavior. Update contracts with implementation. Run `scripts/check-docs.sh` after documentation changes.

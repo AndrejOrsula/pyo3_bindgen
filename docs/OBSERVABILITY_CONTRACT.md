@@ -15,68 +15,50 @@ cache key guarantee, or authorization token. Early failures may use
 
 The ID is a correlation fingerprint, not an authorization or cryptographic integrity token.
 Identical source/config operations share an ID. It appears in generation/source/candidate traces,
-the additive `GenerationReport.operation_id`, CLI lifecycle events, and publication events. Failures
+the `GenerationReport.operation_id` field, CLI lifecycle events, and publication events. Failures
 before normalized source identity exists use `operation_id="unavailable"`; no second random ID is
 invented. Generated Rust bytes and provenance constants never contain the operation ID.
 
-The opt-in observed-analysis API derives the ID from a canonical JSON seed that
-contains the default seed as `generation`, mode
-`observed`, effective generator/interpreter feature flags, and the retained
-annotation observations. Callable observations serialize as sorted key/value
-pairs; other observation maps have sorted string keys. Vector order is preserved,
-including roots and original signature slots. Set-like Config vectors are sorted and deduplicated. No Python object, arbitrary repr, timing, resource limit,
-delivery destination, or publication mode enters this projection. Effective flags
-include NumPy/complex, limited API, interpreter implementation, free-threading and
-the compiled Python-version boundaries; internal publication test hooks are excluded.
-Serialization streams into the hash under the existing operation timer/RSS checks.
-The observations include the live ownership-acquisition option and its retained
-owner map. This distinguishes explicit pre-registration analysis opt-in even when
-existing adaptive acquisition would have observed the same owners.
+Observed analysis, enabled call builders, and symbol selection derive the ID from a
+canonical JSON seed that contains the default seed as `generation`, mode `observed`, effective
+generator/interpreter feature flags, and the retained annotation observations. Callable
+observations serialize as sorted key/value pairs; other observation maps have sorted
+string keys. Vector order is preserved, including roots and original signature slots.
+Set-like Config vectors are sorted and deduplicated. No Python object, arbitrary
+repr, timing, resource limit, delivery destination, or publication mode enters this
+projection. Effective flags include NumPy/complex, limited API, interpreter
+implementation, free-threading and the compiled Python-version boundaries; internal
+publication test hooks are excluded. Serialization streams into the hash under the
+operation timer/RSS checks. The observations include the live ownership-acquisition
+option and its retained owner map, so an explicit pre-registration analysis opt-in is
+distinguishable even when adaptive acquisition would observe the same owners.
 
-The committed precision extension appends a `precision` seed member only when a policy
-is supplied; omission preserves the analysis-only byte projection.
-The member contains the inclusive maximum, lexically sorted/deduplicated reason
-codes and sorted/deduplicated symbol patterns. Policy changes are identifiable
-even when canonical Rust is unchanged. Invalid policy construction precedes an
-operation; unmatched-filter and limit failures retain the derived ID. Their
-stable failure kinds are `precision_empty_selection` and
-`precision_limit_exceeded`. Policy evaluation emits bounded position/count/limit
-fields; raw symbol patterns remain human/debug details, never stable telemetry
-labels. Discovery completeness retains its original meaning on these failures.
+Optional members follow in this order and are omitted when absent:
 
-The builder option uses the same observation-based identity even when no
-analysis result is requested. Append `generation_options: {"call_builders": true}`
-after the optional precision member only when builders are enabled. Default/false
-options omit this member: ordinary generation keeps the default seed, and existing observed analysis/precision keep their
-exact projection. Include helper bytes
-in the ordinary generated-Rust hash, never in source fingerprints. Sidecars expose
-the enabled option separately; configuring emission alone adds no Python reads.
+- `precision`, only when a policy is supplied: the inclusive maximum, sorted/deduplicated
+  reason codes, and sorted/deduplicated symbol patterns. Policy changes are identifiable
+  even when canonical Rust is unchanged.
+- `generation_options: {"call_builders": true}`, only when builders are enabled. Helper
+  bytes enter the generated-Rust hash, never source fingerprints.
+- `selection`, only when symbol selection is requested: the
+  sorted/deduplicated requested roots, and `referenced_types` (`include` or `dynamic`).
 
-Analysis sidecar serialization keeps that same identity: requesting sidecar bytes and choosing
-their byte limit change delivery, not source semantics. The document's Rust SHA-256
-is a separate content-integrity association. The new stable generation failure kind
-`analysis_byte_limit_exceeded` retains the operation ID and precedes successful
-completion or warnings. Generation completes only after requested serialization
-and its final resource checkpoint succeed; no raw annotation text enters INFO events.
+Default generation without these options keeps the default seed. Invalid policy construction precedes
+an operation; unmatched-filter, precision-limit, and sidecar byte-limit failures retain
+the derived ID. Requesting sidecar bytes or choosing their byte limit changes delivery,
+not identity; the sidecar's Rust SHA-256 is a separate content-integrity association.
+Generation completes only after requested serialization and its final resource
+checkpoint succeed. Raw symbol patterns, filters, annotation text, and JSON are never
+stable telemetry fields. Stable failure codes are owned by the
+[policy matrix](CONFIG_CLI_POLICY_MATRIX.md#process-analysis-controls).
 
-Coordinated sidecar delivery preserves that identity. Its additional target kind
-is `analysis`; lock and revalidation summaries include the requested analysis
-path. Analysis publication uses the `pyo3_bindgen.publication.analysis` span and
-an `analysis publication completed` event with operation ID, outcome,
-bytes/hash and durability when delivery is visible. Stable failure codes are
-`analysis_check_failed`, `analysis_write_failed`, `analysis_publication_uncertain`
-and `analysis_durability_failed`; identity rejection retains
-`artifact_revalidation_failed`. Human paths and raw JSON remain outside stable
-telemetry fields. New typed outcomes retain analysis receipts; legacy conversion
-keeps exit classification but uses the corresponding coarse output failure code.
-
-Process analysis controls preserve these identities and use the same CLI lifecycle
-events. Opted-in spans add `analysis_requested` and `precision_requested` booleans.
-Completion/failure codes retain `invalid_precision_policy`,
-`precision_empty_selection`, `precision_limit_exceeded`,
-`analysis_byte_limit_exceeded` and the four analysis delivery codes. Raw filters,
-annotation text and JSON are not stable fields. Syntax/dependency rejection still
-belongs to parser dispatch. Semantic policy failures are ordinary operation
+Analysis and semantic-manifest delivery preserve the operation identity, add target
+kinds `analysis` and `semantic`, and include the requested path in lock and revalidation
+summaries. Their stable failure codes are owned by the policy matrix
+([analysis](CONFIG_CLI_POLICY_MATRIX.md#coordinated-analysis-delivery),
+[semantic manifest](CONFIG_CLI_POLICY_MATRIX.md#coordinated-semantic-manifest-delivery)). Process analysis
+controls use the same CLI lifecycle events; opted-in spans add `analysis_requested` and
+`precision_requested` booleans. Precision-policy failures are ordinary operation
 failures; a durable recovery report alone does not make them partial publication.
 
 Derivation precedes emission, so the opted-in report, traces and detailed failure
@@ -89,45 +71,14 @@ custom `BindingSource` acquisition may precede any operation ID.
 
 `Codegen::generate_artifact_with_report_detailed` returns `GeneratedArtifactFailure` so failures
 after identity derivation retain that ID in a failure report. The CLI uses this detailed boundary;
-the compatibility `generate_artifact_with_report` method continues to return only
-`PyBindgenError`.
+the compatibility `generate_artifact_with_report` method returns only `PyBindgenError`.
 
 ## Event catalog
 
-Capture uses its own `pyo3_bindgen.capture` span. `capture completed` carries
-source/representation/combined completeness, loss and
-discovery-observation counts, canonical schema SHA-256 and raw envelope SHA-256
-and byte count. `capture failed` carries only the stable failure code:
-`capture_failed`, `capture_incomplete`, `capture_byte_limit_exceeded`,
-`resource_limit_exceeded` or `resource_measurement_unavailable`. Capture never
-claims a normalized Rust operation ID or emits `generation completed`. Raw
-metadata, provenance, annotation text, Python paths and exceptions are not stable
-capture event fields. Completion follows successful serialization and final
-resource checks. CLI/publication correlation follows the separate process span below.
-
-Text primary publication uses the existing generic output events and exact text
-byte count/artifact hash. It neither derives a Rust operation ID nor emits a
-generation event. Without an observed generation report, the existing operation
-ID field remains `unavailable`; the capture CLI parent span carries its
-separate capture identity. The artifact's raw SHA-256 remains distinct from the
-ordinary receipt hash.
-
-The capture process uses `pyo3_bindgen.cli.capture` with bounded requested-module
-count, partial/check/conditional/file-output flags and the raw `capture_sha256`
-field once serialization succeeds. `CLI capture completed` and `CLI capture failed` carry exit class and stable operation code. The span nests acquisition,
-capture and generic text-publication events. It never assigns a Rust operation
-ID; raw module arguments, package metadata and provenance are absent from its
-stable fields. Completion follows accepted delivery/check, not serialization
-alone.
-
-Replay interpretation emits bounded events under
-`pyo3_bindgen_cli::capture_replay`. Recognized metadata exposes source and
-representation completeness, grouped observation/loss counts and the checked
-schema digest. Invalid, unsupported or mismatched metadata exposes a stable
-warning code and unknown producer completeness. The application's default filter
-enables warnings for this target alongside existing engine warnings; an explicit
-`RUST_LOG` remains authoritative. Report diagnostics retain the same distinctions
-without replacing the actual generation-completeness fields or identities.
+Capture, capture-process, and text-publication events never derive a Rust operation ID
+or emit `generation completed`; without an observed generation report the operation ID
+field is `unavailable`. Raw module arguments, metadata, provenance, annotation text,
+Python paths, and exceptions are not stable fields.
 
 | Event/span | Stable bounded fields |
 |---|---|
@@ -160,8 +111,7 @@ typed partial publication (exit class 3).
 
 ANSI is enabled only when stderr is a terminal and `NO_COLOR` is absent. `NO_COLOR` always disables
 color. Non-terminal stderr is never colored; `FORCE_COLOR` is ignored. Generated stdout and typed
-error protocol output are uncolored. Tests remove ambient color variables and verify the non-TTY
-contract directly.
+error protocol output are uncolored.
 
 No OpenTelemetry, metrics, or exporter dependency is included because no in-scope collector consumes
 one. Applications embedding the engine remain free to install their own subscriber.
@@ -169,8 +119,8 @@ one. Applications embedding the engine remain free to install their own subscrib
 ## Environment diagnosis
 
 Doctor is not a generation operation and creates no operation ID or generation
-report. Its application span is `pyo3_bindgen.cli.doctor` with an initialization-requested boolean and requested module count. Completion retains
-exit class and aggregate warning/error counts. Raw environment values, executable
+report. Its application span is `pyo3_bindgen.cli.doctor` with an initialization-requested boolean and requested module count. `doctor completed`
+carries exit class and aggregate warning/error counts. Raw environment values, executable
 paths, module names, captured output and exception details are diagnostic payloads,
 not stable telemetry labels. The default inspection emits no live-generation or
 publication events; only the application installs a subscriber.

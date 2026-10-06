@@ -89,8 +89,7 @@ inclusion default; `roots()` and `referenced_types()` inspect the requested valu
 including external IR. Replacing options before registration is allowed; late
 activation fails. Root validation and metering occur during terminal generation.
 The process CLI uses repeatable `--root` and `--referenced-types include|dynamic`.
-Reusable `Args`, `Config`, budget/report/artifact structs and existing exhaustive
-enums remain compatible. Macros keep their existing full-generation behavior.
+Macros always generate the full surface.
 
 Roots are exact qualified Python lookup names. Duplicates and permutations have
 the same canonical selection identity. An explicitly empty set is an error;
@@ -109,26 +108,17 @@ local targets; it cannot replace required structural dependencies. Configuration
 always governs availability. Selection follows full acquisition and validation;
 it does not avoid live imports, suppress omitted-source diagnostics or prove
 complete discovery. External IR does not initialize or execute Python.
-For materialized `SchemaIr`, completeness describes the supplied validated graph;
-it cannot establish how fully that graph represents an earlier Python environment.
-Recognized capture metadata supplies separate advisory producer-discovery and
-representation assessments. Existing replay attaches those facts to report
-diagnostics without changing analysis or IR-generation completeness. A successful
-IR generation does not establish either producer assessment. Typed producer facts need a separate
-representation; the semantic-manifest schema and its completeness meaning remain unchanged.
 Unproven named live property-accessor scopes fail explicitly. Candidate projections
 preserve original declaring scopes and actual dispatch, then use exact canonical
-Rust bytes to select the adaptive winner. Full namespaces continue reserving names.
+Rust bytes to select the adaptive winner. Full namespaces still reserve names.
 
-All existing generation, build, analysis and precision terminals honor selection.
+All generation, build, analysis and precision terminals honor selection.
 `generate_artifact_with_selection()` and its `_detailed()` variant additionally
 return `SelectedArtifact`, with `generated()`, `manifest()`, `manifest_artifact()`
 and consuming `into_parts()`. They require prior selection activation and return
-no files. The detailed failure retains established operation correlation through
-the existing `GeneratedArtifactFailure`. `SemanticManifest` has stable summary
-accessors; complete semantic data is in its JSON artifact. Both result types have
-private fields. The [README example](../README.md#selecting-python-symbols) executes
-through the facade in both supported consumer editions.
+no files. The detailed failure retains operation correlation through
+`GeneratedArtifactFailure`. `SemanticManifest` has stable summary accessors;
+complete semantic data is in its JSON artifact. Both result types have private fields.
 
 The closed [semantic-manifest schema](../schemas/semantic_manifest.json)
 defines the wire format. `generator_version` identifies the writer. Key fields:
@@ -271,37 +261,34 @@ CLI `--max-input-bytes`, `--max-nodes`, `--max-changes`, `--max-output-bytes` ma
 these caps. Engine options clamp larger limits; CLI rejects them. JSON nesting stays
 within serde_json's bounded parser. Output is fully bounded before stdout delivery;
 if even an error document exceeds the cap, stderr carries `comparison_output_limit`
-and stdout remains empty. Existing generation `--check` still compares exact bytes.
+and stdout remains empty.
 
 ## Optional call builders
 
 `GenerationOptions::new()` and `default()` disable call builders.
 `with_call_builders(true)` enables them; `call_builders()` reads the flag.
-`Codegen::with_generation_options(options)` selects this additive emission policy
-without changing `Config`, reacquiring inputs or changing the macro default.
-The engine and facade expose the same option type.
+`Codegen::with_generation_options(options)` selects this emission policy without
+changing `Config` or reacquiring inputs. The engine and facade expose the same
+option type; the macro cannot enable builders.
 
-The process CLI's private `--call-builders` control selects this same option for
-ordinary generation, analysis and precision workflows. Reusable public `Args`
-struct literals and the macro syntax remain unchanged. It composes with existing
-output, check and unchanged-write policy; enabled bytes and identities are checked
-as their own surface. IR remains Python-free, including with this flag.
+CLI `--call-builders` selects the same option for generation, analysis and
+precision workflows and composes with output, check and unchanged-write policy.
+Enabled bytes and identities are their own surface. External IR stays Python-free.
 
 A generated `<member>_builder(py, required_arguments...)` returns
 `PyResult<Builder<'py>>`; instance entry points also take `&self`. Typed consuming
 `with_<parameter>` setters return `PyResult<Self>`, and consuming `call` returns
-the existing callable's `PyResult<Return>`. Required keyword-only arguments are
-entry arguments; defaulted and variadic arguments are setters. The names are
-allocated after all ordinary names and gain deterministic numeric suffixes on
-collision. Helper types use the containing module and the actual lowered types.
-No extra names are reserved when disabled.
-Entries and helper types live beside their generated declarations; existing
-import and prelude reexports retain their ordinary symbol surface.
-Class entry allocation reserves ordinary member names across the candidate and
-shares one entry per final Rust/Python member pair, including overrides; module
+the callable's `PyResult<Return>`. Required keyword-only arguments are entry
+arguments; defaulted and variadic arguments are setters. The names are allocated
+after all ordinary names and gain deterministic numeric suffixes on collision.
+Helper types use the containing module and the actual lowered types. No extra
+names are reserved when disabled. Entries and helper types live beside their
+generated declarations; import and prelude re-exports keep the ordinary symbol
+surface. Class entry allocation reserves ordinary member names across the candidate
+and shares one entry per final Rust/Python member pair, including overrides; module
 entry allocation stays local. Setter names omit the parameter binding's generated
-`p_` prefix. Inherent diamond builders use the existing nearest callable winner;
-trait-only diamond calls still require explicit UFCS.
+`p_` prefix. Inherent diamond builders use the nearest callable winner; trait-only
+diamond calls still require explicit UFCS.
 
 An unused setter omits that argument. Supplying Rust `None` for an Optional passes
 Python `None`. Setters replace earlier supplied values. Conversions happen at entry
@@ -314,18 +301,16 @@ Without nonempty `*args`, positional-only values form a contiguous prefix and
 other supplied named values are passed by keyword. Nonempty `*args` require all
 preceding positional slots. Omission holes and raw-kwargs collisions with supplied
 named slots return `PyTypeError` before dispatch. Raw kwargs may use a
-positional-only parameter's spelling. This first-version restriction does not
-change the ordinary direct API or dynamic escape hatch.
-The synthetic `**kwargs` parameter retains its existing optional-dictionary
-mapping: supplying its `None` value means an empty keyword dictionary, not a
-named Python `None` argument.
+positional-only parameter's spelling. These restrictions apply only to builders,
+not the ordinary direct API or dynamic escape hatch. The synthetic `**kwargs`
+parameter keeps its optional-dictionary mapping: supplying its `None` value means
+an empty keyword dictionary, not a named Python `None` argument.
 
-Analysis continues to count and explain canonical source positions through the
-ordinary signatures, whose lowered input/result types the builders reuse. Builder
-storage and control methods add no positions or source-definition counts. For
-enabled builders, analysis `options.call_builders` is `true`; it is omitted
-when disabled, preserving existing serialized documents. Generated bytes,
-operation identity and the optional flag distinguish the enabled surface.
+Analysis counts canonical source positions in ordinary signatures and reuses their
+lowered types. Builder storage/control methods add no positions or source
+definitions. Analysis `options.call_builders` is `true` only when enabled, so
+bytes and identity distinguish builder output.
+
 ## Trusted live capture
 
 `Codegen::with_capture(capture::CaptureOptions)` must precede source registration;
@@ -338,20 +323,16 @@ also applies; recorded Config is provenance, never replay configuration. Wire fo
 
 ## Observed generation analysis
 
-`Codegen::generate_artifact_with_analysis` and its `_detailed` variant are additive
-terminal APIs for both source modes. They return `analysis::AnalyzedArtifact`,
-whose `generated()`, `analysis()` and `into_parts()` expose the ordinary artifact
-and an immutable `GenerationAnalysis`. Those calls introduce no Config field,
-CLI flag, precision rejection or sidecar delivery. Terminal generation performs no extra
-Python introspection for analysis. `Codegen::with_analysis` opts into ownership
-acquisition before any source registration and rejects a late call. It is required
-when analyzing live input registered with `deduplicate_inherited_members=false`:
-that legacy route otherwise skips owner acquisition. The opt-in uses the existing
-hierarchy reader but stores only analysis ownership outside legacy models; generated
-flat Rust and default hashes stay unchanged. Default adaptive registration already
-observes owners and can use the terminal API directly. External IR needs no extra
-acquisition. An unavailable owner stays unproven in `declaring_member()`; its bound
-source position is retained conservatively instead of inferring alias equivalence.
+`Codegen::generate_artifact_with_analysis` and its `_detailed` variant work in both
+source modes and return `analysis::AnalyzedArtifact`, whose `generated()`,
+`analysis()` and `into_parts()` expose the ordinary artifact and an immutable
+`GenerationAnalysis`. Terminal generation performs no extra Python introspection.
+Live input registered with `deduplicate_inherited_members=false` requires
+`Codegen::with_analysis` before any source registration (a late call fails) to
+acquire ownership; the opt-in stores only analysis ownership, so flat Rust and
+default hashes are unaffected. Default adaptive registration and external IR need
+no opt-in. An unavailable owner stays unproven in `declaring_member()`; its source
+position is retained conservatively instead of inferring alias equivalence.
 
 Analysis records operation ID, selected model, effective features, canonical type
 positions, contextual Rust mappings, explicit exports, and node count. Position
@@ -362,30 +343,28 @@ Positions may have multiple Rust locations and bound contexts. Export edges use
 final absolute Rust paths and are not recursively expanded, including aliases.
 
 Coverage includes emitted callable parameters/results, getter results, setter
-values/unit results, and dynamic type aliases. Constructors explain their `Self`
+values/unit results, and dynamic type aliases; constructors explain their `Self`
 result. Python tokens, receivers, lifetimes, `PyResult` shells, wrapper storage,
-conversion/helper methods and support traits do not represent independent source
-annotation positions. Suppressed members and discarded adaptive candidates
-contribute no positions. These explanations describe generated conversions, not
-a proof that all Python runtime constraints are enforced.
+conversion/helper methods, support traits, suppressed members and discarded
+adaptive candidates contribute no positions. Explanations describe generated
+conversions, not enforcement of all Python runtime constraints.
 
-Each contextual mapping retains actual owned, parameter and emitted Rust type
-spellings, Rust module and locations, direct annotation status and effective type
-origin. Class-declaration and getter fallback preserve both direct input and the
-observation actually used. Runtime objects have no invented repr. Parser causes
+Each contextual mapping retains owned, parameter and emitted Rust type spellings,
+Rust module and locations, direct annotation status and effective type origin.
+Class-declaration and getter fallback preserve both the direct input and the
+observation used; runtime objects have no invented repr. Parser causes
 (`explicit_any`, `mapping`, `sequence`, `iterable`, `iterator`, `callable`,
-`forbidden_name`) apply to the whole annotation, not components. An Any component
-is classified intentional only when retained flags distinguish it from other
-dynamic parser branches. Mixed ambiguous branches use `dynamic_annotation`.
+`forbidden_name`) apply to the whole annotation. An Any component is intentional
+only when retained flags distinguish it from other dynamic parser branches; mixed
+ambiguous branches use `dynamic_annotation`.
 
-Component paths are zero-based child indices in the retained lowering tree;
-the empty path names its root. Erased container children have no invented
-decisions. Components distinguish reasons for the owned and parameter mappings:
-container children use owned element mappings in both directions. In particular,
-IPv4/IPv6 widen to `IpAddr` for owned extraction, but direct parameters retain
-their precise address type. A declared nominal type is `known_type_unavailable`
-only when its retained exact source declaration matches an unresolved input name;
-analysis performs no additional name lookup or resolution.
+Component paths are zero-based child indices in the retained lowering tree; the
+empty path names its root, and erased container children have no invented
+decisions. Container children use owned element mappings in both directions, so
+IPv4/IPv6 widen to `IpAddr` for owned extraction while direct parameters keep the
+precise address type. A declared nominal type is `known_type_unavailable` only when
+its retained exact source declaration matches an unresolved input name; analysis
+performs no additional name lookup.
 
 Stable `Reason::code()` values are:
 
@@ -398,21 +377,18 @@ Stable `Reason::code()` values are:
 | `dictionary_unhashable_key`, `dictionary_dynamic_value`, `set_element_erased`, `frozen_set_element_erased`, `tuple_elements_erased`, `collection_wrapper_unavailable` | The selected container branch loses element detail or lacks a support wrapper; a dictionary can carry both reasons. |
 | `numpy_untyped`, `local_arguments_erased`, `callable_signature_erased`, `ip_address_widened` | The chosen mapping retains its Python/Rust category while omitting observed type arguments or widening its result. |
 
-`TypePosition::has_fallback()` considers the actually emitted direction across
-its contextual mappings. It counts a position once regardless of nested reasons,
-aliases or forwarding locations. This descriptive predicate is not a precision
-policy, and does not change discovery completeness or report diagnostic counts.
-Owned/parameter alternatives remain available for callers to inspect. Public
-enums are non-exhaustive; the separately gated sidecar will define serialization.
+`TypePosition::has_fallback()` considers the actually emitted direction across its
+contextual mappings and counts a position once regardless of nested reasons,
+aliases or forwarding locations. It is descriptive, not a precision policy, and
+does not change discovery completeness or report diagnostic counts. Owned/parameter
+alternatives remain inspectable. Public analysis enums are non-exhaustive.
 
 ### Precision policy contract
 
-The committed additive API is `analysis::PrecisionPolicy` and
-`Codegen::generate_artifact_with_precision(policy)`. A successful private-field
-`PrecisionArtifact` exposes its `AnalyzedArtifact` and `PrecisionAssessment`.
-The engine result is in-memory; process controls and coordinated delivery are
-described below. Existing analysis-only calls and their identities remain unchanged.
-Explicitly flat live acquisition still requires the earlier `with_analysis` opt-in.
+`analysis::PrecisionPolicy` and `Codegen::generate_artifact_with_precision(policy)`
+return a private-field `PrecisionArtifact` exposing its `AnalyzedArtifact` and
+`PrecisionAssessment` in memory. Explicitly flat live acquisition still requires
+the `with_analysis` opt-in.
 
 `PrecisionPolicy::new(maximum)` selects every current fallback reason and all
 canonical positions. `with_reasons` replaces that reason set; duplicates and
@@ -438,35 +414,35 @@ Filters use `PositionIdentity::symbol()`, not final Rust names, bound aliases or
 recursive export expansion. Selecting a member includes all of its source slots
 and contextual mappings. Explanations omit unselected positions but retain the
 finite explicit export graph; generated Rust is unchanged. This is explanation
-scope, separate from generated-surface roots. Filter matching occurs
-after final candidate selection and strict-completeness checks.
+scope, separate from `--root` selection. Filter matching occurs after final
+candidate selection and strict-completeness checks.
 
 Invalid policy construction returns `PrecisionConfigError` with stable code
 `invalid_precision_policy`. Terminal `PrecisionFailure` distinguishes
 `generation_failed`, `precision_empty_selection` and `precision_limit_exceeded`.
-An underlying generation error remains available in its established typed form.
-A policy failure retains the scoped analysis, assessment and ordinary generation
-report with its operation ID and truthful discovery completeness; it does not
-return an artifact that can be published. Empty selection takes precedence over
-the numeric limit. Reasons, limits and filters are semantic identity inputs.
+An underlying generation error remains available in its typed form. A policy
+failure retains the scoped analysis, assessment and ordinary generation report
+with its operation ID and truthful discovery completeness; it returns no
+publishable artifact. Empty selection takes precedence over the numeric limit.
+Reasons, limits and filters are semantic identity inputs.
 
 ### Analysis sidecar serialization contract
 
-`Codegen::generate_artifact_with_analysis_output(options)` is the additive terminal
-API. `AnalysisOutputOptions::default()` selects observed analysis without precision
+`Codegen::generate_artifact_with_analysis_output(options)` is the terminal API.
+`AnalysisOutputOptions::default()` selects observed analysis without precision
 rejection and a 64 MiB serialized-byte maximum. `with_precision` selects an already
 validated `PrecisionPolicy`; `with_max_bytes` replaces the inclusive byte maximum.
 Zero permits no nonempty sidecar. Explicitly flat live registration requires
-`with_analysis` before source acquisition, as for the existing analysis APIs.
+`with_analysis` before source acquisition.
 
 The private-field `AnalysisOutput` exposes the `AnalyzedArtifact`, optional accepted
 `PrecisionAssessment`, and canonical JSON `TextArtifact`. It writes no files.
 `AnalysisOutputFailure` retains the ordinary correlated report and distinguishes
-generation, precision and sidecar-byte-limit failures. Existing generation errors
-and precision failures remain available in their original typed forms; byte-limit
-failure exposes the attempted size and limit with code `analysis_byte_limit_exceeded`.
-Strict discovery failure precedes precision; precision rejection precedes sidecar
-serialization. No rejected operation returns publishable artifacts.
+generation, precision and sidecar-byte-limit failures. Generation errors and
+precision failures keep their typed forms; byte-limit failure exposes the attempted
+size and limit with code `analysis_byte_limit_exceeded`. Strict discovery failure
+precedes precision; precision rejection precedes sidecar serialization. No rejected
+operation returns publishable artifacts.
 
 `schemas/analysis.json` defines a strict document. Its root fields, in order,
 are `operation_id`, `generator_version`, `source_kind`, `selected_model`, `effective_features`,
@@ -480,10 +456,10 @@ Positions retain canonical identity, contextual mappings, input/effective
 annotation observations, owned/parameter/emitted type strings, component paths
 and actual Rust locations. Wire enums use explicit snake-case strings; structured
 position/scope variants use a `kind` discriminator and their documented fields.
-Reasons use their accepted `Reason::code()` values. Optional observations remain
-null; unavailable provenance is never filled by inference. Position, mapping,
-location, component and export order follows the accepted in-memory contract.
-All finite export edges remain present under precision filters.
+Reasons use their `Reason::code()` values. Optional observations remain null;
+unavailable provenance is never filled by inference. Position, mapping, location,
+component and export order follows the in-memory contract. All finite export edges
+remain present under precision filters.
 
 The document is compact UTF-8 JSON with a trailing newline. Borrowed-view
 serialization checks the inclusive cap before appending and generation wall/RSS
@@ -503,20 +479,8 @@ independently and sets it to `false`.
 
 ### Text primary delivery
 
-`publication::Session` accepts exact UTF-8 text through additive
-`check_text_output`, `publish_text_output`, `publish_text_output_if_changed` and
-`write_text_stdout` methods. They use the ordinary `publication::Request` and
-retain its file/check/conditional modes and typed outcome. `RustArtifact::as_text`
-returns an immutable `TextArtifact` view; existing Rust methods preserve their
-signatures and error wording while sharing the underlying delivery core.
-
-One session permits one primary attempt across both method families. Wrong-mode
-calls fail before consuming that attempt. File and standard-output receipts keep
-their generic kinds, exact byte count, stable artifact hash and actual durability;
-a write failure may retain a published receipt or uncertain-prefix evidence.
-No parser or formatter changes text bytes. Revalidation, locks and report-target
-separation remain active, including for unchanged output. Capture JSON can use
-this boundary without being identified as generated Rust or analysis.
+`publication::Session` delivers exact `TextArtifact` bytes (for example `RustArtifact::as_text`) through `check_text_output`,
+`publish_text_output`, `publish_text_output_if_changed` and `write_text_stdout`, sharing the Rust delivery core (request modes, locks, revalidation, one primary attempt per session, typed receipts) without reformatting.
 
 ### Capture process controls
 
@@ -538,7 +502,7 @@ first `=`; duplicate keys are rejected, and empty values are allowed. Keys/value
 and counts use the engine's byte limits. Accept at most 256 module names, each
 1–4096 UTF-8 bytes. Blocklist entries replace the default set when supplied.
 Other acquisition defaults are `Config::default()`; both ordinary Python output
-streams remain suppressed by the existing live session.
+streams remain suppressed.
 
 Argument/metadata errors return `invalid_arguments` (exit 2) before locks or Python
 startup. Capture failures exit 1 with available completeness counts on stderr and
@@ -547,55 +511,42 @@ without interpreter initialization. Serialization precedes delivery. Drift retur
 `output_check_failed`. Delivery errors use publication codes and visible or
 uncertain failures exit 3. No report document is created.
 
-Ordinary `--ir` replay recognizes a fully checked capture manifest and reports
-producer source/representation completeness separately from the generated IR's
-completeness. Malformed metadata and schema-length/hash
-mismatches produce bounded warnings while the underlying valid IR remains
-readable. Unrelated extensions remain opaque. Replay applies only its own
-generation configuration; capture provenance never selects policy or emission
-options. Reports retain these diagnostics through ordinary, analysis, precision
-and generation-failure paths. `--deny-warnings` and `--warning-budget` apply before
-primary publication. See the
-[replay contract](EXTERNAL_IR_LOWERING_CONTRACT.md#replay-interpretation)
-for the diagnostic codes and compatibility rules.
+Replay of a capture through `--ir`: see the
+[replay contract](EXTERNAL_IR_LOWERING_CONTRACT.md#replay-interpretation).
 
 ### Coordinated analysis delivery
 
 `publication::Request::with_analysis(path)` consumes the ordinary request and
-returns an additive `AnalysisRequest`; starting it returns `AnalysisSession` or
-`AnalysisOutcome`. Existing request/session/outcome methods and legacy public
-enums retain their signatures. The new session takes a checked `AnalysisOutput`
-for file publication, standard-output delivery or check mode. It does not accept
+returns `AnalysisRequest`; starting it returns `AnalysisSession` or
+`AnalysisOutcome`. The session takes a checked `AnalysisOutput` for file
+publication, standard-output delivery or check mode. It does not accept
 independently supplied Rust and analysis bytes, and generation/policy rejection
-can finish through the existing recovery-report mechanism before any primary write.
+can finish through the recovery-report mechanism before any primary write.
 
 All four requested artifact identities must be distinct. The engine locks Rust,
 report and analysis targets together and revalidates the complete set before
 each delivery/check. Normal file delivery and standard output attempt Rust first;
 only a successful primary attempt proceeds to analysis. `--write-if-changed`'s
-library policy still applies only to Rust: equal Rust is synchronized and retained,
+library policy applies only to Rust: equal Rust is synchronized and retained,
 while the requested sidecar is written. Check mode requires a Rust file and checks
 both canonical artifacts, retaining separate statuses; acceptance requires both
 current. Check mode never rewrites either artifact. Reports keep their independent
 normal/recovery behavior.
 
-The new failure surface preserves existing operation categories and adds
-`analysis_check_failed`, `analysis_write_failed`, `analysis_publication_uncertain`
-and `analysis_durability_failed`. Revalidation uses the existing
-`artifact_revalidation_failed` code. New analysis receipts retain path, byte
-count, ordinary artifact hash and durability; the JSON's `rust.sha256` remains
-the separate canonical Rust association. Sidecar failure after a successful Rust
-delivery is partial publication. Unsupported or failed directory synchronization
-keeps a visible receipt and CLI exit 3. Repeated or wrong-mode attempts cannot
-erase an earlier receipt/failure, and finalization rejects requested deliveries
-that were never completed.
+The failure surface adds `analysis_check_failed`, `analysis_write_failed`,
+`analysis_publication_uncertain` and `analysis_durability_failed`; revalidation
+uses `artifact_revalidation_failed`. Analysis receipts retain path, byte count,
+artifact hash and durability; the JSON's `rust.sha256` remains the separate
+canonical Rust association. Sidecar failure after a successful Rust delivery is
+partial publication. Unsupported or failed directory synchronization keeps a
+visible receipt and CLI exit 3. Repeated or wrong-mode attempts cannot erase an
+earlier receipt/failure, and finalization rejects requested deliveries that were
+never completed.
 
 `AnalysisOutcome::into_legacy_outcome` is an explicit compatibility conversion.
 It keeps the exit class, operation ID, Rust/report state and ordered messages;
-new analysis failure codes become the corresponding legacy output categories,
-and analysis receipts are omitted because the old type cannot represent them.
-Use the new outcome when those details matter. Process flags use this boundary
-through the command adapter described below.
+analysis failure codes become the corresponding legacy output categories, and
+analysis receipts are omitted because the old type cannot represent them.
 
 ### Process analysis controls
 
@@ -614,19 +565,15 @@ sorted/deduplicated semantics above. Codes are exact, case-sensitive stable
 `Reason::code()` values; structural/direct reasons are rejected. Explicit Any
 remains excluded unless selected. Filters do not change generated Rust. Every
 explicit pattern must match, including when another pattern already covers it.
-No comma splitting or alternative glob syntax is added.
+No comma splitting or alternative glob syntax is supported.
 
-Malformed values, missing dependencies and existing mode conflicts retain usage
-exit 2 from argument parsing. Semantic policy rejection follows the existing
-command-operation failure class: invalid reasons/patterns use
-`invalid_precision_policy`, and an unmatched pattern uses
-`precision_empty_selection`, both exit 1 before publication. Numeric
-rejection uses `precision_limit_exceeded`; byte-cap rejection uses
-`analysis_byte_limit_exceeded`, both exit 1 before primary publication. Safe
-diagnostic reports keep the same stable code and empty outputs. Discovery
-completeness retains its meaning; strict discovery rejection precedes precision
-and serialization and preserves per-origin diagnostics. Warning policy runs on
-the accepted generated report before delivery.
+Malformed values, missing dependencies and mode conflicts are usage errors (exit 2).
+Policy rejections exit 1 before publication: `invalid_precision_policy`,
+`precision_empty_selection` (unmatched pattern), `precision_limit_exceeded` and
+`analysis_byte_limit_exceeded`; diagnostic reports keep the code and empty outputs.
+Strict discovery rejection precedes precision and serialization and keeps
+per-origin diagnostics; warning policy
+runs on the accepted report before delivery.
 
 `--check --analysis PATH` requires existing Rust and analysis files and accepts
 only two current artifacts. Neither file is written. Rust and analysis drift
@@ -634,18 +581,17 @@ diagnostics are `output_drift` and `analysis_drift`; unreadable/missing analysis
 uses `analysis_check_failed`. Reports remain independently delivered. Analysis
 publication failures retain the four stable delivery codes above; Rust delivery
 precedes analysis, so sidecar failure after successful Rust delivery is exit 3.
-`--write-if-changed` still retains only equal Rust, then writes the sidecar/report.
+`--write-if-changed` retains only equal Rust, then writes the sidecar/report.
 There is no all-or-nothing multi-file guarantee. Report outputs keep their
-existing Rust-only meaning; the additional receipt lives in the new CLI outcome.
+Rust-only meaning; the additional receipt lives in the CLI outcome.
 
 `run_cli_outcome(CliArgs)` returns a private-field `CliOutcome`; the process uses
-its typed failures and analysis receipt. `run_cli_detailed(CliArgs)` still returns
-the identical legacy `RunOutcome` through explicit conversion. Configuration and
-empty-selection codes become `InvalidArguments`; numeric/byte rejection becomes
-`GenerationFailed`; sidecar delivery codes map to corresponding output categories.
-Exit class, operation correlation, ordered messages and existing receipts survive;
-the legacy type cannot carry the extra receipt. Default calls and `run(Args)`
-retain their prior path, identities, output/report bytes and diagnostics.
+its typed failures and analysis receipt. `run_cli_detailed(CliArgs)` returns the
+legacy `RunOutcome` through explicit conversion. Configuration and empty-selection
+codes become `InvalidArguments`; numeric/byte rejection becomes `GenerationFailed`;
+sidecar delivery codes map to corresponding output categories. Exit class,
+operation correlation, ordered messages and receipts survive; the legacy type
+cannot carry the extra receipt.
 
 ### Environment diagnosis
 
@@ -661,10 +607,14 @@ reproducibility identity, or readiness guarantee.
 |---|---|---|
 | `--json` | false | Serialize the JSON document instead of the human rendering. |
 | `--initialize` | false | Start the trusted embedded interpreter in a fresh probe and inspect its actual implementation/version, executable, prefixes and `sys.path`. |
-| `--module-name NAME` | empty | Repeat up to 32 nonempty module names, each at most 4096 UTF-8 bytes; preserve order. Implies initialization and explicitly authorizes these trusted imports. |
+| `--module-name NAME` | empty | Repeat nonempty module names; preserve order. Implies initialization and explicitly authorizes these trusted imports. |
 | `--require-feature NAME` | empty | Repeat exact `numpy` or `num-complex` requirements. Diagnose missing effective engine features without changing generation configuration. |
-| `--timeout-seconds N` | 30 | Inclusive 1–300-second deadline for the optional startup/import probe. |
+| `--timeout-seconds N` | 30 | Deadline for the optional startup/import probe. |
 | `--help`, `--version` | display only | Exit zero without inspection. |
+
+Probe limits (module-name count and size, timeout range, output thresholds,
+termination and cleanup) are in the
+[probe resource contract](RESOURCE_BUDGETS.md#environment-diagnosis-probes).
 
 Only `PYO3_PYTHON`, `PYTHONHOME`, `PYTHONPATH` and `VIRTUAL_ENV` values are reported.
 PATH lookup reports `python3`/`python` candidates without executing them; native
@@ -684,14 +634,13 @@ its compatibility minimum; `executable` is null when unavailable.
 
 Exit zero means the requested checks completed with no error diagnostics; warnings
 are retained. Diagnosis/import/probe failures use exit 1; parser and range errors
-use exit 2. Output write failure retains the existing partial-output exit 3 class.
+use exit 2. Output write failure uses the partial-output exit 3 class.
 Machine output stays on stdout and command/probe diagnostics stay on stderr.
 Diagnostic entries retain severity, stable code, message and actionable guidance.
-Use distinct codes for incompatible runtime version, unavailable runtime metadata,
+Distinct codes cover incompatible runtime version, unavailable runtime metadata,
 missing PATH/build candidates, ignored runtime build selection, missing requested
 features, module import failure, probe startup/exit/protocol/timeout/output limits,
-cleanup failure and output I/O failure. The schema and independent process tests
-pin the field names and these code spellings.
+cleanup failure and output I/O failure.
 
 Optional probes disable ordinary bytecode-cache writes in their own environment;
 trusted startup/import code retains its normal capabilities. No package

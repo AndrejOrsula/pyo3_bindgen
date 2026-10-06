@@ -1,0 +1,14 @@
+{
+  "name": "pyo3_bindgen_playground_tests",
+  "private": true,
+  "type": "module",
+  "description": "Checks the browser playground on its real backend: Pyodide and the WebAssembly build of pyo3_bindgen.",
+  "scripts": {
+    "test:corpus": "node --test tests/corpus.test.mjs",
+    "test:ui": "node --test tests/ui.test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.63.0",
+    "pyodide": "314.0.7"
+  }
+}

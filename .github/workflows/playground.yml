@@ -1,0 +1,177 @@
+name: Playground
+
+# Builds and tests the browser playground in examples/playground. A manual run
+# with `deploy` checked on main of the public repository publishes it to GitHub
+# Pages at https://andrejorsula.github.io/pyo3_bindgen/playground/.
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+      - ci/**
+    paths:
+      - ".github/actions/**"
+      - ".github/workflows/playground.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/**"
+      - "examples/playground/**"
+  pull_request:
+    paths:
+      - ".github/actions/**"
+      - ".github/workflows/playground.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/**"
+      - "examples/playground/**"
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the playground to GitHub Pages
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.14"
+  NODE_VERSION: "24"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Enforce public main Pages source
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy }}
+        env:
+          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REPOSITORY}" == AndrejOrsula/pyo3_bindgen ]] || { echo "Pages deployment requires AndrejOrsula/pyo3_bindgen" >&2; exit 1; }
+          [[ "${GITHUB_REPOSITORY_PRIVATE}" == false ]] || { echo "Pages deployment requires a public repository" >&2; exit 1; }
+          [[ "${GITHUB_REF}" == refs/heads/main ]] || { echo "Pages deployment requires refs/heads/main" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/setup-embedded-python
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build the playground
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/playground-target
+        run: |
+          set -euo pipefail
+          # Use a fresh directory for each job.
+          work="$(mktemp -d "${RUNNER_TEMP:?}/playground.XXXXXX")"
+          echo "PLAYGROUND_WORK=${work}" >> "${GITHUB_ENV}"
+          PYTHON="${PYO3_PYTHON}" examples/playground/build.sh "${work}/pages/playground"
+      - name: Build the native CLI for comparison
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+        run: cargo build --locked --package pyo3_bindgen_cli
+
+      - name: Install test dependencies
+        working-directory: examples/playground
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          if browser="$(command -v google-chrome)"; then
+            echo "PLAYGROUND_BROWSER=${browser}" >> "${GITHUB_ENV}"
+          else
+            npx --no-install playwright-core install --no-progress chromium-headless-shell
+          fi
+      - name: Test the corpus on Pyodide
+        working-directory: examples/playground
+        env:
+          PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
+          PLAYGROUND_NATIVE_CLI: ${{ runner.temp }}/native-target/debug/pyo3_bindgen
+          PLAYGROUND_CARGO: "1"
+        run: npm run test:corpus
+      - name: Test the page in a browser
+        working-directory: examples/playground
+        env:
+          PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
+          PLAYGROUND_EVIDENCE: ${{ env.PLAYGROUND_WORK }}/evidence
+        run: npm run test:ui
+      - name: Upload screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playground-screenshots
+          path: ${{ env.PLAYGROUND_WORK }}/evidence
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Add the site root
+        run: |
+          set -euo pipefail
+          cat > "${PLAYGROUND_WORK}/pages/index.html" <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>pyo3_bindgen</title>
+          <meta http-equiv="refresh" content="0; url=playground/">
+          <link rel="canonical" href="playground/">
+          <p><a href="playground/">pyo3_bindgen playground</a></p>
+          EOF
+      - name: Upload the site
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playground-site
+          path: ${{ env.PLAYGROUND_WORK }}/pages
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}playground/
+    steps:
+      # Keep this guard before every action in the credential-bearing job.
+      - name: Enforce public main Pages deployment
+        env:
+          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          INPUTS_DEPLOY: ${{ inputs.deploy }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] || { echo "Pages deployment requires workflow_dispatch" >&2; exit 1; }
+          [[ "${GITHUB_REPOSITORY}" == AndrejOrsula/pyo3_bindgen ]] || { echo "Pages deployment requires AndrejOrsula/pyo3_bindgen" >&2; exit 1; }
+          [[ "${GITHUB_REPOSITORY_PRIVATE}" == false ]] || { echo "Pages deployment requires a public repository" >&2; exit 1; }
+          [[ "${GITHUB_REF}" == refs/heads/main ]] || { echo "Pages deployment requires refs/heads/main" >&2; exit 1; }
+          [[ "${GITHUB_WORKFLOW_REF}" == AndrejOrsula/pyo3_bindgen/.github/workflows/playground.yml@refs/heads/main ]] || { echo "Pages deployment workflow ref is not trusted" >&2; exit 1; }
+          [[ "${INPUTS_DEPLOY}" == true ]] || { echo "Pages deployment was not explicitly requested" >&2; exit 1; }
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: playground-site
+          path: ${{ runner.temp }}/pages
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: ${{ runner.temp }}/pages
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

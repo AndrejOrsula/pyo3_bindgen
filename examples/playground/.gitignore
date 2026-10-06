@@ -1,0 +1,3 @@
+.pyodide_build/
+node_modules/
+target/

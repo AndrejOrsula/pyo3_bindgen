@@ -7,49 +7,34 @@ policy, optional call builders, trusted capture/replay, and symbol selection.
 Generated code checked in from an older release must be regenerated. The external-IR
 path retains the generator's ordinary PyO3 build/link requirements.
 
-These notes describe implemented behavior.
-
 ## Compatibility
 
 - Generated bindings target the PyO3 `0.29` API and the workspace pins
   `pyo3 = 0.29.2`.
 - All workspace crates use Rust edition 2024. The Rust MSRV is 1.85 (raised from
-  1.83). Release CI checks Rust 1.85, stable, and beta; package
-  publication is reproducibly pinned to Rust/Cargo 1.97.0 and CPython 3.10.21.
-- The live-introspection surface targets CPython 3.8 through 3.14. Routine CI
-  configures 3.8, 3.10, 3.14, and free-threaded 3.14 on Linux. Windows GNU/MSVC
-  and Apple ARM64/x86_64 lanes compile only, so this release's
-  Windows/macOS assurance is limited to cross-compilation. Native Windows/macOS/UNC path,
-  ACL, locking, replacement, and durability behavior remains unverified; see the
+  1.83); CI also checks stable and beta.
+- The live-introspection surface targets CPython 3.8 through 3.14; Linux CI
+  configures 3.8, 3.10, 3.14, and free-threaded 3.14. Windows and macOS are checked by
+  cross-compilation only; native Windows/macOS/UNC path, ACL, locking,
+  replacement, and durability behavior is unverified.
 - Python 3.14 deferred annotations use public `annotationlib.Format.STRING`
   introspection, preserving callable shape and typed lowering. Python may execute
   annotation metadata even in STRING mode; live introspection requires trusted
   inputs and is not side-effect-free. The generator does not evaluate captured
   annotation strings. See the
   [Python annotation security guidance](https://docs.python.org/3.14/library/annotationlib.html#security-implications-of-introspecting-annotations).
-- The `abi3-py310` configuration has its own test and warning-denying Clippy
-  gate.
-- CI denies warnings across the complete workspace feature powerset. Optional
-  NumPy and complex mappings also compile in locked standalone consumer fixtures
-  on both the MSRV and stable toolchains.
+- The `abi3-py310` configuration and the optional NumPy and complex mappings are
+  tested separately.
 - PyO3 cannot initialize an embedded PyPy or GraalPy interpreter, so live module
-  introspection and `import_python!` are not supported there. CI compiles the
-  supported library surface and executes the Python-free `--ir` CLI path with
-  PyPy 3.11. A separate warning-denying cross-check compiles the Python-free
-  engine, non-macro facade, CLI, and macro crate against PyO3's
-  `GraalVM`/Python 3.11 configuration without invoking live introspection.
-- Gymnasium dogfood is compatibility evidence, not product policy. The release gate imports the pinned
-  Gymnasium 1.3.0 surface on CPython 3.10; the generator remains generic and
-  package-agnostic.
+  introspection and `import_python!` are not supported there. The Python-free
+  `--ir` path runs on PyPy 3.11 and compiles for GraalPy.
+- Gymnasium dogfood is compatibility evidence, not product policy; the generator
+  remains generic and package-agnostic.
 
-## Environment diagnosis and executable tutorials
+## New workflows
 
-`pyo3_bindgen doctor` reports generator, PyO3, compiler, target, linked Python and
-effective-feature facts; `--json` selects its machine-readable document.
-Default diagnosis does not initialize Python or import modules. Explicit
-`--initialize` and `--module-name` probes execute trusted Python in a bounded child
-process. Their timeout/output checks do not provide whole-process resource isolation.
-See the [diagnosis contract](CONFIG_CLI_POLICY_MATRIX.md#environment-diagnosis).
+The [README](../README.md) has executable tutorials for each workflow; the
+[configuration matrix](CONFIG_CLI_POLICY_MATRIX.md) defines every option.
 
 - **Diagnose an environment:** `pyo3_bindgen doctor [--json]` reports generator,
   PyO3, compiler, target, linked-Python, and feature details without initializing
@@ -76,6 +61,9 @@ See the [diagnosis contract](CONFIG_CLI_POLICY_MATRIX.md#environment-diagnosis).
   Unsupported requested overload metadata fails when overload generation is enabled.
 
 ## Generated API breakage
+
+`PyBindgenError` gains the `ResourceLimitExceeded` and `ResourceMeasurementUnavailable`
+variants; exhaustive matches must add both arms.
 
 The output now follows PyO3 0.29's `Bound`, `Borrowed`, `FromPyObject`, and
 `IntoPyObject` APIs. Regeneration can therefore change imports, conversion impls,
@@ -115,15 +103,9 @@ a consumer writes `use bindings::{PyObjectBase as _, PyTypeMarker as _};` to
 call them. The behavior of all three is unchanged.
 
 `from_py_any` and `into_py_any` stay **inherent** on every wrapper under both
-models. `from_py_any` names the concrete class and its runtime import.
-`into_py_any` is held back deliberately: PyO3's `IntoPyObjectExt` has a blanket
-`impl<T: IntoPyObject> IntoPyObjectExt for T`, so a same-named method on
-`PyTypeMarker` would make `wrapper.into_py_any()` ambiguous
-(`error[E0034]: multiple applicable items in scope`) for any consumer that
-imports `IntoPyObjectExt`. Keeping it inherent preserves this crate's ambiguity
-rule — an inherent method always wins resolution against a same-named trait
-method — and it is unchanged from earlier releases. Generic code over the marker
-trait uses `PyTypeMarker::__into_obj`, which is the same operation.
+models; an inherent `into_py_any` avoids ambiguity (`E0034`) with PyO3's blanket
+`IntoPyObjectExt`. Generic code over the marker trait uses
+`PyTypeMarker::__into_obj`.
 
 The external-IR class wrapper is `#[repr(transparent)]`, which supports its
 generated zero-cost ancestor upcasts. External IR provides each class's direct
@@ -226,8 +208,8 @@ files use `0600`. Final symlink destinations are rejected. Through these
 build-script and CLI publication paths, Windows artifact paths reject Win32
 aliases, reserved device names, forbidden/control characters, leading/trailing
 spaces, trailing dots, and UTF-16 NUL before any filesystem call. The IR input,
-output, report, optional analysis and semantic-manifest paths must resolve to distinct artifacts.
-Coordinated semantic delivery captures all five roles in one plan. Per-artifact
+output, report, optional analysis and semantic-manifest paths must resolve to distinct
+artifacts. Per-artifact
 locks serialize cooperating writers using the same account on the same host and
 lock-root namespace, including hard-link and same-directory aliases. They do
 not coordinate across accounts, hosts, or separate Unix mount namespaces.
@@ -245,47 +227,14 @@ receipts describe synchronization of the immediate destination parent only, not
 newly created ancestor directory entries or a crash/reboot guarantee. Callers
 requiring that stronger guarantee must provision durable parent directories first.
 
-When the CLI publishes an output or report but the platform cannot prove parent-
-directory synchronization, it preserves the published receipt and returns exit
-class 3 for partial publication with the existing typed durability failure code.
-Direct `RustArtifact`/`TextArtifact` writes and `Codegen::build` retain their
-compatibility behavior; their detailed receipts still expose
-`PlatformUnsupported` to callers.
-
-Opt-in `--write-if-changed` compares canonical file bytes while holding the same
-publication locks. Equal output retains its identity, modification time, and
-permissions; different or missing output uses atomic replacement. The flag
-requires file output and conflicts with `--check`. Library callers use
-`Codegen::build_if_changed` or `build_if_changed_with_report`; their
-`ArtifactUpdate` distinguishes `Replaced` from `Unchanged`. The facade exposes
-the same option through `publication::Request::with_write_if_changed`.
-
-Unchanged contents still undergo file and parent-directory synchronization.
-The CLI retains exit 3 for unsupported/failed parent synchronization and for a
-later report failure after accepting the existing Rust file. File synchronization
-failure before acceptance is an output failure. Requested reports remain
-independent; report shape, default generated bytes, operation identities, and
-ordinary replacement behavior are unchanged. Generation still runs when this
-option is selected.
-
-With `--analysis PATH`, Rust is delivered first, then analysis. When
-`--semantic-manifest PATH` is also requested, its file is delivered between Rust
-and analysis. A requested report
-keeps its independent normal/recovery delivery. Sidecar failure after successful
-Rust delivery retains the primary receipt and returns partial-publication exit 3.
-`--check` compares every requested generated artifact without replacing any.
-Conditional publication retains equal Rust but still writes the sidecars. Atomicity is per file;
-there is no rollback across the artifact set. Rich library/CLI outcomes retain
-analysis receipts and failure codes; explicit legacy conversion preserves exit
-class, correlation and Rust/report outcomes while omitting the analysis receipt
-that the old type cannot represent.
-
-The README's schema-build tutorial declares Cargo file/environment inputs and
-uses conditional publication. Engine build metadata now watches only existing
-manifests it reads, avoiding repeated rebuilds caused by an absent ancestor
-`Cargo.toml`. Dynamic Python imports and package environments still require
-producer-owned input tracking; retaining equal output alone does not guarantee
-that Cargo skips consumer compilation.
+When the CLI publishes an output or report but cannot prove parent-directory
+synchronization, or a later report or sidecar fails after Rust was delivered, it
+keeps the receipt and returns partial-publication exit class 3. Direct
+`RustArtifact`/`TextArtifact` writes and `Codegen::build` keep their compatibility
+behavior. Opt-in `--write-if-changed` (`Codegen::build_if_changed`) keeps equal
+output's identity, modification time, and permissions. `--check` compares every
+requested artifact without replacing any. Atomicity is per file; there is no
+rollback across the artifact set.
 
 ## Warning policy and known fallbacks
 
@@ -325,12 +274,8 @@ Dependency discovery applies access policy to the resolved module object's dotte
 alias that resolves to a module with a private path segment is skipped by default
 and is emitted only when `include_private` is enabled.
 
-Live generation supports one main CPython interpreter identity for the process
-lifetime. Finalization, reinitialization, interpreter switching, and
-subinterpreters are unsupported; use a fresh process for lifecycle isolation.
-Multiple live callers and threads are supported only while attached to that same
-interpreter. Process-global caches and coordination are not keyed by interpreter
-identity and do not sandbox arbitrary Python effects.
+Live generation supports one main CPython interpreter per process; finalization,
+reinitialization, and subinterpreters are unsupported (see the README).
 
 On Unix CPython, `import_python!` caches one best-effort `RTLD_GLOBAL` preload of
 the interpreter library. The path comes from `sysconfig` and covers ordinary

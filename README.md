@@ -87,6 +87,10 @@ non-publishable usage examples live under [`examples/`](examples/):
 - **[pyo3_bindgen_engine](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen_engine):** The underlying engine for generation of bindings
 - **[pyo3_bindgen_macros](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen_macros):** Procedural macros for in-place generation
 
+The [browser playground](examples/playground/README.md) runs the generator in
+the browser with Pyodide: paste Python source or install a PyPI package, then copy
+the bindings or download them as a starter crate.
+
 Public contracts and user guides are indexed under [`docs/`](docs/README.md).
 
 Features of `pyo3_bindgen`:
@@ -474,12 +478,7 @@ stable report-level codes; those finer diagnostic categories are not required to
 operation code.
 
 Reusable command integrations can use the facade's `publication::{Request, Session, Outcome}`
-API. It owns command delivery state while the engine retains path identity, locks, atomic writes,
-and CLI durability policy. Callers supply generation, diagnostics, and any standard-output writer.
-Each session permits one primary output/check attempt; report recovery remains repeatable.
-Finalization rejects unfinished requested deliveries. Check errors retain typed operation codes;
-report publication and rejection adopt caller-provided operation identifiers.
-This does not change the direct artifact writers or the `Codegen::build` compatibility policy.
+API, which owns command delivery state while the engine keeps path identity, locks, and atomic writes.
 
 Use `--write-if-changed` with file output to retain byte-identical bindings:
 
@@ -487,17 +486,12 @@ Use `--write-if-changed` with file output to retain byte-identical bindings:
 pyo3_bindgen --ir schema.json -o bindings.rs --write-if-changed
 ```
 
-The comparison, file synchronization, and parent-directory synchronization run
-under the same publication locks. Equal bytes retain the file's modification
-time, identity, and permissions; changed bytes use atomic replacement. Requested
-reports are still written. The flag conflicts with `--check` and requires
-`--output` or `--output-dir`. Unsupported or failed parent synchronization keeps
-the CLI's exit-3 durability outcome even when the Rust file was unchanged.
-Library callers use `Codegen::build_if_changed` or
-`build_if_changed_with_report`, which return an `ArtifactUpdate` directly or
-through `BuildUpdate::update()`. Existing `build` and direct writers still replace
-files. Generation still runs; retaining a file alone does not promise that Cargo
-will skip every compilation.
+Equal bytes retain the file's modification time, identity, and permissions;
+changed bytes use atomic replacement, and requested reports are still written. The
+flag conflicts with `--check` and requires `--output` or `--output-dir`. Library
+callers use `Codegen::build_if_changed` or `build_if_changed_with_report`, which
+return an `ArtifactUpdate`. Generation still runs; retaining a file does not
+promise that Cargo skips every compilation.
 
 Request a separate explanation of the selected Rust types with `--analysis`:
 
@@ -506,12 +500,9 @@ pyo3_bindgen --ir schema.json -o bindings.rs --analysis analysis.json
 ```
 
 The JSON contains canonical source positions, actual owned/parameter
-Rust mappings, stable reason codes, emitted locations and the exact Rust SHA-256.
-Its default size cap is 64 MiB; override it with `--max-analysis-bytes`. Rust is
-delivered first, then analysis. A later sidecar failure is partial delivery
-(exit 3); the files are not an atomic group. `--check` compares both requested
-files, and `--write-if-changed` retains equal Rust while still writing analysis.
-When no Rust file is requested, stdout contains only Rust.
+Rust mappings, stable reason codes, emitted locations and the exact Rust SHA-256
+(default cap 64 MiB, `--max-analysis-bytes`). Rust is delivered first, then
+analysis; a later sidecar failure is partial delivery (exit 3).
 
 Use `--precision-budget 0` to reject every selected fallback before publication.
 It works without a sidecar. Intentional `Any` is excluded by default; repeated
@@ -522,9 +513,7 @@ restrict explanations and policy, while generated Rust stays unchanged. Numeric
 limits count each canonical position once, including shared inherited/alias
 locations. Precision does not redefine discovery completeness or `--deny-warnings`.
 See the [analysis and CLI contracts](docs/CONFIG_CLI_POLICY_MATRIX.md) for error
-codes and scope. Reusable process integrations call `run_cli_outcome` for rich
-receipts; `pyo3_bindgen_cli::run_cli_detailed` keeps its legacy return type through
-explicit conversion.
+codes and scope.
 
 ### Capturing and replaying Python interfaces
 
@@ -604,9 +593,7 @@ env PYTHONPATH=. cargo run
 ```
 
 The captured interface contains no embedded implementation. Python owns the
-default values used by omitted builder arguments. The executable tutorial tests
-capture, replay with Python startup unavailable, and both consumer editions.
-See the [capture and replay contract](docs/EXTERNAL_IR_LOWERING_CONTRACT.md)
+default values used by omitted builder arguments. See the [capture and replay contract](docs/EXTERNAL_IR_LOWERING_CONTRACT.md)
 for supported representations and metadata compatibility.
 
 ### Environment diagnosis
@@ -734,9 +721,7 @@ Cargo's
 track the declared schema path and environment variable; the generated output
 comparison happens only when the build script runs. Keep this schema, the
 application's `Cargo.lock`, and the producer's input/environment lock under version
-control. The repository compiles and runs these tutorials from their exact
-documented snippets. Tests also check unchanged inputs, an environment-selected
-equivalent schema, changed schema contents, and live source/environment changes.
+control.
 
 For live build scripts, declare known Python source files and relevant environment
 variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, and `VIRTUAL_ENV` with
@@ -745,15 +730,11 @@ or input manifest and recreate that environment when it changes. Dynamic imports
 and installed-package changes are not universally discoverable from module names;
 the generator does not infer a complete Cargo dependency list or pin that environment.
 
-> [!TIP]
-> Instead of introspecting a live Python module, the CLI can generate bindings from a pre-captured external schema (a JSON `SchemaIr`) via `pyo3_bindgen --ir schema.json -o bindings.rs`. This decouples generation from a Python runtime, which is useful for reproducible, offline, or cross-environment builds where the target module is not importable at generation time.
-
 The built-in external-IR path does not initialize, attach to, or execute a Python interpreter. The
 generator itself still builds on PyO3 and may retain the platform's normal `libpython` link/load
 requirement. Custom `BindingSource` adapters acquire and materialize their input outside this
 execution-free guarantee; their transport, parser, trust, and side effects remain the adapter's
-responsibility. Release packaging uses a shared, linkable CPython because static-only interpreters
-can fail while linking the procedural macro before generation begins.
+responsibility.
 
 The CLI emits structured lifecycle, source, generation, lock, report, and artifact
 events through `tracing`. Engine and capture-replay warnings remain visible by default. Set `RUST_LOG`
@@ -783,10 +764,9 @@ This project is a mature pre-1.0 generator. The API of the generated bindings is
   Dynamic Python values are not inherently a Rust memory-safety violation. The
   trusted-Python execution boundary described above still applies to live
   generation and macros.
-- Python defaults currently remain required arguments in direct generated calls.
-  Async functions return a Python coroutine or async-generator handle; callers
-  must use the appropriate Python runtime to await or iterate it. Dedicated
-  default-aware builders and async adapters are still planned.
+- Python defaults remain required arguments in direct generated calls; opt-in call
+  builders omit them. Async functions return a Python coroutine or async-generator
+  handle; callers must use the appropriate Python runtime to await or iterate it.
 - Not all Python types are mapped to their Rust equivalents yet. For this reason, some additional type-casting might be required when using the generated bindings (e.g. `let typed_value: MyType = any_value.extract()?;`).
 - Although implemented, the procedural macro might not work in many cases. Therefore, it is recommended that the build scripts be used wherever possible.
 

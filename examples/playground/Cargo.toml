@@ -1,0 +1,33 @@
+# The browser playground's Python extension module. Pyodide loads it as a wheel
+# built for wasm32-unknown-emscripten; see README.md. It has its own workspace so
+# the pinned Pyodide Rust toolchain never joins the repository's release gates.
+[package]
+name = "pyo3_bindgen_playground"
+authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+rust-version = "1.85"
+version = "0.0.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "=0.29.2", default-features = false, features = ["macros", "py-clone"] }
+pyo3_bindgen = { path = "../../crates/pyo3_bindgen" }
+serde_json = { version = "1" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true
+
+[workspace]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+doc_markdown = "allow"
+needless_pass_by_value = "allow"
+struct_excessive_bools = "allow"
