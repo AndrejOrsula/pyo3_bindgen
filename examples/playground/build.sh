@@ -3,9 +3,9 @@
 #
 # Usage: examples/playground/build.sh [OUTPUT_DIR]
 #
-# Compiles pyo3_bindgen for Pyodide with the toolchain that Pyodide pins, then
-# copies the page, its Python glue and the wheel into OUTPUT_DIR (default:
-# examples/playground/target/site). Needs Python 3.14 (set PYTHON to choose
+# Builds the curated examples with the native CLI, then compiles pyo3_bindgen
+# for Pyodide and copies both pages into OUTPUT_DIR (default:
+# examples/playground/target/site). Needs Python 3.14.2 (set PYTHON to choose
 # it), rustup and network access for the Pyodide cross-build environment.
 set -euo pipefail
 
@@ -16,6 +16,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/../.." && pwd)"
 output="${1:-${here}/target/site}"
 python="${PYTHON:-python3.14}"
+native_cli="${PLAYGROUND_NATIVE_CLI:-}"
 
 # The output is replaced, so it must be new, empty, or an earlier build: a
 # playground.json naming its Pyodide beside the page and its wheels.
@@ -30,6 +31,19 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
+
+# The native CLI must be linked before the Pyodide environment changes Rust's
+# toolchain and Python-related environment. CI can supply its already-built CLI.
+if [[ -z "${native_cli}" ]]; then
+    native_target="${here}/target/native-cli"
+    (cd "${repo}" && PYO3_PYTHON="${python}" CARGO_TARGET_DIR="${native_target}" cargo build --locked --package pyo3_bindgen_cli)
+    native_cli="${native_target}/debug/pyo3_bindgen"
+fi
+if [[ ! -x "${native_cli}" ]]; then
+    echo "native CLI is missing or not executable: ${native_cli}" >&2
+    exit 1
+fi
+"${python}" "${here}/build-curated.py" --cli "${native_cli}" --python "${python}" --output "${work}/curated"
 
 if command -v uv >/dev/null; then
     uv venv --quiet --python "${python}" "${work}/venv"
@@ -77,9 +91,12 @@ fi
 generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "${repo}/Cargo.toml")"
 
 rm -rf "${output}"
-mkdir -p "${output}/wheels" "${output}/examples"
+mkdir -p "${output}/wheels" "${output}/examples" "${output}/curated"
 cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,highlight.js,overview.js,playground.py} "${output}/"
 cp "${here}"/site/examples/*.py "${output}/examples/"
+cp "${here}"/site/curated/{index.html,style.css,app.js} "${output}/curated/"
+cp "${work}/curated/examples.json" "${output}/curated/"
+cp -R "${work}/curated/archives" "${output}/curated/"
 cp "${wheels[0]}" "${output}/wheels/${wheel}"
 cat >"${output}/playground.json" <<EOF
 {

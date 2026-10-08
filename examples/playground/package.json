@@ -5,6 +5,7 @@
   "description": "Checks the browser playground on its real backend: Pyodide and the WebAssembly build of pyo3_bindgen.",
   "scripts": {
     "test:corpus": "node --test tests/corpus.test.mjs",
+    "test:curated": "node --test tests/curated.test.mjs",
     "test:ui": "node --test tests/ui.test.mjs"
   },
   "devDependencies": {

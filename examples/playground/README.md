@@ -71,18 +71,42 @@ What the browser cannot do, and how the page reports it:
 
 ## Build
 
-Requirements: Python 3.14, [rustup](https://rustup.rs), and network access for the
-Pyodide cross-build environment. [uv](https://docs.astral.sh/uv/) is used when
-present.
+### Curated examples contract
+
+A static examples page sits beside the live playground. It uses the
+existing `greeting`, `shapes`, and `palette` Python fixtures and the real native
+generator, with the same pinned Python 3.14.2/PyO3 toolchain as the browser corpus.
+Each example shows its source, complete generated Rust, an executable Rust call,
+the asserted result, generation options, provenance, and limitations. Output is
+labeled precomputed; static examples do not execute visitor input.
+
+A repeatable build produces each starter archive with fixed entry order, paths,
+permissions, and timestamps. Starters include the original Python, generated
+bindings, an executable consumer, exact runtime dependencies and a Cargo lockfile.
+Fresh builds must reproduce the same files and archive bytes. CI compiles and runs
+every consumer with `--locked` and asserts a binding-call result, then the existing
+headless harness checks the static page, keyboard access, downloads, console
+errors, and fixed desktop/mobile captures. Build output stays under the existing
+site target or a caller-selected system temporary directory. Deployment uses
+the Pages workflow.
+
+### Browser build
+
+Requirements: CPython 3.14.2, [rustup](https://rustup.rs), and network access
+for the Pyodide cross-build environment. [uv](https://docs.astral.sh/uv/) is
+used when present. The build compiles the native CLI against this interpreter
+before creating the Pyodide environment; set `PLAYGROUND_NATIVE_CLI` to reuse a
+matching native executable.
 
 ```bash
 examples/playground/build.sh                 # writes examples/playground/target/site
-PYTHON=/path/to/python3.14 examples/playground/build.sh /tmp/site
+PYTHON=/path/to/python3.14.2 examples/playground/build.sh /tmp/site
 ```
 
-The script pins Pyodide `314.0.7` (CPython 3.14.2) and `pyodide-build` `0.39.1`,
-installs the Rust toolchain and Emscripten SDK that this Pyodide release
-requires, builds the wheel with `pyodide build`, and writes the site with a
+The script generates curated bindings and starter archives with the native CLI
+in a temporary directory, then pins Pyodide `314.0.7` (CPython 3.14.2) and
+`pyodide-build` `0.39.1`, installs the Rust toolchain and Emscripten SDK that
+this Pyodide release requires, builds the wheel with `pyodide build`, and writes the site with a
 `playground.json` that records the Git revision (suffixed `-dirty` for
 uncommitted trees), the generator version, the Pyodide version, and, when the
 generator's sources (`crates/`, `Cargo.toml`, `Cargo.lock`) are unmodified, the
@@ -103,11 +127,14 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/serve
 cd examples/playground
 npm ci
 npm run test:corpus   # Pyodide in Node.js with the built wheel
+npm run test:curated   # static examples and downloads in headless Chrome
 npm run test:ui       # the page in headless Chrome
 ```
 
-Both suites read the built site from `target/site`, or from `PLAYGROUND_SITE`, and
-need network access for Pyodide's packages.
+The browser suites read the built site from `target/site`, or from
+`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. CI
+also runs the curated builder twice, compiles and executes each starter with
+`--locked`, and compares both manifests and archive bytes.
 
 - **Corpus** (`tests/corpus.test.mjs`) runs the glue and wheel on real Pyodide.
   `PLAYGROUND_OFFLINE=1` skips PyPI installs. `PLAYGROUND_NATIVE_CLI` (a native
@@ -115,7 +142,9 @@ need network access for Pyodide's packages.
   output for `tests/fixtures`. `PLAYGROUND_CARGO=1` builds and runs the downloaded
   starter crates; it needs Python 3.14 for PyO3 (`PYO3_PYTHON`, plus
   `LD_LIBRARY_PATH` or `PYTHONHOME` for a relocatable interpreter).
-- **UI** (`tests/ui.test.mjs`) serves the site under `/pyo3_bindgen/playground/`
+- **Curated** (`tests/curated.test.mjs`) checks the static page, keyboard tabs,
+  starter downloads, console errors, and desktop/mobile screenshots.
+- **UI** (`tests/ui.test.mjs`) serves the live page under `/pyo3_bindgen/playground/`
   and drives it with `playwright-core`: the Chromium build from
   `npx playwright-core install chromium-headless-shell`, the Chrome executable in
   `PLAYGROUND_BROWSER`, or Firefox/WebKit via `PLAYGROUND_ENGINE`. It fails on

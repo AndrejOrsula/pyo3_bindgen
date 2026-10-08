@@ -1,0 +1,231 @@
+import { highlightPython, highlightRust } from '../highlight.js';
+
+const EXPECTED_IDS = ['greeting', 'shapes', 'palette'];
+const ARCHIVES = Object.freeze({
+  greeting: 'archives/greeting.zip',
+  shapes: 'archives/shapes.zip',
+  palette: 'archives/palette.zip',
+});
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+
+const tabs = document.getElementById('example-tabs');
+const content = document.getElementById('example-content');
+const examples = document.getElementById('examples');
+const loading = document.getElementById('loading');
+const errorBox = document.getElementById('load-error');
+
+function fail(message) {
+  loading.hidden = true;
+  examples.hidden = true;
+  errorBox.textContent = message;
+  errorBox.hidden = false;
+}
+
+function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('The curated examples file has an unsupported format.');
+  }
+  if (!manifest.generator || typeof manifest.generator.version !== 'string' ||
+      typeof manifest.generator.pyo3 !== 'string' || typeof manifest.generator.source_sha256 !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(manifest.generator.source_sha256) || typeof manifest.python !== 'string') {
+    throw new Error('The curated examples file is missing generator provenance.');
+  }
+  if (!Array.isArray(manifest.examples) || manifest.examples.length !== EXPECTED_IDS.length ||
+      manifest.examples.some((example, index) => !example || example.id !== EXPECTED_IDS[index])) {
+    throw new Error('The curated examples file is incomplete.');
+  }
+  for (const example of manifest.examples) {
+    if (typeof example.title !== 'string' || typeof example.summary !== 'string' ||
+        typeof example.python !== 'string' || !example.python.trim() ||
+        typeof example.rust !== 'string' || !example.rust.trim() ||
+        typeof example.call !== 'string' || !example.call.trim() ||
+        typeof example.expected_output !== 'string' || !example.expected_output.trim() ||
+        !Array.isArray(example.limitations) || example.limitations.some((item) => typeof item !== 'string') ||
+        !Array.isArray(example.options) || example.options.some((option) => typeof option !== 'string')) {
+      throw new Error(`Example “${example.id}” is missing required generated output or details.`);
+    }
+    if (example.archive !== ARCHIVES[example.id]) {
+      throw new Error(`Example “${example.id}” has an unlisted starter archive.`);
+    }
+  }
+  return manifest;
+}
+
+async function loadManifest() {
+  const response = await fetch('./examples.json', { cache: 'no-store' });
+  if (!response.ok) throw new Error(`Could not load curated examples (${response.status}).`);
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error('The curated examples file exceeds the 1 MiB size limit.');
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error('The curated examples file is not valid UTF-8 JSON.');
+  }
+  return validateManifest(manifest);
+}
+
+function codeCard(title, value, kind, extraClass = '') {
+  const section = document.createElement('section');
+  section.className = 'card';
+  const header = document.createElement('div');
+  header.className = 'card-head';
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  const language = document.createElement('span');
+  language.textContent = kind === 'python' ? 'Python' : 'Rust';
+  header.append(heading, language);
+  const pre = document.createElement('pre');
+  pre.className = `code ${extraClass}`.trim();
+  pre.tabIndex = 0;
+  const code = document.createElement('code');
+  code.append(kind === 'python' ? highlightPython(value) : highlightRust(value));
+  pre.append(code);
+  section.append(header, pre);
+  return section;
+}
+
+function renderExample(example, manifest) {
+  content.replaceChildren();
+  content.setAttribute('aria-busy', 'false');
+  const summary = document.createElement('section');
+  summary.className = 'summary';
+  const heading = document.createElement('h2');
+  heading.textContent = example.title;
+  const description = document.createElement('p');
+  description.textContent = example.summary;
+  const metadata = document.createElement('div');
+  metadata.className = 'metadata';
+  for (const [label, value] of [
+    ['Python', manifest.python],
+    ['Generator', `pyo3_bindgen ${manifest.generator.version}`],
+    ['PyO3', manifest.generator.pyo3],
+    ['Source SHA-256', manifest.generator.source_sha256],
+  ]) {
+    const item = document.createElement('span');
+    const strong = document.createElement('strong');
+    strong.textContent = `${label}: `;
+    item.append(strong, document.createTextNode(value));
+    metadata.append(item);
+  }
+  const download = document.createElement('a');
+  download.className = 'download';
+  download.href = ARCHIVES[example.id];
+  download.download = `${example.id}.zip`;
+  download.textContent = 'Download pinned starter';
+  const optionTitle = document.createElement('p');
+  optionTitle.className = 'metadata';
+  optionTitle.textContent = 'Generation options';
+  const optionList = document.createElement('ul');
+  optionList.className = 'option-list';
+  for (const option of example.options) {
+    const item = document.createElement('li');
+    item.textContent = option;
+    optionList.append(item);
+  }
+  summary.append(heading, description, metadata, download, optionTitle, optionList);
+
+  const columns = document.createElement('div');
+  columns.className = 'columns';
+  const left = document.createElement('div');
+  left.className = 'column';
+  left.append(codeCard('Python input', example.python, 'python'));
+  const limits = document.createElement('section');
+  limits.className = 'card';
+  const limitsHeader = document.createElement('div');
+  limitsHeader.className = 'card-head';
+  const limitsTitle = document.createElement('h3');
+  limitsTitle.textContent = 'Limitations';
+  limitsHeader.append(limitsTitle);
+  const list = document.createElement('ul');
+  list.className = 'limitations';
+  for (const limitation of example.limitations) {
+    const item = document.createElement('li');
+    item.textContent = limitation;
+    list.append(item);
+  }
+  limits.append(limitsHeader, list);
+  left.append(limits);
+
+  const right = document.createElement('div');
+  right.className = 'column';
+  right.append(codeCard('Complete generated Rust', example.rust, 'rust'));
+  const callCard = document.createElement('section');
+  callCard.className = 'card';
+  const callHead = document.createElement('div');
+  callHead.className = 'card-head';
+  const callTitle = document.createElement('h3');
+  callTitle.textContent = 'Runnable Rust call';
+  const callLanguage = document.createElement('span');
+  callLanguage.textContent = 'Consumer example';
+  callHead.append(callTitle, callLanguage);
+  const call = document.createElement('pre');
+  call.className = 'code call-code';
+  call.tabIndex = 0;
+  const callText = document.createElement('code');
+  callText.append(highlightRust(example.call));
+  call.append(callText);
+  const result = document.createElement('div');
+  result.className = 'result';
+  for (const [label, value] of [['Expected result', example.expected_output]]) {
+    const item = document.createElement('div');
+    const title = document.createElement('h4');
+    title.textContent = label;
+    const pre = document.createElement('pre');
+    pre.textContent = value;
+    item.append(title, pre);
+    result.append(item);
+  }
+  callCard.append(callHead, call, result);
+  right.append(callCard);
+  columns.append(left, right);
+  content.append(summary, columns);
+}
+
+function selectExample(manifest, index, focus = false) {
+  const buttons = [...tabs.querySelectorAll('[role="tab"]')];
+  buttons.forEach((button, buttonIndex) => {
+    const selected = buttonIndex === index;
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  });
+  if (focus) buttons[index].focus();
+  renderExample(manifest.examples[index], manifest);
+}
+
+async function start() {
+  try {
+    const manifest = await loadManifest();
+    for (const [index, example] of manifest.examples.entries()) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.id = `tab-${example.id}`;
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', 'example-content');
+      button.setAttribute('aria-selected', String(index === 0));
+      button.tabIndex = index === 0 ? 0 : -1;
+      button.textContent = example.title;
+      button.addEventListener('click', () => selectExample(manifest, index));
+      button.addEventListener('keydown', (event) => {
+        let next = index;
+        if (event.key === 'ArrowRight') next = (index + 1) % manifest.examples.length;
+        else if (event.key === 'ArrowLeft') next = (index + manifest.examples.length - 1) % manifest.examples.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = manifest.examples.length - 1;
+        else return;
+        event.preventDefault();
+        selectExample(manifest, next, true);
+      });
+      tabs.append(button);
+    }
+    loading.hidden = true;
+    examples.hidden = false;
+    renderExample(manifest.examples[0], manifest);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : 'Could not display curated examples.');
+  }
+}
+
+start();
