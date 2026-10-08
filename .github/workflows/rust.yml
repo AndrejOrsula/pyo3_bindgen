@@ -251,6 +251,8 @@ jobs:
           toolchain: ${{ env.MSRV }}
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+      - name: Set up target C compiler for Tree-sitter
+        run: scripts/setup-cross-c.sh x86_64-pc-windows-gnu
       - name: Cross-check engine for Windows on MSRV
         run: >-
           cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose
@@ -316,6 +318,8 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+      - name: Set up target C compiler for Tree-sitter
+        run: scripts/setup-cross-c.sh ${{ matrix.target }}
       - name: Cross-check engine (compile only)
         run: cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose --target ${{ matrix.target }}
       - name: Cross-check facade (compile only)

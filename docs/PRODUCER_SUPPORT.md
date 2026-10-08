@@ -3,6 +3,85 @@
 Pure naming and report utilities let producers share generator rules without importing
 downstream package policy into the engine.
 
+## Static stubs
+
+The optional `stubs` feature adds a producer for `.pyi` files. The selected parser
+is `tree-sitter` 0.26.3 with `tree-sitter-python` 0.25.0 and
+`tree-sitter-language` 0.1.7. This exact combination compiles on Rust 1.85;
+the newer language support crate requires a higher MSRV. All three are MIT
+licensed. The [Python grammar](https://docs.rs/crate/tree-sitter-python/0.25.0/source/grammar.js)
+owns syntax parsing; producer code interprets only the subset below. Tree-sitter
+error recovery is never accepted as a valid stub.
+
+`StubOptions` requires a `StubTargetProfile` (Python major/minor and `sys.platform`),
+explicit source roots, and requested dotted module names. Options, limits, profile,
+output, and diagnostic types have private fields with accessors and builders.
+`produce_stubs` returns `StubOutput`; callers can inspect its schema, diagnostics,
+provenance, and overload facts before generation. No Python interpreter or command
+is invoked. The existing generator still has its normal PyO3 link requirements.
+
+The accepted subset includes module functions, top-level classes and inheritance,
+instance/class/static methods, constructors, callable methods, properties and
+setters, annotated attributes, imports and aliases, literal `__all__`, parameter
+kinds, default presence, and annotations. Function bodies are never executed.
+Default values are not evaluated or serialized. Missing annotations remain empty
+strings in IR and overload metadata; generation keeps them dynamic. Explicit
+`typing.Any` and declared `None` stay distinct. Quoted forward annotations
+are decoded as strings, never evaluated. Module-level annotations and aliases resolve
+against the selected module namespace. Class-scoped `TypeAlias` declarations are
+unsupported and diagnosed; they are omitted rather than emitted as properties.
+
+Imports resolve only within the supplied roots; `.pyi` files take precedence over
+implementation files, which are never read or imported. Package identities come
+from `__init__.pyi` and relative paths. Duplicate module definitions across roots,
+ambiguous aliases, unresolved declaration references, and alias cycles produce
+diagnostics. Symlinks are rejected, including roots and path components. Output
+order and source identities depend on relative module paths and source content,
+never root location or filesystem enumeration order.
+
+Supported conditional guards are static booleans, `typing.TYPE_CHECKING`,
+`sys.version_info` comparisons, `sys.platform` comparisons, and Boolean combinations
+of supported guards. Selection uses the required target profile. Unknown
+conditions produce diagnostics; neither branch is guessed or executed.
+Annotations may use the existing IR grammar. Unsupported typing, decorators,
+dynamic exports, nested classes, and syntax outside this subset remain visible
+as stable diagnostics rather than silently pretending full representation.
+
+Overloaded declarations retain their separate correlated signatures in producer metadata, including a shared explicit callable kind. A representable
+group is complete producer metadata; its callable remains absent from ordinary IR.
+Consumers must explicitly enable overload lowering, or report the unconsumed
+signatures as generation loss. Contradictory callable kinds are diagnosed rather
+than guessed. Strict production (the default) refuses incomplete output; explicit
+partial mode returns the representable subset and its diagnostics. Malformed
+syntax, ambiguous source identities, and resource limit failures remain errors
+even in partial mode.
+
+Module attributes use owner-qualified IR paths. Conflicts among module definitions and class methods,
+properties, and attributes are detected before completeness checks. Partial mode omits ambiguous
+declarations and returns a valid graph with unique definition paths; it never guesses dispatch.
+Unannotated simple module assignments take part in conflict checks without producing typed
+declarations. Unsupported standalone assignments diagnose. Aliases and `__all__` are handled
+separately.
+
+Annotations follow the IR grammar. Unsupported typing, decorators, dynamic exports, nested classes,
+and other syntax produce stable diagnostics. The producer does not represent the whole module.
+
+Overloads retain correlated signatures and callable kind in metadata; the callable stays
+out of `SchemaIr`. Finalization enforces reader path, signature, parameter, annotation, and aggregate
+limits. Invalid or over-limit groups diagnose and are omitted, so the reader cannot mistake them for
+complete metadata. Output and diagnostics ignore input order. Consumers must enable overload lowering
+or report generation loss. Contradictory kinds are diagnosed, never guessed. Strict mode (default)
+refuses incomplete output; partial mode returns its representable subset and diagnostics. Malformed
+syntax, ambiguous source identities, and resource-limit failures remain errors in both.
+
+`StubOutput::to_json` emits the IR envelope with `extensions["pyo3_bindgen.stub"]`
+(`schemas/stub.json`). It records producer
+version, target profile, sorted relative source paths and SHA-256/byte counts, schema identity,
+completeness, source-located diagnostics, and overload signatures. It asserts no runtime discovery
+and does not reuse capture metadata. See [replay and warning rules](EXTERNAL_IR_LOWERING_CONTRACT.md#stub-manifest).
+Serialization also enforces reader source-record, diagnostic, schema-depth, and encoded-byte limits.
+Oversized output errors, even when all source is represented.
+
 ## Enum naming producers
 
 Rust callers use `enum_variant_ident(&str) -> Option<String>` for one canonical Rust variant name or

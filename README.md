@@ -79,7 +79,7 @@ On its own, the generated Rust code does not provide any performance benefits ov
 
 ## Overview
 
-Publishable packages live under [`crates/`](crates/README.md); runnable,
+Publishable packages live under [`crates/`](crates/); runnable,
 non-publishable usage examples live under [`examples/`](examples/):
 
 - **[pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen/tree/main/crates/pyo3_bindgen):** Public API for generation of bindings (in `build.rs` or via procedural macros)
@@ -747,28 +747,52 @@ RUST_LOG=pyo3_bindgen_cli=info,pyo3_bindgen_engine=debug pyo3_bindgen --ir schem
 Library consumers receive the same engine events but retain control of subscriber
 installation and formatting.
 
-## Status
+## Static interface stubs
 
-This project is a mature pre-1.0 generator. The API of the generated bindings is not yet stable.
+Build the CLI with `--features stubs` to generate from `.pyi` files without
+importing their implementation modules:
 
-- Generation runs during builds; generated-code compilation can dominate build time.
-  Benchmark sources live in [the engine](crates/pyo3_bindgen_engine/benches/).
-- The generation of bindings should never panic as long as the target Python module can be successfully imported. If it does, please [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new) this as a bug.
-- Generated bindings should compile for supported inputs. If they do not, retain a
-  reproducible Python/schema fixture and [report](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new)
-  the failure. Fix the producer input or generator and regenerate; keep application
-  adaptations in a separate handwritten wrapper so regeneration preserves them.
-- Binding precision depends on available type information. A wrong annotation can
-  cause a Python conversion error or an application-level mismatch; discovery
-  completeness does not prove precise types or correct application behavior.
-  Dynamic Python values are not inherently a Rust memory-safety violation. The
-  trusted-Python execution boundary described above still applies to live
-  generation and macros.
-- Python defaults remain required arguments in direct generated calls; opt-in call
-  builders omit them. Async functions return a Python coroutine or async-generator
-  handle; callers must use the appropriate Python runtime to await or iterate it.
-- Not all Python types are mapped to their Rust equivalents yet. For this reason, some additional type-casting might be required when using the generated bindings (e.g. `let typed_value: MyType = any_value.extract()?;`).
-- Although implemented, the procedural macro might not work in many cases. Therefore, it is recommended that the build scripts be used wherever possible.
+```bash
+pyo3_bindgen stub --source-root ./stubs --module-name my_package \
+  --python-version 3.14 --platform linux --output schema.json
+pyo3_bindgen --ir schema.json --output bindings.rs
+```
+
+The explicit target profile selects supported version/platform guards. Strict
+production rejects unsupported declarations; `--allow-partial` keeps the
+representable subset with visible diagnostics. Source roots, imports, bytes,
+syntax nodes, and nesting are bounded. See the
+[accepted syntax and producer contract](docs/PRODUCER_SUPPORT.md#static-stubs).
+The Rust API exposes `StubOptions`, `StubTargetProfile`, `produce_stubs`, and
+`Codegen::modules_from_stub` through the same optional feature.
+
+## Optional type mappings
+
+`GenerationOptions` can independently enable explicit `None` returns, finite
+literal unions, overload entry points, fixed NumPy dtype/rank mappings, async
+Task adapters, flag/open enum values, enum alias identity, and nested classes.
+Choose these options before registering live modules. They are disabled by
+default; the [type-family contract](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-type-families)
+lists their Rust setters, CLI flags, metadata requirements, and fallback behavior.
+Use capture/replay and generated-consumer checks when adopting a mapping for a
+Python package.
+
+## Current limitations
+
+Generated type precision depends on Python annotations and supported mappings;
+dynamic values may require explicit PyO3 extraction. Review the
+[analysis contract](docs/CONFIG_CLI_POLICY_MATRIX.md#observed-generation-analysis)
+when precision matters. Direct generated calls require values for parameters with
+Python defaults; opt-in call builders can omit them. Async functions retain their
+raw coroutine or async-generator handles. Opt-in Task adapters support declared
+coroutine results on an application-owned Python event loop; async generators
+still require application-managed iteration. See the
+[call-builder contract](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-call-builders)
+and [lowering contract](docs/EXTERNAL_IR_LOWERING_CONTRACT.md).
+
+If generation panics or generated code fails to compile for a supported input,
+please [report a bug](https://github.com/AndrejOrsula/pyo3_bindgen/issues/new)
+with a reproducible Python source or schema fixture.
 
 ## License
 

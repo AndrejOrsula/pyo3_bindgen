@@ -263,6 +263,263 @@ within serde_json's bounded parser. Output is fully bounded before stdout delive
 if even an error document exceeds the cap, stderr carries `comparison_output_limit`
 and stdout remains empty.
 
+### Type-family semantic manifests
+
+Any type-family opt-in adds optional content to the semantic manifest
+(`schemas/semantic_manifest.json`). `requested.type_families` uses the sorted family
+registry from the analysis document. The manifest always includes producer assessment;
+unknown facts are explicit. In-memory results and coordinated delivery keep the same
+format when delivery facts are added. Without an enabled family,
+`requested.type_families` is absent.
+
+Semantic comparison requires matching policies. It refuses comparisons across unequal
+family registries as `comparison_incompatible`. Comparison results use the
+`schemas/semantic_comparison.json` format. Invalid
+requests produce an error document, which has no manifest identities.
+
+## Static stub command
+
+With Cargo feature `stubs`, `pyo3_bindgen stub` creates an IR envelope from
+`.pyi` files without running Python. It requires repeated `--source-root` and
+`--module-name`, plus `--python-version MAJOR.MINOR` and `--platform`.
+`--allow-partial` keeps representable declarations with producer diagnostics.
+Malformed syntax, ambiguous source identities and resource failures still reject it.
+
+The command accepts `--max-files`, `--max-file-bytes`, `--max-total-bytes`,
+`--max-syntax-nodes`, and `--max-nesting`; defaults and measurement boundaries are
+defined in [resource budgets](RESOURCE_BUDGETS.md#static-stub-acquisition).
+`--output` (`-o`) selects a file instead of stdout. `--check` and
+`--write-if-changed` are mutually exclusive and require `--output`; they reuse
+the facade's publication sessions and ordinary delivery exit classes. Clap
+argument failures return 2, producer failures return 1, and uncertain output
+delivery returns 3. Unsupported producer facts and replay warnings follow the
+[stub producer contract](PRODUCER_SUPPORT.md#static-stubs) and
+[IR metadata contract](EXTERNAL_IR_LOWERING_CONTRACT.md#stub-manifest).
+
+## Optional type families
+
+Family options default off. Any enabled family changes operation identity and adds
+optional content to the analysis document. The
+[analysis file contract](#analysis-file-serialization-contract) defines its wire
+format. Family records and locations count against the analysis model budget.
+Each `rust_locations` list sorts and deduplicates emitted locations containing
+`bound_symbol`, `rust_module`, `scope`, and Rust `member`.
+
+Only an explicit `None` declaration maps to Rust unit. A unit argument passes
+Python `None`; a declared-`None` result succeeds only when the actual result is
+Python `None`, otherwise returning `PyTypeError`. This check applies to ordinary
+calls, builders, properties, and forwarded calls. Absent or unknown annotations
+retain their dynamic handle. Existing `Optional[T]` semantics remain unchanged;
+container occurrences of explicit `None` must use conversions that preserve and
+check Python `None`, never unchecked unit extraction. Unsupported positions retain
+an explained fallback. Generated Rust continues to depend only on the existing
+runtime dependencies.
+
+Enabled type families participate in operation identity and observed analysis.
+Successful explicit-`None` lowering reports `mapped`; disabled explicit `None`
+retains `none_dynamic`, while absent annotations retain `missing_annotation`.
+Observation collection is internal to this policy and does not enable unrelated
+capture behavior or alter default generation.
+
+`with_literal_unions(true)` independently enables finite scalar mappings under
+family contract `literal_unions: 1`. Supported literals are exact Python strings,
+signed 64-bit integers, and booleans. Supported union branches are these literal
+sets and the broad `str`, `int`, and `bool` types; existing optional wrapping may
+add `None`. Normalize and deduplicate by Python type and value, so `True` and `1`
+remain distinct. Exact runtime type checks prevent Python's bool-as-int subtype
+relation from choosing an integer branch. Overlapping literal/broad branches
+and unsupported types retain a dynamic mapping with an ambiguity or unsupported
+mapping explanation; generation never guesses the caller's intended branch.
+
+Each supported normalized mapping has a deterministic generated enum with
+conversion in both directions. Literal variants admit only their fixed values;
+invalid Python values return `PyTypeError`. Broad string payloads own their Rust
+strings. Helpers share the candidate's ordinary-name reservations, are reused
+for equal mappings within each emitted Rust module namespace, and participate in
+generated-size accounting. Class methods share their module's helpers. An annotation
+is eligible only with at most eight normalized union branches and 32 distinct
+literal values; larger forms retain an explained dynamic mapping. Disabled
+generation keeps the existing parsed model, bytes, and identities unchanged.
+
+Static parsing also accepts the tuple-wrapped subscript arguments that Python
+3.8 stores for postponed annotations, such as `Literal[('red', 'blue')]` and
+`Union[(str, int)]`. These retain the same scalar branches as the equivalent
+ordinary spellings without evaluating annotation text. Nested tuple values,
+calls, and other unsupported scalar expressions remain explained fallbacks;
+the existing depth and value limits still apply.
+
+Runtime fallback classification recognizes genuine `typing.Literal` and
+`typing.Union` origins across supported interpreter alias classes. Unsupported
+runtime scalar values retain an explained fallback without calling their
+formatting hooks. Capture reports representation loss when the observed value
+cannot be retained; an already available annotation string remains eligible for
+lossless opaque capture even when its mapping is unsupported.
+
+`with_typed_numpy(true)` enables family `numpy_dtype_rank: 1` when the generator's
+existing `numpy` Cargo feature is enabled. It recognizes statically declared
+`numpy.ndarray[Shape, numpy.dtype[Scalar]]` annotations with a fixed tuple rank
+from zero through six and scalar `bool_`, signed/unsigned 8/16/32/64-bit integers,
+or `float32`/`float64`. Shape tuple entries may be `int` or finite integer literal
+dimensions; an ellipsis or unknown shape leaves rank unknown. `NDArray[Scalar]`
+alone does not declare a rank and keeps the existing untyped mapping. Local types
+retain precedence over external NumPy names.
+
+Known dtype/rank maps to `Bound<'py, numpy::PyArrayN<T>>` for results and a borrowed
+bound handle for direct parameters. Extraction checks actual dtype and rank;
+contiguous, Fortran-order, and strided arrays remain eligible. This mapping retains
+Python ownership and exposes no Rust element borrow or mutability guarantee.
+Wrong dtype or rank returns the dependency's normal Python conversion error.
+Unknown/unsupported facts keep the existing untyped or feature-disabled fallback
+and its analysis explanation. IR uses its existing annotation string fields;
+live observations normalize the same declaration without reading array values.
+
+`with_overloads(true)` enables family `overloads: 1`. Each retained signature has
+one explicitly named entry point, allocated from `NAME_overload_1` in source
+signature order after ordinary names have been reserved. No runtime dispatcher
+or merged union chooses an overload. Existing live ordinary entries remain
+available; stub-only overload groups need no invented ordinary signature. Optional
+builders use the same correlated signature as their entry point. Method metadata
+must state the existing IR callable kind; receiver spelling alone never determines
+instance, class, or static dispatch. Live overload inspection is requested before
+acquisition and uses available `typing.get_overloads` or `typing_extensions`
+metadata without evaluating annotation strings. Unavailable inspection retains
+the ordinary callable with an explicit explanation.
+On Python 3.14, deferred overload declarations retain STRING introspection.
+For an exact Python function whose `__annotate__` is `None`, the collector may
+retain its already materialized annotation values instead of accepting formatted
+object representations as source text. It never reads deferred `__annotations__`
+to obtain values or changes the function's annotation state.
+
+With overloads enabled, analysis type positions retain the signature ordinal, so equal parameter
+shapes with different return types remain distinct. Defaults are represented only
+by `has_default`, never by serialized values.
+
+When the family is enabled, the document includes an `overloads` array, sorted by
+canonical `symbol` and `symbol_kind`. Each group has those two fields and
+`signatures` in source order. A signature records its one-based `ordinal`, ordered
+`parameters`, nullable `return_annotation`, and sorted, deduplicated
+`rust_locations`. Each parameter records `name`, lower-snake-case IR parameter
+`kind`, nullable `annotation`, and `has_default`; absent declarations become null,
+while explicit `Any` remains a declaration. Locations record `bound_symbol`,
+`rust_module`, the existing Rust `scope` shape, and final `member` name. Only
+actually emitted locations contribute. Overload type-position identities add
+`signature_ordinal`; ordinary identities omit it. Neither added field appears
+when overloads are disabled. Runtime annotation
+objects and default values are never serialized through invented representations.
+Groups, signatures, declarations, and locations count against the analysis model
+budget.
+
+`with_async_adapters(true)` enables family `async_tasks: 1` and keeps the raw
+coroutine-returning entries. A `NAME_task` helper schedules on an explicitly
+supplied caller-owned event loop and returns an attachment-bound generated Task
+wrapper. Before creating a coroutine, it checks that the loop is open, running,
+and identical to `asyncio.get_running_loop()` on the calling thread. Scheduling
+failure attempts to close the newly created coroutine and preserves the original
+exception, attaching a close failure as its cause when necessary.
+The wrapper exposes its actual Task, cancellation, completion state, and a typed
+`result()` returning `None` while pending or `Some(value)` after success. Task
+exceptions and `CancelledError` remain Python errors; an enabled explicit-`None`
+result uses that family's runtime check. The caller owns awaiting, cancellation progress, retained
+pending tasks, and loop shutdown. Helpers never drive or drain the loop, perform
+cross-thread submission, or claim bounded cancellation. Only coroutine functions
+and property getters with retained awaited-return metadata are eligible; async
+generators and async setters keep their existing behavior. Constructors retain
+their existing `Self`-returning ABI and have no Task helper: that ABI cannot expose
+the immediate coroutine handle. Analysis or diagnostics explain this exclusion.
+No Rust executor or new runtime dependency is required.
+
+With async adapters enabled, analysis adds an `awaited_return` position for each actually emitted task
+helper. Its owned mapping describes the successful value inside `Task`, using
+the same annotation observation and lowering decision as runtime extraction.
+The raw return/getter position keeps its existing coroutine-handle explanation.
+Helper parameter locations reuse the ordinary parameter decisions; helper
+locations never become locations of the raw coroutine result. This position is
+absent when `async_tasks` is disabled.
+Overload signatures keep their raw entries: the async metadata contract has no
+signature ordinal and cannot manufacture correlated awaited results for them.
+
+Awaited declarations acquired as runtime annotation objects use the existing
+safe capture spelling rules. Unrepresentable declarations retain an explained
+capture loss; they never become an absent declaration or arbitrary `repr` text.
+Retained signature globals determine the declaring module when that provenance
+can be proved. Inherited and wrapped callables resolve awaited type names in
+that scope; placing a helper in another Rust namespace does not change it.
+Inherited helpers follow the same retained inheritance winner as their raw
+entry. Class methods bind the called child class; a child override keeps its own
+async status and awaited declaration.
+Instance helpers keep a Rust receiver first, followed by the Python token,
+explicit event loop, and ordinary caller arguments. Other helpers take the token
+and loop before their ordinary arguments.
+
+`with_flag_enum_values(true)`, `with_open_enum_values(true)`, and
+`with_enum_alias_identity(true)` independently enable `flag_enum_values: 1`,
+`open_enum_values: 1`, and `enum_alias_identity: 1`. Rich values require validated
+metadata; ordinary refusal, mirror, class-fallback, and omission policies remain
+unchanged when it is absent or the option is disabled. Numeric flags retain
+nonnegative `u64` values, named combinations, aliases, and unknown bits where the
+Python class permits them. Conversion uses the actual Python class constructor
+and checks its result; unsupported signed flags and conform/eject boundary policies
+keep the existing fallback. Rust bit operations do not include complement.
+
+Open integer values use `i64` or `u64`. Open string wrappers own unknown values;
+named constants may retain their static string literals without allocating.
+Rich wrappers expose named value constants and `from_value`/`value` accessors;
+string wrappers also expose `into_value() -> String`. Checked Python conversion
+uses `from_py`/`into_py` and the normal owned/borrowed PyO3 conversion traits.
+Unknown domain values remain representable in Rust, while construction of a
+class-backed Python enum may still fail under the runtime class's policy.
+String-backed IR enum sets retain their string transport; they never become
+numeric flag sets. Alias identity resolves declaring-scope lookup names to one
+canonical definition before container hashability and selection decisions, so
+imported or inherited aliases do not create duplicate mirrors or change owners.
+
+When either value family is enabled, analysis includes `enum_mappings` for
+enum definitions considered by the final emission candidate. Each record has
+canonical `symbol`, `family` (`flag_bits`, `open_integer`, or `open_string`),
+`outcome` (`mapped`, `fallback`, or `omitted`), `reason`, and sorted, deduplicated
+`rust_locations`. A location contains `bound_symbol`, `rust_module`, the existing
+`scope` shape, and the actual type or alias `member`. Reasons are `mapped`,
+`metadata_absent`, `metadata_unavailable`, `unsupported_policy`,
+`unsupported_value`, `configuration_disabled`, `class_fallback`, or
+`mirror_fallback`. Omitted definitions have no invented Rust locations; rejected
+or unselected candidates contribute no records. Exact member values and alias
+targets remain in enum-value metadata rather than being duplicated in analysis.
+
+When enum alias identity is enabled, a position mapping with retained enum
+references adds a sorted, deduplicated `enum_references` array. Each record has
+the type-component `path`, actual lookup `bound_symbol`, and canonical enum
+`symbol`. These records come from finalized resolution; analysis does not resolve
+annotations again. Ordinary type positions retain their existing locations and
+mapping reasons. Both additions are absent when their respective policies are
+disabled. Records and locations use the analysis model
+budget.
+
+`with_nested_classes(true)` enables `nested_classes: 1` before live acquisition.
+Options may change before registration. Once acquisition starts with this policy,
+later changes and late activation fail because the owner graph cannot be reset.
+Nested classes keep canonical paths in their real `ModuleIr`. A validated owner
+table allows the hierarchy without changing the IR. Rust wrappers use a public
+companion namespace allocated from `__nested_classes` after ordinary names. For
+`pkg.Outer.Inner`, the path is
+`__nested_classes::Outer::Inner::InnerClass`, with one module per owner and a
+`Class` suffix on the wrapper. Collisions are diagnosed or resolved by deterministic
+allocation rules. Imports, downcasts, annotations, aliases, inheritance, and roots use
+canonical owner paths and actual module-plus-attribute lookup. Inherited nested
+attributes alias their defining class in Python C3 order in both modes, while a
+declared child shadows an inherited one. Function-local classes remain unsupported
+because their paths are not importable.
+
+Nested static and class methods keep their descriptor roles, including explicit
+`self` arguments. Only an actual instance receiver is omitted. Quoted self
+annotations such as `"Inner"` and short references to declared child classes keep
+the declaring nested class's identity. Module-level bindings take precedence over
+these local aliases. Inherited methods and property accessors use proven declaring
+identities even when child classes share a short name or flat output is requested.
+Unproven sources cannot borrow a child-local alias. Class builders and async adapters
+keep the wrapper's companion module in code, analysis, and selected interfaces.
+Shared helper paths are relative to that module. Async result lowering completes
+before new Literal helpers are emitted.
+
 ## Optional call builders
 
 `GenerationOptions::new()` and `default()` disable call builders.
@@ -374,6 +631,7 @@ Stable `Reason::code()` values are:
 | `missing_annotation`, `unreadable_annotation`, `uninspected_annotation`, `untrusted_annotation`, `invalid_annotation`, `missing_type_information` | The actual observation explains missing type information; deliberately skipped metadata is never labeled absent. |
 | `dynamic_annotation`, `unresolved_reference`, `known_type_unavailable`, `type_variable`, `non_runtime_protocol` | An ambiguous dynamic parser result, unresolved name, exactly observed unavailable declaration, or erased alias. |
 | `unsupported_union`, `none_dynamic`, `unsupported_builtin`, `async_handle` | A union, explicit None, unsupported builtin, or immediate asynchronous handle uses the selected dynamic mapping. |
+| `literal_union_ambiguous`, `literal_union_limit`, `literal_union_unsupported` | An enabled Literal/scalar-union mapping falls back because branches overlap, the finite helper bounds are exceeded, or a retained scalar declaration is unsupported. |
 | `dictionary_unhashable_key`, `dictionary_dynamic_value`, `set_element_erased`, `frozen_set_element_erased`, `tuple_elements_erased`, `collection_wrapper_unavailable` | The selected container branch loses element detail or lacks a support wrapper; a dictionary can carry both reasons. |
 | `numpy_untyped`, `local_arguments_erased`, `callable_signature_erased`, `ip_address_widened` | The chosen mapping retains its Python/Rust category while omitting observed type arguments or widening its result. |
 

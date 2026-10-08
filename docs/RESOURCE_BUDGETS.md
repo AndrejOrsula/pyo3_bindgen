@@ -25,7 +25,9 @@ The boundaries are:
 - **Structural generation:** The generation budget checks the complete materialized graph before
   recursive external-IR validation/lowering, and checks the normalized candidate set again. These
   are iterative shape/count checks, not byte limits over the wire, parser values, or allocator
-  overhead.
+  overhead. With nested classes enabled, recursion depth includes the real module path,
+  the companion namespace, and each class-owner namespace segment. Check this depth before
+  constructing the recursive Rust namespace tree; flat `ClassIr` records do not bypass it.
 - **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes. In
   adaptive live generation it is candidate-local: an oversized candidate may lose to one that fits.
 - **Optional call builders:** One builder per callable (not per optional-argument subset), one
@@ -118,6 +120,92 @@ Scale workloads and their deterministic work oracles live in
 authorization, time them with `cargo bench -p pyo3_bindgen_engine --bench scale` and measure
 isolated child-process RSS with `cargo test -p pyo3_bindgen_engine --test scale_workloads isolated_scale_resource_matrix -- --ignored --nocapture --test-threads=1`. The NumPy row requires
 `numpy==2.2.4`. Elapsed time and RSS are evidence, never exact assertions.
+
+## Optional finite type mappings
+
+The literal/union family accepts at most eight normalized scalar union branches
+and 32 distinct literal values per annotation. These are representation caps:
+larger annotations keep a dynamic mapping and its analysis explanation. Parsing
+still obeys the enclosing acquisition and model limits. Generated helper types
+and variants count toward existing model/output budgets; sharing an equal helper
+does not hide unbounded acquisition work. The opt-in adds no background process
+or unbounded cache.
+
+Overload metadata has an inclusive 64 MiB parser input cap, at most 1,024 groups,
+64 signatures per group and 4,096 signatures in total, 256 parameters per
+signature, 256 UTF-8 bytes per parameter name, and 4,096 bytes per callable path
+or annotation. Charge each group, signature, and parameter to the generation
+model budget before allocating derived emission state. Generated entries,
+builders, and correlated analysis also use the ordinary model/output budgets.
+
+Other type-family metadata readers cap each input at 64 MiB and each retained
+path, annotation, name, or string value at 4,096 UTF-8 bytes. Async and nested
+tables retain at most 100,000 records; enum tables retain at most 100,000 enums
+and 100,000 members in total. These are acquisition caps, independent of the
+terminal generation budget. Records, enum members, and derived helper state also
+count toward the ordinary model budget when generation consumes them. JSON depth
+remains bounded and duplicate object keys are rejected before interpretation.
+Before recursively serializing a supplied `SchemaIr` for metadata association,
+an iterative preflight enforces the existing 256-level explicit-module ceiling.
+JSON Schema oracles check closed structure and character-count ceilings; readers
+add the UTF-8 byte limits, canonical identity checks, and cross-record semantics
+that the schema alone does not establish.
+Analysis charges every retained enum mapping, enum mapping Rust location, and
+enum-reference record as a model node. Path-component indices and strings remain
+subject to their existing field/output limits rather than adding separate nodes.
+
+## Static stub acquisition
+
+The total-source byte limit separately caps cumulative bytes scanned and positive
+growth when expanding annotation aliases. Resolve alias cycles explicitly and compute replacement sizes
+before allocation; limit exhaustion is a hard producer error even in partial mode.
+Alias dependency discovery tokenizes references once and uses bounded graph walks;
+it must not scan every alias spelling for every definition. Retained diagnostics
+have a hard cap of 100,000 records and a separate cumulative UTF-8 text-byte cap
+equal to `max_total_bytes`; either cap is a hard producer error in partial mode too.
+
+`StubLimits` separately bounds acquisition: by default 1,024 files, 8 MiB per
+file, 32 MiB total source, 100,000 syntax nodes per file, and nesting depth 64.
+Count bytes while reading (including sources reached through imports), before
+parsing. Reject duplicate/ambiguous identities and symlinked paths; traverse
+imports with a visited set and the same file/byte budget. Use iterative syntax
+walking and bounded alias resolution. No declaration is registered after a
+limit failure, and partial mode cannot convert a limit failure into success.
+
+Tree-sitter allocates its syntax tree before node/depth validation. These limits
+bound accepted input and traversal, not whole-process peak memory or a hard wall
+deadline; process isolation belongs to callers handling hostile input. The
+ordinary `GenerationBudget` applies independently when the resulting IR is
+generated. Source-profile selection and parsing never execute Python.
+
+## External-IR service example
+
+The unpublished Linux example treats every request as hostile JSON. It accepts
+only the existing strict IR envelope; it never executes submitted Python or Rust.
+Limits cover the complete job, including parsing and publication of its response:
+1 MiB request, 5,000 definitions, 100,000 model nodes, depth 32, 8 MiB Rust,
+16 MiB encoded response, 10 seconds, 512 MiB cgroup memory with swap disabled,
+64 MiB aggregate writable tmpfs, 128 KiB diagnostics per stream, two running jobs,
+and sixteen queued jobs. Queue residence has a separate bounded timeout;
+cancellation removes queued work or kills and reaps every running descendant.
+
+Each job is a transient user service with cgroup memory/task limits, a runtime
+deadline, and control-group termination. Inside rootless Bubblewrap, a nested
+user/mount namespace mounts the private tmpfs with its explicit size before
+dropping all capabilities. Only the fixed worker and required runtime libraries
+are exposed read-only; network and host home directories are unavailable.
+Before parsing a request, the fixed worker installs a seccomp filter with
+`no_new_privs` that denies new namespaces and mount operations. Preflight checks
+the active filter and actual denials, alongside read-only root and writable-tmpfs
+enforcement. A cleanup failure or worker-task panic stops admission before a
+concurrency permit can be reused.
+The backend must verify effective cgroup/filesystem limits and fail closed when
+the user manager, delegation, namespace tools, or enforcement are unavailable.
+Per-process `RLIMIT_AS`, `RLIMIT_FSIZE`, and the generator's RSS delta are not
+substitutes for these aggregate bounds. OOM, timeout, cancellation, and shutdown
+all require confirmed process-group cleanup before a concurrency slot is reused.
+Responses and downloads use a fixed artifact manifest; request paths never reach
+the filesystem, and all generated text is rendered as text.
 
 ## Environment diagnosis probes
 
