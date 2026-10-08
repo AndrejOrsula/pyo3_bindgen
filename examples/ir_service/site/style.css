@@ -1,0 +1,147 @@
+:root {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #202b3c;
+  background: #f4f6f9;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --ink: #202b3c;
+  --muted: #5c687a;
+  --border: #d7dee8;
+  --surface: #fff;
+  --soft: #f7f9fc;
+  --blue: #1557a0;
+  --blue-dark: #0e467f;
+  --red: #a42a2a;
+  --green: #176b42;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button, textarea { font: inherit; }
+
+.page {
+  width: min(1240px, 100%);
+  margin: 0 auto;
+  padding: 0 28px 30px;
+}
+
+.masthead {
+  display: flex;
+  min-height: 58px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+
+.wordmark { color: var(--ink); font-weight: 750; letter-spacing: -0.025em; text-decoration: none; }
+.local-label { color: var(--muted); font-size: 0.82rem; }
+
+.intro { padding: 25px 0 19px; }
+.eyebrow { margin: 0 0 5px; color: var(--blue); font-size: 0.75rem; font-weight: 750; letter-spacing: 0.08em; text-transform: uppercase; }
+h1 { margin: 0; font-size: clamp(1.65rem, 3vw, 2.15rem); letter-spacing: -0.035em; line-height: 1.2; }
+.lede { margin: 8px 0 4px; color: #344257; font-size: 1rem; }
+.boundary { margin: 0; color: var(--muted); font-size: 0.85rem; }
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  align-items: stretch;
+  gap: 16px;
+}
+
+.panel {
+  display: flex;
+  min-width: 0;
+  min-height: 600px;
+  flex-direction: column;
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 3px 12px rgb(32 43 60 / 4%);
+}
+
+.panel-heading, .artifact-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h2 { margin: 0; font-size: 1.02rem; letter-spacing: -0.01em; }
+.hint { margin: 4px 0 0; color: var(--muted); font-size: 0.8rem; }
+.counter { flex: none; color: var(--muted); font: 0.75rem var(--mono); }
+
+#ir-input {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  margin: 15px 0 10px;
+  padding: 13px;
+  resize: vertical;
+  border: 1px solid #cbd4e0;
+  border-radius: 8px;
+  outline: none;
+  background: var(--soft);
+  color: #1e2b3d;
+  font: 0.79rem/1.55 var(--mono);
+  tab-size: 2;
+  white-space: pre;
+}
+
+#ir-input:focus-visible, pre:focus-visible, button:focus-visible {
+  outline: 3px solid #8bb7e8;
+  outline-offset: 2px;
+}
+
+#ir-input.over-limit { border-color: var(--red); box-shadow: 0 0 0 1px var(--red); }
+.field-error { margin: 0 0 8px; color: var(--red); font-size: 0.82rem; }
+.actions { display: flex; min-height: 39px; flex-wrap: wrap; align-items: center; gap: 9px; }
+.button, .download { min-height: 36px; padding: 7px 13px; border: 1px solid transparent; border-radius: 7px; font-size: 0.85rem; font-weight: 650; cursor: pointer; }
+.button.primary { background: var(--blue); color: #fff; }
+.button.primary:hover:not(:disabled) { background: var(--blue-dark); }
+.button.secondary, .download { border-color: var(--border); background: #fff; color: var(--ink); }
+.button.secondary:hover:not(:disabled), .download:hover { border-color: #95a8bf; background: var(--soft); }
+button:disabled { cursor: not-allowed; opacity: 0.55; }
+.keyboard-hint { margin-left: auto; color: var(--muted); font-size: 0.73rem; }
+
+.output-heading { align-items: flex-start; }
+.status { flex: none; padding: 4px 9px; border-radius: 999px; background: #edf1f6; color: #536176; font-size: 0.74rem; font-weight: 700; }
+.status[data-state="pending"], .status[data-state="queued"] { background: #fff3d9; color: #795009; }
+.status[data-state="success"] { background: #e3f4ea; color: var(--green); }
+.status[data-state="invalid"], .status[data-state="incomplete"], .status[data-state="overlimit"], .status[data-state="unavailable"] { background: #fae9e9; color: var(--red); }
+.message { margin: 13px 0 0; padding: 10px 12px; border: 1px solid #edc4c4; border-radius: 7px; background: #fff8f8; color: #7e2020; font-size: 0.82rem; overflow-wrap: anywhere; }
+.empty { display: grid; flex: 1; place-content: center; justify-items: center; gap: 7px; min-height: 250px; color: var(--muted); text-align: center; }
+.empty p { margin: 0; font-size: 0.86rem; }
+.empty-mark { display: grid; width: 47px; height: 47px; place-items: center; border: 1px solid var(--border); border-radius: 12px; background: var(--soft); color: var(--blue); font: 700 0.9rem var(--mono); }
+.artifacts { display: grid; flex: 1; min-width: 0; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 0.9fr); gap: 12px; margin-top: 15px; }
+.artifact { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
+.artifact-heading { min-height: 31px; }
+h3 { margin: 0; font-size: 0.84rem; }
+.download { min-height: 27px; padding: 4px 8px; font-size: 0.72rem; }
+pre { flex: 1; min-width: 0; min-height: 70px; max-height: 295px; margin: 7px 0 0; overflow: auto; padding: 11px; border: 1px solid var(--border); border-radius: 7px; background: #f8fafc; color: #263448; font: 0.73rem/1.5 var(--mono); tab-size: 2; white-space: pre; }
+footer { padding: 14px 2px 0; color: var(--muted); font-size: 0.76rem; }
+footer p { margin: 0; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+@media (max-width: 760px) {
+  .page { padding: 0 14px 22px; }
+  .intro { padding: 20px 0 15px; }
+  .workspace { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .panel { min-height: 480px; padding: 14px; }
+  .input-panel { min-height: 530px; }
+  .output-panel { min-height: 590px; }
+  #ir-input { min-height: 350px; }
+  .artifacts { grid-template-rows: minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 0.9fr); }
+  .keyboard-hint { display: none; }
+}
+
+@media (max-width: 390px) {
+  .panel { padding: 12px; }
+  .counter { font-size: 0.68rem; }
+  .actions { gap: 7px; }
+  .button { padding-inline: 10px; }
+  .status { padding-inline: 7px; font-size: 0.69rem; }
+}

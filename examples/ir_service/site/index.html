@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>External IR generator · pyo3_bindgen</title>
+    <link rel="stylesheet" href="/assets/style.css">
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="masthead">
+        <a class="wordmark" href="/">pyo3_bindgen</a>
+        <span class="local-label">Local IR generator</span>
+      </header>
+
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow">External IR</p>
+        <h1 id="page-title">Generate Rust from a schema</h1>
+        <p class="lede">Edit a strict IR JSON document and generate Rust bindings with the local service.</p>
+        <p class="boundary">This tool accepts schema data only. It does not run submitted Python or Rust code.</p>
+      </section>
+
+      <div class="workspace">
+        <section class="panel input-panel" aria-labelledby="input-title">
+          <div class="panel-heading">
+            <div>
+              <h2 id="input-title">Input JSON</h2>
+              <p id="input-help" class="hint">Up to 1 MiB.</p>
+            </div>
+            <span id="byte-count" class="counter">0 bytes</span>
+          </div>
+          <label class="visually-hidden" for="ir-input">Strict external IR JSON</label>
+          <textarea id="ir-input" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="input-help input-error" wrap="off"></textarea>
+          <p id="input-error" class="field-error" hidden></p>
+          <div class="actions">
+            <button id="generate" class="button primary" type="button">Generate</button>
+            <button id="cancel" class="button secondary" type="button" hidden>Cancel</button>
+            <span class="keyboard-hint">Ctrl / ⌘ + Enter to generate</span>
+          </div>
+        </section>
+
+        <section class="panel output-panel" aria-labelledby="output-title">
+          <div class="panel-heading output-heading">
+            <div>
+              <h2 id="output-title">Generated artifacts</h2>
+              <p class="hint">Rust is the generated binding. Analysis describes type mappings; the report lists generation details and diagnostics.</p>
+            </div>
+            <span id="status" class="status" data-state="idle" role="status" aria-live="polite">Ready</span>
+          </div>
+          <p id="message" class="message" hidden></p>
+          <div id="empty" class="empty">
+            <span class="empty-mark" aria-hidden="true">{ }</span>
+            <p>Generated output will appear here.</p>
+          </div>
+          <div id="artifacts" class="artifacts" hidden>
+            <section class="artifact" aria-labelledby="rust-title">
+              <div class="artifact-heading">
+                <h3 id="rust-title">Rust</h3>
+                <button class="download" type="button" data-download="rust">Download .rs</button>
+              </div>
+              <pre id="rust-output" tabindex="0" aria-label="Generated Rust source"></pre>
+            </section>
+            <section class="artifact" aria-labelledby="analysis-title">
+              <div class="artifact-heading">
+                <h3 id="analysis-title">Analysis</h3>
+                <button class="download" type="button" data-download="analysis">Download .json</button>
+              </div>
+              <pre id="analysis-output" tabindex="0" aria-label="Generation analysis JSON"></pre>
+            </section>
+            <section class="artifact" aria-labelledby="report-title">
+              <div class="artifact-heading">
+                <h3 id="report-title">Report</h3>
+                <button class="download" type="button" data-download="report">Download .json</button>
+              </div>
+              <pre id="report-output" tabindex="0" aria-label="Generation report JSON"></pre>
+            </section>
+          </div>
+        </section>
+      </div>
+
+      <footer>
+        <p>Generated text is displayed as text. Downloads use fixed artifact names.</p>
+      </footer>
+    </main>
+  </body>
+</html>

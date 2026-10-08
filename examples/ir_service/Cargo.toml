@@ -1,0 +1,23 @@
+[package]
+name = "pyo3_bindgen_ir_service"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+libc = "=0.2.183"
+jsonschema = { version = "=0.46.10", default-features = false, features = ["arbitrary-precision"] }
+pyo3_bindgen = { path = "../../crates/pyo3_bindgen" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision", "raw_value"] }
+tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-std", "io-util", "fs", "process"] }
+tokio-util = { version = "=0.7.19", features = ["rt"] }
+
+[dev-dependencies]
+futures-util = "=0.3.34"
+tower = { version = "=0.5.3", features = ["util"] }
