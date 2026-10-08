@@ -147,6 +147,12 @@ pub use pyo3_bindgen_engine::comparison;
 pub use pyo3_bindgen_engine::environment;
 pub use pyo3_bindgen_engine::selection;
 
+#[cfg(feature = "stubs")]
+pub use pyo3_bindgen_engine::{
+    StubDiagnostic, StubFailure, StubLimits, StubOptions, StubOutput, StubOverload,
+    StubOverloadParameter, StubOverloadSignature, StubSource, StubTargetProfile, produce_stubs,
+};
+
 // Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
     ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt,
@@ -163,6 +169,12 @@ pub use pyo3_bindgen_engine::{
 
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::ExternalIrSourceContext;
+
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::{
+    ExternalIrMetadata, MetadataFamily, MetadataStatus, StubManifestError, StubManifestFacts,
+    read_stub_manifest,
+};
 
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{

@@ -200,7 +200,7 @@ fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
     assert!(strict_output.byte_limit_exceeded().is_none());
     for report in [strict.report(), strict_output.report()] {
         assert!(!report.complete);
-        assert!(report.outputs.is_empty());
+        assert_eq!((report.outputs).len(), 0);
         assert!(report.operation_id.as_deref().unwrap().starts_with("op:"));
         for code in [
             "strict_completeness_failed",

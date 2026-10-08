@@ -201,7 +201,7 @@ fn roots_and_activation_fail_explicitly_without_publishing() {
             .generate_artifact_with_selection_detailed()
             .unwrap_err();
         assert!(error.to_string().contains("select"), "{error}");
-        assert!(error.report().outputs.is_empty());
+        assert_eq!((error.report().outputs).len(), 0)
     }
     let error = Codegen::new(Config::builder().generate_functions(false).build())
         .with_selection(SelectionOptions::new(["selected.keep"]))

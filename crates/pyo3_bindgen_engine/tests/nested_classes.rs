@@ -1,0 +1,205 @@
+use pyo3_bindgen_engine::{
+    Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind,
+    ResourcePhase, SchemaIr,
+    capture::CaptureOptions,
+    selection::{SelectionOptions, SelectionOutputOptions},
+};
+use serde_json::json;
+
+fn nested_ir() -> SchemaIr {
+    serde_json::from_value(json!({
+        "modules": [{
+            "name": "nested_ir",
+            "is_package": false,
+            "classes": [
+                { "name": "nested_ir.Base" },
+                {
+                    "name": "nested_ir.Base.Child",
+                    "methods": [{
+                        "name": "nested_ir.Base.Child.read",
+                        "kind": { "Method": { "method_type": "Instance" } },
+                        "params": [
+                            { "name": "self", "kind": "PositionalOrKeyword" }
+                        ],
+                        "return_type": "int"
+                    }]
+                },
+                { "name": "nested_ir.Inherits", "base_classes": ["nested_ir.Base"] }
+            ]
+        }]
+    }))
+    .expect("valid nested SchemaIr fixture")
+}
+
+#[test]
+fn direct_ir_selection_aliases_inherited_nested_class_to_defining_wrapper() {
+    let config = Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build();
+    let selected = Codegen::new(config)
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .with_selection(SelectionOptions::new(["nested_ir.Inherits.Child.read"]))
+        .expect("select inherited nested method")
+        .modules_from_ir(nested_ir())
+        .expect("validate canonical direct nested IR")
+        .generate_artifact_with_selection_output(SelectionOutputOptions::default())
+        .expect("emit selected inherited nested method and semantic manifest");
+
+    let selected = selected.selected();
+    let rust = selected.generated().artifact.contents();
+    assert!(rust.contains("pub mod __nested_classes"), "{rust}");
+    assert!(rust.contains("pub struct ChildClass"), "{rust}");
+    assert!(rust.contains("fn read"), "{rust}");
+    assert!(
+        selected
+            .manifest()
+            .roots()
+            .contains(&"nested_ir.Inherits.Child.read".to_owned())
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(selected.manifest_artifact().bytes())
+        .expect("parse public semantic manifest");
+    let nested_wrapper = manifest["wrappers"]
+        .as_array()
+        .expect("semantic manifest wrapper surfaces")
+        .iter()
+        .find(|wrapper| wrapper["python_path"] == "nested_ir.Base.Child")
+        .expect("nested wrapper surface");
+    assert_eq!(
+        nested_wrapper["rust_path"],
+        "nested_ir::__nested_classes::Base::Child::ChildClass"
+    );
+}
+
+#[test]
+fn nested_owner_namespaces_are_bounded_before_ir_lowering_and_live_normalization() {
+    let config = Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build();
+    let reject_depth = |limit| GenerationBudget {
+        max_recursion_depth: limit,
+        ..GenerationBudget::default()
+    };
+
+    // `nested_ir` has one real module segment, one companion namespace, the
+    // `Base` owner namespace, and the terminal `Child` class declaration: depth four.
+    let rejected = Codegen::new(config.clone())
+        .with_budget(reject_depth(3))
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .modules_from_ir(nested_ir())
+        .expect("register the flat IR records")
+        .generate()
+        .expect_err("nested owner depth must be charged before IR lowering");
+    assert!(matches!(
+        rejected,
+        PyBindgenError::ResourceLimitExceeded(error)
+            if error.kind == ResourceKind::RecursionDepth
+                && error.phase == ResourcePhase::Validation
+                && error.observed == 4
+                && error.limit == 3
+    ));
+
+    Codegen::new(config.clone())
+        .with_budget(reject_depth(4))
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .modules_from_ir(nested_ir())
+        .expect("register the flat IR records")
+        .generate()
+        .expect("allow the exact nested owner depth boundary");
+
+    let source = "class Outer:\n    class Inner:\n        class Deep:\n            pass\n";
+    let rejected = Codegen::new(config)
+        .with_budget(reject_depth(4))
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .module_from_str(source, "nested_depth_probe")
+        .expect("acquire source before normalized depth accounting")
+        .generate()
+        .expect_err("live nested module depth must be charged before normalization");
+    assert!(matches!(
+        rejected,
+        PyBindgenError::ResourceLimitExceeded(error)
+            if error.kind == ResourceKind::RecursionDepth
+                && error.phase == ResourcePhase::Normalization
+                && error.observed == 5
+                && error.limit == 4
+    ));
+}
+
+#[test]
+fn replacing_nested_policy_before_registration_clears_live_acquisition_facts() {
+    let source = "class Outer:\n    class Inner:\n        pass\n";
+    let config = Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build();
+    let default = Codegen::new(config.clone())
+        .module_from_str(source, "nested_toggle")
+        .expect("register default-policy source")
+        .generate()
+        .expect("emit default-policy source")
+        .to_string();
+    let replaced = Codegen::new(config.clone())
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .with_generation_options(GenerationOptions::new().with_nested_classes(false))
+        .module_from_str(source, "nested_toggle")
+        .expect("register replaced-policy source")
+        .generate()
+        .expect("emit replaced-policy source")
+        .to_string();
+    assert_eq!(default, replaced);
+    assert!(!replaced.contains("__nested_classes"));
+
+    // Nested acquisition retains class and owner graphs. Reject a policy
+    // replacement after registration instead of emitting with mixed policy.
+    let late_disable = Codegen::new(config.clone())
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .module_from_str(source, "nested_toggle")
+        .expect("register nested-policy source")
+        .with_generation_options(GenerationOptions::new().with_nested_classes(false))
+        .generate();
+    let error = late_disable.expect_err("reject late nested policy replacement");
+    assert!(
+        error
+            .to_string()
+            .contains("nested classes must be enabled before source registration"),
+        "{error}"
+    );
+
+    let late_enable = Codegen::new(config.clone())
+        .module_from_str(source, "nested_toggle")
+        .expect("register default-policy source")
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .generate();
+    let error = late_enable.expect_err("reject late nested activation");
+    assert!(
+        error
+            .to_string()
+            .contains("nested classes must be enabled before source registration"),
+        "{error}"
+    );
+
+    let capture = |options| {
+        Codegen::new(config.clone())
+            .with_generation_options(options)
+            .with_capture(CaptureOptions::default().with_allow_partial(true))
+            .expect("enable capture before registration")
+            .module_from_str(source, "nested_toggle")
+            .expect("register capture source")
+            .capture()
+            .expect("capture nested source under selected policy")
+    };
+    let default_capture = capture(GenerationOptions::new());
+    let replaced_capture = capture(
+        GenerationOptions::new()
+            .with_nested_classes(true)
+            .with_nested_classes(false),
+    );
+    assert_eq!(
+        default_capture.artifact().bytes(),
+        replaced_capture.artifact().bytes()
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(replaced_capture.artifact().bytes()).unwrap();
+    assert!(envelope["extensions"]["pyo3_bindgen.nested_classes"].is_null());
+}

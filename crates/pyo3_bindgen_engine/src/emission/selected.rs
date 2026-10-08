@@ -145,11 +145,20 @@ impl SelectedEmission {
         global: &HashMap<Path, LocalType>,
         types: LocalTypes,
     ) -> crate::Result<LocalTypes> {
+        let canonical_enum_identity = types.enum_alias_identity();
         let observed = |spec: &KnownType, emitted: Option<&LocalType>| {
             let mut known = spec.clone();
             // A disabled export does not disable its already-resolved canonical type.
-            // Use the canonical address when available, without another name lookup.
-            if let Some(emitted) = emitted.or_else(|| global.get(spec.definition.as_ref())) {
+            // Enum identity resolves to the canonical owner even when the authored spelling
+            // came through an imported alias. Keep its bound spelling in enum-reference
+            // evidence, but do not require a Rust re-export for the emitted type.
+            let canonical = global.get(spec.definition.as_ref());
+            let emitted = if canonical_enum_identity && spec.is_enum {
+                canonical.or(emitted)
+            } else {
+                emitted.or(canonical)
+            };
+            if let Some(emitted) = emitted {
                 debug_assert_eq!(
                     emitted.definition.as_deref(),
                     Some(spec.definition.as_ref())

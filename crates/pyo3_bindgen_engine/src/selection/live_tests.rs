@@ -217,7 +217,7 @@ fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
         false,
     )
     .unwrap();
-    assert!(!ordinary.report.diagnostics.is_empty());
+    assert_ne!((ordinary.report.diagnostics).len(), 0);
     assert_eq!(
         emitted.generated.report.diagnostics,
         ordinary.report.diagnostics

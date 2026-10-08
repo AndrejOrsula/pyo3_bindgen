@@ -166,7 +166,7 @@ mod tests {
             ),
         ] {
             assert_eq!(contents, "");
-            assert!(bytes.is_empty());
+            assert_eq!((bytes).len(), 0);
             assert_eq!(length, 0);
             assert!(empty);
             assert_eq!(hash, stable_hash(b""));

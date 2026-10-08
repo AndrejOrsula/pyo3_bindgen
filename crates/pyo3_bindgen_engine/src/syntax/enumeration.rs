@@ -71,6 +71,10 @@ pub(crate) enum PyEnumParse {
 }
 
 impl PyEnum {
+    pub(crate) fn alias_rust_idents(&self) -> impl Iterator<Item = &Ident> {
+        self.aliases.iter().map(|alias| &alias.rust_ident)
+    }
+
     /// Whether this external-IR enum represents members as plain Python strings.
     ///
     /// This is a read-only view of the already captured IR fact.  It deliberately performs no
@@ -90,7 +94,10 @@ impl PyEnum {
         }
     }
 
-    pub(crate) fn classify(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumParse> {
+    pub(crate) fn classify_with_flag_values(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        flag_values_enabled: bool,
+    ) -> Result<PyEnumParse> {
         let py = class.py();
         let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;
         if !class.is_subclass(enum_type.as_any())? {
@@ -104,11 +111,13 @@ impl PyEnum {
         for flag_kind in ["Flag", "IntFlag"] {
             if let Ok(flag_type) = runtime_sentinels::attr(py, StdlibModule::Enum, flag_kind) {
                 if class.is_subclass(flag_type.as_any())? {
-                    return Ok(if Self::flag_member_bits_fit_u64(class) {
-                        PyEnumParse::Supported
-                    } else {
-                        PyEnumParse::Unsupported
-                    });
+                    return Ok(
+                        if flag_values_enabled || Self::flag_member_bits_fit_u64(class) {
+                            PyEnumParse::Supported
+                        } else {
+                            PyEnumParse::Unsupported
+                        },
+                    );
                 }
             }
         }
@@ -150,11 +159,48 @@ impl PyEnum {
         any_member
     }
 
-    pub(crate) fn parse(
+    pub(crate) fn is_open_integer_class(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool> {
+        let py = class.py();
+        let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;
+        if !class.is_subclass(enum_type.as_any())? {
+            return Ok(false);
+        }
+        let missing = class.getattr(pyo3::intern!(py, "_missing_"))?;
+        let inherited = enum_type.getattr(pyo3::intern!(py, "_missing_"))?;
+        let missing = missing.getattr(pyo3::intern!(py, "__func__"))?;
+        let inherited = inherited.getattr(pyo3::intern!(py, "__func__"))?;
+        Ok(!missing.is(&inherited))
+    }
+
+    pub(crate) fn requested_live_values_family(
+        class: &pyo3::Bound<pyo3::types::PyType>,
+        options: &crate::GenerationOptions,
+    ) -> Result<Option<crate::live_enum_values::RequestedFamily>> {
+        if options.flag_enum_values() {
+            let py = class.py();
+            for kind in ["IntFlag", "Flag"] {
+                if let Some(flag_type) =
+                    runtime_sentinels::optional_attr(py, StdlibModule::Enum, kind)?
+                {
+                    if class.is_subclass(flag_type.as_any())? {
+                        return Ok(Some(crate::live_enum_values::RequestedFamily::FlagBits));
+                    }
+                }
+            }
+        }
+        if options.open_enum_values() && Self::is_open_integer_class(class)? {
+            return Ok(Some(crate::live_enum_values::RequestedFamily::OpenInteger));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn parse_with_values(
         cfg: &Config,
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: Path,
-    ) -> Result<Self> {
+        requested: Option<crate::live_enum_values::RequestedFamily>,
+        remaining_members: &mut usize,
+    ) -> Result<(Self, Option<crate::live_enum_values::LiveEnumValuesResult>)> {
         let py = class.py();
         // Flag classes are checked first: `IntFlag` is neither a `StrEnum` nor an
         // `IntEnum` subclass, but it must never fall through to the plain-mirror kinds.
@@ -175,11 +221,25 @@ impl PyEnum {
         let member_items = class
             .getattr(pyo3::intern!(py, "__members__"))?
             .call_method0(pyo3::intern!(py, "items"))?;
+        if requested.is_some() {
+            let member_count = member_items.len()?;
+            if member_count > *remaining_members {
+                return Err(crate::PyBindgenError::CodegenError(format!(
+                    "live enum member count exceeds the total acquisition limit {}",
+                    crate::enum_metadata::MAX_MEMBERS
+                )));
+            }
+            *remaining_members -= member_count;
+        }
 
         // Extract the raw (py_name, canonical_py_name, value_repr) triples, then run
         // the shared (pyo3-free) classification so the IR path stays byte-identical.
         let mut items = Vec::new();
-        let mut canonical_value_reprs: HashMap<String, String> = HashMap::default();
+        let mut canonical_value_reprs: HashMap<
+            String,
+            (String, pyo3::Bound<'_, pyo3::types::PyAny>),
+        > = HashMap::default();
+        let mut live_members = Vec::new();
         for item in member_items.try_iter()? {
             let item = item?;
             let item = item
@@ -190,23 +250,41 @@ impl PyEnum {
             let canonical_py_name = member
                 .getattr(pyo3::intern!(py, "name"))?
                 .extract::<String>()?;
-            let value_repr = match canonical_value_reprs.get(&canonical_py_name) {
-                Some(value_repr) => value_repr.clone(),
+            let (value_repr, value) = match canonical_value_reprs.get(&canonical_py_name) {
+                Some((value_repr, value)) => (value_repr.clone(), value.clone()),
                 None => {
                     let value = member.getattr(pyo3::intern!(py, "value"))?;
                     let value_repr = stable_live_value_repr(&value)?;
-                    canonical_value_reprs.insert(canonical_py_name.clone(), value_repr.clone());
-                    value_repr
+                    canonical_value_reprs.insert(
+                        canonical_py_name.clone(),
+                        (value_repr.clone(), value.clone()),
+                    );
+                    (value_repr, value)
                 }
             };
+            live_members.push(crate::live_enum_values::LiveEnumMember {
+                name: py_name.clone(),
+                member: member.clone().into_any(),
+                value,
+            });
             items.push((py_name, canonical_py_name, value_repr));
         }
+        let enum_values = requested.map(|requested| {
+            crate::live_enum_values::collect_live_enum_values(
+                class,
+                &name.to_py(),
+                &live_members,
+                requested,
+            )
+        });
         let (variants, aliases) = Self::classify_variants(&name, items)?;
 
         // Second gate on the flag bits (the first is `classify`, on the live values): the
         // newtype mirror stores `u64`, so a value repr that does not parse as one must
         // fall back to the owning wrapper instead of reaching emission.
-        if matches!(kind, PyEnumKind::Flag | PyEnumKind::IntFlag) && flag_bits(&variants).is_none()
+        if requested.is_none()
+            && matches!(kind, PyEnumKind::Flag | PyEnumKind::IntFlag)
+            && flag_bits(&variants).is_none()
         {
             return Err(crate::PyBindgenError::CodegenError(format!(
                 "Cannot generate a Rust flag mirror for '{name}' because its member values are not all non-negative integers fitting u64"
@@ -224,19 +302,22 @@ impl PyEnum {
             None
         };
 
-        Ok(Self {
-            name,
-            kind,
-            variants,
-            aliases,
-            docstring,
-            string_backed: false,
-        })
+        Ok((
+            Self {
+                name,
+                kind,
+                variants,
+                aliases,
+                docstring,
+                string_backed: false,
+            },
+            enum_values,
+        ))
     }
 
     /// Construct a [`PyEnum`] from the generic IR with zero `pyo3` usage.
     ///
-    /// Builds the same struct as [`Self::parse`] but from strings: no
+    /// Builds the same enum representation as [`Self::parse_with_values`] but from strings: no
     /// `py.import("enum")`, no `__members__`. Reuses the shared (pyo3-free)
     /// [`Self::classify_variants`] so output matches the live path. The schema validator establishes
     /// the required strict per-enum opt-in (or global leniency) before flag/open IR reaches this seam;
@@ -283,7 +364,7 @@ impl PyEnum {
 
     /// Shared (pyo3-free) classification of raw `(py_name, canonical_py_name,
     /// value_repr)` triples into canonical variants and aliases, with the same
-    /// ident sanitization and collision checks used by both [`Self::parse`] and
+    /// ident sanitization and collision checks used by both [`Self::parse_with_values`] and
     /// [`Self::from_ir`].
     fn classify_variants(
         name: &Path,
@@ -700,6 +781,87 @@ impl PyEnum {
             }
         });
 
+        Ok(output)
+    }
+
+    /// Generate the opt-in value wrapper for one validated enum metadata entry.
+    pub(crate) fn generate_with_values(
+        &self,
+        cfg: &Config,
+        entry: &crate::enum_metadata::EnumValueEntry,
+    ) -> Result<proc_macro2::TokenStream> {
+        use crate::enum_metadata::EnumFamily;
+        use crate::typing::enum_value::{AllocatedEnumMember, PythonClassPath};
+
+        let type_ident =
+            super::naming::rust_ident(self.name.name(), super::naming::SymbolKind::Enum)
+                .ok_or_else(|| {
+                    crate::PyBindgenError::CodegenError(format!(
+                        "Enum '{}' is an invalid Rust identifier for an enum value wrapper",
+                        self.name
+                    ))
+                })?;
+        let mut allocated = HashMap::default();
+        for variant in &self.variants {
+            let ident: syn::Ident = (&variant.rust_ident).try_into()?;
+            allocated.insert(variant.py_name.as_str(), ident);
+        }
+        for alias in &self.aliases {
+            let ident: syn::Ident = (&alias.rust_ident).try_into()?;
+            allocated.insert(alias.py_name.as_str(), ident);
+        }
+        let allocated_members = entry
+            .members
+            .iter()
+            .map(|member| {
+                allocated
+                    .get(member.name.as_str())
+                    .cloned()
+                    .map(|rust_ident| AllocatedEnumMember {
+                        python_name: member.name.clone(),
+                        rust_ident,
+                    })
+                    .ok_or_else(|| {
+                        crate::PyBindgenError::CodegenError(format!(
+                            "enum-value metadata for '{}' names missing member '{}'",
+                            self.name, member.name
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let class_path = match &entry.family {
+            EnumFamily::FlagBits { .. } | EnumFamily::OpenInteger => Some(PythonClassPath {
+                module: self.name.parent().unwrap_or_default().to_py(),
+                attributes: vec![self.name.name().as_py().to_owned()],
+            }),
+            EnumFamily::OpenString => None,
+        };
+        let emission = crate::typing::enum_value::emit(
+            entry,
+            &type_ident,
+            &allocated_members,
+            class_path.as_ref(),
+        )
+        .map_err(|error| {
+            crate::PyBindgenError::CodegenError(format!(
+                "enum-value wrapper for '{}' could not be emitted: {error:?}",
+                self.name
+            ))
+        })?;
+        let mut output = proc_macro2::TokenStream::new();
+        if cfg.generate_docs {
+            let name = self.name.to_py();
+            let enum_doc = format!(" Checked Rust value wrapper for Python enum `{name}`.");
+            output.extend(quote::quote! {
+                #[doc = #enum_doc]
+            });
+            if let Some(docstring) = &self.docstring {
+                let mut docstring = docstring.clone();
+                crate::utils::text::format_docstring(&mut docstring);
+                output.extend(quote::quote! { #[doc = #docstring] });
+            }
+        }
+        output.extend(emission.tokens);
         Ok(output)
     }
 

@@ -33,6 +33,7 @@ struct CacheKey {
     dispatch: Option<FunctionType>,
     deduplicated: bool,
     builders: bool,
+    async_return_handle: bool,
 }
 
 impl CacheKey {
@@ -43,6 +44,7 @@ impl CacheKey {
         builders: bool,
         source_member: &Path,
         dispatch: Option<FunctionType>,
+        async_return_handle: bool,
     ) -> Self {
         let (emitting_module, lookup_scope) = local_types.namespace_key();
         Self {
@@ -54,6 +56,7 @@ impl CacheKey {
             dispatch,
             deduplicated: import_mode.uses_dedup_model(),
             builders,
+            async_return_handle,
         }
     }
 }
@@ -86,6 +89,14 @@ pub(crate) struct SelectedMembers {
     functions: RefCell<HashMap<CacheKey, CachedFunction>>,
     properties: RefCell<HashMap<CacheKey, FunctionImplementation>>,
     accounting: Option<Rc<crate::emission::selected::SelectionAccounting>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedPropertyPolicy<'a> {
+    pub(crate) import_mode: &'a ImportMode,
+    pub(crate) explicit_none: bool,
+    pub(crate) annotations: Option<&'a crate::annotation::AnnotationFacts>,
+    pub(crate) async_adapters: bool,
 }
 
 impl SelectedMembers {
@@ -171,6 +182,9 @@ impl SelectedMembers {
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
         call_builders: bool,
+        explicit_none: bool,
+        annotations: Option<&crate::annotation::AnnotationFacts>,
+        async_return_handle: bool,
     ) -> Result<FunctionImplementation> {
         self.charge(1)?;
         let member = match (bound_owner, &function.typ) {
@@ -199,6 +213,7 @@ impl SelectedMembers {
             call_builders,
             scope.map_or(&member, |scope| &scope.source_member),
             Some(function.typ.clone()),
+            async_return_handle,
         );
 
         if let Some(cached) = self.functions.borrow().get(&key).cloned() {
@@ -213,16 +228,35 @@ impl SelectedMembers {
             std::borrow::Cow::Borrowed(function)
         } else {
             let mut function = function.clone();
-            function.name = member;
+            function.name = member.clone();
             std::borrow::Cow::Owned(function)
         };
+        let annotation_path = scope.map_or(&member, |scope| &scope.source_member);
+        let annotation_kind = function.annotation_kind();
+        let observations = annotations.and_then(|facts| {
+            facts.get_selected_callable(&annotation_path.to_py(), annotation_kind)
+        });
         let result = function.generate(
             cfg,
             name_allocator,
             local_types,
             &mut member_diagnostics,
             import_mode,
-            call_builders,
+            super::function::FunctionGenerationPolicy {
+                call_builders,
+                explicit_none,
+                observations,
+                signature_ordinal: None,
+                rust_name_override: None,
+                async_return_handle: async_return_handle
+                    && !matches!(
+                        &function.typ,
+                        FunctionType::Method {
+                            typ: crate::syntax::function::MethodType::Constructor,
+                            ..
+                        }
+                    ),
+            },
         );
         diagnostics.extend(member_diagnostics.iter().cloned());
         let implementation = result?;
@@ -246,8 +280,14 @@ impl SelectedMembers {
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &LocalTypes,
-        import_mode: &ImportMode,
+        policy: SelectedPropertyPolicy<'_>,
     ) -> Result<FunctionImplementation> {
+        let SelectedPropertyPolicy {
+            import_mode,
+            explicit_none,
+            annotations,
+            async_adapters,
+        } = policy;
         self.charge(1)?;
         let member = owner.concat(&Path::from(property.name.name().clone()));
         if !self.retains(&member) {
@@ -272,6 +312,7 @@ impl SelectedMembers {
             false,
             scope.map_or(&member, |scope| &scope.source_member),
             None,
+            false,
         );
 
         if let Some(cached) = self.properties.borrow().get(&key).cloned() {
@@ -284,10 +325,30 @@ impl SelectedMembers {
             std::borrow::Cow::Borrowed(property)
         } else {
             let mut property = property.clone();
-            property.name = member;
+            property.name = member.clone();
             std::borrow::Cow::Owned(property)
         };
-        let implementation = property.generate(cfg, name_allocator, local_types, import_mode)?;
+        let annotation_path = scope.map_or(&member, |scope| &scope.source_member);
+        let property_annotations = super::property::PropertyAnnotationPolicy::from_facts(
+            annotations,
+            &annotation_path.to_py(),
+            explicit_none,
+        )
+        .with_async_getter_handle(
+            async_adapters
+                && annotations.is_some_and(|facts| {
+                    facts
+                        .get_async_callable(&member.to_py(), crate::annotation::AsyncRole::Getter)
+                        .is_some()
+                }),
+        );
+        let implementation = property.generate(
+            cfg,
+            name_allocator,
+            local_types,
+            import_mode,
+            property_annotations,
+        )?;
         self.properties
             .borrow_mut()
             .insert(key, implementation.clone());
@@ -340,6 +401,9 @@ mod tests {
                 &mut Vec::new(),
                 &ImportMode::Static(rustc_hash::FxHashSet::default()),
                 false,
+                false,
+                None,
+                false,
             )
             .unwrap();
         let FunctionImplementation::Method(method) = implementation else {
@@ -378,9 +442,12 @@ mod tests {
                 &mut diagnostics,
                 &ImportMode::Static(rustc_hash::FxHashSet::default()),
                 true,
+                false,
+                None,
+                false,
             )
             .unwrap();
-        assert!(diagnostics.is_empty());
+        assert_eq!((diagnostics).len(), 0);
         assert!(matches!(implementation, FunctionImplementation::Method(_)));
         assert!(!selected.retains(&path));
     }
@@ -404,6 +471,9 @@ mod tests {
                 &mut first_diagnostics,
                 &mode,
                 true,
+                false,
+                None,
+                false,
             )
             .unwrap();
         let mut second_diagnostics = Vec::new();
@@ -417,6 +487,9 @@ mod tests {
                 &mut second_diagnostics,
                 &mode,
                 true,
+                false,
+                None,
+                false,
             )
             .unwrap();
 
@@ -448,6 +521,9 @@ mod tests {
                 &local_types(),
                 &mut diagnostics,
                 &ImportMode::Static(rustc_hash::FxHashSet::default()),
+                false,
+                false,
+                None,
                 false,
             )
             .unwrap();

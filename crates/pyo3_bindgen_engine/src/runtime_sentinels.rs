@@ -16,6 +16,7 @@ pub(crate) enum StdlibModule {
     Dataclasses,
     Types,
     Pkgutil,
+    Builtins,
     Annotationlib,
 }
 
@@ -593,6 +594,7 @@ fn module_snapshot(stdlib: &RuntimeStdlib, module: StdlibModule) -> Option<&Modu
         StdlibModule::Dataclasses => Some(&stdlib.dataclasses),
         StdlibModule::Types => Some(&stdlib.types),
         StdlibModule::Pkgutil => Some(&stdlib.pkgutil),
+        StdlibModule::Builtins => Some(&stdlib.builtins),
         StdlibModule::Annotationlib => stdlib.annotationlib.as_ref(),
     }
 }

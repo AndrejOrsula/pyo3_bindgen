@@ -45,6 +45,7 @@ pyo3_bindgen = { workspace = true, features = ["internal-test-hooks"] }
 default = []
 numpy = ["pyo3_bindgen/numpy"]
 num-complex = ["pyo3_bindgen/num-complex"]
+stubs = ["pyo3_bindgen/stubs"]
 
 [[bin]]
 name = "pyo3_bindgen"

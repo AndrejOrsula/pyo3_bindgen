@@ -39,24 +39,32 @@ const CHILD_START_MARKER_ENV: &str = "PYO3_BINDGEN_PACKAGE_ARCHIVES_CHILD_START_
 const CHILD_START_MARKER: &[u8] = b"pyo3-bindgen-package-archives-child-started-v1\n";
 const CLI_LONG_FLAGS: &[&str] = &[
     "--analysis",
+    "--async-adapters",
     "--blocklist-name",
     "--call-builders",
     "--check",
     "--deny-warnings",
     "--enum-class-fallback",
+    "--enum-alias-identity",
     "--enum-string-backed",
+    "--explicit-none",
+    "--flag-enum-values",
     "--help",
     "--include-private",
     "--ir",
     "--lenient-ir",
+    "--literal-unions",
     "--max-analysis-bytes",
     "--max-ir-bytes",
     "--module-name",
     "--no-deduplicate-inherited-members",
     "--no-inherent-forwarders",
     "--no-traverse-submodules",
+    "--nested-classes",
+    "--open-enum-values",
     "--output",
     "--output-dir",
+    "--overloads",
     "--precision-budget",
     "--precision-reason",
     "--precision-symbol",
@@ -65,6 +73,7 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--root",
     "--semantic-manifest",
     "--strict-completeness",
+    "--typed-numpy",
     "--version",
     "--warning-budget",
     "--write-if-changed",
@@ -182,7 +191,7 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
                 "{label}: {}",
                 diagnostics(&output)
             );
-            assert!(output.stdout.is_empty());
+            assert_eq!((output.stdout).len(), 0);
         }
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.path().join("replay-report.json")).unwrap())

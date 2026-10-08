@@ -45,7 +45,7 @@ fn comparison_policies_json_and_human_preserve_input_files_without_python() {
             .code(code)
             .get_output()
             .clone();
-        assert!(output.stderr.is_empty());
+        assert_eq!((output.stderr).len(), 0);
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(document["policy"], policy);
         assert_eq!(

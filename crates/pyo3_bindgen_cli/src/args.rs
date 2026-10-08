@@ -26,6 +26,33 @@ pub struct CliArgs {
     #[arg(long)]
     /// Add typed call builders whose unused optional arguments keep Python defaults
     call_builders: bool,
+    #[arg(long)]
+    /// Map explicitly declared Python None to checked Rust unit
+    explicit_none: bool,
+    #[arg(long)]
+    /// Lower supported NumPy dtype and fixed-rank annotations when the numpy feature is enabled
+    typed_numpy: bool,
+    #[arg(long)]
+    /// Lower supported finite Literal and scalar-union annotations
+    literal_unions: bool,
+    #[arg(long)]
+    /// Emit explicitly named entries for retained correlated overload signatures
+    overloads: bool,
+    #[arg(long)]
+    /// Emit task helpers for retained awaited-return metadata
+    async_adapters: bool,
+    #[arg(long)]
+    /// Map retained `Flag` enum values.
+    flag_enum_values: bool,
+    #[arg(long)]
+    /// Map retained values for open integer and string enums
+    open_enum_values: bool,
+    #[arg(long)]
+    /// Resolve imported enum aliases to their canonical definition identity
+    enum_alias_identity: bool,
+    #[arg(long)]
+    /// Emit nested Python classes under their canonical owner hierarchy
+    nested_classes: bool,
     #[arg(long, action = clap::ArgAction::Append)]
     /// Select an exact qualified Python symbol; repeat for more roots (after full acquisition)
     root: Vec<String>,
@@ -54,7 +81,17 @@ impl CliArgs {
             self.strict_completeness,
             self.write_if_changed,
             self.analysis,
-            pyo3_bindgen::GenerationOptions::new().with_call_builders(self.call_builders),
+            pyo3_bindgen::GenerationOptions::new()
+                .with_call_builders(self.call_builders)
+                .with_explicit_none(self.explicit_none)
+                .with_typed_numpy(self.typed_numpy)
+                .with_literal_unions(self.literal_unions)
+                .with_overloads(self.overloads)
+                .with_async_adapters(self.async_adapters)
+                .with_flag_enum_values(self.flag_enum_values)
+                .with_open_enum_values(self.open_enum_values)
+                .with_enum_alias_identity(self.enum_alias_identity)
+                .with_nested_classes(self.nested_classes),
             (!self.root.is_empty()).then(|| {
                 pyo3_bindgen::selection::SelectionOptions::new(self.root).with_referenced_types(
                     match self.referenced_types.unwrap_or(ReferencedTypeArg::Include) {
@@ -300,6 +337,171 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn explicit_none_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.explicit_none);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--explicit-none"])
+                .expect("explicit None policy parses for external IR");
+        assert!(explicit.explicit_none);
+    }
+
+    #[test]
+    fn typed_numpy_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.typed_numpy);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--typed-numpy"])
+                .expect("typed NumPy policy parses for external IR");
+        assert!(explicit.typed_numpy);
+    }
+
+    #[test]
+    fn typed_numpy_appears_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--typed-numpy"));
+    }
+
+    #[test]
+    fn literal_unions_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.literal_unions);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--literal-unions"])
+                .expect("literal union policy parses for external IR");
+        assert!(explicit.literal_unions);
+    }
+
+    #[test]
+    fn literal_unions_appears_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--literal-unions"));
+    }
+
+    #[test]
+    fn overloads_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.overloads);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--overloads"])
+                .expect("overload policy parses for external IR");
+        assert!(explicit.overloads);
+    }
+
+    #[test]
+    fn overloads_appears_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--overloads"));
+    }
+
+    #[test]
+    fn async_adapters_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.async_adapters);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--async-adapters"])
+                .expect("async adapter policy parses for external IR");
+        assert!(explicit.async_adapters);
+        let (_, _, _, _, _, options, _) = explicit.into_parts();
+        assert!(options.async_adapters());
+    }
+
+    #[test]
+    fn async_adapters_appears_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--async-adapters"));
+    }
+
+    #[test]
+    fn enum_value_families_are_private_process_opt_ins() {
+        let defaults = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        let (_, _, _, _, _, options, _) = defaults.into_parts();
+        assert!(!options.flag_enum_values());
+        assert!(!options.open_enum_values());
+        assert!(!options.enum_alias_identity());
+
+        let explicit = CliArgs::try_parse_from([
+            "pyo3_bindgen",
+            "--ir",
+            "schema.json",
+            "--flag-enum-values",
+            "--open-enum-values",
+            "--enum-alias-identity",
+        ])
+        .expect("enum value policies parse for external IR");
+        let (_, _, _, _, _, options, _) = explicit.into_parts();
+        assert!(options.flag_enum_values());
+        assert!(options.open_enum_values());
+        assert!(options.enum_alias_identity());
+
+        for (flag, expected) in [
+            ("--flag-enum-values", (true, false, false)),
+            ("--open-enum-values", (false, true, false)),
+            ("--enum-alias-identity", (false, false, true)),
+        ] {
+            let parsed = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", flag])
+                .expect("enum policy can be enabled independently");
+            let (_, _, _, _, _, options, _) = parsed.into_parts();
+            assert_eq!(
+                (
+                    options.flag_enum_values(),
+                    options.open_enum_values(),
+                    options.enum_alias_identity(),
+                ),
+                expected,
+                "{flag} must not enable another enum policy",
+            );
+        }
+    }
+
+    #[test]
+    fn enum_value_family_flags_appear_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = help.to_string();
+        assert!(help.contains("--flag-enum-values"));
+        assert!(help.contains("--open-enum-values"));
+        assert!(help.contains("--enum-alias-identity"));
+    }
+
+    #[test]
+    fn nested_classes_is_a_private_process_opt_in() {
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
+        assert!(!default.nested_classes);
+
+        let explicit =
+            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--nested-classes"])
+                .expect("nested-class policy parses for external IR");
+        assert!(explicit.nested_classes);
+        assert!(
+            CliArgs::try_parse_from([
+                "pyo3_bindgen",
+                "--module-name",
+                "sample",
+                "--nested-classes",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn nested_classes_appears_in_process_help() {
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--nested-classes"));
     }
 
     #[test]

@@ -25,6 +25,10 @@ pub(crate) struct Signature {
     pub(crate) member: Path,
     pub(crate) kind: MemberKind,
     pub(crate) ident: syn::Ident,
+    /// Whether the emitted callable requires an instance receiver.
+    pub(crate) receiver: bool,
+    /// Source overload ordinal, absent for ordinary callables and properties.
+    pub(crate) signature_ordinal: Option<usize>,
     /// Finalized parameter order; acquisition facts map this to original ordinals.
     pub(crate) parameters: Vec<(syn::Ident, LoweredType)>,
     pub(crate) result: SignatureResult,
@@ -51,6 +55,9 @@ pub(crate) enum MemberLocation {
 #[allow(dead_code)]
 pub(crate) struct EmittedSignature {
     pub(crate) bound_member: Path,
+    /// Actual Rust module containing a nested class signature, when it differs from
+    /// the owning Python module.
+    pub(crate) rust_module: Option<String>,
     /// Existing live hierarchy observation; None when acquisition did not capture it.
     pub(crate) declaring_class: Option<Path>,
     pub(crate) signature: Rc<Signature>,
@@ -61,6 +68,7 @@ impl EmittedSignature {
     pub(crate) fn module(signature: Rc<Signature>) -> Self {
         Self {
             bound_member: signature.member.clone(),
+            rust_module: None,
             declaring_class: None,
             signature,
             locations: vec![MemberLocation::Module],
@@ -119,6 +127,8 @@ pub(crate) struct BuilderDecision {
     pub(crate) type_ident: syn::Ident,
     /// Allocated builder entry function identifier.
     pub(crate) entry_ident: syn::Ident,
+    /// Additional Rust namespace segments for a nested class builder.
+    pub(crate) rust_module_segments: Vec<String>,
     /// Concrete class owning the entry, or `None` for a module function.
     pub(crate) class: Option<syn::Ident>,
     /// Actual trait/inherent/module exposures emitted for the entry.

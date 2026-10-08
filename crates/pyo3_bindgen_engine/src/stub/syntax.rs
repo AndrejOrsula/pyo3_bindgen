@@ -1,0 +1,237 @@
+use super::StubFailure;
+use tree_sitter::{Node, Parser, Tree};
+
+pub(super) struct ParsedStub {
+    pub(super) source: String,
+    pub(super) tree: Tree,
+}
+
+impl ParsedStub {
+    pub(super) fn parse(
+        path: &str,
+        source: String,
+        max_nodes: usize,
+        max_nesting: usize,
+    ) -> Result<Self, StubFailure> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .map_err(|error| {
+                StubFailure::Serialization(format!("Python grammar unavailable: {error}"))
+            })?;
+        let tree = parser.parse(&source, None).ok_or_else(|| {
+            StubFailure::Serialization("Tree-sitter cancelled parsing".to_owned())
+        })?;
+        let root = tree.root_node();
+        validate_tree_limits(path, root, max_nodes, max_nesting)?;
+        if root.has_error() {
+            let error = first_error_node(root).unwrap_or(root);
+            let start = error.start_position();
+            return Err(StubFailure::MalformedSyntax {
+                path: path.to_owned(),
+                line: start.row + 1,
+                column: start.column + 1,
+            });
+        }
+        validate_nonempty_suites(path, root)?;
+        Ok(Self { source, tree })
+    }
+
+    pub(super) fn root(&self) -> Node<'_> {
+        self.tree.root_node()
+    }
+}
+
+fn validate_nonempty_suites(path: &str, root: Node<'_>) -> Result<(), StubFailure> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let suite = match node.kind() {
+            "class_definition" | "function_definition" | "else_clause" => field(node, "body"),
+            "if_statement" | "elif_clause" => field(node, "consequence"),
+            _ => None,
+        };
+        if matches!(
+            node.kind(),
+            "class_definition"
+                | "function_definition"
+                | "if_statement"
+                | "elif_clause"
+                | "else_clause"
+        ) && !suite.is_some_and(has_suite_statement)
+        {
+            let start = node.start_position();
+            return Err(StubFailure::MalformedSyntax {
+                path: path.to_owned(),
+                line: start.row + 1,
+                column: start.column + 1,
+            });
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = u32::try_from(index)
+                .ok()
+                .and_then(|index| node.child(index))
+            {
+                pending.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_suite_statement(suite: Node<'_>) -> bool {
+    (0..suite.named_child_count()).any(|index| {
+        u32::try_from(index)
+            .ok()
+            .and_then(|index| suite.named_child(index))
+            .is_some_and(|child| child.kind() != "comment" && !child.is_extra())
+    })
+}
+
+fn first_error_node(root: Node<'_>) -> Option<Node<'_>> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_error() || node.is_missing() {
+            return Some(node);
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = u32::try_from(index)
+                .ok()
+                .and_then(|index| node.child(index))
+            {
+                pending.push(child);
+            }
+        }
+    }
+    None
+}
+
+fn validate_tree_limits(
+    path: &str,
+    root: Node<'_>,
+    max_nodes: usize,
+    max_nesting: usize,
+) -> Result<(), StubFailure> {
+    let mut pending = vec![(root, 0usize)];
+    let mut nodes = 0usize;
+    while let Some((node, depth)) = pending.pop() {
+        nodes = nodes
+            .checked_add(1)
+            .ok_or_else(|| StubFailure::Limit("syntax node count overflow".to_owned()))?;
+        if nodes > max_nodes {
+            return Err(StubFailure::Limit(format!(
+                "'{path}' contains more than {max_nodes} syntax nodes"
+            )));
+        }
+        if depth > max_nesting {
+            return Err(StubFailure::Limit(format!(
+                "'{path}' exceeds nesting depth {max_nesting}"
+            )));
+        }
+        let next_depth = depth
+            .checked_add(1)
+            .ok_or_else(|| StubFailure::Limit("syntax nesting depth overflow".to_owned()))?;
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = u32::try_from(index)
+                .ok()
+                .and_then(|index| node.child(index))
+            {
+                pending.push((child, next_depth));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
+    (0..node.named_child_count())
+        .filter_map(|index| {
+            u32::try_from(index)
+                .ok()
+                .and_then(|index| node.named_child(index))
+        })
+        .collect()
+}
+
+pub(super) fn field<'a>(node: Node<'a>, name: &str) -> Option<Node<'a>> {
+    node.child_by_field_name(name)
+}
+
+pub(super) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+pub(super) fn location(node: Node<'_>) -> (usize, usize) {
+    let position = node.start_position();
+    (position.row + 1, position.column + 1)
+}
+
+pub(super) fn declaration(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "decorated_definition" {
+        field(node, "definition")
+    } else {
+        Some(node)
+    }
+}
+
+pub(super) fn decorators(node: Node<'_>) -> Vec<Node<'_>> {
+    if node.kind() != "decorated_definition" {
+        return Vec::new();
+    }
+    named_children(node)
+        .into_iter()
+        .filter(|child| child.kind() == "decorator")
+        .collect()
+}
+
+pub(super) fn decode_annotation(node: Node<'_>, source: &str) -> String {
+    let raw = text(node, source).trim();
+    if node.kind() == "string" || node.kind() == "concatenated_string" {
+        decode_string_literal(raw).unwrap_or_else(|| raw.to_owned())
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn decode_string_literal(raw: &str) -> Option<String> {
+    let quote_start = raw.find(['\'', '"'])?;
+    let quote = raw.as_bytes()[quote_start];
+    let triple = raw.as_bytes().get(quote_start + 1).copied() == Some(quote)
+        && raw.as_bytes().get(quote_start + 2).copied() == Some(quote);
+    let delimiter = if triple { 3 } else { 1 };
+    let end = raw.len().checked_sub(delimiter)?;
+    if raw.as_bytes().get(end) != Some(&quote) {
+        return None;
+    }
+    if triple
+        && (raw.as_bytes().get(end + 1) != Some(&quote)
+            || raw.as_bytes().get(end + 2) != Some(&quote))
+    {
+        return None;
+    }
+    let body = &raw[quote_start + delimiter..end];
+    if raw[..quote_start].contains('r') || raw[..quote_start].contains('R') {
+        return Some(body.to_owned());
+    }
+    let mut result = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            result.push(character);
+            continue;
+        }
+        let escaped = chars.next()?;
+        match escaped {
+            '\\' => result.push('\\'),
+            '\'' => result.push('\''),
+            '"' => result.push('"'),
+            'n' => result.push('\n'),
+            'r' => result.push('\r'),
+            't' => result.push('\t'),
+            other => {
+                result.push('\\');
+                result.push(other);
+            }
+        }
+    }
+    Some(result)
+}

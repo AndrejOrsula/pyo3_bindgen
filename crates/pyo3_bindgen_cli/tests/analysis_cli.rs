@@ -143,7 +143,7 @@ fn parser_dependencies_and_semantic_policy_errors_precede_generation() {
             .args(extra)
             .assert()
             .code(2);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
     }
     for (flag, value) in [
         ("--precision-reason", "mapped"),
@@ -228,7 +228,7 @@ fn precision_without_sidecar_obeys_filters_reasons_and_inclusive_limit() {
             .args(extra)
             .assert()
             .code(1);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
                 .contains(&format!("ERROR[{code}]"))
@@ -265,7 +265,7 @@ fn all_four_cli_target_roles_must_be_distinct() {
                 ])
                 .assert()
                 .code(1);
-            assert!(result.get_output().stdout.is_empty());
+            assert_eq!((result.get_output().stdout).len(), 0);
             assert!(
                 String::from_utf8_lossy(&result.get_output().stderr)
                     .contains("ERROR[unsafe_artifact_path]")
@@ -543,7 +543,7 @@ mod unix {
             ])
             .assert()
             .code(1);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         let stderr = String::from_utf8_lossy(&result.get_output().stderr);
         assert!(stderr.contains("ERROR[strict_completeness_failed]"));
         assert!(!stderr.contains("ERROR[precision_empty_selection]"));
@@ -591,11 +591,9 @@ mod unix {
             json(&dir, "analysis.json")["options"]["capture_ownership"],
             true
         );
-        assert!(
-            !json(&dir, "analysis.json")["positions"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+        assert_ne!(
+            (json(&dir, "analysis.json")["positions"].as_array().unwrap()).len(),
+            0
         );
     }
 
@@ -710,7 +708,7 @@ fn precision_rejection_preserves_both_outputs_and_reports_the_stable_code() {
         ])
         .assert()
         .code(if cfg!(unix) { 1 } else { 3 });
-    assert!(result.get_output().stdout.is_empty());
+    assert_eq!((result.get_output().stdout).len(), 0);
     assert!(
         String::from_utf8_lossy(&result.get_output().stderr)
             .contains("ERROR[precision_limit_exceeded]")

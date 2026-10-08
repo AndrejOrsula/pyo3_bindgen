@@ -15,6 +15,10 @@ pub(crate) enum Mapping {
     },
     #[cfg(feature = "numpy")]
     Numpy,
+    #[cfg(feature = "numpy")]
+    TypedNumpy,
+    LiteralUnion,
+    LiteralUnionFallback(super::literal_union::FallbackReason),
     DictionaryHandle {
         hashable_key: bool,
         dynamic_value: bool,
@@ -39,6 +43,13 @@ pub(crate) struct NamedReference {
     pub(crate) scope: Option<Rc<Path>>,
     pub(crate) target: ReferenceTarget,
     pub(crate) via_export: Option<Rc<Path>>,
+    pub(crate) enum_reference: Option<EnumReferenceEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnumReferenceEvidence {
+    pub(crate) bound_symbol: Rc<Path>,
+    pub(crate) symbol: Rc<Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,24 +89,99 @@ impl quote::ToTokens for LoweredType {
 
 impl Type {
     pub(crate) fn into_rs_owned_observed(self, local_types: &LocalTypes) -> LoweredType {
-        self.into_rs_observed(local_types, false)
+        self.into_rs_observed(local_types, false, false)
     }
 
     pub(crate) fn into_rs_borrowed_observed(self, local_types: &LocalTypes) -> LoweredType {
-        self.into_rs_observed(local_types, true)
+        self.into_rs_observed(local_types, true, false)
     }
 
-    fn into_rs_observed(self, local_types: &LocalTypes, borrowed: bool) -> LoweredType {
+    pub(crate) fn into_rs_owned_observed_with_explicit_none(
+        self,
+        local_types: &LocalTypes,
+        declared: bool,
+    ) -> LoweredType {
+        self.into_rs_observed(local_types, false, declared)
+    }
+
+    pub(crate) fn into_rs_borrowed_observed_with_explicit_none(
+        self,
+        local_types: &LocalTypes,
+        declared: bool,
+    ) -> LoweredType {
+        self.into_rs_observed(local_types, true, declared)
+    }
+
+    pub(crate) fn into_rs_literal_union_observed(
+        self,
+        local_types: &LocalTypes,
+        helper_path: &syn::Path,
+        plan: &super::literal_union::Plan,
+        borrowed: bool,
+    ) -> LoweredType {
+        let input = self;
+        let helper_type = quote::quote!(#helper_path);
+        let owned = if plan.is_optional() {
+            quote::quote!(::std::option::Option<#helper_type>)
+        } else {
+            helper_type.clone()
+        };
+        let borrowed_type = if borrowed {
+            if plan.is_optional() {
+                quote::quote!(::std::option::Option<&#helper_type>)
+            } else {
+                quote::quote!(&#helper_type)
+            }
+        } else {
+            owned.clone()
+        };
+        let resolution = Resolution {
+            mapping: Mapping::LiteralUnion,
+            reference: None,
+            children: Vec::new(),
+        };
+        LoweredType {
+            tokens: borrowed_type.clone(),
+            decision: TypeDecision {
+                input,
+                owned,
+                borrowed: borrowed_type,
+                contains_py_any: false,
+                original_resolution: local_types
+                    .has_selection()
+                    .then(|| Rc::new(resolution.clone())),
+                resolution,
+            },
+        }
+    }
+
+    pub(crate) fn mark_literal_union_fallback(
+        mut lowered: LoweredType,
+        reason: super::literal_union::FallbackReason,
+    ) -> LoweredType {
+        lowered.decision.resolution.mapping = Mapping::LiteralUnionFallback(reason);
+        if let Some(original) = lowered.decision.original_resolution.as_mut() {
+            Rc::make_mut(original).mapping = Mapping::LiteralUnionFallback(reason);
+        }
+        lowered
+    }
+
+    fn into_rs_observed(
+        self,
+        local_types: &LocalTypes,
+        borrowed: bool,
+        declared: bool,
+    ) -> LoweredType {
         // Copy the input once per signature slot, never once per recursive node.
         let input = self.clone();
         let original_resolution = local_types.has_selection().then(|| {
             Rc::new(
                 self.clone()
-                    .into_rs(&local_types.original_view())
+                    .into_rs_with_explicit_none(&local_types.original_view(), declared, true)
                     .resolution,
             )
         });
-        let output = self.into_rs(local_types);
+        let output = self.into_rs_with_explicit_none(local_types, declared, true);
         let decision = TypeDecision {
             input,
             owned: (*output.owned).clone(),
@@ -119,7 +205,17 @@ impl Type {
         }
     }
 
+    #[cfg(test)]
     fn into_rs(self, local_types: &LocalTypes) -> OutputType {
+        self.into_rs_with_explicit_none(local_types, false, true)
+    }
+
+    fn into_rs_with_explicit_none(
+        self,
+        local_types: &LocalTypes,
+        declared: bool,
+        root: bool,
+    ) -> OutputType {
         match self {
             Self::PyAny | Self::Unknown => OutputType::new_dynamic(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
@@ -146,7 +242,8 @@ impl Type {
 
             // Enums
             Self::Optional(inner_type) => {
-                let inner_type = inner_type.into_rs(local_types);
+                let inner_type =
+                    inner_type.into_rs_with_explicit_none(local_types, declared, false);
                 let contains_py_any = inner_type.contains_py_any;
                 let resolution = inner_type.resolution;
                 let inner_type = inner_type.owned;
@@ -164,11 +261,16 @@ impl Type {
                 )
             }
             Self::PyNone => {
-                // TODO: Determine if PyNone is even possible
-                OutputType::new_dynamic(
-                    quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                    quote!(impl ::pyo3::IntoPyObject<'py>),
-                )
+                if declared && root {
+                    // The dispatcher performs an explicit Python `None` check before
+                    // returning this unit type; PyO3 does not provide unit extraction.
+                    OutputType::new_identical(quote!(()))
+                } else {
+                    OutputType::new_dynamic(
+                        quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
+                        quote!(impl ::pyo3::IntoPyObject<'py>),
+                    )
+                }
             }
 
             // Collections
@@ -190,7 +292,8 @@ impl Type {
                     .map(|local_type| local_type.rust_path().clone());
                 match wrapper {
                     Some(wrapper) => {
-                        let inner_type = inner_type.into_rs(local_types);
+                        let inner_type =
+                            inner_type.into_rs_with_explicit_none(local_types, declared, false);
                         let contains_py_any = inner_type.contains_py_any;
                         let resolution = inner_type.resolution;
                         let inner_type = inner_type.owned;
@@ -213,7 +316,7 @@ impl Type {
             // `dims == [M, N]` yields `[[T; N]; M]`. The element type maps exactly
             // like a scalar of the same Python type.
             Self::FixedArray(elem, dims) => {
-                let elem_ty = elem.into_rs(local_types);
+                let elem_ty = elem.into_rs_with_explicit_none(local_types, declared, false);
                 let contains_py_any = elem_ty.contains_py_any;
                 let resolution = elem_ty.resolution;
                 let elem_ty = elem_ty.owned;
@@ -229,10 +332,12 @@ impl Type {
                 key_type,
                 value_type,
             } => {
-                let value_type = value_type.into_rs(local_types);
+                let value_type =
+                    value_type.into_rs_with_explicit_none(local_types, declared, false);
                 let hashable_key = key_type.is_hashable_key(local_types);
                 if hashable_key && !value_type.contains_py_any {
-                    let key_type = key_type.into_rs(local_types);
+                    let key_type =
+                        key_type.into_rs_with_explicit_none(local_types, declared, false);
                     let resolutions = vec![key_type.resolution, value_type.resolution];
                     let key_type = key_type.owned;
                     let value_type = value_type.owned;
@@ -265,7 +370,8 @@ impl Type {
             )
             .with_mapping(Mapping::FrozenSetHandle),
             Self::PyList(inner_type) => {
-                let inner_type = inner_type.into_rs(local_types);
+                let inner_type =
+                    inner_type.into_rs_with_explicit_none(local_types, declared, false);
                 let contains_py_any = inner_type.contains_py_any;
                 let resolution = inner_type.resolution;
                 let inner_type = inner_type.owned;
@@ -286,7 +392,8 @@ impl Type {
                 // `LocalType::is_enum` (the resolver now carries type kinds), so
                 // `set[SomeEnum]` lowers to `HashSet<Enum>`.
                 if inner_type.is_hashable_key(local_types) {
-                    let inner_type = inner_type.into_rs(local_types);
+                    let inner_type =
+                        inner_type.into_rs_with_explicit_none(local_types, declared, false);
                     let resolution = inner_type.resolution;
                     let inner_type = inner_type.owned;
                     OutputType::new(
@@ -316,7 +423,9 @@ impl Type {
                 } else {
                     let inner_types = inner_types
                         .into_iter()
-                        .map(|inner_type| inner_type.into_rs(local_types))
+                        .map(|inner_type| {
+                            inner_type.into_rs_with_explicit_none(local_types, declared, false)
+                        })
                         .collect_vec();
                     let contains_py_any = inner_types
                         .iter()
@@ -490,13 +599,24 @@ impl Type {
         {
             return match classification {
                 KnownTypeResolution::Local(known) => {
-                    if local_types.is_original_view() {
+                    let selected_enum = if local_types.is_original_view() {
                         local_types.original_is_enum(&known)
                     } else {
                         local_types.selected_is_enum(&known)
-                    }
+                    };
+                    selected_enum
+                        || (local_types.enum_alias_identity()
+                            && local_types
+                                .get(&path)
+                                .is_some_and(|local_type| local_type.is_enum))
                 }
-                KnownTypeResolution::External | KnownTypeResolution::Unresolved => false,
+                KnownTypeResolution::External => false,
+                KnownTypeResolution::Unresolved => {
+                    local_types.enum_alias_identity()
+                        && local_types
+                            .get(&path)
+                            .is_some_and(|local_type| local_type.is_enum)
+                }
             };
         }
         local_types
@@ -533,23 +653,42 @@ impl Type {
             ) {
                 match classification {
                     KnownTypeResolution::Local(known) => {
-                        let via_export = known.via_export.clone().or_else(|| {
-                            known
-                                .emitted
-                                .as_ref()
-                                .and_then(|local| local.via_export.clone())
-                        });
+                        let is_enum = known.is_enum
+                            || (local_types.enum_alias_identity()
+                                && local_types
+                                    .get(&path)
+                                    .is_some_and(|local_type| local_type.is_enum));
+                        let via_export = if is_enum && local_types.enum_alias_identity() {
+                            // Enum identity lowering targets the canonical owner directly.
+                            // Retaining the authored Rust export alias would add an
+                            // unsupported selection edge when import emission is disabled.
+                            None
+                        } else {
+                            known.via_export.clone().or_else(|| {
+                                known
+                                    .emitted
+                                    .as_ref()
+                                    .and_then(|local| local.via_export.clone())
+                            })
+                        };
+                        let enum_reference = if is_enum && local_types.enum_alias_identity() {
+                            Some(EnumReferenceEvidence {
+                                bound_symbol: Rc::new(local_types.bound_lookup_path(&path)),
+                                symbol: known.definition.clone(),
+                            })
+                        } else {
+                            None
+                        };
                         let reference = Some(NamedReference {
                             scope: local_types.annotation_scope(),
                             target: ReferenceTarget::Local(known.definition.clone()),
                             via_export,
+                            enum_reference,
                         });
-                        if let Some(local_type) = local_types.selected_local(&known) {
+                        if let Some(local_type) = local_types.selected_local_for_emission(&known) {
                             let rust_path = local_type.rust_path();
                             return OutputType::new(quote!(#rust_path), quote!(&#rust_path))
-                                .with_mapping(Mapping::Local {
-                                    is_enum: known.is_enum,
-                                })
+                                .with_mapping(Mapping::Local { is_enum })
                                 .with_reference(reference);
                         }
                         if local_types.is_original_view() {
@@ -557,9 +696,7 @@ impl Type {
                             // inert token only to preserve container shape and dependency causes;
                             // this original pass is evidence and is never emitted.
                             return OutputType::new(quote!(()), quote!(&()))
-                                .with_mapping(Mapping::Local {
-                                    is_enum: known.is_enum,
-                                })
+                                .with_mapping(Mapping::Local { is_enum })
                                 .with_reference(reference);
                         }
                         return OutputType::new_dynamic(
@@ -569,11 +706,14 @@ impl Type {
                         .with_reference(reference);
                     }
                     KnownTypeResolution::External => {
-                        if let Some(external_type) = Self::try_map_external_type(&type_name) {
+                        if let Some(external_type) =
+                            Self::try_map_annotation_type(&type_name, local_types)
+                        {
                             return external_type.with_reference(Some(NamedReference {
                                 scope: local_types.annotation_scope(),
                                 target: ReferenceTarget::External,
                                 via_export: None,
+                                enum_reference: None,
                             }));
                         }
                         return OutputType::new_dynamic(
@@ -584,29 +724,54 @@ impl Type {
                             scope: local_types.annotation_scope(),
                             target: ReferenceTarget::Unresolved,
                             via_export: None,
+                            enum_reference: None,
                         }));
                     }
                     KnownTypeResolution::Unresolved => {
-                        return OutputType::new_dynamic(
-                            quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
-                            quote!(impl ::pyo3::IntoPyObject<'py>),
-                        )
-                        .with_reference(Some(NamedReference {
-                            scope: local_types.annotation_scope(),
-                            target: ReferenceTarget::Unresolved,
-                            via_export: None,
-                        }));
+                        if !local_types.enum_alias_identity()
+                            || !local_types
+                                .get(&path)
+                                .is_some_and(|local_type| local_type.is_enum)
+                        {
+                            return OutputType::new_dynamic(
+                                quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
+                                quote!(impl ::pyo3::IntoPyObject<'py>),
+                            )
+                            .with_reference(Some(NamedReference {
+                                scope: local_types.annotation_scope(),
+                                target: ReferenceTarget::Unresolved,
+                                via_export: None,
+                                enum_reference: None,
+                            }));
+                        }
                     }
                 }
             }
             if let Some(relative_path) = local_types.get(&path) {
+                let enum_reference = if relative_path.is_enum && local_types.enum_alias_identity() {
+                    relative_path
+                        .definition
+                        .as_ref()
+                        .map(|definition| EnumReferenceEvidence {
+                            bound_symbol: Rc::new(local_types.bound_lookup_path(&path)),
+                            symbol: definition.clone(),
+                        })
+                } else {
+                    None
+                };
+                let via_export = if relative_path.is_enum && local_types.enum_alias_identity() {
+                    None
+                } else {
+                    relative_path.via_export.clone()
+                };
                 let reference = relative_path
                     .definition
                     .clone()
                     .map(|definition| NamedReference {
                         scope: local_types.annotation_scope(),
                         target: ReferenceTarget::Local(definition),
-                        via_export: relative_path.via_export.clone(),
+                        via_export,
+                        enum_reference,
                     });
                 let is_enum = relative_path.is_enum;
                 let relative_path = relative_path.rust_path();
@@ -618,11 +783,12 @@ impl Type {
 
         // External adapters are fallback mappings. An explicitly generated local type
         // with the same spelling remains the source of truth.
-        if let Some(external_type) = Self::try_map_external_type(&type_name) {
+        if let Some(external_type) = Self::try_map_annotation_type(&type_name, local_types) {
             return external_type.with_reference(Some(NamedReference {
                 scope: local_types.annotation_scope(),
                 target: ReferenceTarget::External,
                 via_export: None,
+                enum_reference: None,
             }));
         }
 
@@ -635,7 +801,26 @@ impl Type {
             scope: local_types.annotation_scope(),
             target: ReferenceTarget::Unresolved,
             via_export: None,
+            enum_reference: None,
         }))
+    }
+
+    fn try_map_annotation_type(type_name: &str, local_types: &LocalTypes) -> Option<OutputType> {
+        #[cfg(not(feature = "numpy"))]
+        let _ = local_types;
+        #[cfg(feature = "numpy")]
+        if local_types.typed_numpy() {
+            if let Ok(plan) = super::numpy_array::plan_static(type_name, true) {
+                return Some(
+                    OutputType::new(
+                        plan.emit(super::numpy_array::TypePosition::Owned),
+                        plan.emit(super::numpy_array::TypePosition::Borrowed),
+                    )
+                    .with_mapping(Mapping::TypedNumpy),
+                );
+            }
+        }
+        Self::try_map_external_type(type_name)
     }
 
     fn try_map_external_type(type_name: &str) -> Option<OutputType> {
@@ -646,6 +831,14 @@ impl Type {
         match base_type {
             #[cfg(feature = "numpy")]
             "numpy.ndarray" => Some(
+                OutputType::new(
+                    quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                    quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
+                )
+                .with_mapping(Mapping::Numpy),
+            ),
+            #[cfg(feature = "numpy")]
+            "numpy.typing.NDArray" => Some(
                 OutputType::new(
                     quote!(::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
                     quote!(&::pyo3::Bound<'py, ::numpy::PyUntypedArray>),
@@ -673,6 +866,9 @@ impl TypeDecision {
         let needs_optional_dict =
             |resolution: &Resolution| resolution.children.first().is_some_and(dictionary_handle);
         match &self.input {
+            Type::PyNone if matches!(self.resolution.mapping, Mapping::Direct) => quote! {
+                let #ident = py.None();
+            },
             Type::PyDict { .. } if dictionary_handle(&self.resolution) => quote! {
                 let #ident = ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?;
             },
@@ -855,6 +1051,77 @@ mod decision_tests {
     }
 
     #[test]
+    fn opted_in_alias_lookup_supplies_enum_kind_when_selection_has_only_canonical_identity() {
+        let canonical = Rc::new(Path::from_py("enum_owner.Mode"));
+        let emitted = crate::planning::LocalType::try_from_path(
+            Path::from_rs("super::enum_owner::Mode"),
+            false,
+        )
+        .unwrap()
+        .with_definition(canonical.clone());
+        let selected = KnownType::new(
+            canonical.clone(),
+            None,
+            false,
+            Some(emitted),
+            KnownTypeAvailability::Enabled,
+        );
+        let alias = crate::planning::LocalType::try_from_path(
+            Path::from_rs("super::enum_owner::Mode"),
+            true,
+        )
+        .unwrap()
+        .with_definition(canonical.clone());
+        let types = LocalTypes::from_maps(
+            Rc::new(
+                [(Path::from_py("PublicMode"), alias.clone())]
+                    .into_iter()
+                    .collect(),
+            ),
+            Rc::new(
+                [(Path::from_py("consumer.PublicMode"), alias)]
+                    .into_iter()
+                    .collect(),
+            ),
+            None,
+        )
+        .in_module(Path::from_py("consumer"))
+        .scoped_to(Path::from_py("consumer"))
+        .with_enum_alias_identity(true)
+        .with_selection(
+            [(Path::from_py("consumer.PublicMode"), selected.clone())]
+                .into_iter()
+                .collect(),
+            [(Path::from_py("consumer.PublicMode"), selected)]
+                .into_iter()
+                .collect(),
+            SelectedTypePolicy::Include,
+            Rc::new([canonical.as_ref().clone()].into_iter().collect()),
+        );
+
+        let lowered = Type::Other("PublicMode".into()).into_rs_owned_observed(&types);
+        assert_eq!(
+            lowered.decision.resolution.mapping,
+            Mapping::Local { is_enum: true }
+        );
+        let evidence = lowered
+            .decision
+            .resolution
+            .reference
+            .as_ref()
+            .unwrap()
+            .enum_reference
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            evidence.bound_symbol.as_ref(),
+            &Path::from_py("consumer.PublicMode")
+        );
+        assert_eq!(evidence.symbol, canonical);
+        assert!(lowered.tokens.to_string().contains("enum_owner"));
+    }
+
+    #[test]
     fn selection_observations_keep_canonical_identity_and_declaring_scope() {
         let definition = Rc::new(Path::from_py("pkg.a.Item"));
         let local =
@@ -897,6 +1164,53 @@ mod decision_tests {
         assert_eq!(
             alias.decision.resolution.reference.unwrap().target,
             ReferenceTarget::Local(definition)
+        );
+    }
+
+    #[test]
+    fn opted_in_enum_identity_keeps_lookup_alias_and_canonical_owner() {
+        let canonical = Rc::new(Path::from_py("enum_owner.Mode"));
+        let alias =
+            crate::planning::LocalType::try_from_path(Path::from_rs("enum_owner::Mode"), true)
+                .unwrap()
+                .with_definition(canonical.clone());
+        let types = LocalTypes::from_maps(
+            Rc::new(
+                [(Path::from_py("PublicMode"), alias.clone())]
+                    .into_iter()
+                    .collect(),
+            ),
+            Rc::new(
+                [(Path::from_py("consumer.PublicMode"), alias)]
+                    .into_iter()
+                    .collect(),
+            ),
+            None,
+        )
+        .in_module(Path::from_py("consumer"))
+        .scoped_to(Path::from_py("consumer"))
+        .with_enum_alias_identity(true);
+
+        let lowered = Type::Other("PublicMode".into()).into_rs_owned_observed(&types);
+        let reference = lowered.decision.resolution.reference.unwrap();
+        let evidence = reference.enum_reference.as_ref().unwrap();
+        assert_eq!(
+            evidence.bound_symbol.as_ref(),
+            &Path::from_py("consumer.PublicMode")
+        );
+        assert_eq!(evidence.symbol, canonical);
+        assert!(lowered.tokens.to_string().contains("enum_owner"));
+
+        let disabled = types.with_enum_alias_identity(false);
+        let lowered = Type::Other("PublicMode".into()).into_rs_owned_observed(&disabled);
+        assert!(
+            lowered
+                .decision
+                .resolution
+                .reference
+                .unwrap()
+                .enum_reference
+                .is_none()
         );
     }
 
@@ -1109,7 +1423,7 @@ mod decision_tests {
             missing_collection.decision.resolution.mapping,
             Mapping::MissingCollectionWrapper
         );
-        assert!(missing_collection.decision.resolution.children.is_empty());
+        assert_eq!((missing_collection.decision.resolution.children).len(), 0);
     }
 
     #[test]
@@ -1122,13 +1436,22 @@ mod decision_tests {
                 .into_iter()
                 .collect::<rustc_hash::FxHashMap<_, _>>(),
         );
-        let types = LocalTypes::from_maps(map.clone(), map, None);
+        let types = LocalTypes::from_maps(map.clone(), map.clone(), None);
         let named = Type::Other("numpy.ndarray[int]".into()).into_rs_owned_observed(&types);
         assert_eq!(
             named.decision.resolution.mapping,
             Mapping::Local { is_enum: false }
         );
         assert_eq!(named.tokens.to_string(), "LocalArray");
+        let typed_types = LocalTypes::from_maps(map.clone(), map, None).with_typed_numpy(true);
+        let typed_shadow =
+            Type::Other("numpy.ndarray[tuple[int], numpy.dtype[numpy.float32]]".into())
+                .into_rs_owned_observed(&typed_types);
+        assert_eq!(
+            typed_shadow.decision.resolution.mapping,
+            Mapping::Local { is_enum: false }
+        );
+        assert_eq!(typed_shadow.tokens.to_string(), "LocalArray");
         let tuple = Type::PyTuple(vec![Type::PyInt, Type::PyString]).into_rs_owned_observed(&types);
         assert_eq!(tuple.decision.resolution.children.len(), 2);
         assert_eq!(
@@ -1137,7 +1460,7 @@ mod decision_tests {
         );
         let short = Type::PyTuple(vec![Type::PyInt]).into_rs_owned_observed(&types);
         assert_eq!(short.decision.resolution.mapping, Mapping::TupleHandle);
-        assert!(short.decision.resolution.children.is_empty());
+        assert_eq!((short.decision.resolution.children).len(), 0);
         let set = Type::PySet(Box::new(Type::Other("numpy.ndarray".into())))
             .into_rs_owned_observed(&types);
         assert_eq!(set.decision.resolution.mapping, Mapping::SetHandle);
@@ -1169,6 +1492,26 @@ mod decision_tests {
             output.decision.original_resolution.unwrap().mapping,
             Mapping::Local { is_enum: false }
         );
+    }
+
+    #[cfg(feature = "numpy")]
+    #[test]
+    fn typed_numpy_lowers_known_rank_and_preserves_untyped_fallback() {
+        let types = LocalTypes::default().with_typed_numpy(true);
+        let known =
+            Type::Other("numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]".into())
+                .into_rs_owned_observed(&types);
+        assert_eq!(known.decision.resolution.mapping, Mapping::TypedNumpy);
+        assert_eq!(
+            known.tokens.to_string(),
+            quote!(::pyo3::Bound<'py, ::numpy::PyArray2<f32>>).to_string()
+        );
+
+        let unknown =
+            Type::Other("numpy.ndarray[tuple[int, ...], numpy.dtype[numpy.complex64]]".into())
+                .into_rs_owned_observed(&types);
+        assert_eq!(unknown.decision.resolution.mapping, Mapping::Numpy);
+        assert!(unknown.tokens.to_string().contains("PyUntypedArray"));
     }
 
     #[test]
@@ -1290,7 +1633,7 @@ mod decision_tests {
             dict.decision.resolution.mapping,
             Mapping::DictionaryHandle { .. }
         ));
-        assert!(dict.decision.resolution.children.is_empty());
+        assert_eq!((dict.decision.resolution.children).len(), 0);
         assert_eq!(
             dict.decision
                 .original_resolution
@@ -1302,7 +1645,7 @@ mod decision_tests {
         );
         let set = Type::PySet(Box::new(Type::Other("Key".into()))).into_rs_owned_observed(&types);
         assert_eq!(set.decision.resolution.mapping, Mapping::SetHandle);
-        assert!(set.decision.resolution.children.is_empty());
+        assert_eq!((set.decision.resolution.children).len(), 0);
         assert_eq!(
             set.decision
                 .original_resolution
@@ -1336,7 +1679,7 @@ mod decision_tests {
                 dynamic_value: true,
             }
         ));
-        assert!(output.decision.resolution.children.is_empty());
+        assert_eq!((output.decision.resolution.children).len(), 0);
         let original = output.decision.original_resolution.unwrap();
         assert_eq!(original.mapping, Mapping::Direct);
         assert_eq!(original.children.len(), 2);
@@ -1361,7 +1704,7 @@ mod decision_tests {
         );
         let set = Type::PySet(Box::new(Type::Other("Key".into()))).into_rs_owned_observed(&types);
         assert_eq!(set.decision.resolution.mapping, Mapping::SetHandle);
-        assert!(set.decision.resolution.children.is_empty());
+        assert_eq!((set.decision.resolution.children).len(), 0);
         let original_set = set.decision.original_resolution.unwrap();
         assert_eq!(original_set.mapping, Mapping::Direct);
         assert_eq!(original_set.children.len(), 1);
@@ -1386,7 +1729,7 @@ mod decision_tests {
                 dynamic_value: false,
             }
         ));
-        assert!(dict.decision.resolution.children.is_empty());
+        assert_eq!((dict.decision.resolution.children).len(), 0);
         let original_dict = dict.decision.original_resolution.unwrap();
         assert_eq!(original_dict.mapping, Mapping::Direct);
         assert_eq!(original_dict.children.len(), 2);
@@ -1426,13 +1769,9 @@ mod decision_tests {
         let union = Type::Union(vec![Type::Other("missing.Type".into()), Type::PyInt])
             .into_rs_owned_observed(&types);
         assert_eq!(union.decision.resolution.mapping, Mapping::Dynamic);
-        assert!(
-            union
-                .decision
-                .original_resolution
-                .unwrap()
-                .children
-                .is_empty()
+        assert_eq!(
+            (union.decision.original_resolution.unwrap().children).len(),
+            0
         );
 
         let dict = Type::PyDict {
@@ -1447,12 +1786,9 @@ mod decision_tests {
                 dynamic_value: true,
             }
         ));
-        assert!(
-            dict.decision
-                .original_resolution
-                .unwrap()
-                .children
-                .is_empty()
+        assert_eq!(
+            (dict.decision.original_resolution.unwrap().children).len(),
+            0
         );
     }
 

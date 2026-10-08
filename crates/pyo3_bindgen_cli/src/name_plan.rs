@@ -86,7 +86,7 @@ mod tests {
         let mut output = Vec::new();
         let failure = run_name_plan_io(BrokenReader, &mut output).unwrap_err();
         assert_eq!(failure.code, OperationCode::InputReadFailed);
-        assert!(output.is_empty());
+        assert_eq!((output).len(), 0);
     }
 
     #[test]
@@ -115,7 +115,7 @@ mod tests {
             };
             let failure = run_name_plan_io(REQUEST, &mut output).unwrap_err();
             assert_eq!(failure.code, OperationCode::OutputPublicationUncertain);
-            assert!(!output.bytes.is_empty());
+            assert_ne!((output.bytes).len(), 0);
             if !fail_write {
                 assert!(output.bytes.ends_with(b"\n"));
             }

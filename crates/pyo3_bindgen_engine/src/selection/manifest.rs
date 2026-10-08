@@ -69,6 +69,8 @@ pub(crate) struct SelectionProfile {
     pub(crate) referenced_types: String,
     pub(crate) config: Config,
     pub(crate) call_builders: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) type_families: Option<BTreeMap<&'static str, u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -298,6 +300,11 @@ impl SemanticManifest {
         meter.checkpoint()?;
         let result = (|| {
             let call_builders = policy.generation_options().call_builders();
+            let mut type_families = policy.generation_options().type_families();
+            for _ in &type_families {
+                meter.node()?;
+            }
+            let has_type_families = !type_families.is_empty();
             let producer = if let Some(producer) = policy.semantic_producer() {
                 meter.charge(5)?;
                 Some(producer.clone())
@@ -338,6 +345,7 @@ impl SemanticManifest {
                 referenced_types: referenced_types_name(request.referenced_types).to_owned(),
                 config: config_copy,
                 call_builders,
+                type_families: has_type_families.then(|| std::mem::take(&mut type_families)),
             };
 
             let mut interfaces = Vec::new();
@@ -374,7 +382,7 @@ impl SemanticManifest {
             let exports = collect_exports(&emitted.decisions, &index, &mut meter)?;
             let properties = collect_properties(&emitted.decisions, &index, &mut meter)?;
             let callables = collect_callables(selection, &emitted.decisions, &index, &mut meter)?;
-            let wrappers = collect_wrappers(graph, &index, &mut meter)?;
+            let wrappers = collect_wrappers(graph, config, &index, &mut meter)?;
             let enums = collect_enums(
                 graph,
                 &emitted.generated.report,
@@ -425,7 +433,11 @@ impl SemanticManifest {
                     source_kind,
                     provenance,
                 },
-                producer,
+                producer: if has_type_families {
+                    Some(producer.unwrap_or_default())
+                } else {
+                    producer
+                },
                 source: SourceIdentity {
                     input_hashes: source_hashes,
                     transport_sha256: graph.source().transport_sha256().map(str::to_owned),
@@ -1344,16 +1356,24 @@ fn collect_builders(
     let mut builders = BTreeMap::<String, BuilderSurface>::new();
     for module in &decisions.modules {
         meter.node()?;
-        let module_path = module.module.to_rs();
         for decision in &module.builders {
             meter.node()?;
+            let rust_module = module.module.concat(&Path::from(
+                decision
+                    .rust_module_segments
+                    .iter()
+                    .map(|segment| crate::planning::Ident::from_rs(segment))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            ));
+            let module_path = rust_module.to_rs();
             let rust_type = decision.type_ident.to_string();
             let path = format!("{module_path}::{rust_type}");
             let item = items
                 .get("struct", &path)
                 .ok_or_else(|| missing_surface(&path))?;
             let (entry_functions, exposures) = actual_callable_surface(
-                &module.module,
+                &rust_module,
                 &decision.entry_ident.to_string(),
                 &decision.locations,
                 items,
@@ -1495,7 +1515,11 @@ fn collect_properties(
                     exposures: Vec::new(),
                 });
             let (paths, exposures) = actual_callable_surface(
-                &module.module,
+                &observed
+                    .rust_module
+                    .as_deref()
+                    .map(Path::from_rs)
+                    .unwrap_or_else(|| module.module.clone()),
                 &signature.ident.to_string(),
                 &observed.locations,
                 items,
@@ -1567,7 +1591,11 @@ fn collect_callables(
                 meter,
             )?;
             let (rust_paths, exposures) = actual_callable_surface(
-                &module.module,
+                &observed
+                    .rust_module
+                    .as_deref()
+                    .map(Path::from_rs)
+                    .unwrap_or_else(|| module.module.clone()),
                 &signature.ident.to_string(),
                 &observed.locations,
                 items,
@@ -1665,6 +1693,7 @@ fn python_parameters(
 
 fn collect_wrappers(
     graph: &NormalizedGraph,
+    config: &Config,
     items: &AstIndex<'_>,
     meter: &mut ManifestMeter<'_>,
 ) -> crate::Result<Vec<WrapperSurface>> {
@@ -1676,12 +1705,10 @@ fn collect_wrappers(
         meter.node()?;
         for class in &module.classes {
             meter.node()?;
-            let Some(rust_path) =
-                syntax::naming::rust_path(&class.name, syntax::naming::SymbolKind::Class)
-                    .map(|path| path.to_rs())
-            else {
+            let Some((rust_path, _)) = module.emitted_rust_path(&class.name, config) else {
                 continue;
             };
+            let rust_path = rust_path.to_rs();
             if items.get("struct", &rust_path).is_none() {
                 continue;
             }
@@ -2280,6 +2307,7 @@ mod tests {
                 referenced_types: "include".to_owned(),
                 config: Config::default(),
                 call_builders: false,
+                type_families: None,
             },
             selected_model: "single".to_owned(),
             effective_features: Vec::new(),
@@ -2314,6 +2342,6 @@ mod tests {
             },
             precision: None,
         };
-        assert!(!manifest.canonical_bytes(&budget).unwrap().is_empty());
+        assert_ne!((manifest.canonical_bytes(&budget).unwrap()).len(), 0);
     }
 }

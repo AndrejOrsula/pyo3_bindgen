@@ -76,6 +76,7 @@ impl SourceInventory {
                 capture.live_member(path.clone(), DeclarationKind::Enum, &owner);
             }
         }
+        capture.inherited_live_nested_aliases(&observations, meter)?;
         let mut inventory = capture.finish_metered(meter)?;
         let mut live = LiveInventory {
             facts: observations,
@@ -147,8 +148,8 @@ impl SourceInventory {
                 .parent()
                 .expect("acquired members have an owner");
             let mut annotation_scope = if is_method || is_class_property {
-                source_owner
-                    .parent()
+                enclosing_module(&declarations, &source_owner)
+                    .or_else(|| source_owner.parent())
                     .unwrap_or_else(|| Path::from_py("builtins"))
             } else {
                 source_owner.clone()
@@ -161,7 +162,7 @@ impl SourceInventory {
                         // defining module. Keep their acquired binding's namespace.
                         let owner = declaration.owner.as_ref().expect("property owner");
                         annotation_scope = if is_class_property {
-                            owner.parent().expect("class module")
+                            enclosing_module(&declarations, owner).expect("class module")
                         } else {
                             owner.clone()
                         };
@@ -279,6 +280,97 @@ impl SourceInventory {
     }
 }
 
+impl Capture {
+    /// Preserve inherited nested-class attributes as aliases to the defining class.
+    fn inherited_live_nested_aliases(
+        &mut self,
+        facts: &crate::selection::acquisition::LiveSelectionFacts,
+        meter: &mut SelectionMeter<'_>,
+    ) -> Result<(), SelectionResourceError> {
+        let mut class_paths = BTreeSet::new();
+        for declaration in self.declarations.values() {
+            meter.visit()?;
+            if declaration.kind == DeclarationKind::Class {
+                meter.charge(1)?;
+                class_paths.insert(declaration.path.clone());
+            }
+        }
+        let mut nested = BTreeMap::<Path, Vec<Path>>::new();
+        for child in self.declarations.values() {
+            meter.visit()?;
+            if child.kind == DeclarationKind::Class
+                && child
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| class_paths.contains(owner))
+            {
+                meter.charge(1)?;
+                nested
+                    .entry(child.owner.as_ref().expect("class owner").clone())
+                    .or_default()
+                    .push(child.path.clone());
+            }
+        }
+        let declared = self
+            .declarations
+            .values()
+            .filter(|declaration| declaration.kind == DeclarationKind::Class)
+            .map(|declaration| declaration.path.clone())
+            .collect::<BTreeSet<_>>();
+        let mut plans = Vec::new();
+        let mut planned_targets = BTreeSet::new();
+        for (class, hierarchy) in &facts.hierarchies {
+            meter.visit()?;
+            for base in &hierarchy.mro {
+                meter.visit()?;
+                let Some(children) = nested.get(base) else {
+                    continue;
+                };
+                for child in children {
+                    meter.visit()?;
+                    let leaf = child.name();
+                    let target = class.join(&leaf.clone().into());
+                    if declared.contains(&target) || !planned_targets.insert(target.clone()) {
+                        continue;
+                    }
+                    plans.push((child.clone(), target, class.clone()));
+                }
+            }
+        }
+        meter.charge(plans.len())?;
+        for (origin, target, owner) in plans {
+            meter.visit()?;
+            self.aliases.push(AliasSpec {
+                origin: origin.clone(),
+                target,
+                owner,
+                canonical_origin: Some(origin),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn enclosing_module(declarations: &BTreeMap<Path, Declaration>, start: &Path) -> Option<Path> {
+    let mut cursor = start.clone();
+    loop {
+        let declaration = declarations.get(&cursor)?;
+        match declaration.kind {
+            DeclarationKind::Module => return Some(cursor),
+            DeclarationKind::Class => {
+                let owner = declaration.owner.as_ref()?;
+                let owner_declaration = declarations.get(owner)?;
+                match owner_declaration.kind {
+                    DeclarationKind::Module => return Some(owner.clone()),
+                    DeclarationKind::Class => cursor = owner.clone(),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn collect_property_scopes(
     module: &Module,
     facts: &AnnotationFacts,
@@ -331,7 +423,12 @@ impl Capture {
         self.ensure_module_metered(&module.name, meter)?;
         for class in &module.classes {
             meter.visit()?;
-            self.live_member(class.name.clone(), DeclarationKind::Class, &module.name);
+            let class_owner = class
+                .name
+                .parent()
+                .filter(|owner| owner != &module.name)
+                .unwrap_or_else(|| module.name.clone());
+            self.live_member(class.name.clone(), DeclarationKind::Class, &class_owner);
             for method in class.acquired_methods() {
                 meter.visit()?;
                 let kind = live_callable_kind(&method.typ);
@@ -379,6 +476,7 @@ impl Capture {
                     origin: import.origin.clone(),
                     target: import.target.clone(),
                     owner: module.name.clone(),
+                    canonical_origin: None,
                 });
             }
         }
@@ -400,7 +498,12 @@ impl Capture {
     fn live_module(&mut self, module: &Module) {
         self.ensure_module(&module.name);
         for class in &module.classes {
-            self.live_member(class.name.clone(), DeclarationKind::Class, &module.name);
+            let class_owner = class
+                .name
+                .parent()
+                .filter(|owner| owner != &module.name)
+                .unwrap_or_else(|| module.name.clone());
+            self.live_member(class.name.clone(), DeclarationKind::Class, &class_owner);
             for method in class.acquired_methods() {
                 let kind = live_callable_kind(&method.typ);
                 let path = class.name.concat(&Path::from(method.name.name().clone()));
@@ -441,6 +544,7 @@ impl Capture {
                     origin: import.origin.clone(),
                     target: import.target.clone(),
                     owner: module.name.clone(),
+                    canonical_origin: None,
                 });
             }
         }

@@ -655,14 +655,30 @@ pub(crate) fn normalize(
                 budget,
                 crate::ResourcePhase::Normalization,
             );
-            acquisition.selection_inventory =
-                crate::selection::source::SourceInventory::from_live_metered(
-                    &modules,
-                    &acquisition.annotations,
-                    &mut meter,
-                )
-                .map_err(crate::selection::meter::SelectionResourceError::into_generation)?
-                .map(std::sync::Arc::new);
+            let mut inventory = crate::selection::source::SourceInventory::from_live_metered(
+                &modules,
+                &acquisition.annotations,
+                &mut meter,
+            )
+            .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+            if let Some(inventory) = inventory.as_mut() {
+                inventory
+                    .add_overload_groups(
+                        acquisition.annotations.selection_overload_groups(),
+                        true,
+                        &mut meter,
+                    )
+                    .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                inventory
+                    .add_async_facts(
+                        acquisition.annotations.async_identity_facts(),
+                        acquisition.annotations.async_normalization(),
+                        acquisition.annotations.enum_alias_identity(),
+                        &mut meter,
+                    )
+                    .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+            }
+            acquisition.selection_inventory = inventory.map(std::sync::Arc::new);
         }
         acquisition
     };
@@ -1417,7 +1433,11 @@ impl<'graph> NormalizedPlan<'graph> {
             .map(|(path, class)| {
                 (
                     path.clone(),
-                    crate::syntax::class::InheritedMemberPlan::build(class, &all_classes),
+                    crate::syntax::class::InheritedMemberPlan::build_with_overloads(
+                        class,
+                        &all_classes,
+                        graph.annotations().overload_emission_groups(),
+                    ),
                 )
             })
             .collect();
@@ -1571,11 +1591,11 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
         for module in input {
             if config.generate_classes {
                 types.extend(module.classes.iter().filter_map(|class| {
-                    crate::syntax::naming::rust_path(
-                        &class.name,
-                        crate::syntax::naming::SymbolKind::Class,
-                    )
-                    .map(|rust_path| TypeBinding::definition(class.name.clone(), rust_path))
+                    module
+                        .emitted_rust_path(&class.name, config)
+                        .map(|(rust_path, _)| {
+                            TypeBinding::definition(class.name.clone(), rust_path)
+                        })
                 }));
             }
             if config.generate_enums {

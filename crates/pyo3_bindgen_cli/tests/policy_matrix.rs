@@ -331,6 +331,15 @@ fn flag_args(control: &str, temp: &PolicyTempDir, mode: SourceMode) -> Vec<Strin
             },
         ],
         "--strict-completeness" => vec!["--strict-completeness".to_owned()],
+        "--explicit-none" => vec!["--explicit-none".to_owned()],
+        "--typed-numpy" => vec!["--typed-numpy".to_owned()],
+        "--literal-unions" => vec!["--literal-unions".to_owned()],
+        "--overloads" => vec!["--overloads".to_owned()],
+        "--async-adapters" => vec!["--async-adapters".to_owned()],
+        "--flag-enum-values" => vec!["--flag-enum-values".to_owned()],
+        "--open-enum-values" => vec!["--open-enum-values".to_owned()],
+        "--enum-alias-identity" => vec!["--enum-alias-identity".to_owned()],
+        "--nested-classes" => vec!["--nested-classes".to_owned()],
         other => panic!("no public CLI exercise is defined for {other}"),
     }
 }

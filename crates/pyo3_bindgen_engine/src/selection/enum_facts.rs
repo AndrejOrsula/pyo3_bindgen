@@ -89,7 +89,7 @@ mod tests {
         let validated = crate::schema_validation::validate_schema(&schema, &config).unwrap();
         for maximum in [0, 3, 4] {
             let result = EnumSourceFacts::from_validated(
-                validated,
+                validated.clone(),
                 &BudgetTracker::new(crate::GenerationBudget {
                     max_model_nodes: maximum,
                     ..crate::GenerationBudget::default()

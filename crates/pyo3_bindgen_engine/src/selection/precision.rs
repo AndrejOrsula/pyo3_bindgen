@@ -650,7 +650,7 @@ mod tests {
         );
         assert_eq!(retained.affected_positions, 0);
         assert_eq!(retained.omitted_targets, 0);
-        assert!(retained.fallbacks.is_empty());
+        assert_eq!((retained.fallbacks).len(), 0);
 
         let (_emitted, included) = selected(
             fixture("references"),
@@ -660,7 +660,7 @@ mod tests {
         );
         assert_eq!(included.affected_positions, 0);
         assert_eq!(included.omitted_targets, 0);
-        assert!(included.fallbacks.is_empty());
+        assert_eq!((included.fallbacks).len(), 0);
     }
 
     #[test]

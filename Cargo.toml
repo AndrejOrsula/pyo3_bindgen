@@ -54,6 +54,9 @@ syn = { version = "2" }
 thiserror = { version = "2" }
 tracing = { version = "0.1", features = ["attributes"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tree-sitter = { version = "=0.26.3" }
+tree-sitter-language = { version = "=0.1.7" }
+tree-sitter-python = { version = "=0.25.0" }
 typed-builder = { version = "0.20" }
 unicode-normalization = { version = "0.1" }
 windows-sys = { version = "0.61" }

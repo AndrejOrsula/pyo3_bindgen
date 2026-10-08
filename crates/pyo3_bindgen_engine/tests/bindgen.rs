@@ -713,7 +713,7 @@ fn generation_report_counts_only_enabled_outputs() {
     let module = &generated.report.modules[0];
     assert_eq!(module.counts.functions, 0);
     assert_eq!(module.counts.enums, 0);
-    assert!(module.enums.is_empty());
+    assert_eq!((module.enums).len(), 0);
 }
 
 #[test]

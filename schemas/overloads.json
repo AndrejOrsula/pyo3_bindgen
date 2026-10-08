@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/overloads.json",
+  "title": "pyo3_bindgen correlated overload extension",
+  "description": "Structural wire oracle. JSON Schema maxLength counts Unicode code points; the runtime reader separately enforces stricter UTF-8 byte caps.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_identity",
+    "groups"
+  ],
+  "properties": {
+    "schema_identity": {
+      "$ref": "#/$defs/schema_identity"
+    },
+    "groups": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "$ref": "#/$defs/overload_group"
+      }
+    }
+  },
+  "$defs": {
+    "schema_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "pyo3_bindgen.schema_ir.serde_json"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "overload_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "signatures"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "kind": {
+          "$ref": "#/$defs/function_kind"
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/signature"
+          }
+        }
+      }
+    },
+    "function_kind": {
+      "oneOf": [
+        {
+          "const": "Function"
+        },
+        {
+          "const": "Closure"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "Method"
+          ],
+          "properties": {
+            "Method": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "method_type"
+              ],
+              "properties": {
+                "method_type": {
+                  "enum": [
+                    "Instance",
+                    "Class",
+                    "Static",
+                    "Constructor",
+                    "Callable",
+                    "Unknown"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parameters",
+        "return_type"
+      ],
+      "properties": {
+        "parameters": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "return_type": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "annotation",
+        "has_default"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "kind": {
+          "enum": [
+            "positional_only",
+            "positional_or_keyword",
+            "var_positional",
+            "keyword_only",
+            "var_keyword"
+          ]
+        },
+        "annotation": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "has_default": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

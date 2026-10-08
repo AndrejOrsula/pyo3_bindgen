@@ -38,7 +38,7 @@ fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
             bounded_section(
                 readme,
                 "### Reproducible schema builds",
-                "## Status",
+                "## Current limitations",
                 "README",
             ),
         ),

@@ -22,6 +22,15 @@ fn main() -> ExitCode {
             .code(),
         );
     }
+    #[cfg(feature = "stubs")]
+    if command.as_deref() == Some(std::ffi::OsStr::new("stub")) {
+        return ExitCode::from(
+            pyo3_bindgen_cli::run_stub(
+                std::iter::once(std::ffi::OsString::from("pyo3_bindgen stub")).chain(raw_args),
+            )
+            .code(),
+        );
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         return ExitCode::from(
             pyo3_bindgen_cli::run_doctor(

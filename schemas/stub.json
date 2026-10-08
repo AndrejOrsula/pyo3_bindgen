@@ -1,0 +1,300 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/stub.json",
+  "title": "pyo3_bindgen static stub producer envelope",
+  "description": "Structural wire oracle. Runtime metadata readers separately enforce UTF-8 byte budgets for strings and total input.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "extensions"
+  ],
+  "properties": {
+    "schema": {
+      "$ref": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/schema_ir.json#/$defs/SchemaIr"
+    },
+    "extensions": {
+      "type": "object",
+      "required": [
+        "pyo3_bindgen.stub"
+      ],
+      "properties": {
+        "pyo3_bindgen.stub": {
+          "$ref": "#/$defs/producer"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "producer_version",
+        "target",
+        "schema_identity",
+        "sources",
+        "complete",
+        "diagnostics",
+        "overloads"
+      ],
+      "properties": {
+        "producer_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "schema_identity": {
+          "$ref": "#/$defs/schema_identity"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source"
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "overloads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/overload"
+          }
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_major",
+        "python_minor",
+        "platform"
+      ],
+      "properties": {
+        "python_major": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "python_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "schema_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "pyo3_bindgen.schema_ir.serde_json"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "path",
+        "line",
+        "column"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "column": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      }
+    },
+    "overload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "signatures"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signatures": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/signature"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/FunctionKindIr"
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parameters",
+        "return_type"
+      ],
+      "properties": {
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "return_type": {
+          "type": "string"
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "annotation",
+        "has_default"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "positional_only",
+            "positional_or_keyword",
+            "var_positional",
+            "keyword_only",
+            "var_keyword"
+          ]
+        },
+        "annotation": {
+          "type": "string"
+        },
+        "has_default": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FunctionKindIr": {
+      "oneOf": [
+        {
+          "const": "Function"
+        },
+        {
+          "const": "Closure"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "Method"
+          ],
+          "properties": {
+            "Method": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "method_type"
+              ],
+              "properties": {
+                "method_type": {
+                  "enum": [
+                    "Instance",
+                    "Class",
+                    "Static",
+                    "Constructor",
+                    "Callable",
+                    "Unknown"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

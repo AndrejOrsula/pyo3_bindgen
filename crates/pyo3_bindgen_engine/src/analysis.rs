@@ -73,6 +73,8 @@ pub struct GenerationAnalysis {
     effective_features: Vec<&'static str>,
     positions: Vec<TypePosition>,
     exports: Vec<Export>,
+    overloads: Option<Vec<AnalyzedOverloadGroup>>,
+    enum_mappings: Option<Vec<AnalyzedEnumMapping>>,
     model_nodes: usize,
 }
 
@@ -97,6 +99,14 @@ impl GenerationAnalysis {
     pub fn exports(&self) -> &[Export] {
         &self.exports
     }
+    /// Correlated overload declarations when the overload family was enabled.
+    pub fn overloads(&self) -> Option<&[AnalyzedOverloadGroup]> {
+        self.overloads.as_deref()
+    }
+    /// Flag/open enum mappings retained by the enabled enum-value families.
+    pub fn enum_mappings(&self) -> Option<&[AnalyzedEnumMapping]> {
+        self.enum_mappings.as_deref()
+    }
     /// Derived graph nodes checked independently against `GenerationBudget::max_model_nodes`.
     pub const fn model_nodes(&self) -> usize {
         self.model_nodes
@@ -118,12 +128,18 @@ pub enum SymbolKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum PositionKind {
-    Parameter { ordinal: usize },
-    SyntheticParameter { ordinal: usize },
+    Parameter {
+        ordinal: usize,
+    },
+    SyntheticParameter {
+        ordinal: usize,
+    },
     Return,
     Getter,
     Setter,
     SetterResult,
+    /// Successful value returned inside an emitted async Task helper.
+    AwaitedReturn,
     TypeAlias,
 }
 
@@ -133,6 +149,7 @@ pub struct PositionIdentity {
     symbol: String,
     symbol_kind: SymbolKind,
     kind: PositionKind,
+    signature_ordinal: Option<usize>,
 }
 
 impl PositionIdentity {
@@ -147,6 +164,206 @@ impl PositionIdentity {
     /// Original source slot or generated structural result.
     pub const fn kind(&self) -> &PositionKind {
         &self.kind
+    }
+    /// One-based source overload ordinal; absent for ordinary callable positions.
+    pub const fn signature_ordinal(&self) -> Option<usize> {
+        self.signature_ordinal
+    }
+}
+
+/// One source callable and its retained correlated overload signatures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedOverloadGroup {
+    symbol: String,
+    symbol_kind: SymbolKind,
+    signatures: Vec<AnalyzedOverloadSignature>,
+}
+
+impl AnalyzedOverloadGroup {
+    /// Canonical Python callable identity.
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+    /// Source callable category.
+    pub const fn symbol_kind(&self) -> SymbolKind {
+        self.symbol_kind
+    }
+    /// Retained signatures in source order.
+    pub fn signatures(&self) -> &[AnalyzedOverloadSignature] {
+        &self.signatures
+    }
+}
+
+/// One correlated overload declaration and its actually emitted Rust locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedOverloadSignature {
+    ordinal: usize,
+    parameters: Vec<AnalyzedOverloadParameter>,
+    return_annotation: Option<String>,
+    rust_locations: Vec<AnalyzedOverloadLocation>,
+}
+
+impl AnalyzedOverloadSignature {
+    /// One-based source signature ordinal.
+    pub const fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+    /// Ordered source parameter declarations.
+    pub fn parameters(&self) -> &[AnalyzedOverloadParameter] {
+        &self.parameters
+    }
+    /// Declared return spelling; absent annotations remain `None`.
+    pub fn return_annotation(&self) -> Option<&str> {
+        self.return_annotation.as_deref()
+    }
+    /// Distinct final Rust declaration locations.
+    pub fn rust_locations(&self) -> &[AnalyzedOverloadLocation] {
+        &self.rust_locations
+    }
+}
+
+/// Source declaration for one overload parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedOverloadParameter {
+    name: String,
+    kind: &'static str,
+    annotation: Option<String>,
+    has_default: bool,
+}
+
+impl AnalyzedOverloadParameter {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub const fn kind(&self) -> &'static str {
+        self.kind
+    }
+    pub fn annotation(&self) -> Option<&str> {
+        self.annotation.as_deref()
+    }
+    pub const fn has_default(&self) -> bool {
+        self.has_default
+    }
+}
+
+/// Final Rust binding location associated with one overload signature.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnalyzedOverloadLocation {
+    bound_symbol: String,
+    rust_module: String,
+    scope: RustScope,
+    member: String,
+}
+
+/// Enum family whose value semantics were requested for generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AnalyzedEnumFamily {
+    FlagBits,
+    OpenInteger,
+    OpenString,
+}
+
+impl AnalyzedEnumFamily {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::FlagBits => "flag_bits",
+            Self::OpenInteger => "open_integer",
+            Self::OpenString => "open_string",
+        }
+    }
+}
+
+/// Outcome for a selected enum declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AnalyzedEnumOutcome {
+    Mapped,
+    Fallback,
+    Omitted,
+}
+
+impl AnalyzedEnumOutcome {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::Fallback => "fallback",
+            Self::Omitted => "omitted",
+        }
+    }
+}
+
+/// Stable explanation for one enum declaration outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AnalyzedEnumReason {
+    Mapped,
+    MetadataAbsent,
+    MetadataUnavailable,
+    UnsupportedPolicy,
+    UnsupportedValue,
+    ConfigurationDisabled,
+    ClassFallback,
+    MirrorFallback,
+}
+
+impl AnalyzedEnumReason {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::MetadataAbsent => "metadata_absent",
+            Self::MetadataUnavailable => "metadata_unavailable",
+            Self::UnsupportedPolicy => "unsupported_policy",
+            Self::UnsupportedValue => "unsupported_value",
+            Self::ConfigurationDisabled => "configuration_disabled",
+            Self::ClassFallback => "class_fallback",
+            Self::MirrorFallback => "mirror_fallback",
+        }
+    }
+}
+
+/// Selected enum declaration and its actual emitted wrapper/member identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedEnumMapping {
+    symbol: String,
+    family: AnalyzedEnumFamily,
+    outcome: AnalyzedEnumOutcome,
+    reason: AnalyzedEnumReason,
+    rust_locations: Vec<AnalyzedOverloadLocation>,
+}
+
+impl AnalyzedEnumMapping {
+    /// Canonical Python enum definition path.
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+    pub const fn family(&self) -> AnalyzedEnumFamily {
+        self.family
+    }
+    pub const fn outcome(&self) -> AnalyzedEnumOutcome {
+        self.outcome
+    }
+    pub const fn reason(&self) -> AnalyzedEnumReason {
+        self.reason
+    }
+    /// Final selected Rust wrapper, constants and alias identifiers.
+    pub fn rust_locations(&self) -> &[AnalyzedOverloadLocation] {
+        &self.rust_locations
+    }
+}
+
+impl AnalyzedOverloadLocation {
+    pub fn bound_symbol(&self) -> &str {
+        &self.bound_symbol
+    }
+    pub fn rust_module(&self) -> &str {
+        &self.rust_module
+    }
+    pub const fn scope(&self) -> &RustScope {
+        &self.scope
+    }
+    pub fn member(&self) -> &str {
+        &self.member
     }
 }
 
@@ -206,6 +423,7 @@ pub struct PositionMapping {
     annotation_source: Option<String>,
     origin: TypeOrigin,
     components: Vec<TypeComponent>,
+    enum_references: Vec<EnumReference>,
     locations: Vec<RustLocation>,
 }
 
@@ -265,9 +483,36 @@ impl PositionMapping {
     pub fn components(&self) -> &[TypeComponent] {
         &self.components
     }
+    /// Canonical enum owners reached through actual source lookup aliases.
+    pub fn enum_references(&self) -> &[EnumReference] {
+        &self.enum_references
+    }
     /// Actual emitted declarations, implementations or forwarders.
     pub fn locations(&self) -> &[RustLocation] {
         &self.locations
+    }
+}
+
+/// Canonical target of one enum type reference in an annotation tree.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EnumReference {
+    path: Vec<usize>,
+    bound_symbol: String,
+    symbol: String,
+}
+
+impl EnumReference {
+    /// Component path in the retained lowering tree; empty for a root enum reference.
+    pub fn path(&self) -> &[usize] {
+        &self.path
+    }
+    /// Actual source lookup address used by the selected resolver.
+    pub fn bound_symbol(&self) -> &str {
+        &self.bound_symbol
+    }
+    /// Canonical enum definition path.
+    pub fn symbol(&self) -> &str {
+        &self.symbol
     }
 }
 
@@ -488,6 +733,9 @@ pub enum Reason {
     IpAddressWidened,
     ConstructorSelf,
     SetterUnit,
+    LiteralUnionAmbiguous,
+    LiteralUnionLimit,
+    LiteralUnionUnsupported,
 }
 
 impl Reason {
@@ -523,6 +771,9 @@ impl Reason {
             Self::IpAddressWidened => "ip_address_widened",
             Self::ConstructorSelf => "constructor_self",
             Self::SetterUnit => "setter_unit",
+            Self::LiteralUnionAmbiguous => "literal_union_ambiguous",
+            Self::LiteralUnionLimit => "literal_union_limit",
+            Self::LiteralUnionUnsupported => "literal_union_unsupported",
         }
     }
 

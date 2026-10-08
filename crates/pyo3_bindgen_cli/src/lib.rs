@@ -14,6 +14,8 @@ mod name_plan;
 mod observability;
 mod outcome;
 mod reports;
+#[cfg(feature = "stubs")]
+mod stub;
 
 pub use analysis_outcome::{CliOperationCode, CliOperationFailure, CliOutcome, CliRunFailure};
 pub use args::{Args, CliArgs};
@@ -29,6 +31,9 @@ pub use outcome::{
     DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass, OperationCode,
     OperationFailure, RunFailure, RunOutcome, RunState,
 };
+#[cfg(feature = "stubs")]
+#[doc(hidden)]
+pub use stub::run_stub;
 
 #[cfg(test)]
 use artifacts::{
@@ -293,6 +298,8 @@ fn run_inner(
             byte_limit,
             compatibility_warnings,
             capture_metadata,
+            stub_metadata,
+            accepted_envelope,
         } = match input::load_external_schema_snapshot(&mut publication, max_ir_bytes) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
@@ -305,15 +312,17 @@ fn run_inner(
             input_sha256 = %sha256,
             "bounded external IR source acquired"
         );
+        let metadata = input::external_ir_metadata(&schema, &raw_bytes, accepted_envelope);
         external_ir_source = Some((
             raw_bytes,
             sha256,
             byte_limit,
             compatibility_warnings,
             capture_metadata,
+            stub_metadata,
         ));
         let source_context = {
-            let (raw_bytes, sha256, byte_limit, _, _) = external_ir_source
+            let (raw_bytes, sha256, byte_limit, _, _, _) = external_ir_source
                 .as_ref()
                 .expect("bounded external IR facts were just retained");
             pyo3_bindgen::ExternalIrSourceContext::bounded(
@@ -323,19 +332,32 @@ fn run_inner(
                 "cli:bounded_file_snapshot",
             )
         };
-        codegen = match source_context.and_then(|source_context| {
-            codegen.modules_from_ir_with_source_context(schema, source_context)
-        }) {
+        codegen = match metadata
+            .and_then(|metadata| match metadata {
+                Some(metadata) => codegen.with_external_ir_metadata(metadata),
+                None => Ok(codegen),
+            })
+            .and_then(|codegen| {
+                source_context.and_then(|source_context| {
+                    codegen.modules_from_ir_with_source_context(schema, source_context)
+                })
+            }) {
             Ok(codegen) => codegen,
             Err(err) => {
                 let message = format!(
                     "Failed to build bindings from IR file {}:\n{err}",
                     ir_target.requested_path().display()
                 );
-                let (raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata) =
-                    external_ir_source
-                        .as_ref()
-                        .expect("external IR provenance is retained before lowering");
+                let (
+                    raw_bytes,
+                    sha256,
+                    byte_limit,
+                    compatibility_warnings,
+                    capture_metadata,
+                    stub_metadata,
+                ) = external_ir_source
+                    .as_ref()
+                    .expect("external IR provenance is retained before lowering");
                 let mut failure_report = GenerationReport::empty();
                 attach_external_ir_provenance(
                     &mut failure_report,
@@ -345,6 +367,7 @@ fn run_inner(
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
                 capture_metadata.attach(&mut failure_report);
+                stub_metadata.attach(&mut failure_report);
                 return finish_failure_report(
                     publication,
                     failure_report,
@@ -378,8 +401,14 @@ fn run_inner(
         Err(failure) => {
             let (err, mut failure_report) = failure.into_parts();
             let message = format!("Failed to generate bindings for Python modules:\n{err}");
-            if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata)) =
-                external_ir_source.as_ref()
+            if let Some((
+                raw_bytes,
+                sha256,
+                byte_limit,
+                compatibility_warnings,
+                capture_metadata,
+                stub_metadata,
+            )) = external_ir_source.as_ref()
             {
                 attach_external_ir_provenance(
                     &mut failure_report,
@@ -389,6 +418,7 @@ fn run_inner(
                 );
                 attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
                 capture_metadata.attach(&mut failure_report);
+                stub_metadata.attach(&mut failure_report);
             }
             publication.observe_report(&failure_report);
             return finish_failure_report(
@@ -413,12 +443,19 @@ fn run_inner(
     );
 
     let mut report = generated.report;
-    if let Some((raw_bytes, sha256, byte_limit, compatibility_warnings, capture_metadata)) =
-        external_ir_source.as_ref()
+    if let Some((
+        raw_bytes,
+        sha256,
+        byte_limit,
+        compatibility_warnings,
+        capture_metadata,
+        stub_metadata,
+    )) = external_ir_source.as_ref()
     {
         attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256, *byte_limit);
         attach_external_ir_warnings(&mut report, compatibility_warnings);
         capture_metadata.attach(&mut report);
+        stub_metadata.attach(&mut report);
         tracing::debug!(bytes = raw_bytes.len(), sha256 = %sha256, "external IR provenance attached");
     }
     // CLI reports describe delivered artifacts, not internal generation stages.
@@ -1079,7 +1116,7 @@ mod tests {
         let failure = outcome.failure().unwrap();
         if cfg!(unix) {
             assert_eq!(failure.primary.code, OperationCode::ReportWriteFailed);
-            assert!(failure.related.is_empty());
+            assert_eq!((failure.related).len(), 0);
         } else {
             assert_eq!(failure.primary.code, OperationCode::OutputDurabilityFailed);
             assert_eq!(failure.related.len(), 1);
@@ -1171,7 +1208,7 @@ mod tests {
         let failure = outcome.failure().unwrap();
         if cfg!(unix) {
             assert_eq!(failure.primary.code, OperationCode::ReportDurabilityFailed);
-            assert!(failure.related.is_empty());
+            assert_eq!((failure.related).len(), 0);
         } else {
             assert_eq!(failure.primary.code, OperationCode::OutputDurabilityFailed);
             assert_eq!(failure.related.len(), 1);
@@ -1856,7 +1893,7 @@ mod tests {
 
         // Assert
         assert_eq!(args.ir, Some("schema.json".into()));
-        assert!(args.module_names.is_empty());
+        assert_eq!((args.module_names).len(), 0);
     }
 
     #[test]

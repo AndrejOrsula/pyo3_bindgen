@@ -50,6 +50,42 @@ impl TryFrom<pyo3::Bound<'_, pyo3::types::PyAny>> for Type {
 }
 
 impl Type {
+    pub(crate) fn static_numpy_spelling(
+        value: &pyo3::Bound<'_, pyo3::types::PyAny>,
+        enabled: bool,
+    ) -> Option<String> {
+        enabled
+            .then(|| static_numpy_alias_spelling(value))
+            .flatten()
+    }
+
+    pub(crate) fn from_typed_numpy_spelling(spelling: &str) -> Option<Self> {
+        Self::parse_str(spelling, &mut ParseFacts::default()).ok()
+    }
+
+    pub(crate) fn static_literal_union_observation(
+        value: &pyo3::Bound<'_, pyo3::types::PyAny>,
+        enabled: bool,
+    ) -> (
+        Option<String>,
+        Option<crate::typing::literal_union::FallbackReason>,
+    ) {
+        if !enabled {
+            return (None, None);
+        }
+        if let Some((spelling, _)) = static_annotation_spelling(value, 0) {
+            return match crate::typing::literal_union::parse_static(&spelling) {
+                Ok(plan) if plan.uses_helper() => (Some(spelling), None),
+                Ok(_) => (None, None),
+                Err(reason) if crate::typing::literal_union::is_candidate_spelling(&spelling) => {
+                    (Some(spelling), Some(reason))
+                }
+                Err(_) => (None, None),
+            };
+        }
+        (None, static_literal_union_metadata_failure(value, 0))
+    }
+
     pub(crate) fn from_python(
         value: pyo3::Bound<'_, pyo3::types::PyAny>,
         facts: &mut ParseFacts,
@@ -86,6 +122,336 @@ impl Type {
             _ => Ok(Self::Unknown),
         }
     }
+}
+
+fn static_numpy_alias_spelling(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    static_annotation_spelling(value, 0)
+        .and_then(|(spelling, contains_numpy)| contains_numpy.then_some(spelling))
+}
+
+fn static_literal_union_metadata_failure(
+    value: &pyo3::Bound<'_, pyo3::types::PyAny>,
+    depth: usize,
+) -> Option<crate::typing::literal_union::FallbackReason> {
+    use crate::typing::literal_union::FallbackReason;
+
+    if depth >= MAX_NUMPY_ANNOTATION_DEPTH {
+        return Some(FallbackReason::TooDeep);
+    }
+    if has_genuine_typing_alias_origin(value, "Literal") {
+        // The exact runtime alias is known, but one of its values cannot be
+        // represented by the finite bool/i64/string grammar. Do not inspect its
+        // repr or invoke any Python formatting hook.
+        return Some(FallbackReason::UnsupportedScalar);
+    }
+    let is_union = has_runtime_type(value, "types", "UnionType")
+        || has_genuine_typing_alias_origin(value, "Union");
+    let is_generic_alias = has_runtime_type(value, "types", "GenericAlias")
+        || has_runtime_type(value, "typing", "_GenericAlias");
+    let is_supported_container = if is_generic_alias {
+        let py = value.py();
+        value
+            .getattr(pyo3::intern!(py, "__origin__"))
+            .ok()
+            .and_then(|origin| stable_annotation_origin_name(&origin))
+            .is_some_and(|origin| {
+                matches!(
+                    origin.as_str(),
+                    "list"
+                        | "typing.List"
+                        | "dict"
+                        | "typing.Dict"
+                        | "tuple"
+                        | "typing.Tuple"
+                        | "set"
+                        | "typing.Set"
+                        | "frozenset"
+                        | "typing.FrozenSet"
+                )
+            })
+    } else {
+        false
+    };
+    if !is_union && !is_supported_container {
+        return None;
+    }
+    let py = value.py();
+    let arguments = value
+        .getattr(pyo3::intern!(py, "__args__"))
+        .ok()?
+        .cast_into::<pyo3::types::PyTuple>()
+        .ok()?;
+    arguments
+        .iter()
+        .find_map(|argument| static_literal_union_metadata_failure(&argument, depth + 1))
+}
+
+fn is_genuine_typing_alias(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> bool {
+    [
+        "_GenericAlias",
+        "_LiteralGenericAlias",
+        "_UnionGenericAlias",
+        // CPython 3.14 exposes `typing.Union[X, Y]` with `typing.Union` itself
+        // as its runtime class.
+        "Union",
+    ]
+    .into_iter()
+    .any(|name| has_runtime_type(value, "typing", name))
+}
+
+fn has_genuine_typing_alias_origin(
+    value: &pyo3::Bound<'_, pyo3::types::PyAny>,
+    origin_name: &str,
+) -> bool {
+    if !is_genuine_typing_alias(value) {
+        return false;
+    }
+    let py = value.py();
+    let Ok(origin) = value.getattr(pyo3::intern!(py, "__origin__")) else {
+        return false;
+    };
+    runtime_sentinels::attr(py, StdlibModule::Typing, origin_name)
+        .is_ok_and(|canonical_origin| origin.is(&canonical_origin))
+}
+
+const MAX_NUMPY_ANNOTATION_DEPTH: usize = 64;
+
+/// Canonicalize only exact, statically inspectable runtime annotation metadata. The returned
+/// spelling is retained as an observation sidecar; ordinary `Type` parsing remains unchanged.
+fn static_annotation_spelling(
+    value: &pyo3::Bound<'_, pyo3::types::PyAny>,
+    depth: usize,
+) -> Option<(String, bool)> {
+    if depth >= MAX_NUMPY_ANNOTATION_DEPTH {
+        return None;
+    }
+    let pep604_union = has_runtime_type(value, "types", "UnionType");
+    if pep604_union
+        || has_runtime_type(value, "types", "GenericAlias")
+        || is_genuine_typing_alias(value)
+    {
+        let py = value.py();
+        let origin_name = if pep604_union {
+            "types.UnionType".to_owned()
+        } else {
+            let origin = value.getattr(pyo3::intern!(py, "__origin__")).ok()?;
+            stable_annotation_origin_name(&origin)?
+        };
+        let args = value
+            .getattr(pyo3::intern!(py, "__args__"))
+            .ok()?
+            .cast_into::<pyo3::types::PyTuple>()
+            .ok()?;
+
+        if origin_name == "numpy.ndarray" {
+            if args.len() != 2 {
+                return None;
+            }
+            let shape = static_shape_spelling(&args.get_item(0).ok()?)?;
+            let dtype_alias = args.get_item(1).ok()?;
+            if !has_runtime_type(&dtype_alias, "types", "GenericAlias")
+                && !has_runtime_type(&dtype_alias, "typing", "_GenericAlias")
+            {
+                return None;
+            }
+            let dtype_origin = dtype_alias.getattr(pyo3::intern!(py, "__origin__")).ok()?;
+            if stable_runtime_type_name(&dtype_origin)? != "numpy.dtype" {
+                return None;
+            }
+            let dtype_args = dtype_alias
+                .getattr(pyo3::intern!(py, "__args__"))
+                .ok()?
+                .cast_into::<pyo3::types::PyTuple>()
+                .ok()?;
+            if dtype_args.len() != 1 {
+                return None;
+            }
+            let scalar = stable_runtime_type_name(&dtype_args.get_item(0).ok()?)?;
+            return Some((
+                format!("numpy.ndarray[{shape}, numpy.dtype[{scalar}]]"),
+                true,
+            ));
+        }
+
+        if origin_name == "typing.Literal" {
+            let values = args
+                .iter()
+                .map(|argument| static_literal_value_spelling(&argument))
+                .collect::<Option<Vec<_>>>()?;
+            return Some((format!("Literal[{}]", values.join(", ")), false));
+        }
+
+        let mut rendered = Vec::with_capacity(args.len());
+        let mut contains_numpy = false;
+        for argument in args.iter() {
+            let (spelling, contains) = static_annotation_spelling(&argument, depth + 1)?;
+            rendered.push(spelling);
+            contains_numpy |= contains;
+        }
+        let spelling = match origin_name.as_str() {
+            "list" | "typing.List" if rendered.len() == 1 => {
+                format!("list[{}]", rendered[0])
+            }
+            "dict" | "typing.Dict" if rendered.len() == 2 => {
+                format!("dict[{}, {}]", rendered[0], rendered[1])
+            }
+            "tuple" | "typing.Tuple" => format!("tuple[{}]", rendered.join(", ")),
+            "set" | "typing.Set" if rendered.len() == 1 => {
+                format!("set[{}]", rendered[0])
+            }
+            "frozenset" | "typing.FrozenSet" if rendered.len() == 1 => {
+                format!("frozenset[{}]", rendered[0])
+            }
+            "typing.Union" | "types.UnionType" => {
+                let none_count = args
+                    .iter()
+                    .filter(|argument| {
+                        stable_runtime_type_name(argument).as_deref() == Some("NoneType")
+                    })
+                    .count();
+                if none_count == 1 && rendered.len() == 2 {
+                    let inner = rendered.iter().find(|item| item.as_str() != "None")?;
+                    format!("Optional[{inner}]")
+                } else {
+                    rendered.join(" | ")
+                }
+            }
+            _ if contains_numpy => return None,
+            _ => return Some((origin_name, false)),
+        };
+        return Some((spelling, contains_numpy));
+    }
+
+    if value.is_none() {
+        return Some(("None".to_owned(), false));
+    }
+    if let Ok(ty) = value.cast::<pyo3::types::PyType>() {
+        let name = stable_python_type_name(ty)?;
+        return Some((
+            if name == "NoneType" {
+                "None".to_owned()
+            } else {
+                name
+            },
+            false,
+        ));
+    }
+    None
+}
+
+fn stable_runtime_type_name(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    let ty = value.cast::<pyo3::types::PyType>().ok()?;
+    stable_python_type_name(ty)
+}
+
+fn stable_annotation_origin_name(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    if let Some(name) = stable_runtime_type_name(value) {
+        return Some(name);
+    }
+    let py = value.py();
+    runtime_sentinels::attr(py, StdlibModule::Typing, "Union")
+        .is_ok_and(|union| value.is(&union))
+        .then(|| "typing.Union".to_owned())
+        .or_else(|| {
+            runtime_sentinels::attr(py, StdlibModule::Typing, "Literal")
+                .is_ok_and(|literal| value.is(&literal))
+                .then(|| "typing.Literal".to_owned())
+        })
+}
+
+fn static_literal_value_spelling(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    if value.is_exact_instance_of::<pyo3::types::PyBool>() {
+        return Some(if value.extract::<bool>().ok()? {
+            "True".to_owned()
+        } else {
+            "False".to_owned()
+        });
+    }
+    if value.is_exact_instance_of::<pyo3::types::PyInt>() {
+        return value
+            .extract::<i64>()
+            .ok()
+            .map(|integer| integer.to_string());
+    }
+    if value.is_exact_instance_of::<pyo3::types::PyString>() {
+        let text = value.cast::<pyo3::types::PyString>().ok()?.to_str().ok()?;
+        let mut output = String::from("'");
+        for character in text.chars() {
+            match character {
+                '\\' => output.push_str("\\\\"),
+                '\'' => output.push_str("\\'"),
+                '\n' => output.push_str("\\n"),
+                '\r' => output.push_str("\\r"),
+                '\t' => output.push_str("\\t"),
+                character if character.is_control() => {
+                    use std::fmt::Write as _;
+                    write!(output, "\\x{:02x}", character as u32).ok()?;
+                }
+                character => output.push(character),
+            }
+        }
+        output.push('\'');
+        return Some(output);
+    }
+    None
+}
+
+fn static_shape_spelling(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    if !has_runtime_type(value, "types", "GenericAlias")
+        && !has_runtime_type(value, "typing", "_GenericAlias")
+    {
+        return None;
+    }
+    let py = value.py();
+    let origin = value.getattr(pyo3::intern!(py, "__origin__")).ok()?;
+    if stable_runtime_type_name(&origin)? != "tuple" {
+        return None;
+    }
+    let args = value
+        .getattr(pyo3::intern!(py, "__args__"))
+        .ok()?
+        .cast_into::<pyo3::types::PyTuple>()
+        .ok()?;
+    if args.is_empty() {
+        return Some("tuple[()]".to_owned());
+    }
+    let mut dimensions = Vec::with_capacity(args.len());
+    for arg in args.iter() {
+        dimensions.push(static_dimension_spelling(&arg)?);
+    }
+    Some(format!("tuple[{}]", dimensions.join(", ")))
+}
+
+fn static_dimension_spelling(value: &pyo3::Bound<'_, pyo3::types::PyAny>) -> Option<String> {
+    if value.is_exact_instance_of::<pyo3::types::PyInt>() {
+        let dimension = value.extract::<i64>().ok()?;
+        return (dimension >= 0).then(|| dimension.to_string());
+    }
+    if has_runtime_type(value, "typing", "_LiteralGenericAlias") {
+        let py = value.py();
+        let arguments = value
+            .getattr(pyo3::intern!(py, "__args__"))
+            .ok()?
+            .cast_into::<pyo3::types::PyTuple>()
+            .ok()?;
+        if arguments.is_empty() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments.iter() {
+            if !argument.is_exact_instance_of::<pyo3::types::PyInt>() {
+                return None;
+            }
+            let value = argument.extract::<i64>().ok()?;
+            if value < 0 {
+                return None;
+            }
+            values.push(value.to_string());
+        }
+        return Some(format!("Literal[{}]", values.join(", ")));
+    }
+    let name = stable_runtime_type_name(value)?;
+    (name == "int").then(|| "int".to_owned())
 }
 
 impl TryFrom<pyo3::Bound<'_, pyo3::types::PyType>> for Type {
@@ -1084,6 +1450,102 @@ mod tests {
             })
             .unwrap()
         })
+    }
+
+    #[test]
+    fn literal_union_metadata_fallback_recognizes_genuine_typing_alias_origins() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+                use crate::typing::literal_union::FallbackReason;
+
+                for expression in [
+                    pyo3::ffi::c_str!("__import__('typing').Literal[1.5]"),
+                    pyo3::ffi::c_str!(
+                        "__import__('typing').Union[__import__('typing').Literal[1.5], str]"
+                    ),
+                    pyo3::ffi::c_str!(
+                        "__import__('typing').List[__import__('typing').Literal[1.5]]"
+                    ),
+                ] {
+                    let annotation = py.eval(expression, None, None)?;
+                    let (spelling, fallback) =
+                        Type::static_literal_union_observation(&annotation, true);
+                    assert_eq!(spelling, None);
+                    assert_eq!(fallback, Some(FallbackReason::UnsupportedScalar));
+                }
+
+                let supported = py.eval(
+                    pyo3::ffi::c_str!(
+                        "__import__('typing').Union[__import__('typing').Literal['red'], int]"
+                    ),
+                    None,
+                    None,
+                )?;
+                let (spelling, fallback) = Type::static_literal_union_observation(&supported, true);
+                assert_eq!(spelling.as_deref(), Some("Literal['red'] | int"));
+                assert_eq!(fallback, None);
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[cfg(feature = "numpy")]
+    #[test]
+    fn typed_numpy_normalizes_only_static_runtime_alias_metadata() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let importlib_util = py.import("importlib.util").unwrap();
+            if importlib_util
+                .call_method1("find_spec", ("numpy",))
+                .unwrap()
+                .is_none()
+            {
+                eprintln!("skipping runtime NumPy alias assertions: embedded Python has no NumPy");
+                return;
+            }
+            let alias = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "__import__('numpy').ndarray[__import__('typing').Tuple[int, int], __import__('numpy').dtype[__import__('numpy').float32]]"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .to_owned();
+            let normalized = Type::static_numpy_spelling(&alias, true).unwrap();
+            assert_eq!(
+                normalized,
+                "numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]"
+            );
+            let legacy = Type::from_python(alias, &mut ParseFacts::default()).unwrap();
+            assert_ne!(legacy, Type::Other(normalized));
+
+            for (expression, expected) in [
+                (
+                    "__import__('typing').Optional[__import__('numpy').ndarray[__import__('typing').Tuple[int, int], __import__('numpy').dtype[__import__('numpy').float32]]]",
+                    "Optional[numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]]",
+                ),
+                (
+                    "__import__('typing').List[__import__('numpy').ndarray[__import__('typing').Tuple[int, int], __import__('numpy').dtype[__import__('numpy').float32]]]",
+                    "list[numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]]",
+                ),
+            ] {
+                let alias = py
+                    .eval(
+                        std::ffi::CString::new(expression).unwrap().as_c_str(),
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                    .to_owned();
+                let normalized = Type::static_numpy_spelling(&alias, true).unwrap();
+                assert_eq!(normalized, expected);
+                assert!(Type::from_typed_numpy_spelling(&normalized).is_some());
+            }
+        });
     }
 
     #[cfg(Py_3_9)]

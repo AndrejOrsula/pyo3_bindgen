@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/nested_classes.json",
+  "title": "pyo3_bindgen nested-class ownership extension",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_identity", "owners"],
+  "properties": {
+    "schema_identity": { "$ref": "#/$defs/schema_identity" },
+    "owners": {
+      "type": "array",
+      "maxItems": 100000,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/owner" }
+    }
+  },
+  "$defs": {
+    "schema_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "sha256", "bytes"],
+      "properties": {
+        "algorithm": { "const": "pyo3_bindgen.schema_ir.serde_json" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "owner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["class_path", "owner_class_path"],
+      "properties": {
+        "class_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "JSON character limit; the parser also enforces 4096 UTF-8 bytes."
+        },
+        "owner_class_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "JSON character limit; the parser also enforces 4096 UTF-8 bytes."
+        }
+      }
+    }
+  }
+}

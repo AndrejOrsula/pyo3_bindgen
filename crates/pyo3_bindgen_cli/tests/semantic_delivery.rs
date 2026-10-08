@@ -224,5 +224,5 @@ fn live_selection_records_unknown_producer_without_reacquisition() {
         manifest["rust"]["sha256"],
         format!("{:x}", Sha256::digest(&output.stdout))
     );
-    assert!(!manifest["builders"].as_array().unwrap().is_empty());
+    assert_ne!((manifest["builders"].as_array().unwrap()).len(), 0);
 }

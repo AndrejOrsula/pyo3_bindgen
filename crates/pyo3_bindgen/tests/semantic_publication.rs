@@ -349,7 +349,7 @@ fn sidecar_failures_stop_later_delivery_and_preserve_prior_receipts() {
                 outcome.failure().unwrap().primary().code().as_str(),
                 expected
             );
-            assert!(outcome.failure().unwrap().related().is_empty());
+            assert_eq!((outcome.failure().unwrap().related()).len(), 0);
             assert!(directory.path().join("bindings.rs").is_file());
             if semantic {
                 assert!(!directory.path().join("analysis.json").exists());

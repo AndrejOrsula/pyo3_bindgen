@@ -4,7 +4,10 @@ use super::{
     common::function_definition::{Signature, SignatureResult},
     function::ParameterKind,
 };
-use crate::{PyBindgenError, Result};
+use crate::{
+    PyBindgenError, Result,
+    typing::{Type, into_rs::Mapping},
+};
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -118,6 +121,12 @@ impl CallShape {
                 ));
             }
         };
+        let explicit_none_result = matches!(
+            &signature.result,
+            SignatureResult::Lowered(value)
+                if matches!(&value.decision.input, Type::PyNone)
+                    && matches!(value.decision.resolution.mapping, Mapping::Direct)
+        );
         let required = signature
             .parameters
             .iter()
@@ -292,6 +301,22 @@ impl CallShape {
         } else {
             quote!(::pyo3::types::PyAnyMethods::call_method(#target, ::pyo3::intern!(py, #method), __pyo3_args, ::std::option::Option::Some(&__pyo3_kwargs)))
         };
+        let result_conversion = if explicit_none_result {
+            quote! {
+                let __pyo3_bindgen_result = #call?;
+                if ::pyo3::types::PyAnyMethods::is_none(&__pyo3_bindgen_result) {
+                    ::std::result::Result::Ok(())
+                } else {
+                    ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "expected Python None for an explicitly declared None return",
+                    ))
+                }
+            }
+        } else {
+            quote! {
+                ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(&#call?)?)
+            }
+        };
         let docs = format!(
             "Attachment-bound arguments for {}. Unused setters omit arguments; supplied None for a named Optional stays Python None. Defaults and the callable are resolved by call. Conversions may execute Python in the entry point or setters.",
             signature.member
@@ -316,7 +341,7 @@ impl CallShape {
                     #packing
                     #variadic_append
                     let __pyo3_args = ::pyo3::types::PyTuple::new(py, __pyo3_args)?;
-                    ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(&#call?)?)
+                    #result_conversion
                 }
             }
         };

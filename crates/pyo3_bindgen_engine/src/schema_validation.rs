@@ -238,21 +238,59 @@ pub(crate) fn validate_capture_edges(module: &crate::schema::ModuleIr) -> Result
 ///
 /// Validation is centralized here so every IR entry point observes the same
 /// invariants before `Path::from_py` can normalize malformed input.
-#[derive(Clone, Copy)]
-pub(crate) struct ValidatedSchema<'a>(&'a SchemaIr);
+#[derive(Clone)]
+pub(crate) struct ValidatedSchema<'a> {
+    schema: &'a SchemaIr,
+    nested_owners: crate::nested_metadata::NestedOwners,
+}
 
 impl<'a> ValidatedSchema<'a> {
+    pub(crate) fn schema(&self) -> &'a SchemaIr {
+        self.schema
+    }
+
     pub(crate) fn into_schema(self) -> &'a SchemaIr {
-        self.0
+        self.schema
+    }
+
+    pub(crate) fn nested_owners(&self) -> &crate::nested_metadata::NestedOwners {
+        &self.nested_owners
     }
 }
 
 pub(crate) const MAX_SUBMODULE_DEPTH: usize = 256;
 
+#[cfg(test)]
 pub(crate) fn validate_schema<'a>(
     schema: &'a SchemaIr,
     cfg: &crate::Config,
 ) -> Result<ValidatedSchema<'a>> {
+    validate_schema_with_enum_values(
+        schema,
+        cfg,
+        &crate::GenerationOptions::new(),
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+pub(crate) fn validate_schema_with_enum_values<'a>(
+    schema: &'a SchemaIr,
+    cfg: &crate::Config,
+    options: &crate::GenerationOptions,
+    enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+) -> Result<ValidatedSchema<'a>> {
+    let nested = if options.nested_classes() {
+        crate::nested_metadata::derive_owner_map(schema).map_err(|error| {
+            PyBindgenError::CodegenError(format!(
+                "external IR nested class ownership is invalid: {error}"
+            ))
+        })?
+    } else {
+        crate::nested_metadata::NestedOwnerValidation {
+            owners: crate::nested_metadata::NestedOwners::new(),
+            model_nodes: 0,
+        }
+    };
     // Index construction below is recursive. Check its hard ceiling iteratively
     // even when callers raise the configurable generation budget above it.
     let mut pending = schema
@@ -280,10 +318,13 @@ pub(crate) fn validate_schema<'a>(
         &schema_annotations,
         None,
         cfg,
+        options,
+        enum_values,
         true,
         &mut module_paths,
         &mut definition_paths,
         &mut class_paths,
+        &nested.owners,
         0,
     )?;
     let canonical_module_paths = module_paths
@@ -391,7 +432,10 @@ pub(crate) fn validate_schema<'a>(
     }
     validate_class_bases(&schema.modules, &class_paths)?;
     validate_inheritance(&schema.modules)?;
-    Ok(ValidatedSchema(schema))
+    Ok(ValidatedSchema {
+        schema,
+        nested_owners: nested.owners,
+    })
 }
 
 fn validate_canonical_module_import_collisions(
@@ -546,10 +590,13 @@ fn validate_modules(
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     parent_module: Option<&str>,
     cfg: &crate::Config,
+    options: &crate::GenerationOptions,
+    enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
     namespace_emitted: bool,
     module_paths: &mut rustc_hash::FxHashSet<String>,
     definition_paths: &mut rustc_hash::FxHashMap<String, &'static str>,
     class_paths: &mut rustc_hash::FxHashSet<String>,
+    nested_owners: &crate::nested_metadata::NestedOwners,
     depth: usize,
 ) -> Result<()> {
     // Bound submodule-nesting recursion so a pathologically deep in-memory `SchemaIr` (the
@@ -586,10 +633,22 @@ fn validate_modules(
         for class in &module.classes {
             let mut rust_value_symbols = crate::syntax::naming::SymbolTable::new("value");
             validate_dotted_path("class", &class.name)?;
-            validate_owner("class", &class.name, "module", &module.name)?;
+            if nested_owners.contains_key(&class.name) {
+                if nested_owners.get(&class.name).map(String::as_str)
+                    != class.name.rsplit_once('.').map(|(owner, _)| owner)
+                {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "external IR nested class '{}' has contradictory owner metadata",
+                        class.name
+                    )));
+                }
+            } else {
+                validate_owner("class", &class.name, "module", &module.name)?;
+            }
             register_definition(definition_paths, &class.name, "class")?;
             class_paths.insert(class.name.clone());
-            if namespace_emitted && cfg.generate_classes {
+            if namespace_emitted && cfg.generate_classes && !nested_owners.contains_key(&class.name)
+            {
                 let python_ident = crate::syntax::Ident::from_py(
                     class
                         .name
@@ -698,6 +757,26 @@ fn validate_modules(
                 && !cfg.lenient_external_ir
                 && !py_enum.plain_mirror
                 && (py_enum.is_flag || py_enum.is_open)
+                && !enum_values.get(&py_enum.name).is_some_and(|entry| {
+                    entry.support == crate::enum_metadata::MetadataSupport::Supported
+                        && match &entry.family {
+                            crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                                options.flag_enum_values() && py_enum.is_flag && !py_enum.is_open
+                            }
+                            crate::enum_metadata::EnumFamily::OpenInteger => {
+                                options.open_enum_values()
+                                    && py_enum.is_open
+                                    && !py_enum.is_flag
+                                    && !py_enum.string_backed
+                            }
+                            crate::enum_metadata::EnumFamily::OpenString => {
+                                options.open_enum_values()
+                                    && py_enum.is_open
+                                    && !py_enum.is_flag
+                                    && py_enum.string_backed
+                            }
+                        }
+                })
             {
                 return Err(PyBindgenError::CodegenError(format!(
                     "external IR enum '{}' requests unsupported enum semantics (is_flag={}, is_open={}); use a raw class wrapper until these semantics are implemented, or set \"plain_mirror\": true on the enum to explicitly accept a plain mirror enum with the flag/open semantics dropped, or enable lenient external IR",
@@ -901,10 +980,13 @@ fn validate_modules(
             schema_annotations,
             Some(&module.name),
             cfg,
+            options,
+            enum_values,
             namespace_emitted && cfg.traverse_submodules,
             module_paths,
             definition_paths,
             class_paths,
+            nested_owners,
             depth + 1,
         )?;
     }
@@ -949,9 +1031,8 @@ fn validate_prelude_targets(
             let has_module = canonical_module_paths.contains(&direct_child);
             let has_class = module.classes.iter().any(|item| {
                 item.name
-                    .rsplit_once('.')
-                    .map_or(item.name.as_str(), |(_, name)| name)
-                    == name
+                    .strip_prefix(&format!("{}.", module.name))
+                    .is_some_and(|suffix| !suffix.contains('.') && suffix == name)
             });
             let has_enum = module.enums.iter().any(|item| {
                 item.name

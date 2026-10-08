@@ -701,7 +701,7 @@ fn non_test_hidden_exports(source: &str) -> Vec<String> {
 /// published consumer enables.
 #[test]
 fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
-    const ENGINE_EXPECTED: [&str; 39] = [
+    const ENGINE_EXPECTED: [&str; 45] = [
         "ArtifactLockSet",
         "ArtifactPath",
         "ArtifactPathKind",
@@ -712,8 +712,11 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "DeliveryReceipt",
         "DeliveryState",
         "ExitClass",
+        "ExternalIrMetadata",
         "ExternalIrSourceContext",
         "IrArtifactOpenError",
+        "MetadataFamily",
+        "MetadataStatus",
         "OperationCode",
         "OperationFailure",
         "PublicationAttempt",
@@ -726,6 +729,8 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "RunFailure",
         "RunOutcome",
         "RunState",
+        "StubManifestError",
+        "StubManifestFacts",
         "artifact_identity_key",
         "artifact_identity_path",
         "artifact_lock_keys",
@@ -736,13 +741,14 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "open_artifact_lock",
         "open_ir_artifact_file",
         "publish_report",
+        "read_stub_manifest",
         "validate_windows_artifact_component",
         "validate_windows_artifact_path",
         "windows_file_id_identity",
         "windows_legacy_file_identity_is_sound",
         "windows_lexically_normalized_absolute_path",
     ];
-    const FACADE_EXPECTED: [&str; 37] = [
+    const FACADE_EXPECTED: [&str; 43] = [
         "ArtifactLockSet",
         "ArtifactPath",
         "ArtifactPathKind",
@@ -753,8 +759,11 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "DeliveryReceipt",
         "DeliveryState",
         "ExitClass",
+        "ExternalIrMetadata",
         "ExternalIrSourceContext",
         "IrArtifactOpenError",
+        "MetadataFamily",
+        "MetadataStatus",
         "OperationCode",
         "OperationFailure",
         "PublicationAttempt",
@@ -765,6 +774,8 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "RunFailure",
         "RunOutcome",
         "RunState",
+        "StubManifestError",
+        "StubManifestFacts",
         "artifact_identity_key",
         "artifact_identity_path",
         "artifact_lock_keys",
@@ -775,18 +786,20 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "open_artifact_lock",
         "open_ir_artifact_file",
         "publish_report",
+        "read_stub_manifest",
         "validate_windows_artifact_component",
         "validate_windows_artifact_path",
         "windows_file_id_identity",
         "windows_legacy_file_identity_is_sound",
         "windows_lexically_normalized_absolute_path",
     ];
-    const TEST_ONLY: [&str; 5] = [
+    const TEST_ONLY: [&str; 6] = [
         "LOCK_OWNER_COUNTER",
         "TestPublicationFailure",
         "inject_analysis_publication_failure_once",
         "inject_output_publication_failure_once",
         "inject_report_publication_failure_once",
+        "inject_semantic_publication_failure_once",
     ];
     let root = workspace_root();
     let engine = fs::read_to_string(root.join("crates/pyo3_bindgen_engine/src/lib.rs"))

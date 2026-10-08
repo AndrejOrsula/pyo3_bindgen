@@ -209,8 +209,8 @@ impl Publication {
 }
 
 enum Artifacts {
-    Rust(GeneratedArtifact),
-    Analysis(AnalysisOutput),
+    Rust(Box<GeneratedArtifact>),
+    Analysis(Box<AnalysisOutput>),
     Semantic(Box<SelectionOutput>),
 }
 
@@ -258,6 +258,41 @@ struct InputContext {
     byte_limit: usize,
     warnings: Vec<String>,
     capture_metadata: crate::input::CaptureMetadata,
+    stub_metadata: crate::input::StubMetadata,
+}
+
+impl InputContext {
+    fn producer_assessment(&self) -> Result<pyo3_bindgen::selection::ProducerAssessment, String> {
+        use pyo3_bindgen::selection::ProducerAssessment;
+
+        let capture = self.capture_metadata.producer_assessment()?;
+        let stub = self.stub_metadata.producer_assessment()?;
+        match (capture.status(), stub.status()) {
+            ("recognized", "recognized") => {
+                let capture_hash = capture
+                    .schema_sha256()
+                    .expect("recognized capture assessment has a schema hash");
+                let stub_hash = stub
+                    .schema_sha256()
+                    .expect("recognized stub assessment has a schema hash");
+                debug_assert_eq!(capture_hash, stub_hash);
+                ProducerAssessment::recognized(
+                    capture.source_complete().unwrap_or(false)
+                        && stub.source_complete().unwrap_or(false),
+                    capture.representation_complete().unwrap_or(false)
+                        && stub.representation_complete().unwrap_or(false),
+                    capture_hash,
+                )
+                .map_err(|error| error.to_string())
+            }
+            ("recognized", _) => Ok(capture),
+            (_, "recognized") => Ok(stub),
+            _ if !matches!(self.capture_metadata, crate::input::CaptureMetadata::Absent) => {
+                Ok(capture)
+            }
+            _ => Ok(stub),
+        }
+    }
 }
 
 fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>) {
@@ -265,6 +300,7 @@ fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>
         attach_external_ir_provenance(report, input.bytes, &input.sha256, input.byte_limit);
         attach_external_ir_warnings(report, &input.warnings);
         input.capture_metadata.attach(report);
+        input.stub_metadata.attach(report);
     }
 }
 
@@ -448,6 +484,11 @@ fn run_inner(
         };
         tracing::debug!(input_bytes = snapshot.raw_bytes.len(), input_byte_limit = snapshot.byte_limit,
             input_sha256 = %snapshot.sha256, "bounded external IR source acquired");
+        let metadata = input::external_ir_metadata(
+            &snapshot.schema,
+            &snapshot.raw_bytes,
+            snapshot.accepted_envelope,
+        );
         let context = pyo3_bindgen::ExternalIrSourceContext::bounded(
             snapshot.sha256.clone(),
             snapshot.raw_bytes.len(),
@@ -462,6 +503,8 @@ fn run_inner(
             byte_limit,
             compatibility_warnings,
             capture_metadata,
+            stub_metadata,
+            accepted_envelope: _,
         } = snapshot;
         input = Some(InputContext {
             bytes: raw_bytes.len(),
@@ -469,10 +512,18 @@ fn run_inner(
             byte_limit,
             warnings: compatibility_warnings,
             capture_metadata,
+            stub_metadata,
         });
-        codegen = match context
-            .and_then(|context| codegen.modules_from_ir_with_source_context(schema, context))
-        {
+        codegen = match metadata
+            .and_then(|metadata| match metadata {
+                Some(metadata) => codegen.with_external_ir_metadata(metadata),
+                None => Ok(codegen),
+            })
+            .and_then(|codegen| {
+                context.and_then(|context| {
+                    codegen.modules_from_ir_with_source_context(schema, context)
+                })
+            }) {
             Ok(codegen) => codegen,
             Err(error) => {
                 let mut report = GenerationReport::empty();
@@ -537,7 +588,7 @@ fn run_inner(
             options = options.with_precision(policy);
         }
         if let Some(input) = input.as_ref() {
-            match input.capture_metadata.producer_assessment() {
+            match input.producer_assessment() {
                 Ok(producer) => options = options.with_producer(producer),
                 Err(message) => {
                     return publication.fail(
@@ -568,7 +619,7 @@ fn run_inner(
         }
         codegen
             .generate_artifact_with_analysis_output(options)
-            .map(Artifacts::Analysis)
+            .map(|output| Artifacts::Analysis(Box::new(output)))
             .map_err(|failure| {
                 (
                     generation_failure(failure.code(), failure.report(), failure.to_string()),
@@ -580,7 +631,7 @@ fn run_inner(
             .generate_artifact_with_precision(
                 policy.expect("analysis mode without a sidecar requires precision"),
             )
-            .map(|output| Artifacts::Rust(output.into_parts().0.into_parts().0))
+            .map(|output| Artifacts::Rust(Box::new(output.into_parts().0.into_parts().0)))
             .map_err(|failure| {
                 (
                     generation_failure(failure.code(), failure.report(), failure.to_string()),

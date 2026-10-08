@@ -81,6 +81,13 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
         &cfg,
         &[],
         &budget,
+        false,
+        false,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -106,6 +113,13 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
         &cfg,
         &[],
         &budget,
+        false,
+        false,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        false,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -364,7 +378,7 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
                                     "capture_preparation_dep.Item",
                                 ));
                             } else {
-                                assert!(projected.discovery.observations.is_empty());
+                                assert_eq!((projected.discovery.observations).len(), 0);
                                 assert!(projected.discovery.complete);
                             }
                             if missing {
@@ -579,7 +593,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
     let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     let definitions = &projected.schema.modules[0];
     let exports = &projected.schema.modules[1];
-    assert!(definitions.enums.is_empty());
+    assert_eq!((definitions.enums).len(), 0);
     assert_eq!(definitions.prelude, ["Item"]);
     assert_eq!(exports.prelude, ["Renamed", "echo"]);
     assert_eq!(
@@ -668,7 +682,7 @@ fn capture_graph_validates_retained_definitions_when_emission_is_disabled() {
             "PyObjectBase",
         )
         .unwrap();
-    assert!(!codegen.modules[0].classes.is_empty());
+    assert_ne!((codegen.modules[0].classes).len(), 0);
     let error = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap_err();
     assert!(error.to_string().contains("PyObjectBase"), "{error}");
 }
@@ -1184,7 +1198,7 @@ fn capture_hierarchy_keeps_owners_receivers_properties_enums_and_reexports() {
             .iter()
             .find(|class| class.name == "capture_hierarchy.Child")
             .unwrap();
-        assert!(base.base_classes.is_empty());
+        assert_eq!((base.base_classes).len(), 0);
         assert_eq!(child.base_classes, ["capture_hierarchy.Base"]);
         assert!(
             !child
@@ -1192,7 +1206,7 @@ fn capture_hierarchy_keeps_owners_receivers_properties_enums_and_reexports() {
                 .iter()
                 .any(|method| method.name.rsplit('.').next() == Some("echo"))
         );
-        assert!(child.properties.is_empty());
+        assert_eq!((child.properties).len(), 0);
         for class in [base, child] {
             let constructor = class
                 .methods
@@ -1253,7 +1267,7 @@ fn capture_hierarchy_keeps_owners_receivers_properties_enums_and_reexports() {
             .iter()
             .find(|class| class.name == "capture_hierarchy.Alias")
             .unwrap();
-        assert!(alias.base_classes.is_empty());
+        assert_eq!((alias.base_classes).len(), 0);
         assert!(
             alias
                 .methods
@@ -1374,7 +1388,7 @@ fn capture_representation_losses_remain_explicit_and_replayable() {
             captured.losses
         );
     }
-    assert!(captured.schema.modules[0].enums.is_empty());
+    assert_eq!((captured.schema.modules[0].enums).len(), 0);
     assert_eq!(
         captured.schema.modules[0]
             .functions

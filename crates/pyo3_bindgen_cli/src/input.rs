@@ -5,13 +5,19 @@
 
 mod capture_metadata;
 pub(crate) use capture_metadata::CaptureMetadata;
+mod stub_metadata;
+pub(crate) use stub_metadata::StubMetadata;
 
 use crate::outcome::{OperationCode, OperationFailure};
 use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, publication};
-use serde_json::Value;
+use serde::{
+    Deserialize,
+    de::{MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::{self, Read},
 };
@@ -24,6 +30,19 @@ pub(crate) struct ExternalIrSnapshot {
     pub(crate) byte_limit: usize,
     pub(crate) compatibility_warnings: Vec<String>,
     pub(crate) capture_metadata: CaptureMetadata,
+    pub(crate) stub_metadata: StubMetadata,
+    pub(crate) accepted_envelope: bool,
+}
+
+/// Parse generation metadata from the accepted envelope while its original bytes remain intact.
+pub(crate) fn external_ir_metadata(
+    schema: &pyo3_bindgen::SchemaIr,
+    raw_bytes: &[u8],
+    accepted_envelope: bool,
+) -> pyo3_bindgen::PyBindgenResult<Option<pyo3_bindgen::ExternalIrMetadata>> {
+    accepted_envelope
+        .then(|| pyo3_bindgen::ExternalIrMetadata::from_envelope_json(schema, raw_bytes))
+        .transpose()
 }
 
 impl ExternalIrSnapshot {
@@ -108,7 +127,8 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         return Err(ExternalIrInputError::TooLarge { limit });
     }
 
-    let (schema, compatibility_warnings, capture_metadata) = decode_wire_document(&raw_bytes)?;
+    let (schema, compatibility_warnings, capture_metadata, stub_metadata, accepted_envelope) =
+        decode_wire_document(&raw_bytes)?;
     let digest = Sha256::digest(&raw_bytes);
     let mut sha256 = String::with_capacity("sha256:".len() + digest.len() * 2);
     sha256.push_str("sha256:");
@@ -124,12 +144,23 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         byte_limit: limit,
         compatibility_warnings,
         capture_metadata,
+        stub_metadata,
+        accepted_envelope,
     })
 }
 
 fn decode_wire_document(
     raw_bytes: &[u8],
-) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>, CaptureMetadata), ExternalIrInputError> {
+) -> Result<
+    (
+        pyo3_bindgen::SchemaIr,
+        Vec<String>,
+        CaptureMetadata,
+        StubMetadata,
+        bool,
+    ),
+    ExternalIrInputError,
+> {
     let document =
         serde_json::from_slice::<Value>(raw_bytes).map_err(ExternalIrInputError::Parse)?;
     let Some(object) = document.as_object() else {
@@ -138,7 +169,7 @@ fn decode_wire_document(
 
     // Preserve raw root-value fields and duplicate keys so envelope extension payloads
     // keep their exact source spelling while `Value` handles strict schema validation.
-    let raw_object: BTreeMap<String, Box<serde_json::value::RawValue>> =
+    let raw_object: UniqueRawMap =
         serde_json::from_slice(raw_bytes).map_err(ExternalIrInputError::Parse)?;
 
     // A bare `SchemaIr` accepts and warns on arbitrary root fields when no root
@@ -146,6 +177,11 @@ fn decode_wire_document(
     let Some(schema) = object.get("schema") else {
         return decode_bare_schema(raw_bytes);
     };
+    if raw_object.duplicates.contains("schema") {
+        return Err(ExternalIrInputError::InvalidEnvelope {
+            reason: "envelope discriminator or schema field is duplicated".to_owned(),
+        });
+    }
 
     reject_unknown_fields(object, "", &["schema", "extensions"])?;
 
@@ -160,9 +196,135 @@ fn decode_wire_document(
 
     validate_current_schema(schema, "schema")?;
     let schema = serde_json::from_value(schema.clone()).map_err(ExternalIrInputError::Parse)?;
-    let capture_metadata =
-        CaptureMetadata::read(raw_object.get("extensions").map(Box::as_ref), &schema);
-    Ok((schema, Vec::new(), capture_metadata))
+    let raw_extensions = raw_object.fields.get("extensions").map(Box::as_ref);
+    let duplicate_extensions = raw_object.duplicates.contains("extensions");
+    let duplicate_capture = raw_extensions.is_some_and(|extensions| {
+        let Ok(extensions) = serde_json::from_str::<UniqueRawMap>(extensions.get()) else {
+            return false;
+        };
+        extensions.duplicates.contains("pyo3_bindgen.capture")
+            || extensions
+                .fields
+                .get("pyo3_bindgen.capture")
+                .is_some_and(|raw| has_duplicate_keys(raw).unwrap_or(true))
+    });
+    let mut capture_metadata = CaptureMetadata::read(raw_extensions, &schema);
+    if duplicate_extensions || duplicate_capture {
+        capture_metadata = CaptureMetadata::Invalid;
+    }
+    let mut stub_metadata = StubMetadata::read(raw_extensions, &schema);
+    if duplicate_extensions {
+        stub_metadata = StubMetadata::Invalid;
+    }
+    Ok((schema, Vec::new(), capture_metadata, stub_metadata, true))
+}
+
+pub(super) fn has_duplicate_keys(raw: &RawValue) -> Result<bool, serde_json::Error> {
+    serde_json::from_str::<DuplicateKeyValue>(raw.get()).map(|value| value.duplicates)
+}
+
+struct UniqueRawMap {
+    fields: BTreeMap<String, Box<RawValue>>,
+    duplicates: BTreeSet<String>,
+}
+
+impl<'de> Deserialize<'de> for UniqueRawMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueRawMapVisitor;
+
+        impl<'de> Visitor<'de> for UniqueRawMapVisitor {
+            type Value = UniqueRawMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with unique property names")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = BTreeMap::new();
+                let mut duplicates = BTreeSet::new();
+                while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
+                    if fields.insert(key.clone(), value).is_some() {
+                        duplicates.insert(key);
+                    }
+                }
+                Ok(UniqueRawMap { fields, duplicates })
+            }
+        }
+
+        deserializer.deserialize_map(UniqueRawMapVisitor)
+    }
+}
+
+#[derive(Default)]
+struct DuplicateKeyValue {
+    duplicates: bool,
+}
+
+impl<'de> Deserialize<'de> for DuplicateKeyValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DuplicateKeyVisitor;
+
+        impl<'de> Visitor<'de> for DuplicateKeyVisitor {
+            type Value = DuplicateKeyValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = BTreeSet::new();
+                let mut duplicates = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !keys.insert(key) {
+                        duplicates = true;
+                    }
+                    duplicates |= map.next_value::<DuplicateKeyValue>()?.duplicates;
+                }
+                Ok(DuplicateKeyValue { duplicates })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut duplicates = false;
+                while let Some(value) = sequence.next_element::<DuplicateKeyValue>()? {
+                    duplicates |= value.duplicates;
+                }
+                Ok(DuplicateKeyValue { duplicates })
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DuplicateKeyValue::default())
+            }
+        }
+
+        deserializer.deserialize_any(DuplicateKeyVisitor)
+    }
 }
 
 /// Interpret a JSON number using JSON Schema's mathematical `integer` semantics.
@@ -218,7 +380,16 @@ fn json_unsigned_integer(raw: &str) -> Option<u64> {
 
 fn decode_bare_schema(
     raw_bytes: &[u8],
-) -> Result<(pyo3_bindgen::SchemaIr, Vec<String>, CaptureMetadata), ExternalIrInputError> {
+) -> Result<
+    (
+        pyo3_bindgen::SchemaIr,
+        Vec<String>,
+        CaptureMetadata,
+        StubMetadata,
+        bool,
+    ),
+    ExternalIrInputError,
+> {
     let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
     let mut warnings = Vec::new();
     let schema = serde_ignored::deserialize(&mut deserializer, |path| {
@@ -226,7 +397,13 @@ fn decode_bare_schema(
     })
     .map_err(ExternalIrInputError::Parse)?;
     deserializer.end().map_err(ExternalIrInputError::Parse)?;
-    Ok((schema, warnings, CaptureMetadata::Absent))
+    Ok((
+        schema,
+        warnings,
+        CaptureMetadata::Absent,
+        StubMetadata::Absent,
+        false,
+    ))
 }
 
 fn reject_unknown_fields(
@@ -667,6 +844,7 @@ pub(crate) fn read_external_schema_snapshot(
         );
     }
     snapshot.capture_metadata.emit_events();
+    snapshot.stub_metadata.emit_events();
     tracing::debug!(
         bytes = snapshot.raw_bytes.len(),
         sha256 = %snapshot.sha256,
@@ -702,7 +880,7 @@ mod tests {
 
         assert_eq!(snapshot.raw_bytes, raw_bytes);
         assert_eq!(snapshot.schema, serde_json::from_slice(&raw_bytes).unwrap());
-        assert!(snapshot.warnings().is_empty());
+        assert_eq!((snapshot.warnings()).len(), 0);
     }
 
     #[test]
@@ -779,7 +957,7 @@ mod tests {
             .expect("extension values are intentionally unconstrained");
 
         assert_eq!(snapshot.schema.modules.len(), 0);
-        assert!(snapshot.warnings().is_empty());
+        assert_eq!((snapshot.warnings()).len(), 0);
     }
 
     #[test]

@@ -384,7 +384,7 @@ fn requested_builder_policy_survives_a_surface_without_callables() {
     );
     let manifest = emitted.semantic.unwrap();
     assert!(manifest.requested.call_builders);
-    assert!(manifest.builders.is_empty());
+    assert_eq!((manifest.builders).len(), 0);
 }
 
 #[test]
@@ -458,7 +458,7 @@ fn manifest_preserves_python_calling_requirements_and_callable_categories() {
             .any(|parameter| parameter.python_name == "first" && parameter.has_default)
     );
     assert_eq!(builder.class, None);
-    assert!(!builder.dispatcher.is_empty());
+    assert_ne!((builder.dispatcher).len(), 0);
 }
 
 #[test]

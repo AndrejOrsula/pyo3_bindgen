@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     Config, Result,
+    annotation::AnnotationFacts,
     report::{DomainDiagnostic, GeneratedCounts, ModuleReport},
 };
 use itertools::Itertools;
@@ -35,10 +36,26 @@ pub(crate) struct GenerationStats {
     /// normalized canonicalization (see `get_duplicate_modules`).
     input_hashes: HashMap<Path, String>,
     pub(crate) signatures: Vec<super::common::function_definition::ModuleSignatures>,
+    pub(crate) async_tasks: Vec<crate::emission::AsyncTaskAnalysisDecision>,
+    pub(crate) enum_mappings: Vec<crate::emission::EnumMappingDecision>,
 }
 
 pub(crate) struct GenerationState<'a> {
     call_builders: bool,
+    explicit_none: bool,
+    typed_numpy: bool,
+    literal_unions: bool,
+    async_adapters: bool,
+    annotations: Option<&'a AnnotationFacts>,
+    enum_values:
+        Option<&'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
+    enum_value_observations: Option<
+        &'a std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    >,
+    flag_enum_values: bool,
+    open_enum_values: bool,
+    enum_alias_identity: bool,
+    overload_groups: Option<&'a crate::overload::OverloadEmissionMap>,
     builder_names: Option<super::class::BuilderNames>,
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
@@ -75,6 +92,17 @@ impl<'a> GenerationState<'a> {
     ) -> Self {
         Self {
             call_builders: false,
+            explicit_none: false,
+            typed_numpy: false,
+            literal_unions: false,
+            async_adapters: false,
+            annotations: None,
+            enum_values: None,
+            enum_value_observations: None,
+            flag_enum_values: false,
+            open_enum_values: false,
+            enum_alias_identity: false,
+            overload_groups: None,
             builder_names: None,
             diagnostics,
             stats,
@@ -89,11 +117,67 @@ impl<'a> GenerationState<'a> {
         self
     }
 
+    pub(crate) fn with_annotation_policy(
+        mut self,
+        explicit_none: bool,
+        typed_numpy: bool,
+        literal_unions: bool,
+        annotations: &'a AnnotationFacts,
+    ) -> Self {
+        self.explicit_none = explicit_none;
+        self.typed_numpy = typed_numpy;
+        self.literal_unions = literal_unions;
+        self.annotations = Some(annotations);
+        self
+    }
+
+    pub(crate) fn with_async_adapters(mut self, enabled: bool) -> Self {
+        self.async_adapters = enabled;
+        self
+    }
+
+    pub(crate) fn async_callable_handle(
+        &self,
+        path: &str,
+        role: crate::annotation::AsyncRole,
+    ) -> bool {
+        self.async_adapters
+            && self
+                .annotations
+                .is_some_and(|facts| facts.get_async_callable(path, role).is_some())
+    }
+
     pub(crate) fn with_selection(
         mut self,
         selected: Option<&'a crate::emission::selected::SelectedEmission>,
     ) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub(crate) fn with_overload_groups(
+        mut self,
+        groups: Option<&'a crate::overload::OverloadEmissionMap>,
+    ) -> Self {
+        self.overload_groups = groups;
+        self
+    }
+
+    pub(crate) fn with_enum_values(
+        mut self,
+        values: Option<
+            &'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        >,
+        observations: Option<
+            &'a std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+        >,
+        options: &crate::GenerationOptions,
+    ) -> Self {
+        self.enum_values = values;
+        self.enum_value_observations = observations;
+        self.flag_enum_values = options.flag_enum_values();
+        self.open_enum_values = options.open_enum_values();
+        self.enum_alias_identity = options.enum_alias_identity();
         self
     }
 }
@@ -109,8 +193,79 @@ impl GenerationStats {
 
 /// The valid Rust identifier a class would be generated under (its `s_`-sanitized
 /// newtype name), or [`None`] if it would be skipped.
-fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
-    rust_ident(class.name.name(), SymbolKind::Class)
+pub(super) fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
+    class
+        .nested_rust_segments
+        .as_ref()
+        .and_then(|segments| segments.last())
+        .and_then(|name| syn::parse_str(name).ok())
+        .or_else(|| rust_ident(class.name.name(), SymbolKind::Class))
+}
+
+#[derive(Default)]
+struct NestedRustModule {
+    items: Vec<proc_macro2::TokenStream>,
+    children: std::collections::BTreeMap<String, NestedRustModule>,
+}
+
+impl NestedRustModule {
+    fn insert(&mut self, path: &[String], item: proc_macro2::TokenStream) {
+        if let Some((segment, rest)) = path.split_first() {
+            self.children
+                .entry(segment.clone())
+                .or_default()
+                .insert(rest, item);
+        } else {
+            self.items.push(item);
+        }
+    }
+
+    fn tokens(self, name: &str) -> proc_macro2::TokenStream {
+        let ident = syn::parse_str::<syn::Ident>(name)
+            .expect("nested companion namespace segments are allocated Rust identifiers");
+        let mut body = self.items.into_iter().collect::<proc_macro2::TokenStream>();
+        for (child_name, child) in self.children {
+            let child_ident = syn::parse_str::<syn::Ident>(&child_name)
+                .expect("nested owner segments are allocated Rust identifiers");
+            let child_items = child.tokens_body();
+            body.extend(quote::quote! {
+                pub mod #child_ident {
+                    #child_items
+                }
+            });
+        }
+        quote::quote! {
+            pub mod #ident {
+                #body
+            }
+        }
+    }
+
+    fn tokens_body(self) -> proc_macro2::TokenStream {
+        let mut body = self.items.into_iter().collect::<proc_macro2::TokenStream>();
+        for (child_name, child) in self.children {
+            let child_ident = syn::parse_str::<syn::Ident>(&child_name)
+                .expect("nested owner segments are allocated Rust identifiers");
+            let child_items = child.tokens_body();
+            body.extend(quote::quote! {
+                pub mod #child_ident {
+                    #child_items
+                }
+            });
+        }
+        body
+    }
+}
+
+fn async_task_type_path(
+    support_ident: &syn::Ident,
+    nested_module_depth: usize,
+) -> proc_macro2::TokenStream {
+    let mut path: syn::Path = syn::parse_quote!(#support_ident::Task);
+    for _ in 0..nested_module_depth {
+        path.segments.insert(0, syn::parse_quote!(super));
+    }
+    quote::quote! { #path }
 }
 
 /// The valid Rust identifier an enum would be generated under (its `e_`-sanitized name),
@@ -127,6 +282,9 @@ pub(crate) struct Module {
     pub(crate) submodules: Vec<Module>,
     pub(crate) enums: Vec<PyEnum>,
     pub(crate) classes: Vec<Class>,
+    /// Live Python class names reserved for the opt-in companion namespace.
+    #[serde(skip)]
+    pub(crate) nested_reserved_names: Vec<Ident>,
     pub(crate) type_vars: Vec<TypeVar>,
     pub(crate) functions: Vec<Function>,
     pub(crate) properties: Vec<Property>,
@@ -429,6 +587,7 @@ impl Module {
                 + self.prelude.len()
                 + self.imports.len()
                 + self.type_vars.len()
+                + self.nested_reserved_names.len()
                 + self.diagnostics.len(),
         };
         for shape in self
@@ -466,6 +625,7 @@ impl Module {
             submodules: Vec::default(),
             enums: Vec::default(),
             classes: Vec::default(),
+            nested_reserved_names: Vec::default(),
             type_vars: Vec::default(),
             functions: Vec::default(),
             properties: Vec::default(),
@@ -495,6 +655,7 @@ impl Module {
             submodules: Vec::default(),
             enums: Vec::default(),
             classes: Vec::default(),
+            nested_reserved_names: Vec::default(),
             type_vars: Vec::default(),
             functions: Vec::default(),
             properties: Vec::default(),
@@ -908,6 +1069,7 @@ impl Module {
             submodules,
             enums,
             classes,
+            nested_reserved_names: Vec::new(),
             type_vars,
             functions,
             properties,
@@ -953,6 +1115,7 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
@@ -962,17 +1125,71 @@ impl Module {
         Self::parse_named(cfg, module, name, facts)
     }
 
+    pub(crate) fn parse_with_enum_values(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
+    ) -> Result<Self> {
+        let name = Path::from_live_module(&module.name()?.to_string())?;
+        Self::parse_named_with_enum_values(
+            cfg,
+            module,
+            name,
+            facts,
+            options,
+            observations,
+            remaining_members,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn parse_named(
         cfg: &Config,
         module: &pyo3::Bound<pyo3::types::PyModule>,
         name: Path,
         facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Self> {
+        let mut remaining_members = crate::enum_metadata::MAX_MEMBERS;
+        Self::parse_named_with_enum_values(
+            cfg,
+            module,
+            name,
+            facts,
+            &crate::GenerationOptions::new(),
+            &mut Vec::new(),
+            &mut remaining_members,
+        )
+    }
+
+    pub(crate) fn parse_named_with_enum_values(
+        cfg: &Config,
+        module: &pyo3::Bound<pyo3::types::PyModule>,
+        name: Path,
+        facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
+    ) -> Result<Self> {
         // Optional children can fail after parsing valid earlier members. Publish their
         // observations only when the whole child has succeeded, just like its model.
         let mut acquired = facts.new_scope();
-        let module = Self::parse_named_observed(cfg, module, name, &mut acquired)?;
+        let mut acquired_enum_values = Vec::new();
+        let mut acquired_remaining_members = *remaining_members;
+        let module = Self::parse_named_observed(
+            cfg,
+            module,
+            name,
+            &mut acquired,
+            options,
+            &mut acquired_enum_values,
+            &mut acquired_remaining_members,
+        )?;
         facts.extend(acquired);
+        observations.extend(acquired_enum_values);
+        *remaining_members = acquired_remaining_members;
         Ok(module)
     }
 
@@ -981,6 +1198,9 @@ impl Module {
         module: &pyo3::Bound<pyo3::types::PyModule>,
         name: Path,
         facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        enum_observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
     ) -> Result<Self> {
         let py = module.py();
 
@@ -1000,6 +1220,28 @@ impl Module {
             .into_iter()
             .unique()
             .collect_vec();
+
+        let nested_reserved_names = if facts.nested_classes_enabled() {
+            attr_names
+                .iter()
+                .filter_map(|attr_name| {
+                    module
+                        .dict()
+                        .get_item(attr_name.as_py())
+                        .ok()
+                        .flatten()
+                        .filter(|value| {
+                            value
+                                .get_type()
+                                .is_subclass_of::<pyo3::types::PyType>()
+                                .unwrap_or(false)
+                        })
+                        .map(|_| attr_name.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let diagnostics = std::cell::RefCell::new(Vec::new());
 
@@ -1213,6 +1455,32 @@ impl Module {
                             .unwrap_or_else(|_| {
                                 unreachable!("The attribute is known to be a class at this point")
                             });
+                        if facts.nested_classes_enabled() {
+                            let qualname = class_type
+                                .getattr(pyo3::intern!(py, "__qualname__"))
+                                .map(|value| value.to_string())
+                                .unwrap_or_default();
+                            if qualname.contains("<locals>") {
+                                if let Some(selection) = facts.selection_mut() {
+                                    selection.record_blocked(
+                                        attr_name_full.clone(),
+                                        crate::selection::acquisition::BlockedKind::Unsupported,
+                                        true,
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            if attr_module == name
+                                && qualname != attr_name.as_py()
+                                && !qualname.is_empty()
+                            {
+                                let origin = attr_module.join(&Path::from_live_metadata(&qualname)?);
+                                if origin != attr_name_full {
+                                    imports.push(Import::new(origin, attr_name_full));
+                                }
+                                return Ok(());
+                            }
+                        }
                         let is_protocol = class_type
                             .getattr(pyo3::intern!(py, "_is_protocol"))
                             .and_then(|value| value.is_truthy())
@@ -1241,7 +1509,12 @@ impl Module {
                             .enum_raw_fallback_paths
                             .iter()
                             .any(|path| path == &attr_name_full.to_py());
-                        let enum_parse = PyEnum::classify(class_type)?;
+                        let requested_values =
+                            PyEnum::requested_live_values_family(class_type, options)?;
+                        let enum_parse = PyEnum::classify_with_flag_values(
+                            class_type,
+                            options.flag_enum_values(),
+                        )?;
                         if !matches!(enum_parse, PyEnumParse::NotEnum) {
                             if let Some(selection) = facts.selection_mut() {
                                 selection.record_enum_header(attr_name_full.clone());
@@ -1263,8 +1536,34 @@ impl Module {
                         if cfg.generate_enums && !force_raw_enum_fallback {
                             match enum_parse {
                                 PyEnumParse::Supported => {
-                                    match PyEnum::parse(cfg, class_type, attr_name_full.clone()) {
-                                        Ok(py_enum) => {
+                                    match PyEnum::parse_with_values(
+                                        cfg,
+                                        class_type,
+                                        attr_name_full.clone(),
+                                        requested_values,
+                                        remaining_members,
+                                    ) {
+                                        Ok((py_enum, Some(result))) => {
+                                            let recognized = matches!(
+                                                result,
+                                                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
+                                            );
+                                            enum_observations
+                                                .push((attr_name_full.to_py(), result));
+                                            if recognized {
+                                                enums.push(py_enum);
+                                                return Ok(());
+                                            }
+                                            crate::report::warn(
+                                                &mut diagnostics.borrow_mut(),
+                                                "enum_values_fallback",
+                                                attr_name_full.to_py(),
+                                                format!(
+                                                    "Python enum '{name}.{attr_name}' has opted-in value semantics that cannot be represented safely; falling back to a Python object wrapper."
+                                                ),
+                                            );
+                                        }
+                                        Ok((py_enum, None)) => {
                                             enums.push(py_enum);
                                             return Ok(());
                                         }
@@ -1304,14 +1603,17 @@ impl Module {
                                 ),
                             );
                         }
+                        let mut nested_classes = Vec::new();
                         let class = Class::parse(
                             cfg,
                             class_type,
                             attr_name_full,
                             &mut diagnostics.borrow_mut(),
                             facts,
+                            &mut nested_classes,
                         )?;
                         classes.push(class);
+                        classes.extend(nested_classes);
                     }
                     AttributeVariant::TypeVar => {
                         facts.declare_type(
@@ -1436,7 +1738,14 @@ impl Module {
                             )
                         })
                         .and_then(|module| {
-                            Self::parse(&recovery_cfg, &module, &mut recovery_facts).map_err(|error| {
+                            Self::parse_with_enum_values(
+                                &recovery_cfg,
+                                &module,
+                                &mut recovery_facts,
+                                options,
+                                enum_observations,
+                                remaining_members,
+                            ).map_err(|error| {
                                 format!(
                                     "could not parse shadowed submodule '{full_submodule_name}': {error}"
                                 )
@@ -1636,7 +1945,14 @@ impl Module {
                     }
                 };
 
-                match Self::parse(cfg, &submodule, facts) {
+                match Self::parse_with_enum_values(
+                    cfg,
+                    &submodule,
+                    facts,
+                    options,
+                    enum_observations,
+                    remaining_members,
+                ) {
                     Ok(submodule) => {
                         parsed_submodules.push(submodule);
                         diagnostics.borrow_mut().push(DomainDiagnostic::info(
@@ -1701,6 +2017,7 @@ impl Module {
             submodules,
             enums,
             classes,
+            nested_reserved_names,
             type_vars,
             functions,
             properties,
@@ -1713,7 +2030,7 @@ impl Module {
         })
     }
 
-    /// Build the exact namespace shared by member lowering and future source selection.
+    /// Build the exact namespace shared by member lowering and source selection.
     /// Imported aliases and generated support retain their separate lookup rules.
     #[allow(clippy::too_many_arguments)]
     fn local_types(
@@ -1726,6 +2043,7 @@ impl Module {
         rust_module_path: &Path,
         emitted_imports: &[EmittedImport<'_>],
         selected: Option<&crate::emission::selected::SelectedEmission>,
+        enum_alias_identity: bool,
     ) -> Result<LocalTypes> {
         // Get all local types mapped to their emitted Rust paths. The *validity* of the
         // emitted Rust path (e.g. that a sanitized raw name like `Self` -> `s_Self`
@@ -1756,9 +2074,16 @@ impl Module {
                 Result::Ok((python_path, local_type))
             };
         let mut imported_local_types = Vec::new();
+        let mut imported_global_enum_aliases = Vec::new();
         for emitted_import in emitted_imports {
             let import = emitted_import.import;
             let export = std::rc::Rc::new(import.target.clone());
+            let origin_is_class = top_level_modules.iter().any(|module| {
+                module
+                    .classes
+                    .iter()
+                    .any(|class| class.name == emitted_import.resolved_python_origin)
+            });
             for binding in all_types.iter().filter(|binding| {
                 binding.python_path.starts_with(&emitted_import.resolved_python_origin)
                     // `all_types` also contains global qualified aliases. Expand only
@@ -1794,10 +2119,18 @@ impl Module {
                 })?;
                 let emitted_suffix =
                     Path::from(&emitted_rust_path[emitted_rust_path.len() - suffix_len..]);
-                let imported_rust_path = imported_rust_root.concat(&emitted_suffix);
+                let imported_rust_path = if origin_is_class && !python_suffix.is_empty() {
+                    // A nested class is a separate canonical wrapper in the companion
+                    // namespace. The imported class alias is a Python object, not a Rust
+                    // module that can contain the nested wrapper.
+                    emitted_rust_path.clone()
+                } else {
+                    imported_rust_root.concat(&emitted_suffix)
+                };
                 let relative_path = rust_module_path.relative_to(&imported_rust_path, false);
                 // Both aliases re-export the same origin type, so they share its kind.
-                let origin_is_enum = enum_types.contains(python_path);
+                let origin_is_enum = enum_types.contains(python_path)
+                    || (enum_alias_identity && enum_types.contains(binding.definition.as_ref()));
                 let (lookup, local_type) = resolve_local_type(
                     short_python_path,
                     relative_path.clone(),
@@ -1811,7 +2144,55 @@ impl Module {
                     origin_is_enum,
                     Some(binding.definition.clone()),
                 )?;
+                let local_type = local_type.with_export(export.clone());
+                if enum_alias_identity && origin_is_enum {
+                    imported_global_enum_aliases.push((lookup.clone(), local_type.clone()));
+                }
+                imported_local_types.push((lookup, local_type));
+            }
+        }
+        // Local identity lookup must retain authored import addresses even when Rust import
+        // emission is disabled. This is needed before selection and container hashability are
+        // decided: the alias resolves to its canonical definition, while its Python lookup
+        // address remains the target spelling from the source module.
+        for import in self.imports.iter().filter(|_| enum_alias_identity) {
+            if emitted_imports
+                .iter()
+                .any(|emitted| emitted.import.target == import.target)
+            {
+                continue;
+            }
+            let export = std::rc::Rc::new(import.target.clone());
+            for binding in all_types.iter().filter(|binding| {
+                enum_types.contains(binding.definition.as_ref())
+                    && binding.python_path.starts_with(&import.origin)
+                    && top_level_modules.iter().any(|module| {
+                        module
+                            .emitted_rust_path(&binding.python_path, cfg)
+                            .is_some()
+                    })
+            }) {
+                let suffix = Path::from(&binding.python_path[import.origin.len()..]);
+                let short_python_path = Path::from(import.target.name().clone()).concat(&suffix);
+                let qualified_python_path = import.target.concat(&suffix);
+                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let is_enum = enum_types.contains(binding.definition.as_ref());
+                let (lookup, local_type) = resolve_local_type(
+                    short_python_path,
+                    relative_path.clone(),
+                    is_enum,
+                    Some(binding.definition.clone()),
+                )?;
                 imported_local_types.push((lookup, local_type.with_export(export.clone())));
+                let (lookup, local_type) = resolve_local_type(
+                    qualified_python_path,
+                    relative_path,
+                    is_enum,
+                    Some(binding.definition.clone()),
+                )?;
+                let local_type = local_type.with_export(export.clone());
+                imported_global_enum_aliases.push((lookup.clone(), local_type.clone()));
+                imported_local_types.push((lookup, local_type));
             }
         }
         // Preserve the fully-qualified global namespace separately from the merged
@@ -1830,8 +2211,9 @@ impl Module {
                     Some(binding.definition.clone()),
                 )
             })
+            .chain(imported_global_enum_aliases.into_iter().map(Result::Ok))
             .collect::<Result<HashMap<_, _>>>()?;
-        let local_by_python_path = all_types
+        let mut local_entries = all_types
             .iter()
             // Deferred/quoted annotations commonly spell a class as `User` rather
             // than `package.module.User`. Register unqualified aliases only for
@@ -1849,8 +2231,68 @@ impl Module {
                     Some(binding.definition.clone()),
                 )
             })
-            .chain(imported_local_types.into_iter().map(Result::Ok))
-            .collect::<Result<HashMap<_, _>>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        let module_prefix = format!("{}.", self.name);
+        let owned_nested_classes = self
+            .classes
+            .iter()
+            .filter(|class| class.nested_rust_segments.is_some())
+            .map(|class| class.name.clone())
+            .collect::<HashSet<_>>();
+        let nested_types = all_types
+            .iter()
+            .filter_map(|binding| {
+                // Only canonical class definitions with validated nested owner paths may
+                // introduce a short alias. Descendant type bindings also include ordinary
+                // submodules and imported-module aliases; leaf uniqueness alone cannot
+                // establish that either is available in this module's Rust namespace.
+                if binding.python_path != *binding.definition
+                    || !owned_nested_classes.contains(&binding.python_path)
+                {
+                    return None;
+                }
+                let suffix = binding
+                    .python_path
+                    .to_py()
+                    .strip_prefix(&module_prefix)?
+                    .to_owned();
+                suffix.contains('.').then_some((binding, suffix))
+            })
+            .collect::<Vec<_>>();
+        let mut leaf_counts = HashMap::<String, usize>::default();
+        for (binding, _) in &nested_types {
+            *leaf_counts
+                .entry(binding.python_path.name().as_py().to_owned())
+                .or_default() += 1;
+        }
+        let direct_type_names = all_types
+            .iter()
+            .filter(|binding| binding.python_path.parent().as_ref() == Some(&self.name))
+            .map(|binding| binding.python_path.name().as_py())
+            .collect::<HashSet<_>>();
+        for (binding, suffix) in nested_types {
+            let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+            let is_enum = enum_types.contains(&binding.python_path);
+            local_entries.push(resolve_local_type(
+                Path::from_live_module(&suffix)?,
+                relative_path.clone(),
+                is_enum,
+                Some(binding.definition.clone()),
+            )?);
+            let leaf = binding.python_path.name().as_py();
+            if leaf_counts.get(leaf) == Some(&1) && !direct_type_names.contains(leaf) {
+                local_entries.push(resolve_local_type(
+                    Path::from(binding.python_path.name().clone()),
+                    relative_path,
+                    is_enum,
+                    Some(binding.definition.clone()),
+                )?);
+            }
+        }
+        let local_by_python_path = local_entries
+            .into_iter()
+            .chain(imported_local_types)
+            .collect::<HashMap<_, _>>();
         // Keep generated support out of the Python-name map. A legitimate local class
         // named `PyCollection` must remain resolvable even when the generic collection
         // wrapper is also emitted at the generated root.
@@ -1869,7 +2311,8 @@ impl Module {
             global_by_python_path.clone(),
             collection_wrapper,
         )
-        .in_module(self.name.clone());
+        .in_module(self.name.clone())
+        .with_enum_alias_identity(enum_alias_identity);
         Ok(if let Some(selected) = selected {
             selected.complete_namespace(
                 &self.name,
@@ -1932,9 +2375,14 @@ impl Module {
         state.diagnostics.extend(import_diagnostics.iter().cloned());
         let type_symbols =
             self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
-        let mut builder_types = state
-            .call_builders
-            .then(|| type_symbols.into_name_allocator());
+        let type_names =
+            std::rc::Rc::new(std::cell::RefCell::new(type_symbols.into_name_allocator()));
+        let mut builder_types = state.call_builders.then(|| std::rc::Rc::clone(&type_names));
+        let literal_union_helpers = state.literal_unions.then(|| {
+            std::rc::Rc::new(crate::typing::literal_union::HelperRegistry::new(
+                std::rc::Rc::clone(&type_names),
+            ))
+        });
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
         let mut signatures = Vec::new();
@@ -1992,8 +2440,12 @@ impl Module {
                 &rust_module_path,
                 &emitted_imports,
                 state.selected,
+                state.enum_alias_identity,
             )?
-        };
+        }
+        .with_typed_numpy(state.typed_numpy)
+        .with_enum_alias_identity(state.enum_alias_identity)
+        .with_literal_union_helpers(literal_union_helpers);
         if let Some(selected) = state.selected {
             if prepared.is_none() {
                 selected.charge(emitted_imports.len().saturating_add(1))?;
@@ -2069,14 +2521,83 @@ impl Module {
                 {
                     continue;
                 }
-                let generated = py_enum.generate(cfg, import_mode, state.diagnostics)?;
+                let requested_entry = state
+                    .enum_values
+                    .and_then(|entries| entries.get(&py_enum.name.to_py()))
+                    .filter(|entry| match &entry.family {
+                        crate::enum_metadata::EnumFamily::FlagBits { .. } => state.flag_enum_values,
+                        crate::enum_metadata::EnumFamily::OpenInteger
+                        | crate::enum_metadata::EnumFamily::OpenString => state.open_enum_values,
+                    });
+                let value_entry = requested_entry.filter(|entry| {
+                    entry.support == crate::enum_metadata::MetadataSupport::Supported
+                });
+                let generated = if let Some(entry) = value_entry {
+                    py_enum.generate_with_values(cfg, entry)?
+                } else {
+                    py_enum.generate(cfg, import_mode, state.diagnostics)?
+                };
                 if !generated.is_empty() {
                     counts.enums += 1;
                     state.stats.emitted_enums.insert(py_enum.name.clone());
+                    if let Some(entry) = requested_entry {
+                        let (family, outcome, reason) = match (&entry.family, value_entry.is_some())
+                        {
+                            (crate::enum_metadata::EnumFamily::FlagBits { .. }, true) => {
+                                ("flag_bits", "mapped", "mapped")
+                            }
+                            (crate::enum_metadata::EnumFamily::FlagBits { .. }, false) => {
+                                ("flag_bits", "fallback", "unsupported_policy")
+                            }
+                            (crate::enum_metadata::EnumFamily::OpenInteger, true) => {
+                                ("open_integer", "mapped", "mapped")
+                            }
+                            (crate::enum_metadata::EnumFamily::OpenInteger, false) => {
+                                ("open_integer", "fallback", "unsupported_policy")
+                            }
+                            (crate::enum_metadata::EnumFamily::OpenString, true) => {
+                                ("open_string", "mapped", "mapped")
+                            }
+                            (crate::enum_metadata::EnumFamily::OpenString, false) => {
+                                ("open_string", "fallback", "unsupported_policy")
+                            }
+                        };
+                        let mut rust_locations = Vec::new();
+                        if let Some(type_ident) = enum_rust_ident(py_enum) {
+                            rust_locations.push(crate::emission::OverloadAnalysisLocation {
+                                bound_symbol: py_enum.name.to_py(),
+                                rust_module: rust_module_path.to_py(),
+                                scope: crate::analysis::RustScope::Module,
+                                member: type_ident.to_string(),
+                            });
+                        }
+                        for alias in py_enum.alias_rust_idents() {
+                            rust_locations.push(crate::emission::OverloadAnalysisLocation {
+                                bound_symbol: py_enum.name.to_py(),
+                                rust_module: rust_module_path.to_py(),
+                                scope: crate::analysis::RustScope::Module,
+                                member: alias.to_string(),
+                            });
+                        }
+                        rust_locations.sort();
+                        rust_locations.dedup();
+                        state
+                            .stats
+                            .enum_mappings
+                            .push(crate::emission::EnumMappingDecision {
+                                symbol: py_enum.name.to_py(),
+                                family,
+                                outcome,
+                                reason,
+                                rust_locations,
+                            });
+                    }
                     module_content.extend(generated);
                 }
             }
         }
+        let mut nested_namespace = NestedRustModule::default();
+
         // Classes
         if cfg.generate_classes {
             let empty_inherited_members = super::class::InheritedMemberPlan::default();
@@ -2100,15 +2621,106 @@ impl Module {
                     all_classes,
                     inherited_members,
                     &mut signatures,
-                    builder_types.as_mut(),
+                    builder_types.clone(),
                     state.builder_names.as_ref(),
                     state.selected.map(|selected| &selected.members),
                     state.selected.map(|_| &mut builder_decisions),
+                    state.explicit_none,
+                    state.annotations,
+                    state.async_adapters,
                 )?;
                 if !generated.is_empty() {
                     counts.classes += 1;
-                    module_content.extend(generated);
+                    if let Some(result) = state
+                        .enum_value_observations
+                        .and_then(|observations| observations.get(&class.name.to_py()))
+                    {
+                        let (family, reason) = match result {
+                            crate::live_enum_values::LiveEnumValuesResult::Recognized {
+                                entry,
+                                ..
+                            } => match &entry.family {
+                                crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                                    ("flag_bits", "unsupported_value")
+                                }
+                                crate::enum_metadata::EnumFamily::OpenInteger => {
+                                    ("open_integer", "unsupported_value")
+                                }
+                                crate::enum_metadata::EnumFamily::OpenString => {
+                                    ("open_string", "unsupported_value")
+                                }
+                            },
+                            crate::live_enum_values::LiveEnumValuesResult::Unsupported {
+                                shape,
+                                reason,
+                            } => {
+                                let family = if matches!(
+                                    shape,
+                                    crate::live_enum_values::EnumClassShape::Flag(_)
+                                ) {
+                                    "flag_bits"
+                                } else {
+                                    "open_integer"
+                                };
+                                let reason = match reason {
+                                    crate::live_enum_values::UnsupportedReason::InvalidFlagBoundary
+                                    | crate::live_enum_values::UnsupportedReason::FamilyClassMismatch => "unsupported_policy",
+                                    _ => "unsupported_value",
+                                };
+                                (family, reason)
+                            }
+                            crate::live_enum_values::LiveEnumValuesResult::Unreadable => {
+                                ("open_integer", "metadata_unavailable")
+                            }
+                            crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
+                                ("open_integer", "metadata_unavailable")
+                            }
+                        };
+                        let rust_locations = class_rust_ident(class)
+                            .map(|ident| crate::emission::OverloadAnalysisLocation {
+                                bound_symbol: class.name.to_py(),
+                                rust_module: rust_module_path.to_py(),
+                                scope: crate::analysis::RustScope::Module,
+                                member: ident.to_string(),
+                            })
+                            .into_iter()
+                            .collect();
+                        state
+                            .stats
+                            .enum_mappings
+                            .push(crate::emission::EnumMappingDecision {
+                                symbol: class.name.to_py(),
+                                family,
+                                outcome: "fallback",
+                                reason,
+                                rust_locations,
+                            });
+                    }
+                    if let Some(segments) = &class.nested_rust_segments {
+                        if segments.len() >= 2 {
+                            nested_namespace.insert(&segments[1..segments.len() - 1], generated);
+                            let wrapper = segments.last().expect("non-empty nested path");
+                            debug_assert_eq!(
+                                class_rust_ident(class).as_ref().map(ToString::to_string),
+                                Some(wrapper.clone())
+                            );
+                        }
+                    } else {
+                        module_content.extend(generated);
+                    }
                 }
+            }
+            if !state.async_adapters
+                && (!nested_namespace.children.is_empty() || !nested_namespace.items.is_empty())
+            {
+                let companion = self
+                    .classes
+                    .iter()
+                    .filter_map(|class| class.nested_rust_segments.as_ref())
+                    .find_map(|segments| segments.first())
+                    .expect("nested class has a companion namespace");
+                module_content.extend(nested_namespace.tokens(companion));
+                nested_namespace = NestedRustModule::default();
             }
         }
         // Functions
@@ -2124,15 +2736,37 @@ impl Module {
                         state.diagnostics,
                         import_mode,
                         state.call_builders,
+                        state.explicit_none,
+                        state.annotations,
+                        state.async_callable_handle(
+                            &function.name.to_py(),
+                            crate::annotation::AsyncRole::Callable,
+                        ),
                     )?
                 } else {
+                    let observations = state.annotations.and_then(|facts| {
+                        facts.get_selected_callable(
+                            &function.name.to_py(),
+                            function.annotation_kind(),
+                        )
+                    });
                     function.generate(
                         cfg,
                         &mut scoped_function_names,
                         &local_types,
                         state.diagnostics,
                         import_mode,
-                        state.call_builders,
+                        super::function::FunctionGenerationPolicy {
+                            call_builders: state.call_builders,
+                            explicit_none: state.explicit_none,
+                            observations,
+                            signature_ordinal: None,
+                            rust_name_override: None,
+                            async_return_handle: state.async_callable_handle(
+                                &function.name.to_py(),
+                                crate::annotation::AsyncRole::Callable,
+                            ),
+                        },
                     )?
                 };
                 let FunctionImplementation::Function(generated, observed) = generated else {
@@ -2148,6 +2782,58 @@ impl Module {
                     );
                 }
             }
+            if let Some(facts) = state.annotations {
+                for group in facts.overload_emission_groups().iter().filter(|group| {
+                    matches!(
+                        &group.owner,
+                        crate::overload::CallableOwner::Module(owner) if owner == &self.name.to_py()
+                    )
+                }) {
+                    if state.selected.is_some_and(|selected| {
+                        !selected.members.retains(&Path::from_py(&group.path))
+                    }) {
+                        continue;
+                    }
+                    for overload in &group.signatures {
+                        let rust_name = crate::overload::allocate_overload_name(
+                            &overload.function,
+                            overload.ordinal,
+                            &mut scoped_function_names,
+                        );
+                        let generated = overload.function.generate(
+                            cfg,
+                            &mut scoped_function_names,
+                            &local_types,
+                            state.diagnostics,
+                            import_mode,
+                            super::function::FunctionGenerationPolicy {
+                                call_builders: state.call_builders,
+                                explicit_none: state.explicit_none,
+                                observations: Some(&overload.observations),
+                                signature_ordinal: Some(overload.ordinal),
+                                rust_name_override: Some(rust_name),
+                                async_return_handle: false,
+                            },
+                        )?;
+                        let FunctionImplementation::Function(generated, observed) = generated
+                        else {
+                            return Err(crate::PyBindgenError::CodegenError(format!(
+                                "module overload '{}' has a method-shaped signature",
+                                group.path
+                            )));
+                        };
+                        if !generated.is_empty() {
+                            counts.functions += 1;
+                            module_content.extend(generated);
+                            signatures.extend(
+                                observed.into_iter().map(
+                                    super::common::function_definition::EmittedSignature::module,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
         // Properties
         if cfg.generate_properties {
@@ -2159,10 +2845,33 @@ impl Module {
                         cfg,
                         &mut scoped_function_names,
                         &local_types,
-                        import_mode,
+                        super::selected::SelectedPropertyPolicy {
+                            import_mode,
+                            explicit_none: state.explicit_none,
+                            annotations: state.annotations,
+                            async_adapters: state.async_adapters,
+                        },
                     )?
                 } else {
-                    property.generate(cfg, &mut scoped_function_names, &local_types, import_mode)?
+                    let property_annotations =
+                        super::property::PropertyAnnotationPolicy::from_facts(
+                            state.annotations,
+                            &property.name.to_py(),
+                            state.explicit_none,
+                        )
+                        .with_async_getter_handle(
+                            state.async_callable_handle(
+                                &property.name.to_py(),
+                                crate::annotation::AsyncRole::Getter,
+                            ),
+                        );
+                    property.generate(
+                        cfg,
+                        &mut scoped_function_names,
+                        &local_types,
+                        import_mode,
+                        property_annotations,
+                    )?
                 };
                 let FunctionImplementation::Function(generated, observed) = generated else {
                     unreachable!("Methods in modules are not possible")
@@ -2193,7 +2902,7 @@ impl Module {
                     };
                     let stem = super::call_builder::name_stem(&ident);
                     let entry = scoped_function_names.allocate(&format!("{stem}_builder"));
-                    let builder = builder_types.allocate(&format!("{stem}Call"));
+                    let builder = builder_types.borrow_mut().allocate(&format!("{stem}Call"));
                     selected_builder_names.insert(function.name.clone(), (entry, builder));
                 }
             }
@@ -2230,7 +2939,7 @@ impl Module {
                     let stem = super::call_builder::name_stem(&signature.ident);
                     (
                         scoped_function_names.allocate(&format!("{stem}_builder")),
-                        builder_types.allocate(&format!("{stem}Call")),
+                        builder_types.borrow_mut().allocate(&format!("{stem}Call")),
                     )
                 };
                 let super::call_builder::BuilderParts {
@@ -2246,6 +2955,7 @@ impl Module {
                         signature: signature.clone(),
                         type_ident: builder.clone(),
                         entry_ident: entry.clone(),
+                        rust_module_segments: Vec::new(),
                         class: None,
                         locations: vec![super::common::function_definition::MemberLocation::Module],
                         setters,
@@ -2268,6 +2978,21 @@ impl Module {
                 state.selected.map(|selected| &selected.members),
             )?);
         }
+        // Literal-union helpers belong to this exact Rust module namespace. The registry
+        // is shared by module functions, classes, properties, and forwarders, so each
+        // canonical mapping emits once and cannot collide with ordinary type names or
+        // call-builder helpers.
+        // Keep the registry intact across adaptive candidate renders. The same
+        // parsed module may be rendered more than once before selection.
+        if !state.async_adapters {
+            for (ident, plan) in local_types.literal_union_helpers() {
+                if let Some(selected) = state.selected {
+                    selected.charge(1 + plan.variant_count())?;
+                }
+                module_content.extend(plan.emit(&ident));
+            }
+        }
+
         // Submodules
         if cfg.traverse_submodules {
             for module in &self.submodules {
@@ -2395,6 +3120,486 @@ impl Module {
                 return Ok(proc_macro2::TokenStream::new());
             }
         };
+        if state.async_adapters {
+            let async_facts = state
+                .annotations
+                .expect("async option retains annotation facts");
+            let mut helper_tokens = proc_macro2::TokenStream::new();
+            let mut support_ident = None;
+            let mut class_name_allocators = HashMap::<Path, NameAllocator>::default();
+            let mut emitted_async_helpers = std::collections::BTreeSet::new();
+            let mut helper_classes = all_classes.values().copied().collect::<Vec<_>>();
+            helper_classes.sort_by(|left, right| left.name.cmp(&right.name));
+            for emitted in &signatures {
+                if emitted.signature.signature_ordinal.is_some() || emitted.locations.is_empty() {
+                    continue;
+                }
+                if matches!(
+                    &emitted.signature.result,
+                    super::common::function_definition::SignatureResult::Constructor
+                ) {
+                    continue;
+                }
+                let target_class = match emitted.locations.first().expect("checked location") {
+                    super::common::function_definition::MemberLocation::Module => None,
+                    super::common::function_definition::MemberLocation::Inherent { .. }
+                    | super::common::function_definition::MemberLocation::Trait(_)
+                    | super::common::function_definition::MemberLocation::TraitImplementation {
+                        ..
+                    } => Some(emitted.bound_member.parent().unwrap_or_default()),
+                };
+                let role = match emitted.signature.kind {
+                    super::common::function_definition::MemberKind::Callable(_) => {
+                        crate::annotation::AsyncRole::Callable
+                    }
+                    super::common::function_definition::MemberKind::Getter => {
+                        crate::annotation::AsyncRole::Getter
+                    }
+                    super::common::function_definition::MemberKind::Setter => continue,
+                };
+                let source = emitted.signature.member.to_py();
+                let bound_source = emitted.bound_member.to_py();
+                let fact = target_class
+                    .as_ref()
+                    .and_then(|class_path| all_classes.get(class_path))
+                    .and_then(|class| {
+                        class.async_callable_for_member(&bound_source, role, async_facts)
+                    })
+                    .or_else(|| async_facts.get_async_callable(&source, role));
+                let Some(fact) = fact else {
+                    continue;
+                };
+                let helper_identity = (
+                    source.clone(),
+                    emitted.bound_member.to_py(),
+                    target_class.clone(),
+                    emitted.signature.ident.to_string(),
+                    role,
+                );
+                if !emitted_async_helpers.insert(helper_identity) {
+                    continue;
+                }
+                let raw_ident = &emitted.signature.ident;
+                let raw_base = raw_ident.to_string();
+                let raw_base = raw_base.strip_prefix("r#").unwrap_or(&raw_base);
+                let (helper_ident, helper_location, owner_ident) =
+                    if let Some(class_path) = &target_class {
+                        let class = self.classes.iter().find(|class| &class.name == class_path);
+                        let Some(class) = class else { continue };
+                        let allocator = class_name_allocators
+                            .entry(class_path.clone())
+                            .or_insert(class.member_name_allocator(cfg, import_mode));
+                        let helper_ident = allocator.allocate(&format!("{raw_base}_task"));
+                        let owner_ident = class_rust_ident(class).ok_or_else(|| {
+                            crate::PyBindgenError::CodegenError(format!(
+                                "async helper owner '{}' cannot be represented as a Rust type",
+                                class.name
+                            ))
+                        })?;
+                        (
+                            helper_ident,
+                            super::common::function_definition::MemberLocation::Inherent {
+                                class: owner_ident.clone(),
+                                delegate: None,
+                            },
+                            Some(owner_ident),
+                        )
+                    } else {
+                        (
+                            scoped_function_names.allocate(&format!("{raw_base}_task")),
+                            super::common::function_definition::MemberLocation::Module,
+                            None,
+                        )
+                    };
+                let helper_class = target_class
+                    .as_ref()
+                    .and_then(|path| self.classes.iter().find(|class| &class.name == path));
+                let nested_module_depth = helper_class
+                    .and_then(|class| class.nested_rust_segments.as_ref())
+                    .map_or(0, |segments| segments.len().saturating_sub(1));
+                let helper_local_types = helper_class
+                    .and_then(|class| {
+                        class.nested_rust_segments.as_ref().map(|segments| {
+                            local_types
+                                .in_nested_module(segments.len().saturating_sub(1), &class.name)
+                        })
+                    })
+                    .unwrap_or_else(|| local_types.clone())
+                    .scoped_to(Path::from_py(&fact.source_module));
+                let task_support_ident = support_ident
+                    .get_or_insert_with(|| {
+                        let mut type_names = type_names.borrow_mut();
+                        type_names.reserve_allocator(&scoped_function_names);
+                        type_names.allocate("__pyo3_bindgen_async")
+                    })
+                    .clone();
+                let helper_parameters = emitted
+                    .signature
+                    .parameters
+                    .iter()
+                    .map(|(ident, ty)| {
+                        quote::quote! { #ident: #ty, }
+                    })
+                    .collect::<proc_macro2::TokenStream>();
+                let args = emitted
+                    .signature
+                    .parameters
+                    .iter()
+                    .map(|(ident, _)| ident)
+                    .collect::<Vec<_>>();
+                let coroutine_creation = if emitted.signature.receiver {
+                    quote::quote! { self.#raw_ident(py, #(#args),*) }
+                } else if owner_ident.is_some() {
+                    quote::quote! { Self::#raw_ident(py, #(#args),*) }
+                } else {
+                    quote::quote! { #raw_ident(py, #(#args),*) }
+                };
+                let return_none_value =
+                    crate::annotation::AnnotationFacts::is_none_value_declaration(
+                        &fact.observation,
+                    );
+                let explicit_none = state.explicit_none
+                    && (return_none_value
+                        || (matches!(fact.awaited_type, crate::planning::Type::PyNone)
+                            && crate::annotation::AnnotationFacts::is_parsed_declaration(
+                                &fact.observation,
+                            )));
+                let typed_numpy_spelling =
+                    crate::annotation::AnnotationFacts::typed_numpy_spelling(&fact.observation);
+                let literal_union_spelling =
+                    crate::annotation::AnnotationFacts::literal_union_spelling(&fact.observation);
+                let literal_union_fallback =
+                    crate::annotation::AnnotationFacts::literal_union_fallback(&fact.observation);
+                let return_annotation = if return_none_value {
+                    crate::planning::Type::PyNone
+                } else if helper_local_types.typed_numpy() {
+                    typed_numpy_spelling.map_or_else(
+                        || fact.awaited_type.clone(),
+                        |spelling| {
+                            crate::planning::Type::from_typed_numpy_spelling(spelling)
+                                .unwrap_or_else(|| {
+                                    crate::planning::Type::Other(spelling.to_owned())
+                                })
+                        },
+                    )
+                } else {
+                    fact.awaited_type.clone()
+                };
+                let literal_union_result = literal_union_spelling
+                    .filter(|spelling| {
+                        helper_local_types.literal_unions_enabled()
+                            && !super::function::literal_spelling_has_local_shadow(
+                                spelling,
+                                &helper_local_types,
+                            )
+                    })
+                    .map(crate::typing::literal_union::parse_static);
+                let lowered = match literal_union_result {
+                    Some(Ok(plan)) if plan.uses_helper() => {
+                        let ident = helper_local_types
+                            .literal_union_helper(plan.clone())
+                            .expect("enabled literal unions allocate a module helper");
+                        return_annotation.into_rs_literal_union_observed(
+                            &helper_local_types,
+                            &ident,
+                            &plan,
+                            false,
+                        )
+                    }
+                    literal_union_result => {
+                        let lowered = if explicit_none {
+                            return_annotation.into_rs_owned_observed_with_explicit_none(
+                                &helper_local_types,
+                                true,
+                            )
+                        } else {
+                            return_annotation.into_rs_owned_observed(&helper_local_types)
+                        };
+                        if helper_local_types.literal_unions_enabled() {
+                            if let Some(reason) = literal_union_fallback
+                                .or_else(|| literal_union_result.and_then(|result| result.err()))
+                            {
+                                crate::planning::Type::mark_literal_union_fallback(lowered, reason)
+                            } else {
+                                lowered
+                            }
+                        } else {
+                            lowered
+                        }
+                    }
+                };
+                let result_type = lowered.tokens.clone();
+                let result_conversion = if explicit_none
+                    && (return_none_value
+                        || matches!(fact.awaited_type, crate::planning::Type::PyNone))
+                {
+                    quote::quote! {
+                        if ::pyo3::types::PyAnyMethods::is_none(&value) {
+                            ::std::result::Result::Ok(())
+                        } else {
+                            ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
+                                "expected Python None for an explicitly declared None awaited return",
+                            ))
+                        }
+                    }
+                } else {
+                    quote::quote! {
+                        ::pyo3::types::PyAnyMethods::extract(&value)
+                            .map_err(::pyo3::PyErr::from)
+                    }
+                };
+                let task_path = async_task_type_path(&task_support_ident, nested_module_depth);
+                let emitted_helper = crate::typing::async_task::emit_task_helper(
+                    &helper_ident,
+                    &Ident::from_py("event_loop").try_into()?,
+                    emitted.signature.receiver,
+                    &helper_parameters,
+                    &coroutine_creation,
+                    &task_path,
+                    &result_type,
+                    &result_conversion,
+                );
+                if let Some(owner_ident) = owner_ident {
+                    let implementation = quote::quote! { impl #owner_ident { #emitted_helper } };
+                    if let Some(class) = helper_class {
+                        if let Some(segments) = &class.nested_rust_segments {
+                            let path = segments[1..segments.len().saturating_sub(1)].to_vec();
+                            nested_namespace.insert(&path, implementation);
+                        } else {
+                            helper_tokens.extend(implementation);
+                        }
+                    } else {
+                        helper_tokens.extend(implementation);
+                    }
+                } else {
+                    helper_tokens.extend(emitted_helper);
+                }
+                let symbol_kind = match emitted.signature.kind {
+                    super::common::function_definition::MemberKind::Callable(kind) => match kind {
+                        crate::annotation::CallableKind::Function => {
+                            crate::analysis::SymbolKind::Function
+                        }
+                        crate::annotation::CallableKind::Method => {
+                            crate::analysis::SymbolKind::Method
+                        }
+                        crate::annotation::CallableKind::Closure => {
+                            crate::analysis::SymbolKind::Closure
+                        }
+                    },
+                    super::common::function_definition::MemberKind::Getter => {
+                        crate::analysis::SymbolKind::Property
+                    }
+                    super::common::function_definition::MemberKind::Setter => continue,
+                };
+                let parameter_facts = match emitted.signature.kind {
+                    super::common::function_definition::MemberKind::Callable(kind) => {
+                        async_facts.get_callable(&fact.source_path, kind)
+                    }
+                    super::common::function_definition::MemberKind::Getter
+                    | super::common::function_definition::MemberKind::Setter => None,
+                };
+                let parameters = emitted
+                    .signature
+                    .parameters
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(index, (ident, ty))| crate::emission::AsyncTaskAnalysisParameter {
+                            source_ordinal: parameter_facts
+                                .and_then(|observations| observations.bindings.get(index))
+                                .and_then(|binding| binding.original),
+                            parameter_ordinal: index,
+                            helper_ident: ident.to_string(),
+                            lowered_type: ty.clone(),
+                        },
+                    )
+                    .collect();
+                let module_path = emitted
+                    .rust_module
+                    .clone()
+                    .unwrap_or_else(|| rust_module_path.to_rs());
+                state
+                    .stats
+                    .async_tasks
+                    .push(crate::emission::AsyncTaskAnalysisDecision {
+                        source: fact.source_path.clone(),
+                        symbol_kind,
+                        bound_symbol: emitted.bound_member.to_py(),
+                        declaring_member: emitted.declaring_class.as_ref().map(Path::to_py),
+                        rust_module: module_path.clone(),
+                        awaited_type: fact.awaited_type.clone(),
+                        annotation: fact.observation.clone(),
+                        lowered_type: lowered.clone(),
+                        helper_locations: vec![crate::emission::AsyncTaskAnalysisLocation {
+                            bound_symbol: emitted.bound_member.to_py(),
+                            rust_module: module_path.clone(),
+                            helper_member: helper_ident.to_string(),
+                            location: helper_location,
+                            parameters,
+                        }],
+                    });
+
+                // Deduplicated descendants inherit the declaring trait method through
+                // their supertrait chain. Add a matching inherent adapter on each
+                // emitted descendant so the adapter follows the ordinary forwarding
+                // surface and does not require callers to import a parent trait.
+                // Static and class methods are emitted as inherent items, not trait
+                // members, and cannot use this receiver-based forwarding path.
+                if !emitted.signature.receiver {
+                    continue;
+                }
+                let Some(source_class) = emitted.signature.member.parent() else {
+                    continue;
+                };
+                let member_name = emitted.signature.member.name().as_py();
+                let Some(base_trait_path) = super::class::methods_trait_path(
+                    &source_class,
+                    &helper_local_types,
+                    enum_types,
+                ) else {
+                    continue;
+                };
+                for derived in &helper_classes {
+                    if derived.name == source_class
+                        || !derived.uses_dedup_model(import_mode)
+                        || !derived.base_classes.contains(&source_class)
+                        || state
+                            .inherited_members
+                            .get(&derived.name)
+                            .and_then(|plan| plan.winner(member_name))
+                            .is_some_and(|winner| winner != &source_class)
+                        || derived
+                            .methods
+                            .iter()
+                            .any(|method| method.name.name().as_py() == member_name)
+                        || derived
+                            .properties
+                            .iter()
+                            .any(|property| property.name.name().as_py() == member_name)
+                        || state
+                            .selected
+                            .is_some_and(|selected| !selected.members.retains(&derived.name))
+                    {
+                        continue;
+                    }
+                    let allocator = class_name_allocators
+                        .entry(derived.name.clone())
+                        .or_insert(derived.member_name_allocator(cfg, import_mode));
+                    let inherited_helper_ident = allocator.allocate(&format!("{raw_base}_task"));
+                    let Some((_, derived_emitted_rust_path, _)) = Self::resolve_emitted_rust_path(
+                        top_level_modules,
+                        &derived.name,
+                        cfg,
+                        import_mode,
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    )?
+                    else {
+                        return Err(crate::PyBindgenError::CodegenError(format!(
+                            "async helper owner '{}' has no emitted Rust path",
+                            derived.name
+                        )));
+                    };
+                    let inherited_owner_ident: syn::Ident =
+                        derived_emitted_rust_path.name().try_into().map_err(|_| {
+                            crate::PyBindgenError::CodegenError(format!(
+                                "async helper owner '{}' cannot be represented as a Rust type",
+                                derived.name
+                            ))
+                        })?;
+                    let inherited_rust_module = derived_emitted_rust_path
+                        .parent()
+                        .unwrap_or_default()
+                        .to_rs();
+                    let derived_rust_path =
+                        rust_module_path.relative_to(&derived_emitted_rust_path, false);
+                    let inherited_impl_type: syn::Path = (&derived_rust_path).try_into()?;
+                    let inherited_creation = quote::quote! {
+                        #base_trait_path::#raw_ident(self, py, #(#args),*)
+                    };
+                    let inherited_helper = crate::typing::async_task::emit_task_helper(
+                        &inherited_helper_ident,
+                        &Ident::from_py("event_loop").try_into()?,
+                        true,
+                        &helper_parameters,
+                        &inherited_creation,
+                        &task_path,
+                        &result_type,
+                        &result_conversion,
+                    );
+                    let inherited_implementation = quote::quote! {
+                        impl #inherited_impl_type { #inherited_helper }
+                    };
+                    helper_tokens.extend(inherited_implementation);
+                    let inherited_bound_member = derived
+                        .name
+                        .join(&Path::from(emitted.signature.member.name().clone()));
+                    let inherited_parameters = emitted
+                        .signature
+                        .parameters
+                        .iter()
+                        .enumerate()
+                        .map(
+                            |(index, (ident, ty))| crate::emission::AsyncTaskAnalysisParameter {
+                                source_ordinal: parameter_facts
+                                    .and_then(|observations| observations.bindings.get(index))
+                                    .and_then(|binding| binding.original),
+                                parameter_ordinal: index,
+                                helper_ident: ident.to_string(),
+                                lowered_type: ty.clone(),
+                            },
+                        )
+                        .collect();
+                    state
+                        .stats
+                        .async_tasks
+                        .push(crate::emission::AsyncTaskAnalysisDecision {
+                            source: fact.source_path.clone(),
+                            symbol_kind,
+                            bound_symbol: inherited_bound_member.to_py(),
+                            declaring_member: Some(source_class.to_py()),
+                            rust_module: inherited_rust_module.clone(),
+                            awaited_type: fact.awaited_type.clone(),
+                            annotation: fact.observation.clone(),
+                            lowered_type: lowered.clone(),
+                            helper_locations: vec![crate::emission::AsyncTaskAnalysisLocation {
+                                bound_symbol: inherited_bound_member.to_py(),
+                                rust_module: inherited_rust_module,
+                                helper_member: inherited_helper_ident.to_string(),
+                                location:
+                                    super::common::function_definition::MemberLocation::Inherent {
+                                        class: inherited_owner_ident,
+                                        delegate: None,
+                                    },
+                                parameters: inherited_parameters,
+                            }],
+                        });
+                }
+            }
+            if let Some(support_ident) = support_ident {
+                module_content.extend(crate::typing::async_task::emit_task_support(&support_ident));
+                if !helper_tokens.is_empty() {
+                    module_content.extend(helper_tokens);
+                }
+            }
+        }
+        if state.async_adapters {
+            for (ident, plan) in local_types.literal_union_helpers() {
+                if let Some(selected) = state.selected {
+                    selected.charge(1 + plan.variant_count())?;
+                }
+                module_content.extend(plan.emit(&ident));
+            }
+            if !nested_namespace.children.is_empty() || !nested_namespace.items.is_empty() {
+                let companion = self
+                    .classes
+                    .iter()
+                    .filter_map(|class| class.nested_rust_segments.as_ref())
+                    .find_map(|segments| segments.first())
+                    .expect("nested class has a companion namespace");
+                module_content.extend(nested_namespace.tokens(companion));
+            }
+        }
         output.extend(quote::quote! {
             pub mod #module_ident {
                 #provenance
@@ -2627,13 +3832,28 @@ impl Module {
         }
     }
 
-    fn emitted_rust_path(&self, path: &Path, cfg: &Config) -> Option<(Path, SymbolKind)> {
+    pub(crate) fn emitted_rust_path(
+        &self,
+        path: &Path,
+        cfg: &Config,
+    ) -> Option<(Path, SymbolKind)> {
         if self.name == *path {
             return super::naming::rust_path(&self.name, SymbolKind::Module)
                 .map(|path| (path, SymbolKind::Module));
         }
         if cfg.generate_classes {
             if let Some(class) = self.classes.iter().find(|class| class.name == *path) {
+                if let Some(segments) = &class.nested_rust_segments {
+                    let module_path = super::naming::rust_path(&self.name, SymbolKind::Module)?;
+                    let nested = segments
+                        .iter()
+                        .map(|segment| Ident::from_rs(segment))
+                        .collect::<Vec<_>>();
+                    return Some((
+                        module_path.concat(&Path::from(nested.as_slice())),
+                        SymbolKind::Class,
+                    ));
+                }
                 return super::naming::rust_path(&class.name, SymbolKind::Class)
                     .map(|path| (path, SymbolKind::Class));
             }
@@ -2728,6 +3948,9 @@ impl Module {
 
         if cfg.generate_classes {
             for class in &self.classes {
+                if class.nested_rust_segments.is_some() {
+                    continue;
+                }
                 if let Some(ident) = class_rust_ident(class) {
                     symbols.register(&ident.to_string(), class.name.to_py())?;
                     symbols.register(
@@ -3190,6 +4413,7 @@ impl Module {
             let items = self
                 .classes
                 .iter()
+                .filter(|item| item.nested_rust_segments.is_none())
                 .map(|item| (item.name.name(), SymbolKind::Class))
                 .collect::<Vec<_>>();
             reserve_items(&items);
@@ -3314,7 +4538,62 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyAnyMethods;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+
+    #[test]
+    fn aggregate_enum_member_cap_precedes_live_member_reads() {
+        Python::initialize();
+        Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let globals = PyDict::new(py);
+            py.run(
+                pyo3::ffi::c_str!(
+                    r#"import enum
+member_reads = []
+class Counted(enum.IntFlag):
+    FIRST = 1
+    SECOND = 2
+    def __getattribute__(self, name):
+        if name in ('name', 'value'):
+            member_reads.append(name)
+        return super().__getattribute__(name)
+member_reads.clear()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let class = globals
+                .get_item("Counted")
+                .unwrap()
+                .unwrap()
+                .cast_into::<pyo3::types::PyType>()
+                .unwrap();
+            let mut remaining_members = 1;
+            let error = PyEnum::parse_with_values(
+                &Config::default(),
+                &class,
+                Path::from_py("fixture.Counted"),
+                Some(crate::live_enum_values::RequestedFamily::FlagBits),
+                &mut remaining_members,
+            )
+            .expect_err("an over-budget group must fail before visiting members");
+            assert!(
+                matches!(error, crate::PyBindgenError::CodegenError(message) if message.contains("total acquisition limit"))
+            );
+            let member_reads = globals
+                .get_item("member_reads")
+                .unwrap()
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap();
+            assert!(
+                member_reads.is_empty(),
+                "member reads occurred: {member_reads:?}"
+            );
+        });
+    }
 
     #[test]
     fn private_ir_lowering_rejects_module_method_invariant() {

@@ -50,6 +50,89 @@ pub(crate) struct EmittedBindings {
 pub(crate) struct EmissionDecisions {
     pub(crate) annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
     pub(crate) modules: Vec<crate::syntax::common::function_definition::ModuleSignatures>,
+    /// Source-derived overload declarations with locations from this emitted candidate.
+    pub(crate) overloads: Option<Vec<OverloadAnalysisGroup>>,
+    /// Async adapter decisions: `None` means disabled, `Some([])` means enabled.
+    pub(crate) async_tasks: Option<Vec<AsyncTaskAnalysisDecision>>,
+    /// Enum family decisions from exactly this selected emission candidate.
+    pub(crate) enum_mappings: Option<Vec<EnumMappingDecision>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AsyncTaskAnalysisDecision {
+    /// Canonical acquired callable identity, unaffected by binding aliases.
+    pub(crate) source: String,
+    pub(crate) symbol_kind: crate::analysis::SymbolKind,
+    pub(crate) bound_symbol: String,
+    pub(crate) declaring_member: Option<String>,
+    pub(crate) rust_module: String,
+    pub(crate) awaited_type: crate::planning::Type,
+    pub(crate) annotation: crate::annotation::AnnotationObservation,
+    /// Final result conversion selected by the ordinary per-position planner.
+    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
+    pub(crate) helper_locations: Vec<AsyncTaskAnalysisLocation>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AsyncTaskAnalysisLocation {
+    pub(crate) bound_symbol: String,
+    pub(crate) rust_module: String,
+    /// Allocated `<source>_task` spelling at this emitted location.
+    pub(crate) helper_member: String,
+    pub(crate) location: crate::syntax::common::function_definition::MemberLocation,
+    /// Parameter names and finalized types, independent from raw return locations.
+    pub(crate) parameters: Vec<AsyncTaskAnalysisParameter>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AsyncTaskAnalysisParameter {
+    /// Original signature ordinal; synthetic wildcard replacements have no slot.
+    pub(crate) source_ordinal: Option<usize>,
+    /// Finalized helper argument ordinal, including synthetic wildcard replacements.
+    pub(crate) parameter_ordinal: usize,
+    /// Allocated identifier actually used by this helper, after collision handling.
+    pub(crate) helper_ident: String,
+    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnumMappingDecision {
+    pub(crate) symbol: String,
+    pub(crate) family: &'static str,
+    pub(crate) outcome: &'static str,
+    pub(crate) reason: &'static str,
+    pub(crate) rust_locations: Vec<OverloadAnalysisLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverloadAnalysisGroup {
+    pub(crate) symbol: String,
+    pub(crate) symbol_kind: crate::analysis::SymbolKind,
+    pub(crate) signatures: Vec<OverloadAnalysisSignature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverloadAnalysisSignature {
+    pub(crate) ordinal: usize,
+    pub(crate) parameters: Vec<OverloadAnalysisParameter>,
+    pub(crate) return_annotation: Option<String>,
+    pub(crate) rust_locations: Vec<OverloadAnalysisLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverloadAnalysisParameter {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) annotation: Option<String>,
+    pub(crate) has_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OverloadAnalysisLocation {
+    pub(crate) bound_symbol: String,
+    pub(crate) rust_module: String,
+    pub(crate) scope: crate::analysis::RustScope,
+    pub(crate) member: String,
 }
 
 pub(crate) struct PlanEmission {
@@ -177,6 +260,15 @@ fn operation_global_resource_failure(error: &crate::PyBindgenError) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct EmissionPolicy {
     generation_options: crate::GenerationOptions,
+    overload_groups: Option<std::sync::Arc<crate::overload::OverloadEmissionMap>>,
+    enum_values: Option<
+        std::sync::Arc<std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
+    >,
+    enum_value_observations: Option<
+        std::sync::Arc<
+            std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+        >,
+    >,
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
@@ -191,6 +283,9 @@ impl EmissionPolicy {
     pub(crate) const fn new(token_stream_metadata: bool) -> Self {
         Self {
             generation_options: crate::GenerationOptions::new(),
+            overload_groups: None,
+            enum_values: None,
+            enum_value_observations: None,
             token_stream_metadata,
             python_metadata: None,
             operation_id: None,
@@ -225,6 +320,44 @@ impl EmissionPolicy {
 
     pub(crate) fn generation_options(&self) -> &crate::GenerationOptions {
         &self.generation_options
+    }
+
+    pub(crate) fn with_overload_groups(
+        mut self,
+        groups: crate::overload::OverloadEmissionMap,
+    ) -> Self {
+        self.overload_groups = Some(std::sync::Arc::new(groups));
+        self
+    }
+
+    pub(crate) fn overload_groups(&self) -> Option<&crate::overload::OverloadEmissionMap> {
+        self.overload_groups.as_deref()
+    }
+
+    pub(crate) fn with_enum_values(
+        mut self,
+        entries: std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        observations: std::collections::BTreeMap<
+            String,
+            crate::live_enum_values::LiveEnumValuesResult,
+        >,
+    ) -> Self {
+        self.enum_values = Some(std::sync::Arc::new(entries));
+        self.enum_value_observations = Some(std::sync::Arc::new(observations));
+        self
+    }
+
+    pub(crate) fn enum_values(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>> {
+        self.enum_values.as_deref()
+    }
+
+    pub(crate) fn enum_value_observations(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>
+    {
+        self.enum_value_observations.as_deref()
     }
 
     pub(crate) const fn with_analysis(mut self) -> Self {
@@ -369,6 +502,22 @@ pub(crate) fn emit_candidates(
             .with_generation_options(policy.generation_options().clone())
             .with_python_metadata(policy.python_metadata())
             .with_operation_id(policy.operation_id());
+        let flat_policy = if let Some(entries) = policy.enum_values() {
+            flat_policy.with_enum_values(
+                entries.clone(),
+                policy
+                    .enum_value_observations()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else {
+            flat_policy
+        };
+        let flat_policy = if let Some(groups) = policy.overload_groups() {
+            flat_policy.with_overload_groups(groups.clone())
+        } else {
+            flat_policy
+        };
         let flat_policy = if let Some(request) = &policy.selection {
             flat_policy.with_selection(request.clone())
         } else {
@@ -437,11 +586,25 @@ fn emit_plan_with_selection(
             plan.inherited_members(),
         )
         .with_selection(selected)
+        .with_annotation_policy(
+            policy.generation_options().explicit_none(),
+            cfg!(feature = "numpy") && policy.generation_options().typed_numpy(),
+            policy.generation_options().literal_unions(),
+            graph.annotations(),
+        )
+        .with_async_adapters(policy.generation_options().async_adapters())
+        .with_enum_values(
+            policy.enum_values(),
+            policy.enum_value_observations(),
+            policy.generation_options(),
+        )
+        .with_overload_groups(policy.overload_groups())
         .with_builder_names(if policy.generation_options().call_builders() {
             Some(crate::syntax::class::BuilderNames::build(
                 cfg,
                 plan.all_classes(),
                 plan.import_mode(),
+                Some(graph.annotations()),
             )?)
         } else {
             None
@@ -467,7 +630,8 @@ fn emit_plan_with_selection(
     // Deduplicated object-model support is generation-global and remains in exactly the same
     // position as before: before the top-level module tokens.
     let tokens = if plan.emit_root_support() {
-        let mut tokens = crate::syntax::class::generate_root_trait();
+        let mut tokens =
+            crate::syntax::class::generate_root_trait(policy.generation_options().nested_classes());
         if plan.emit_collection_wrapper() {
             tokens.extend(crate::syntax::class::generate_collection_wrapper());
         }
@@ -484,13 +648,139 @@ fn emit_plan_with_selection(
         generation_diagnostics,
         &generation_stats,
     )?;
+    let overload_decisions = if policy.generation_options().overloads() {
+        Some(overload_analysis_decisions(
+            &generation_stats.signatures,
+            graph.annotations(),
+        ))
+    } else {
+        None
+    };
+    let enum_mappings = (policy.generation_options().flag_enum_values()
+        || policy.generation_options().open_enum_values())
+    .then(|| generation_stats.enum_mappings.clone());
     Ok(PlanEmission {
         generated: GeneratedBindings { tokens, report },
         decisions: EmissionDecisions {
             annotations: graph.shared_annotations(),
             modules: generation_stats.signatures,
+            overloads: overload_decisions,
+            async_tasks: policy
+                .generation_options()
+                .async_adapters()
+                .then_some(generation_stats.async_tasks),
+            enum_mappings,
         },
     })
+}
+
+fn overload_analysis_decisions(
+    modules: &[crate::syntax::common::function_definition::ModuleSignatures],
+    facts: &crate::annotation::AnnotationFacts,
+) -> Vec<OverloadAnalysisGroup> {
+    use crate::analysis::RustScope;
+
+    let mut groups = Vec::new();
+    for group in facts.overload_emission_groups() {
+        let symbol_kind = match &group.kind {
+            crate::schema::FunctionKindIr::Function => crate::analysis::SymbolKind::Function,
+            crate::schema::FunctionKindIr::Closure => crate::analysis::SymbolKind::Closure,
+            crate::schema::FunctionKindIr::Method { .. } => crate::analysis::SymbolKind::Method,
+        };
+        let mut signatures = Vec::new();
+        for overload in &group.signatures {
+            let mut locations = Vec::new();
+            for module in modules {
+                for emitted in &module.signatures {
+                    if emitted.signature.member.to_py() != group.path
+                        || emitted.signature.signature_ordinal != Some(overload.ordinal)
+                    {
+                        continue;
+                    }
+                    for location in &emitted.locations {
+                        let scope = match location {
+                            crate::syntax::common::function_definition::MemberLocation::Module => {
+                                RustScope::Module
+                            }
+                            crate::syntax::common::function_definition::MemberLocation::Inherent {
+                                class,
+                                delegate,
+                            } => RustScope::Inherent {
+                                class: class.to_string(),
+                                delegate: delegate.as_ref().map(ToString::to_string),
+                            },
+                            crate::syntax::common::function_definition::MemberLocation::Trait(
+                                name,
+                            ) => RustScope::Trait {
+                                name: name.to_string(),
+                            },
+                            crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
+                                class,
+                                trait_ident,
+                            } => RustScope::TraitImplementation {
+                                class: class.to_string(),
+                                trait_name: trait_ident.to_string(),
+                            },
+                        };
+                        locations.push(OverloadAnalysisLocation {
+                            bound_symbol: emitted.bound_member.to_py(),
+                            rust_module: module.module.to_py(),
+                            scope,
+                            member: emitted.signature.ident.to_string(),
+                        });
+                    }
+                }
+            }
+            locations.sort();
+            locations.dedup();
+            if locations.is_empty() {
+                continue;
+            }
+            let parameters = overload
+                .observations
+                .parameters
+                .iter()
+                .map(|parameter| OverloadAnalysisParameter {
+                    name: parameter.python_name.clone(),
+                    kind: match parameter.kind {
+                        crate::syntax::function::ParameterKind::PositionalOnly => "positional_only",
+                        crate::syntax::function::ParameterKind::PositionalOrKeyword => {
+                            "positional_or_keyword"
+                        }
+                        crate::syntax::function::ParameterKind::VarPositional => "var_positional",
+                        crate::syntax::function::ParameterKind::KeywordOnly => "keyword_only",
+                        crate::syntax::function::ParameterKind::VarKeyword => "var_keyword",
+                    },
+                    annotation: crate::annotation::AnnotationFacts::declared_spelling(
+                        &parameter.annotation,
+                    )
+                    .map(str::to_owned),
+                    has_default: parameter.has_default,
+                })
+                .collect();
+            signatures.push(OverloadAnalysisSignature {
+                ordinal: overload.ordinal,
+                parameters,
+                return_annotation: crate::annotation::AnnotationFacts::declared_spelling(
+                    &overload.observations.return_annotation,
+                )
+                .map(str::to_owned),
+                rust_locations: locations,
+            });
+        }
+        if signatures.is_empty() {
+            continue;
+        }
+        groups.push(OverloadAnalysisGroup {
+            symbol: group.path.clone(),
+            symbol_kind,
+            signatures,
+        });
+    }
+    groups.sort_by(|left, right| {
+        (&left.symbol, &left.symbol_kind).cmp(&(&right.symbol, &right.symbol_kind))
+    });
+    groups
 }
 
 pub(crate) fn discovery_counts(

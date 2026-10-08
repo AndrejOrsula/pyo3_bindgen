@@ -32,6 +32,15 @@ impl SourceMode {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GenerationOptions {
     call_builders: bool,
+    explicit_none: bool,
+    typed_numpy: bool,
+    literal_unions: bool,
+    overloads: bool,
+    async_adapters: bool,
+    flag_enum_values: bool,
+    open_enum_values: bool,
+    enum_alias_identity: bool,
+    nested_classes: bool,
 }
 
 impl GenerationOptions {
@@ -39,6 +48,15 @@ impl GenerationOptions {
     pub const fn new() -> Self {
         Self {
             call_builders: false,
+            explicit_none: false,
+            typed_numpy: false,
+            literal_unions: false,
+            overloads: false,
+            async_adapters: false,
+            flag_enum_values: false,
+            open_enum_values: false,
+            enum_alias_identity: false,
+            nested_classes: false,
         }
     }
 
@@ -65,16 +83,172 @@ impl GenerationOptions {
         self.call_builders
     }
 
+    /// Enable typed lowering for explicitly declared Python `None` annotations.
+    ///
+    /// Select this before live source registration so the operation retains the
+    /// annotation observations needed to distinguish a declaration from absence.
+    /// External IR already carries annotation text and can select this at generation.
+    #[must_use]
+    pub const fn with_explicit_none(mut self, enabled: bool) -> Self {
+        self.explicit_none = enabled;
+        self
+    }
+
+    /// Whether explicit Python `None` annotations lower to Rust unit.
+    pub const fn explicit_none(&self) -> bool {
+        self.explicit_none
+    }
+
+    /// Enable static dtype/rank lowering for supported NumPy array annotations.
+    ///
+    /// This option uses the generator's existing `numpy` feature. With that feature
+    /// disabled, generation retains the ordinary untyped fallback.
+    #[must_use]
+    pub const fn with_typed_numpy(mut self, enabled: bool) -> Self {
+        self.typed_numpy = enabled;
+        self
+    }
+
+    /// Whether supported, statically annotated NumPy arrays use typed handles.
+    pub const fn typed_numpy(&self) -> bool {
+        self.typed_numpy
+    }
+
+    /// Enable bounded literal and scalar-union helper mappings.
+    #[must_use]
+    pub const fn with_literal_unions(mut self, enabled: bool) -> Self {
+        self.literal_unions = enabled;
+        self
+    }
+
+    /// Whether bounded literal and scalar-union helpers are enabled.
+    pub const fn literal_unions(&self) -> bool {
+        self.literal_unions
+    }
+
+    /// Emit one explicitly named function for each retained overload signature.
+    #[must_use]
+    pub const fn with_overloads(mut self, enabled: bool) -> Self {
+        self.overloads = enabled;
+        self
+    }
+
+    /// Whether retained overload signatures are emitted.
+    pub const fn overloads(&self) -> bool {
+        self.overloads
+    }
+
+    /// Emit explicit-loop task adapters for recognized coroutine callables and getters.
+    #[must_use]
+    pub const fn with_async_adapters(mut self, enabled: bool) -> Self {
+        self.async_adapters = enabled;
+        self
+    }
+
+    /// Whether coroutine task adapters are enabled.
+    pub const fn async_adapters(&self) -> bool {
+        self.async_adapters
+    }
+
+    /// Enable checked value wrappers for flag enums with retained primitive members.
+    #[must_use]
+    pub const fn with_flag_enum_values(mut self, enabled: bool) -> Self {
+        self.flag_enum_values = enabled;
+        self
+    }
+
+    /// Whether flag enums use checked bit-value wrappers when their metadata is supported.
+    pub const fn flag_enum_values(&self) -> bool {
+        self.flag_enum_values
+    }
+
+    /// Enable checked wrappers for open integer and string enum values.
+    #[must_use]
+    pub const fn with_open_enum_values(mut self, enabled: bool) -> Self {
+        self.open_enum_values = enabled;
+        self
+    }
+
+    /// Whether open integer and string enum values use checked wrappers.
+    pub const fn open_enum_values(&self) -> bool {
+        self.open_enum_values
+    }
+
+    /// Resolve imported enum aliases to their canonical owner before typed-container lowering.
+    #[must_use]
+    pub const fn with_enum_alias_identity(mut self, enabled: bool) -> Self {
+        self.enum_alias_identity = enabled;
+        self
+    }
+
+    /// Whether imported enum aliases retain their canonical enum definition identity.
+    pub const fn enum_alias_identity(&self) -> bool {
+        self.enum_alias_identity
+    }
+
+    /// Preserve nested Python class owner paths and emit their companion namespace.
+    ///
+    /// Select this before live source registration so acquisition can retain nested
+    /// class declarations and capture their real owner paths.
+    #[must_use]
+    pub const fn with_nested_classes(mut self, enabled: bool) -> Self {
+        self.nested_classes = enabled;
+        self
+    }
+
+    /// Whether nested Python classes use the companion Rust namespace.
+    pub const fn nested_classes(&self) -> bool {
+        self.nested_classes
+    }
+
     pub(crate) fn identity(&self) -> Option<GenerationIdentity> {
-        self.call_builders.then_some(GenerationIdentity {
-            call_builders: true,
+        let type_families = self.type_families();
+        (self.call_builders || !type_families.is_empty()).then_some(GenerationIdentity {
+            call_builders: self.call_builders,
+            type_families,
         })
+    }
+
+    pub(crate) fn type_families(&self) -> std::collections::BTreeMap<&'static str, u32> {
+        let mut families = std::collections::BTreeMap::new();
+        if self.explicit_none {
+            families.insert("explicit_none", 1);
+        }
+        #[cfg(feature = "numpy")]
+        if self.typed_numpy {
+            families.insert("numpy_dtype_rank", 1);
+        }
+        if self.literal_unions {
+            families.insert("literal_unions", 1);
+        }
+        if self.overloads {
+            families.insert("overloads", 1);
+        }
+        if self.async_adapters {
+            families.insert("async_tasks", 1);
+        }
+
+        if self.flag_enum_values {
+            families.insert("flag_enum_values", 1);
+        }
+        if self.open_enum_values {
+            families.insert("open_enum_values", 1);
+        }
+        if self.enum_alias_identity {
+            families.insert("enum_alias_identity", 1);
+        }
+        if self.nested_classes {
+            families.insert("nested_classes", 1);
+        }
+        families
     }
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct GenerationIdentity {
     call_builders: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    type_families: std::collections::BTreeMap<&'static str, u32>,
 }
 
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
@@ -127,8 +301,31 @@ pub struct Codegen {
     /// A generation run has exactly one source adapter. Mixing live Python objects
     /// with external IR would apply one global import strategy to incompatible modules.
     source_mode: SourceMode,
+    late_explicit_none: bool,
+    late_typed_numpy: bool,
+    late_literal_unions: bool,
+    late_overloads: bool,
+    late_async_adapters: bool,
+    late_enum_alias_identity: bool,
+    late_flag_enum_values: bool,
+    late_open_enum_values: bool,
+    late_nested_classes: bool,
+    /// Validated canonical nested class owner paths for the current source graph.
+    nested_owners: crate::nested_metadata::NestedOwners,
     /// Raw external-IR state retained until terminal generation.
     external_ir_state: Option<crate::external_ir::ExternalIrState>,
+    /// Validated extension facts attached before external source registration.
+    external_ir_metadata: Option<crate::ExternalIrMetadata>,
+    /// Opted-in live enum value facts, kept outside the legacy model/hash graph.
+    enum_value_entries: std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    enum_value_observations:
+        std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    /// Requested live enum members examined across all source modules, including unsupported
+    /// groups, so a later group can be rejected before its member values are read.
+    enum_value_members_acquired: usize,
+    /// Correlated signatures retained by the static stub producer, outside legacy SchemaIr.
+    #[cfg(feature = "stubs")]
+    stub_overloads: Option<Vec<crate::stub::StubOverload>>,
     /// Exact bounded transport facts when an adapter can prove them.
     external_ir_source_context: Option<crate::source::ExternalIrSourceContext>,
     /// Discovery diagnostics are collected outside the parsed module tree so speculative
@@ -242,6 +439,11 @@ pub struct GenerationWork {
 
 impl Codegen {
     fn select_source_mode(&mut self, requested: SourceMode) -> Result<()> {
+        if requested == SourceMode::Live && self.external_ir_metadata.is_some() {
+            return Err(PyBindgenError::CodegenError(
+                "external IR metadata cannot be combined with live Python acquisition".into(),
+            ));
+        }
         match self.source_mode {
             SourceMode::Unset => {
                 self.source_mode = requested;
@@ -276,6 +478,52 @@ impl Codegen {
         } else {
             Ok(())
         }
+    }
+
+    fn retain_live_enum_observations(
+        &mut self,
+        observations: Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+    ) -> Result<()> {
+        let mut member_count = self
+            .enum_value_observations
+            .values()
+            .filter_map(|result| match result {
+                crate::live_enum_values::LiveEnumValuesResult::Recognized { entry, .. } => {
+                    Some(entry.members.len())
+                }
+                _ => None,
+            })
+            .sum::<usize>();
+        for (path, result) in observations {
+            if let crate::live_enum_values::LiveEnumValuesResult::OverLimit {
+                limit: crate::live_enum_values::EnumValueLimit::MemberCount,
+                observed,
+                maximum,
+            } = &result
+            {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "live enum value member count {observed} exceeds the total acquisition limit {maximum}"
+                )));
+            }
+            if let crate::live_enum_values::LiveEnumValuesResult::Recognized { entry, .. } = &result
+            {
+                member_count = member_count
+                    .checked_add(entry.members.len())
+                    .ok_or_else(|| {
+                        PyBindgenError::CodegenError("live enum member count overflow".into())
+                    })?;
+                if member_count > crate::enum_metadata::MAX_MEMBERS {
+                    return Err(PyBindgenError::CodegenError(format!(
+                        "live enum member count {member_count} exceeds the total acquisition limit {}",
+                        crate::enum_metadata::MAX_MEMBERS
+                    )));
+                }
+                self.enum_value_entries
+                    .insert(entry.path.clone(), entry.clone());
+            }
+            self.enum_value_observations.insert(path, result);
+        }
+        Ok(())
     }
 
     fn ensure_live_module_tree_available(&self, module: &Module) -> Result<()> {
@@ -326,9 +574,58 @@ impl Codegen {
         self
     }
 
+    /// Attach metadata associated with the complete external schema before registering it.
+    #[doc(hidden)]
+    pub fn with_external_ir_metadata(
+        mut self,
+        metadata: crate::ExternalIrMetadata,
+    ) -> Result<Self> {
+        if self.source_mode != SourceMode::Unset || self.external_ir_state.is_some() {
+            return Err(PyBindgenError::CodegenError(
+                "external IR metadata must be attached before source registration".into(),
+            ));
+        }
+        if self.external_ir_metadata.is_some() {
+            return Err(PyBindgenError::CodegenError(
+                "external IR metadata is already attached".into(),
+            ));
+        }
+        self.external_ir_metadata = Some(metadata);
+        Ok(self)
+    }
+
     /// Select additive emission policy without repeating source acquisition.
     #[must_use]
     pub fn with_generation_options(mut self, options: GenerationOptions) -> Self {
+        if self.source_mode == SourceMode::Live {
+            self.late_explicit_none = options.explicit_none;
+            self.late_typed_numpy = cfg!(feature = "numpy") && options.typed_numpy;
+            self.late_literal_unions = options.literal_unions;
+            self.late_overloads = options.overloads;
+            self.late_async_adapters = options.async_adapters;
+            self.annotation_facts
+                .set_async_normalization(options.async_adapters);
+            self.annotation_facts
+                .set_enum_alias_identity(options.enum_alias_identity);
+            self.late_enum_alias_identity |= options.enum_alias_identity;
+            self.late_flag_enum_values |= options.flag_enum_values;
+            self.late_open_enum_values |= options.open_enum_values;
+            self.late_nested_classes |=
+                self.generation_options.nested_classes || options.nested_classes;
+        } else if self.source_mode == SourceMode::Unset {
+            self.annotation_facts
+                .set_typed_numpy_normalization(cfg!(feature = "numpy") && options.typed_numpy);
+            self.annotation_facts
+                .set_literal_union_normalization(options.literal_unions);
+            self.annotation_facts
+                .set_overload_normalization(options.overloads);
+            self.annotation_facts
+                .set_async_normalization(options.async_adapters);
+            self.annotation_facts
+                .set_enum_alias_identity(options.enum_alias_identity);
+            self.annotation_facts
+                .set_nested_classes_enabled(options.nested_classes);
+        }
         self.generation_options = options;
         self
     }
@@ -350,6 +647,57 @@ impl Codegen {
         Ok(self)
     }
 
+    fn validate_generation_option_timing(&self) -> Result<()> {
+        if self.late_explicit_none {
+            return Err(PyBindgenError::CodegenError(
+                "explicit None observations must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_typed_numpy {
+            return Err(PyBindgenError::CodegenError(
+                "typed NumPy observations must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_literal_unions {
+            return Err(PyBindgenError::CodegenError(
+                "literal union observations must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_overloads {
+            return Err(PyBindgenError::CodegenError(
+                "overload inspection must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_async_adapters {
+            return Err(PyBindgenError::CodegenError(
+                "async adapter observations must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_enum_alias_identity {
+            return Err(PyBindgenError::CodegenError(
+                "enum alias identity observations must be enabled before source registration"
+                    .into(),
+            ));
+        }
+        if self.late_flag_enum_values || self.late_open_enum_values {
+            return Err(PyBindgenError::CodegenError(
+                "live enum value observations must be enabled before source registration".into(),
+            ));
+        }
+        if self.late_nested_classes {
+            return Err(PyBindgenError::CodegenError(
+                "nested classes must be enabled before source registration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn nested_classes_active(&self) -> bool {
+        self.generation_options.nested_classes()
+            || (self.source_mode == SourceMode::Live
+                && self.annotation_facts.nested_classes_enabled())
+    }
+
     /// Consume live input as bounded external IR with its capture manifest.
     ///
     /// Requires [`Self::with_capture`] before registration. Performs the selected
@@ -369,6 +717,7 @@ impl Codegen {
                 )
                 .into());
             }
+            self.validate_generation_option_timing()?;
             let options = self.capture_options.take().ok_or_else(|| {
                 PyBindgenError::CodegenError(
                     "capture observations must be enabled before registration".into(),
@@ -394,25 +743,63 @@ impl Codegen {
             let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
             let (runtime, packages) = crate::live_operation::with_session(policy, |session| {
                 if self.cfg.generate_dependencies {
-                    let acquired = session.discover_dependencies(
+                    let mut observations = Vec::new();
+                    let mut remaining_members = crate::enum_metadata::MAX_MEMBERS
+                        .saturating_sub(self.enum_value_members_acquired);
+                    let acquired = session.discover_dependencies_with_enum_values(
                         &self.cfg,
                         &self.modules,
                         &mut self.annotation_facts,
+                        &self.generation_options,
+                        &mut observations,
+                        &mut remaining_members,
                     )?;
+                    self.enum_value_members_acquired =
+                        crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                    self.retain_live_enum_observations(observations)?;
                     self.modules.extend(acquired.modules);
                     self.dependency_diagnostics.extend(acquired.diagnostics);
                 }
                 crate::syntax::capture::checkpoint(&budget)?;
                 session.capture_environment(options.distributions(), &budget)
             })?;
-            let projection = crate::syntax::capture::project_metered(
+            let nested_owners = if self.nested_classes_active() {
+                Some(
+                    crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(
+                        |error| {
+                            PyBindgenError::CodegenError(format!(
+                                "live nested class ownership is invalid: {error}"
+                            ))
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            let projection = crate::syntax::capture::project_metered_with_nested(
                 &self.modules,
                 &self.annotation_facts,
                 &self.cfg,
                 &self.dependency_diagnostics,
                 &budget,
+                cfg!(feature = "numpy") && self.generation_options.typed_numpy(),
+                self.generation_options.overloads(),
+                &self.enum_value_entries,
+                &self.enum_value_observations,
+                self.generation_options.flag_enum_values(),
+                self.generation_options.open_enum_values(),
+                self.generation_options.enum_alias_identity(),
+                nested_owners.as_ref(),
             )?;
-            crate::capture::finish(projection, self.cfg, options, runtime, packages, &budget)
+            crate::capture::finish(
+                projection,
+                self.cfg,
+                options,
+                runtime,
+                packages,
+                &budget,
+                &self.enum_value_entries,
+            )
         })();
         match &result {
             Ok(output) => {
@@ -510,8 +897,21 @@ impl Codegen {
         self.record_source_provenance("live:preloaded_module");
         let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
         crate::live_operation::with_preloaded(module, policy, |session| {
-            let parsed =
-                session.inspect_module(&self.cfg, module, None, &mut self.annotation_facts)?;
+            let mut observations = Vec::new();
+            let mut remaining_members =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let parsed = session.inspect_module_with_enum_values(
+                &self.cfg,
+                module,
+                None,
+                &mut self.annotation_facts,
+                &self.generation_options,
+                &mut observations,
+                &mut remaining_members,
+            )?;
+            self.enum_value_members_acquired =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })
     }
@@ -532,8 +932,20 @@ impl Codegen {
         crate::live_operation::with_session(policy, |session| {
             // Python may expose an imported module through an alias whose requested path
             // differs from `module.__name__` (for example, `os.path` -> `posixpath`).
-            let parsed =
-                session.import_module(&self.cfg, &expected_path, &mut self.annotation_facts)?;
+            let mut observations = Vec::new();
+            let mut remaining_members =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let parsed = session.import_module_with_enum_values(
+                &self.cfg,
+                &expected_path,
+                &mut self.annotation_facts,
+                &self.generation_options,
+                &mut observations,
+                &mut remaining_members,
+            )?;
+            self.enum_value_members_acquired =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })
     }
@@ -563,12 +975,21 @@ impl Codegen {
         let canonical_name = expected_path.to_py();
         let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
         let mut codegen = crate::live_operation::with_session(policy, |session| {
-            let parsed = session.execute_module(
+            let mut observations = Vec::new();
+            let mut remaining_members =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let parsed = session.execute_module_with_enum_values(
                 &self.cfg,
                 source_code,
                 &expected_path,
                 &mut self.annotation_facts,
+                &self.generation_options,
+                &mut observations,
+                &mut remaining_members,
             )?;
+            self.enum_value_members_acquired =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })?;
         codegen
@@ -614,6 +1035,54 @@ impl Codegen {
     /// [`Self::build`]. The engine crate itself still uses PyO3 types and build configuration.
     pub fn modules_from_ir(self, schema: SchemaIr) -> Result<Self> {
         self.register_external_ir(schema, None)
+    }
+
+    /// Register a statically acquired stub result while retaining its producer completeness,
+    /// source identities, and diagnostics in ordinary generation provenance.
+    #[cfg(feature = "stubs")]
+    pub fn modules_from_stub(self, output: crate::StubOutput) -> Result<Self> {
+        let (schema, diagnostics, complete, sources, overloads) = output.into_codegen_parts();
+        let mut codegen = self.modules_from_ir(schema)?;
+        if !overloads.is_empty() {
+            if codegen.stub_overloads.is_some() || codegen.external_ir_metadata.is_some() {
+                return Err(PyBindgenError::CodegenError(
+                    "static stub overload facts conflict with already attached overload metadata"
+                        .into(),
+                ));
+            }
+            codegen.stub_overloads = Some(overloads);
+        }
+        codegen.record_source_provenance("static_stub:producer");
+        for source in sources {
+            codegen.record_source_provenance(format!(
+                "static_stub:{}:sha256:{}:bytes:{}",
+                source.path(),
+                source.sha256(),
+                source.bytes(),
+            ));
+        }
+        for diagnostic in diagnostics {
+            let location = match (diagnostic.line(), diagnostic.column()) {
+                (Some(line), Some(column)) => format!(" at {line}:{column}"),
+                _ => String::new(),
+            };
+            let path = diagnostic.path().unwrap_or("static_stub");
+            codegen
+                .dependency_diagnostics
+                .push(crate::report::DomainDiagnostic::warning(
+                    diagnostic.code().to_owned(),
+                    path,
+                    format!("{}{}", diagnostic.message(), location),
+                ));
+        }
+        if !complete {
+            codegen.dependency_diagnostics.push(crate::report::DomainDiagnostic::warning(
+                "stub_source_incomplete",
+                "pyo3_bindgen.stub",
+                "static stub producer reported an incomplete source representation; generation of the supplied IR remains separate",
+            ));
+        }
+        Ok(codegen)
     }
 
     /// Register external IR together with exact bounded transport facts.
@@ -826,7 +1295,7 @@ impl Codegen {
         })
     }
 
-    /// Generate the semantic manifest and optional analysis from one selected emission.
+    /// Generate a semantic manifest and optional analysis from one selected emission.
     ///
     /// Requires selection before registration. Producer assessments remain separate from
     /// graph completeness. All serialization and precision checks precede returning this
@@ -1126,12 +1595,12 @@ impl Codegen {
         precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
         analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
     ) -> Result<crate::emission::EmittedBindings> {
-        let policy = policy.with_generation_options(self.generation_options.clone());
-        let policy = if let Some(selection) = &self.selection_request {
-            policy.with_selection(selection.clone())
-        } else {
-            policy
-        };
+        self.validate_generation_option_timing()?;
+        let mut policy = policy.with_generation_options(self.generation_options.clone());
+        let mut enum_value_entries = std::mem::take(&mut self.enum_value_entries);
+        if let Some(selection) = &self.selection_request {
+            policy = policy.with_selection(selection.clone());
+        }
         if policy.analysis()
             && self.source_mode == SourceMode::Live
             && !self.cfg.deduplicate_inherited_members
@@ -1167,6 +1636,8 @@ impl Codegen {
         let mut validation_lowering_passes = 0;
         let mut selection_inventory = None;
         let mut selection_enum_sources = Vec::new();
+        let mut selection_overload_groups = Vec::new();
+        let mut async_metadata_facts = None;
         if self.source_mode == SourceMode::ExternalIr {
             if let Some(state) = self.external_ir_state.take() {
                 let pending_modules = state.pending_module_count();
@@ -1178,19 +1649,396 @@ impl Codegen {
                     registrations,
                 );
                 let _entered = phase.enter();
-                budget.check_structure(ResourcePhase::Validation, state.resources()?)?;
+                let nested_owner_validation = if self.generation_options.nested_classes() {
+                    Some(
+                        crate::nested_metadata::derive_owner_map(state.schema()).map_err(
+                            |error| {
+                                PyBindgenError::CodegenError(format!(
+                                    "external IR nested class ownership is invalid: {error}"
+                                ))
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
+                budget.check_structure(
+                    ResourcePhase::Validation,
+                    state.resources_with_nested(nested_owner_validation.as_ref())?,
+                )?;
                 budget.checkpoint_wall(ResourcePhase::Validation)?;
                 budget.checkpoint_peak_rss_delta(ResourcePhase::Validation)?;
+                let derived_nested_owner_nodes = nested_owner_validation
+                    .as_ref()
+                    .map_or(0, |validation| validation.model_nodes);
+                if let Some(metadata) = self.external_ir_metadata.take() {
+                    let enabled = self.generation_options.overloads();
+                    let matches_schema = metadata.matches_schema(state.schema());
+                    let status = if matches_schema {
+                        metadata.status(crate::MetadataFamily::Overloads)
+                    } else {
+                        crate::MetadataStatus::SchemaMismatch
+                    };
+                    let async_enabled = self.generation_options.async_adapters();
+                    let async_status = if matches_schema {
+                        metadata.status(crate::MetadataFamily::Async)
+                    } else {
+                        crate::MetadataStatus::SchemaMismatch
+                    };
+                    let enum_values_status = if metadata.matches_schema(state.schema()) {
+                        metadata.status(crate::MetadataFamily::EnumValues)
+                    } else {
+                        crate::MetadataStatus::SchemaMismatch
+                    };
+                    let enum_values_enabled = self.generation_options.flag_enum_values()
+                        || self.generation_options.open_enum_values();
+                    if enum_values_enabled
+                        && !matches!(
+                            enum_values_status,
+                            crate::MetadataStatus::Absent | crate::MetadataStatus::Recognized
+                        )
+                    {
+                        return Err(PyBindgenError::CodegenError(format!(
+                            "requested enum-value metadata is {enum_values_status:?} for the terminal SchemaIr"
+                        )));
+                    }
+                    if !enum_values_enabled
+                        && !matches!(
+                            enum_values_status,
+                            crate::MetadataStatus::Absent | crate::MetadataStatus::Recognized
+                        )
+                    {
+                        self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                            "enum_values_unconsumed",
+                            "pyo3_bindgen.enum_values",
+                            format!(
+                                "enum-value metadata is {enum_values_status:?} and was not consumed because enum-value generation is disabled"
+                            ),
+                        ));
+                    }
+                    if metadata.matches_schema(state.schema()) {
+                        if let Some(facts) = metadata.enum_facts() {
+                            for entry in &facts.entries {
+                                let enabled = match &entry.family {
+                                    crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                                        self.generation_options.flag_enum_values()
+                                    }
+                                    crate::enum_metadata::EnumFamily::OpenInteger
+                                    | crate::enum_metadata::EnumFamily::OpenString => {
+                                        self.generation_options.open_enum_values()
+                                    }
+                                };
+                                if enabled {
+                                    enum_value_entries.insert(entry.path.clone(), entry.clone());
+                                }
+                            }
+                        }
+                    }
+                    if enabled
+                        && matches!(
+                            status,
+                            crate::MetadataStatus::Invalid | crate::MetadataStatus::SchemaMismatch
+                        )
+                    {
+                        return Err(PyBindgenError::CodegenError(format!(
+                            "requested overload metadata is {status:?} for the terminal SchemaIr"
+                        )));
+                    }
+                    if async_enabled
+                        && matches!(
+                            async_status,
+                            crate::MetadataStatus::Invalid | crate::MetadataStatus::SchemaMismatch
+                        )
+                    {
+                        return Err(PyBindgenError::CodegenError(format!(
+                            "requested async metadata is {async_status:?} for the terminal SchemaIr"
+                        )));
+                    }
+                    if async_enabled && async_status == crate::MetadataStatus::Recognized {
+                        async_metadata_facts = metadata.async_facts().cloned();
+                    }
+                    let nested_enabled = self.generation_options.nested_classes();
+                    let nested_status = if metadata.matches_schema(state.schema()) {
+                        metadata.status(crate::MetadataFamily::NestedClasses)
+                    } else {
+                        crate::MetadataStatus::SchemaMismatch
+                    };
+                    if nested_enabled
+                        && !matches!(
+                            nested_status,
+                            crate::MetadataStatus::Absent | crate::MetadataStatus::Recognized
+                        )
+                    {
+                        return Err(PyBindgenError::CodegenError(format!(
+                            "requested nested-class metadata is {nested_status:?} for the terminal SchemaIr"
+                        )));
+                    }
+                    if !nested_enabled && nested_status != crate::MetadataStatus::Absent {
+                        self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                            "nested_metadata_unconsumed",
+                            crate::nested_metadata::EXTENSION_NAME,
+                            format!(
+                                "nested-class metadata was not consumed because nested classes are disabled (status {nested_status:?})"
+                            ),
+                        ));
+                    }
+                    let merged_overloads =
+                        if status == crate::MetadataStatus::Recognized {
+                            if let Some(facts) = metadata.overload_facts() {
+                                Some(match (&facts.universal, &facts.stub) {
+                                (Some(universal), Some(stub)) => universal.union(stub),
+                                (Some(universal), None) => Ok(universal.clone()),
+                                (None, Some(stub)) => Ok(stub.clone()),
+                                (None, None) => {
+                                    return Err(PyBindgenError::CodegenError(
+                                        "recognized overload metadata has no family facts".into(),
+                                    ));
+                                }
+                            }
+                            .map_err(|error| {
+                                PyBindgenError::CodegenError(format!(
+                                    "recognized overload metadata could not be merged: {error}"
+                                ))
+                            })?)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let source_metadata_nodes = metadata.model_nodes().ok_or_else(|| {
+                        PyBindgenError::CodegenError(
+                            "external metadata model node count overflow".into(),
+                        )
+                    })?;
+                    let merged_overload_nodes = match &merged_overloads {
+                        Some(overloads) => overloads.model_nodes().ok_or_else(|| {
+                            PyBindgenError::CodegenError(
+                                "merged overload metadata model node count overflow".into(),
+                            )
+                        })?,
+                        None => 0,
+                    };
+                    let derived_nested_nodes =
+                        if nested_enabled && nested_status != crate::MetadataStatus::Recognized {
+                            derived_nested_owner_nodes
+                        } else {
+                            0
+                        };
+                    let metadata_nodes = source_metadata_nodes
+                        .checked_add(merged_overload_nodes)
+                        .and_then(|nodes| nodes.checked_add(derived_nested_nodes))
+                        .ok_or_else(|| {
+                            PyBindgenError::CodegenError(
+                                "external metadata model node count overflow".into(),
+                            )
+                        })?;
+                    let metadata_total = state
+                        .resources()?
+                        .model_nodes
+                        .checked_add(metadata_nodes)
+                        .ok_or_else(|| {
+                            PyBindgenError::CodegenError(
+                                "external metadata model node count overflow".into(),
+                            )
+                        })?;
+                    budget.check_whole_resource(
+                        crate::ResourceKind::ModelNodes,
+                        ResourcePhase::Validation,
+                        metadata_total as u128,
+                    )?;
+                    let overload_depth = metadata.overload_recursion_depth().ok_or_else(|| {
+                        PyBindgenError::CodegenError(
+                            "external overload recursion depth overflow".into(),
+                        )
+                    })?;
+                    budget.check_whole_resource(
+                        crate::ResourceKind::RecursionDepth,
+                        ResourcePhase::Validation,
+                        state.resources()?.recursion_depth.max(overload_depth) as u128,
+                    )?;
+                    if status == crate::MetadataStatus::Recognized {
+                        if let Some(overloads) = &merged_overloads {
+                            match overloads.validate_against(state.schema()) {
+                                Ok(resolved) if enabled => {
+                                    selection_overload_groups.extend(resolved.iter().cloned());
+                                    let unresolved = resolved
+                                        .iter()
+                                        .filter(|group| group.kind.is_none())
+                                        .count();
+                                    let groups = crate::overload::lower_for_emission(
+                                        &self.cfg,
+                                        state.schema(),
+                                        &resolved,
+                                        &mut self.annotation_facts,
+                                    )?;
+                                    if unresolved > 0 {
+                                        self.dependency_diagnostics.push(
+                                            DomainDiagnostic::warning(
+                                                "overload_unconsumed",
+                                                "pyo3_bindgen.overloads",
+                                                format!(
+                                                    "{unresolved} legacy class-owned overload group(s) lack a callable kind and remain unconsumed"
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    policy = policy.clone().with_overload_groups(groups);
+                                }
+                                Ok(resolved) => {
+                                    selection_overload_groups.extend(resolved.iter().cloned());
+                                    let count = resolved.len();
+                                    if count > 0 {
+                                        self.dependency_diagnostics.push(
+                                            DomainDiagnostic::warning(
+                                                "overload_unconsumed",
+                                                "pyo3_bindgen.overloads",
+                                                format!(
+                                                    "{count} recognized overload group(s) were not emitted because overload generation is disabled"
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(error) if enabled => {
+                                    return Err(PyBindgenError::CodegenError(format!(
+                                        "requested overload metadata is invalid for the terminal SchemaIr: {error}"
+                                    )));
+                                }
+                                Err(error) => {
+                                    self.dependency_diagnostics.push(
+                                        DomainDiagnostic::warning(
+                                            "overload_unconsumed",
+                                            "pyo3_bindgen.overloads",
+                                            format!(
+                                                "recognized overload metadata was not emitted because it does not match the terminal SchemaIr: {error}"
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    } else if status != crate::MetadataStatus::Absent {
+                        self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                            "overload_unconsumed",
+                            "pyo3_bindgen.overloads",
+                            format!(
+                                "overload metadata was not emitted because its status is {status:?}"
+                            ),
+                        ));
+                    }
+                } else if derived_nested_owner_nodes > 0 {
+                    let model_nodes = state
+                        .resources()?
+                        .model_nodes
+                        .checked_add(derived_nested_owner_nodes)
+                        .ok_or_else(|| {
+                            PyBindgenError::CodegenError(
+                                "external nested-class model node count overflow".into(),
+                            )
+                        })?;
+                    budget.check_whole_resource(
+                        crate::ResourceKind::ModelNodes,
+                        ResourcePhase::Validation,
+                        model_nodes as u128,
+                    )?;
+                }
+                #[cfg(feature = "stubs")]
+                if let Some(stub_groups) = self.stub_overloads.take() {
+                    if !stub_groups.is_empty() {
+                        let resolved = crate::overload::OverloadMetadata::resolve_stub_groups(
+                            state.schema(),
+                            &stub_groups,
+                        )
+                        .map_err(|error| {
+                            PyBindgenError::CodegenError(format!(
+                                "static stub overload metadata is invalid for its SchemaIr: {error}"
+                            ))
+                        })?;
+                        selection_overload_groups.extend(resolved.iter().cloned());
+                        let (overload_nodes, overload_depth) =
+                            crate::overload::resolved_resource_shape(&resolved).ok_or_else(
+                                || {
+                                    PyBindgenError::CodegenError(
+                                        "static stub overload resource shape overflow".into(),
+                                    )
+                                },
+                            )?;
+                        let total_nodes = state
+                            .resources()?
+                            .model_nodes
+                            .checked_add(overload_nodes)
+                            .ok_or_else(|| {
+                                PyBindgenError::CodegenError(
+                                    "static stub overload model node count overflow".into(),
+                                )
+                            })?;
+                        budget.check_whole_resource(
+                            crate::ResourceKind::ModelNodes,
+                            ResourcePhase::Validation,
+                            total_nodes as u128,
+                        )?;
+                        budget.check_whole_resource(
+                            crate::ResourceKind::RecursionDepth,
+                            ResourcePhase::Validation,
+                            state.resources()?.recursion_depth.max(overload_depth) as u128,
+                        )?;
+                        let unresolved =
+                            resolved.iter().filter(|group| group.kind.is_none()).count();
+                        if self.generation_options.overloads() {
+                            let groups = crate::overload::lower_for_emission(
+                                &self.cfg,
+                                state.schema(),
+                                &resolved,
+                                &mut self.annotation_facts,
+                            )?;
+                            policy = policy.clone().with_overload_groups(groups);
+                            if unresolved > 0 {
+                                self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                                    "overload_unconsumed",
+                                    "pyo3_bindgen.overloads",
+                                    format!(
+                                        "{unresolved} legacy class-owned overload group(s) lack a callable kind and remain unconsumed"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                                "overload_unconsumed",
+                                "pyo3_bindgen.overloads",
+                                format!(
+                                    "{} recognized static stub overload group(s) were not emitted because overload generation is disabled",
+                                    resolved.len()
+                                ),
+                            ));
+                        }
+                    }
+                }
                 let finish = if self.selection_request.is_some() {
-                    let (finish, (inventory, enum_sources)) = state.finish_observed_fallible(
+                    let (finish, (inventory, enum_sources)) = state.finish_observed_fallible_with_metadata(
                         &self.cfg,
                         true,
+                        &self.generation_options,
+                        async_metadata_facts.as_ref(),
+                        &enum_value_entries,
                         |validated| {
                             let mut meter = crate::selection::meter::SelectionMeter::new(
                                 &budget, ResourcePhase::Validation,
                             );
-                            let inventory = crate::selection::source::SourceInventory::from_validated_metered(
-                                validated, &mut meter,
+                            let mut inventory = crate::selection::source::SourceInventory::from_validated_metered(
+                                validated.clone(), &mut meter,
+                            ).map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                            inventory.add_overload_groups(
+                                &selection_overload_groups,
+                                self.generation_options.overloads(),
+                                &mut meter,
+                            ).map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                            inventory.add_async_metadata(
+                                async_metadata_facts.as_ref(),
+                                validated.schema(),
+                                self.generation_options.async_adapters(),
+                                self.generation_options.enum_alias_identity(),
+                                &mut meter,
                             ).map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
                             let enum_sources = crate::selection::enum_facts::EnumSourceFacts::from_validated(validated, &budget)?;
                             Ok((inventory, enum_sources))
@@ -1200,8 +2048,18 @@ impl Codegen {
                     selection_enum_sources = enum_sources;
                     finish
                 } else {
-                    state.finish(&self.cfg)?
+                    state
+                        .finish_observed_fallible_with_metadata(
+                            &self.cfg,
+                            false,
+                            &self.generation_options,
+                            async_metadata_facts.as_ref(),
+                            &enum_value_entries,
+                            |_| Ok(()),
+                        )?
+                        .0
                 };
+                self.nested_owners = finish.nested_owners.clone();
                 validation_lowering_passes += finish.validation_lowering_passes;
                 tracing::debug!(
                     pending_modules,
@@ -1210,8 +2068,20 @@ impl Codegen {
                     validation_lowering_passes = finish.validation_lowering_passes,
                     "external IR graph validated and lowered"
                 );
-                self.modules = finish.modules;
-                self.annotation_facts = finish.annotations;
+                let mut finished_modules = finish.modules;
+                crate::nested_metadata::assign_companion_paths(
+                    &mut finished_modules,
+                    &self.nested_owners,
+                )
+                .map_err(|error| {
+                    PyBindgenError::CodegenError(format!(
+                        "external IR nested class Rust namespace could not be allocated: {error}"
+                    ))
+                })?;
+                self.modules = finished_modules;
+                let mut finished_annotations = finish.annotations;
+                finished_annotations.merge_overload_family_facts(&self.annotation_facts);
+                self.annotation_facts = finished_annotations;
                 budget.checkpoint_wall(ResourcePhase::Lowering)?;
                 budget.checkpoint_peak_rss_delta(ResourcePhase::Lowering)?;
             }
@@ -1275,11 +2145,20 @@ impl Codegen {
                                 phase = "dependency_discovery",
                             );
                             let _phase = dependency_span.enter();
-                            let acquired = session.discover_dependencies(
+                            let mut observations = Vec::new();
+                            let mut remaining_members = crate::enum_metadata::MAX_MEMBERS
+                                .saturating_sub(self.enum_value_members_acquired);
+                            let acquired = session.discover_dependencies_with_enum_values(
                                 &config,
                                 &modules,
                                 &mut self.annotation_facts,
+                                &self.generation_options,
+                                &mut observations,
+                                &mut remaining_members,
                             )?;
+                            self.enum_value_members_acquired =
+                                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                            self.retain_live_enum_observations(observations)?;
                             modules.extend(acquired.modules);
                             self.dependency_diagnostics.extend(acquired.diagnostics);
                         }
@@ -1289,8 +2168,30 @@ impl Codegen {
                 (parents, Some(prefixes), metadata)
             }
         };
+        enum_value_entries.extend(std::mem::take(&mut self.enum_value_entries));
+        policy = policy.with_enum_values(
+            enum_value_entries.clone(),
+            self.enum_value_observations.clone(),
+        );
+        if source_kind == SourceKind::Live && self.nested_classes_active() {
+            self.nested_owners =
+                crate::nested_metadata::derive_live_owner_map(&modules).map_err(|error| {
+                    PyBindgenError::CodegenError(format!(
+                        "live nested class ownership is invalid: {error}"
+                    ))
+                })?;
+            crate::nested_metadata::assign_companion_paths(&mut modules, &self.nested_owners)
+                .map_err(|error| {
+                    PyBindgenError::CodegenError(format!(
+                        "live nested class Rust namespace could not be allocated: {error}"
+                    ))
+                })?;
+        }
         budget.checkpoint_wall(ResourcePhase::Registration)?;
         budget.checkpoint_peak_rss_delta(ResourcePhase::Registration)?;
+        if source_kind == SourceKind::Live && !self.generation_options.overloads() {
+            self.annotation_facts.discard_overload_family_facts();
+        }
         let normalized = {
             let phase =
                 tracing::debug_span!("pyo3_bindgen.generate.phase", phase = "normalization",);
@@ -1305,6 +2206,18 @@ impl Codegen {
             };
             normalize(input, &budget)?
         };
+        if source_kind == SourceKind::Live && policy.generation_options().overloads() {
+            let groups = normalized
+                .primary()
+                .graph()
+                .annotations()
+                .overload_emission_groups()
+                .to_vec();
+            if !groups.is_empty() {
+                policy =
+                    policy.with_overload_groups(crate::overload::OverloadEmissionMap { groups });
+            }
+        }
         let selected_operation_id = self
             .selection_request
             .as_ref()
@@ -1316,18 +2229,23 @@ impl Codegen {
                     policy.generation_options(),
                     request,
                     &budget,
+                    policy.enum_values(),
                 )
             })
             .transpose()?;
         let operation_id = if let Some(selected) = selected_operation_id {
             selected
-        } else if policy.analysis() || policy.generation_options().call_builders() {
+        } else if policy.analysis()
+            || policy.generation_options().call_builders()
+            || !policy.generation_options().type_families().is_empty()
+        {
             crate::operation::OperationId::for_graph_with_analysis(
                 normalized.primary().graph(),
                 &config,
                 policy.precision().map(|value| value.as_ref()),
                 policy.generation_options(),
                 &budget,
+                policy.enum_values(),
             )?
         } else {
             crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?
@@ -1345,6 +2263,20 @@ impl Codegen {
                 model_nodes: resources.model_nodes.max(flat.model_nodes),
             };
         }
+        let enum_value_nodes = enum_value_entries
+            .values()
+            .try_fold(0usize, |total, entry| {
+                total.checked_add(entry.members.len())
+            })
+            .ok_or_else(|| {
+                PyBindgenError::CodegenError("enum value member count overflow".into())
+            })?;
+        resources.model_nodes = resources
+            .model_nodes
+            .checked_add(enum_value_nodes)
+            .ok_or_else(|| {
+                PyBindgenError::CodegenError("enum value model node count overflow".into())
+            })?;
         budget.check_structure(ResourcePhase::Normalization, resources)?;
         budget.checkpoint_wall(ResourcePhase::Normalization)?;
         budget.checkpoint_peak_rss_delta(ResourcePhase::Normalization)?;
@@ -1492,6 +2424,7 @@ impl Codegen {
                             kind: source,
                             capture_ownership: emitted.decisions.annotations.captures_ownership(),
                             call_builders: policy.generation_options().call_builders(),
+                            type_families: policy.generation_options().type_families(),
                         },
                         maximum,
                         &budget,
@@ -1738,18 +2671,50 @@ impl Codegen {
         )?;
         if self.cfg.generate_dependencies {
             let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
+            let mut observations = Vec::new();
+            let mut remaining_members =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
             let acquired = crate::live_operation::with_session(policy, |session| {
-                session.discover_dependencies(&self.cfg, &self.modules, &mut self.annotation_facts)
+                session.discover_dependencies_with_enum_values(
+                    &self.cfg,
+                    &self.modules,
+                    &mut self.annotation_facts,
+                    &self.generation_options,
+                    &mut observations,
+                    &mut remaining_members,
+                )
             })?;
+            self.enum_value_members_acquired =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            self.retain_live_enum_observations(observations)?;
             self.modules.extend(acquired.modules);
             self.dependency_diagnostics.extend(acquired.diagnostics);
         }
-        crate::syntax::capture::project_metered(
+        let nested_owners = if self.nested_classes_active() {
+            Some(
+                crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
+                    PyBindgenError::CodegenError(format!(
+                        "live nested class ownership is invalid: {error}"
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        crate::syntax::capture::project_metered_with_nested(
             &self.modules,
             &self.annotation_facts,
             &self.cfg,
             &self.dependency_diagnostics,
             &budget,
+            cfg!(feature = "numpy") && self.generation_options.typed_numpy(),
+            self.generation_options.overloads(),
+            &self.enum_value_entries,
+            &self.enum_value_observations,
+            self.generation_options.flag_enum_values(),
+            self.generation_options.open_enum_values(),
+            self.generation_options.enum_alias_identity(),
+            nested_owners.as_ref(),
         )
     }
 }
@@ -1775,6 +2740,9 @@ mod tests {
         AnnotationObservation::Declared {
             form: AnnotationForm::Text,
             spelling: Some(spelling.to_owned()),
+            typed_numpy_spelling: None,
+            literal_union_spelling: None,
+            literal_union_fallback: None,
             outcome: AnnotationOutcome::Parsed,
             parse_facts: crate::annotation::ParseFacts::default(),
         }
@@ -2168,6 +3136,9 @@ mod tests {
             AnnotationObservation::Declared {
                 form: AnnotationForm::Text,
                 spelling: Some("typing.Any".to_owned()),
+                typed_numpy_spelling: None,
+                literal_union_spelling: None,
+                literal_union_fallback: None,
                 outcome: AnnotationOutcome::Parsed,
                 parse_facts: {
                     let mut facts = crate::annotation::ParseFacts::default();
@@ -2225,7 +3196,7 @@ mod tests {
             .annotation_facts
             .callable("annotation_eager.signatureless", CallableKind::Function);
         assert!(!unavailable.signature_readable);
-        assert!(unavailable.parameters.is_empty());
+        assert_eq!((unavailable.parameters).len(), 0);
         assert_eq!(
             unavailable.return_annotation,
             AnnotationObservation::Unreadable
@@ -2291,7 +3262,7 @@ mod tests {
             ("annotation_bindings.Owner.ambiguous", CallableKind::Method),
         ] {
             let replaced = codegen.annotation_facts.callable(path, kind);
-            assert!(!replaced.parameters.is_empty());
+            assert_ne!((replaced.parameters).len(), 0);
             assert_eq!(replaced.bindings.len(), 2);
             assert!(
                 replaced
@@ -2325,6 +3296,9 @@ mod tests {
             AnnotationObservation::Declared {
                 form: AnnotationForm::Text,
                 spelling: Some("int".to_owned()),
+                typed_numpy_spelling: None,
+                literal_union_spelling: None,
+                literal_union_fallback: None,
                 outcome: AnnotationOutcome::NotLowered,
                 parse_facts: crate::annotation::ParseFacts::default(),
             },
@@ -2337,6 +3311,9 @@ mod tests {
             AnnotationObservation::Declared {
                 form: AnnotationForm::Text,
                 spelling: Some("compatibility_alias.Renamed".to_owned()),
+                typed_numpy_spelling: None,
+                literal_union_spelling: None,
+                literal_union_fallback: None,
                 outcome: AnnotationOutcome::Parsed,
                 parse_facts: crate::annotation::ParseFacts::default(),
             },
@@ -2539,7 +3516,7 @@ mod tests {
     /// (say) 6 KB flips the "strict size win" decision for marginal generations.
     #[test]
     fn root_support_cost_matches_the_emitted_root_block() {
-        let tokens = crate::syntax::class::generate_root_trait();
+        let tokens = crate::syntax::class::generate_root_trait(false);
         let file: syn::File =
             syn::parse2(tokens).expect("the root-support block must parse as a Rust file");
         let measured = prettyplease::unparse(&file).len() as i64;

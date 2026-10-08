@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
@@ -135,6 +136,7 @@ pub(crate) fn finish(
     runtime: CaptureRuntime,
     packages: Vec<CapturePackage>,
     budget: &BudgetTracker,
+    enum_value_entries: &BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
 ) -> Result<CaptureOutput, CaptureFailure> {
     let assessment = CaptureAssessment {
         discovery: projection.discovery,
@@ -176,15 +178,271 @@ pub(crate) fn finish(
     struct Extensions<'a> {
         #[serde(rename = "pyo3_bindgen.capture")]
         capture: &'a CaptureManifest,
+        #[serde(
+            rename = "pyo3_bindgen.overloads",
+            skip_serializing_if = "Option::is_none"
+        )]
+        overloads: Option<OverloadManifest<'a>>,
+        #[serde(rename = "pyo3_bindgen.async", skip_serializing_if = "Option::is_none")]
+        asynchronous: Option<AsyncManifest<'a>>,
+        #[serde(
+            rename = "pyo3_bindgen.enum_values",
+            skip_serializing_if = "Option::is_none"
+        )]
+        enum_values: Option<EnumValuesManifest<'a>>,
+        #[serde(
+            rename = "pyo3_bindgen.nested_classes",
+            skip_serializing_if = "Option::is_none"
+        )]
+        nested_classes: Option<NestedManifest<'a>>,
+    }
+    #[derive(Serialize)]
+    struct AsyncManifest<'a> {
+        schema: SchemaIdentity,
+        callables: Vec<AsyncRecord<'a>>,
+    }
+    #[derive(Serialize)]
+    struct AsyncRecord<'a> {
+        path: &'a str,
+        role: crate::async_metadata::AsyncRole,
+        kind: &'static str,
+        awaited_return: &'a Option<String>,
+    }
+    #[derive(Serialize)]
+    struct OverloadGroup<'a> {
+        path: &'a str,
+        kind: &'a crate::schema::FunctionKindIr,
+        signatures: Vec<OverloadSignature<'a>>,
+    }
+    #[derive(Serialize)]
+    struct OverloadSignature<'a> {
+        parameters: Vec<OverloadParameter<'a>>,
+        return_type: &'a str,
+    }
+    #[derive(Serialize)]
+    struct OverloadParameter<'a> {
+        name: &'a str,
+        kind: &'static str,
+        annotation: &'a str,
+        has_default: bool,
+    }
+    #[derive(Serialize)]
+    struct OverloadManifest<'a> {
+        schema_identity: SchemaIdentity,
+        groups: &'a [OverloadGroup<'a>],
+    }
+    #[derive(Serialize)]
+    struct NestedOwner<'a> {
+        class_path: &'a str,
+        owner_class_path: &'a str,
+    }
+    #[derive(Serialize)]
+    struct NestedManifest<'a> {
+        schema_identity: SchemaIdentity,
+        owners: Vec<NestedOwner<'a>>,
     }
     #[derive(Serialize)]
     struct Envelope<'a> {
         schema: &'a SchemaIr,
         extensions: Extensions<'a>,
     }
+    #[derive(Serialize)]
+    struct EnumValuesManifest<'a> {
+        schema_identity: SchemaIdentity,
+        enums: Vec<EnumValueRecord<'a>>,
+    }
+    #[derive(Serialize)]
+    struct EnumValueRecord<'a> {
+        path: &'a str,
+        family: &'static str,
+        storage: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class_kind: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        boundary: Option<&'static str>,
+        members: Vec<EnumValueMember<'a>>,
+    }
+    #[derive(Serialize)]
+    struct EnumValueMember<'a> {
+        name: &'a str,
+        value: WireEnumValue<'a>,
+        alias_of: Option<&'a str>,
+    }
+    struct WireEnumValue<'a>(&'a crate::enum_metadata::EnumValue);
+    impl Serialize for WireEnumValue<'_> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            use crate::enum_metadata::EnumValue;
+            match self.0 {
+                EnumValue::Integer {
+                    negative: false,
+                    magnitude,
+                } => serializer.serialize_str(&magnitude.to_string()),
+                EnumValue::Integer {
+                    negative: true,
+                    magnitude,
+                } => serializer.serialize_str(&format!("-{magnitude}")),
+                EnumValue::String(value) => serializer.serialize_str(value),
+            }
+        }
+    }
+    impl<'a> EnumValueRecord<'a> {
+        fn from_entry(entry: &'a crate::enum_metadata::EnumValueEntry) -> Self {
+            use crate::enum_metadata::{EnumFamily, EnumStorage, FlagBoundary, FlagClassKind};
+            let (family, class_kind, boundary) = match &entry.family {
+                EnumFamily::FlagBits {
+                    class_kind,
+                    boundary,
+                } => (
+                    "flag_bits",
+                    Some(match class_kind {
+                        FlagClassKind::Flag => "Flag",
+                        FlagClassKind::IntFlag => "IntFlag",
+                    }),
+                    Some(match boundary {
+                        FlagBoundary::Legacy => "legacy",
+                        FlagBoundary::Strict => "strict",
+                        FlagBoundary::Conform => "conform",
+                        FlagBoundary::Eject => "eject",
+                        FlagBoundary::Keep => "keep",
+                    }),
+                ),
+                EnumFamily::OpenInteger => ("open_integer", None, None),
+                EnumFamily::OpenString => ("open_string", None, None),
+            };
+            Self {
+                path: &entry.path,
+                family,
+                storage: match entry.storage {
+                    EnumStorage::U64 => "u64",
+                    EnumStorage::I64 => "i64",
+                    EnumStorage::String => "string",
+                },
+                class_kind,
+                boundary,
+                members: entry
+                    .members
+                    .iter()
+                    .map(|member| EnumValueMember {
+                        name: &member.name,
+                        value: WireEnumValue(&member.value),
+                        alias_of: member.alias_of.as_deref(),
+                    })
+                    .collect(),
+            }
+        }
+    }
+    let overload_groups = projection.overloads.as_ref().map(|groups| {
+        groups
+            .iter()
+            .map(|group| OverloadGroup {
+                path: &group.path,
+                kind: &group.kind,
+                signatures: group
+                    .signatures
+                    .iter()
+                    .map(|signature| OverloadSignature {
+                        parameters: signature
+                            .parameters
+                            .iter()
+                            .map(|parameter| OverloadParameter {
+                                name: &parameter.name,
+                                kind: match parameter.kind {
+                                    crate::schema::ParameterKindIr::PositionalOnly => {
+                                        "positional_only"
+                                    }
+                                    crate::schema::ParameterKindIr::PositionalOrKeyword => {
+                                        "positional_or_keyword"
+                                    }
+                                    crate::schema::ParameterKindIr::VarPositional => {
+                                        "var_positional"
+                                    }
+                                    crate::schema::ParameterKindIr::KeywordOnly => "keyword_only",
+                                    crate::schema::ParameterKindIr::VarKeyword => "var_keyword",
+                                },
+                                annotation: &parameter.annotation,
+                                has_default: parameter.has_default,
+                            })
+                            .collect(),
+                        return_type: &signature.return_type,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>()
+    });
+    let async_metadata = projection
+        .async_callables
+        .as_ref()
+        .map(|callables| AsyncManifest {
+            schema: manifest.schema.clone(),
+            callables: callables
+                .iter()
+                .map(|callable| AsyncRecord {
+                    path: &callable.path,
+                    role: callable.role,
+                    kind: "coroutine",
+                    awaited_return: &callable.awaited_return,
+                })
+                .collect(),
+        });
+    let mut projected_enums = Vec::new();
+    let mut pending = projection.schema.modules.iter().collect::<Vec<_>>();
+    while let Some(module) = pending.pop() {
+        projected_enums.extend(module.enums.iter());
+        pending.extend(module.submodules.iter());
+    }
+    projected_enums.sort_by(|left, right| left.name.cmp(&right.name));
+    let enum_value_records = projected_enums
+        .iter()
+        .filter_map(|ir| {
+            enum_value_entries.get(&ir.name).filter(|entry| {
+                entry.path == ir.name
+                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                    && match &entry.family {
+                        crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                            ir.is_flag && !ir.is_open && !ir.string_backed && !ir.plain_mirror
+                        }
+                        crate::enum_metadata::EnumFamily::OpenInteger => {
+                            ir.is_open && !ir.is_flag && !ir.string_backed && !ir.plain_mirror
+                        }
+                        crate::enum_metadata::EnumFamily::OpenString => {
+                            ir.is_open && !ir.is_flag && ir.string_backed && !ir.plain_mirror
+                        }
+                    }
+            })
+        })
+        .map(EnumValueRecord::from_entry)
+        .collect::<Vec<_>>();
+    let enum_values = (!enum_value_records.is_empty()).then(|| EnumValuesManifest {
+        schema_identity: manifest.schema.clone(),
+        enums: enum_value_records,
+    });
     let envelope = Envelope {
         schema: &projection.schema,
-        extensions: Extensions { capture: &manifest },
+        extensions: Extensions {
+            capture: &manifest,
+            overloads: overload_groups.as_deref().map(|groups| OverloadManifest {
+                schema_identity: manifest.schema.clone(),
+                groups,
+            }),
+            asynchronous: async_metadata,
+            enum_values,
+            nested_classes: projection
+                .nested_owners
+                .as_ref()
+                .map(|owners| NestedManifest {
+                    schema_identity: manifest.schema.clone(),
+                    owners: owners
+                        .iter()
+                        .map(|(class_path, owner_class_path)| NestedOwner {
+                            class_path,
+                            owner_class_path,
+                        })
+                        .collect(),
+                }),
+        },
     };
     let mut sink = Sink::new(true, options.max_bytes, budget);
     if let Err(inner) = sink.serialize(&envelope, true) {

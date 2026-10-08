@@ -28,6 +28,7 @@ enum WirePrecisionPositionKind {
     Getter,
     Setter,
     SetterResult,
+    AwaitedReturn,
     TypeAlias,
 }
 
@@ -97,6 +98,7 @@ fn position_kind_value(kind: &PositionKind) -> WirePrecisionPositionKind {
         PositionKind::Getter => WirePrecisionPositionKind::Getter,
         PositionKind::Setter => WirePrecisionPositionKind::Setter,
         PositionKind::SetterResult => WirePrecisionPositionKind::SetterResult,
+        PositionKind::AwaitedReturn => WirePrecisionPositionKind::AwaitedReturn,
         PositionKind::TypeAlias => WirePrecisionPositionKind::TypeAlias,
     }
 }
@@ -274,6 +276,7 @@ mod tests {
                 referenced_types: "include".to_owned(),
                 config: Config::default(),
                 call_builders: true,
+                type_families: None,
             },
             selected_model: "deduplicated".to_owned(),
             effective_features: vec!["pyo3/extension-module".to_owned()],
@@ -451,7 +454,7 @@ mod tests {
             .canonical_bytes(&budget())
             .expect("manifest remains within the default cap");
         assert_eq!(actual, expected);
-        assert!(!actual.is_empty());
+        assert_ne!((actual).len(), 0);
     }
 
     #[test]

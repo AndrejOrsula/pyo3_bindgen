@@ -34,6 +34,109 @@ pub(crate) struct ParsedLiveProperty {
     pub(crate) observations: PropertyObservations,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PropertyAnnotationPolicy {
+    async_getter_handle: bool,
+    getter_declared: bool,
+    setter_declared: bool,
+    getter_typed_numpy_spelling: Option<String>,
+    setter_typed_numpy_spelling: Option<String>,
+    getter_literal_union_spelling: Option<String>,
+    setter_literal_union_spelling: Option<String>,
+    getter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
+    setter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
+}
+
+#[derive(Clone, Copy)]
+struct LiteralUnionObservation<'a> {
+    spelling: Option<&'a str>,
+    fallback: Option<crate::typing::literal_union::FallbackReason>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PropertyLoweringObservation<'a> {
+    explicit_none: bool,
+    async_handle: bool,
+    typed_numpy_spelling: Option<&'a str>,
+    literal_union: LiteralUnionObservation<'a>,
+}
+
+impl PropertyAnnotationPolicy {
+    pub(crate) fn with_async_getter_handle(mut self, enabled: bool) -> Self {
+        self.async_getter_handle = enabled;
+        self
+    }
+
+    pub(crate) fn from_facts(
+        facts: Option<&AnnotationFacts>,
+        path: &str,
+        explicit_none: bool,
+    ) -> Self {
+        let Some(facts) = facts else {
+            return Self::default();
+        };
+        Self {
+            async_getter_handle: false,
+            getter_declared: explicit_none && facts.property_annotation_is_declared(path, false),
+            setter_declared: explicit_none && facts.property_annotation_is_declared(path, true),
+            getter_typed_numpy_spelling: facts
+                .typed_numpy_property_spelling(path, false)
+                .map(str::to_owned),
+            setter_typed_numpy_spelling: facts
+                .typed_numpy_property_spelling(path, true)
+                .map(str::to_owned),
+            getter_literal_union_spelling: facts
+                .literal_union_property_spelling(path, false)
+                .map(str::to_owned),
+            setter_literal_union_spelling: facts
+                .literal_union_property_spelling(path, true)
+                .map(str::to_owned),
+            getter_literal_union_fallback: facts.literal_union_property_fallback(path, false),
+            setter_literal_union_fallback: facts.literal_union_property_fallback(path, true),
+        }
+    }
+}
+
+fn lower_property_literal_union(
+    annotation: Type,
+    spelling: &str,
+    local_types: &super::LocalTypes,
+    borrowed: bool,
+    declared: bool,
+) -> crate::typing::into_rs::LoweredType {
+    match crate::typing::literal_union::parse_static(spelling) {
+        Ok(plan) if plan.uses_helper() => {
+            let ident = local_types
+                .literal_union_helper(plan.clone())
+                .expect("enabled literal unions allocate a module helper");
+            annotation.into_rs_literal_union_observed(local_types, &ident, &plan, borrowed)
+        }
+        Err(reason) => {
+            let lowered = match (borrowed, declared) {
+                (true, true) => {
+                    annotation.into_rs_borrowed_observed_with_explicit_none(local_types, true)
+                }
+                (true, false) => annotation.into_rs_borrowed_observed(local_types),
+                (false, true) => {
+                    annotation.into_rs_owned_observed_with_explicit_none(local_types, true)
+                }
+                (false, false) => annotation.into_rs_owned_observed(local_types),
+            };
+            Type::mark_literal_union_fallback(lowered, reason)
+        }
+        Ok(_) => match (borrowed, declared) {
+            (true, true) => {
+                annotation.into_rs_borrowed_observed_with_explicit_none(local_types, true)
+            }
+            (true, false) => annotation.into_rs_borrowed_observed(local_types),
+            (false, true) => {
+                annotation.into_rs_owned_observed_with_explicit_none(local_types, true)
+            }
+            (false, false) => annotation.into_rs_owned_observed(local_types),
+        },
+    }
+}
+
 impl Property {
     pub(crate) fn owner(&self) -> PropertyOwner {
         self.owner.clone()
@@ -323,6 +426,62 @@ impl Property {
                         match super::Function::inspect_signature(&inspect, &getter) {
                             Ok(function_signature) => {
                                 annotation = if returns_async_handle {
+                                    if facts.async_normalization()
+                                        && super::Function::signature_is_coroutine(
+                                            &inspect, &getter,
+                                        )?
+                                    {
+                                        let return_annotation = function_signature
+                                            .getattr(pyo3::intern!(py, "return_annotation"))?;
+                                        let (awaited_type, observation, spelling) =
+                                            if return_annotation.is(&function_signature
+                                                .getattr(pyo3::intern!(py, "empty"))?)
+                                            {
+                                                (Type::Unknown, AnnotationObservation::Absent, None)
+                                            } else {
+                                                let (awaited_type, observation) =
+                                                super::Function::parse_signature_annotation_observed(
+                                                    return_annotation,
+                                                    signature_chain.as_deref(),
+                                                    diagnostics,
+                                                    &name,
+                                                    format!("Awaited getter annotation of property '{name}'"),
+                                                    facts.typed_numpy_normalization(),
+                                                    facts.literal_union_normalization(),
+                                                );
+                                                let spelling =
+                                                    AnnotationFacts::async_source_spelling(
+                                                        &observation,
+                                                    );
+                                                (awaited_type, observation, spelling)
+                                            };
+                                        let source_path = name.to_py();
+                                        let source_module = match owner {
+                                            PropertyOwner::Module => {
+                                                source_path.rsplit_once('.').map_or_else(
+                                                    || source_path.clone(),
+                                                    |(module, _)| module.to_owned(),
+                                                )
+                                            }
+                                            PropertyOwner::Class => source_path
+                                                .rsplit_once('.')
+                                                .and_then(|(class, _)| class.rsplit_once('.'))
+                                                .map_or_else(
+                                                    || source_path.clone(),
+                                                    |(module, _)| module.to_owned(),
+                                                ),
+                                        };
+                                        facts.record_async_callable(
+                                            crate::annotation::AsyncCallableFact {
+                                                source_path,
+                                                source_module,
+                                                role: crate::annotation::AsyncRole::Getter,
+                                                awaited_type,
+                                                observation,
+                                                source_spelling: spelling,
+                                            },
+                                        );
+                                    }
                                     observations.getter = AnnotationObservation::Uninspected(
                                         UninspectedReason::AsyncResult,
                                     );
@@ -349,6 +508,8 @@ impl Property {
                                                 diagnostics,
                                                 &name,
                                                 format!("Getter annotation of property '{name}'"),
+                                                facts.typed_numpy_normalization(),
+                                                facts.literal_union_normalization(),
                                             );
                                         observations.getter = observation;
                                         observations.getter_origin = PropertyTypeOrigin::Annotation;
@@ -479,6 +640,8 @@ impl Property {
                                                 diagnostics,
                                                 &name,
                                                 format!("Setter annotation of property '{name}'"),
+                                                facts.typed_numpy_normalization(),
+                                                facts.literal_union_normalization(),
                                                 );
                                                 observations.setter = observation;
                                                 observations.setter_origin =
@@ -601,6 +764,7 @@ impl Property {
             &annotation,
             false,
             getter_parse_facts,
+            facts.literal_union_normalization(),
         );
         observations.getter_origin = if ir.py_type.is_empty() {
             PropertyTypeOrigin::Unknown
@@ -616,6 +780,7 @@ impl Property {
                         &setter_annotation,
                         false,
                         setter_parse_facts,
+                        facts.literal_union_normalization(),
                     )
                 });
         observations.setter_origin = match ir.setter_type.as_deref() {
@@ -633,18 +798,49 @@ impl Property {
             docstring,
             setter_docstring,
         };
-        if facts.retain_ir_selection {
-            let qualified = if ir.name.contains('.') {
-                property.name.clone()
-            } else {
-                owner_path.concat(&property.name)
-            };
-            let mut qualified_observation = observations.clone();
-            qualified_observation.has_getter = property.has_getter;
-            qualified_observation.has_setter = property.is_mutable;
-            facts.insert_ir_property(qualified.to_py(), qualified_observation);
+        let qualified = if ir.name.contains('.') {
+            property.name.clone()
+        } else {
+            owner_path.concat(&property.name)
+        };
+        if let Some(mut async_fact) = facts
+            .get_async_callable(&qualified.to_py(), crate::annotation::AsyncRole::Getter)
+            .cloned()
+        {
+            if let Some(spelling) = async_fact.source_spelling.as_deref() {
+                let mut parse_facts = crate::annotation::ParseFacts::default();
+                let awaited_type = super::Function::parse_ir_annotation_with_facts(
+                    spelling,
+                    local_annotation_types,
+                    &mut parse_facts,
+                )?;
+                async_fact.observation = super::Function::ir_annotation_observation(
+                    spelling,
+                    &awaited_type,
+                    false,
+                    parse_facts,
+                    facts.literal_union_normalization(),
+                );
+                if facts.typed_numpy_normalization() {
+                    if let crate::annotation::AnnotationObservation::Declared {
+                        typed_numpy_spelling,
+                        ..
+                    } = &mut async_fact.observation
+                    {
+                        *typed_numpy_spelling = Some(spelling.to_owned());
+                    }
+                }
+                async_fact.awaited_type = awaited_type;
+            }
+            facts.record_async_callable(async_fact);
         }
-        property.record_annotations(facts, observations);
+        observations.source_member = qualified.to_py();
+        observations.has_getter = property.has_getter;
+        observations.has_setter = property.is_mutable;
+        if facts.retain_ir_selection {
+            facts.insert_ir_property(qualified.to_py(), observations.clone());
+        }
+        facts.insert_property(qualified.to_py(), observations);
         Ok(property)
     }
 
@@ -660,7 +856,19 @@ impl Property {
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
         import_mode: &ImportMode,
+        annotations: PropertyAnnotationPolicy,
     ) -> Result<FunctionImplementation> {
+        let PropertyAnnotationPolicy {
+            async_getter_handle,
+            getter_declared,
+            setter_declared,
+            getter_typed_numpy_spelling,
+            setter_typed_numpy_spelling,
+            getter_literal_union_spelling,
+            setter_literal_union_spelling,
+            getter_literal_union_fallback,
+            setter_literal_union_fallback,
+        } = annotations;
         // A property whose name cannot be lowered to a valid Rust identifier (even
         // with the fallback prefix) can emit neither a getter nor a setter. Skip the
         // whole property consistently, rather than silently dropping the getter
@@ -682,16 +890,42 @@ impl Property {
 
                 // Getter
                 if self.has_getter {
-                    let getter =
-                        self.generate_getter(cfg, name_allocator, local_types, import_mode)?;
+                    let getter = self.generate_getter(
+                        cfg,
+                        name_allocator,
+                        local_types,
+                        import_mode,
+                        PropertyLoweringObservation {
+                            explicit_none: getter_declared,
+                            async_handle: async_getter_handle,
+                            typed_numpy_spelling: getter_typed_numpy_spelling.as_deref(),
+                            literal_union: LiteralUnionObservation {
+                                spelling: getter_literal_union_spelling.as_deref(),
+                                fallback: getter_literal_union_fallback,
+                            },
+                        },
+                    )?;
                     functions.extend(getter.impl_fn);
                     signatures.extend(getter.signatures);
                 }
 
                 // Setter (if mutable)
                 if self.is_mutable {
-                    let setter =
-                        self.generate_setter(cfg, name_allocator, local_types, import_mode)?;
+                    let setter = self.generate_setter(
+                        cfg,
+                        name_allocator,
+                        local_types,
+                        import_mode,
+                        PropertyLoweringObservation {
+                            explicit_none: setter_declared,
+                            async_handle: false,
+                            typed_numpy_spelling: setter_typed_numpy_spelling.as_deref(),
+                            literal_union: LiteralUnionObservation {
+                                spelling: setter_literal_union_spelling.as_deref(),
+                                fallback: setter_literal_union_fallback,
+                            },
+                        },
+                    )?;
                     functions.extend(setter.impl_fn);
                     signatures.extend(setter.signatures);
                 }
@@ -706,8 +940,21 @@ impl Property {
 
                 // Getter
                 if self.has_getter {
-                    let getter =
-                        self.generate_getter(cfg, name_allocator, local_types, import_mode)?;
+                    let getter = self.generate_getter(
+                        cfg,
+                        name_allocator,
+                        local_types,
+                        import_mode,
+                        PropertyLoweringObservation {
+                            explicit_none: getter_declared,
+                            async_handle: async_getter_handle,
+                            typed_numpy_spelling: getter_typed_numpy_spelling.as_deref(),
+                            literal_union: LiteralUnionObservation {
+                                spelling: getter_literal_union_spelling.as_deref(),
+                                fallback: getter_literal_union_fallback,
+                            },
+                        },
+                    )?;
                     trait_fn.extend(getter.trait_fn);
                     impl_fn.extend(getter.impl_fn);
                     forwarders.extend(getter.forwarders);
@@ -716,8 +963,21 @@ impl Property {
 
                 // Setter (if mutable)
                 if self.is_mutable {
-                    let setter =
-                        self.generate_setter(cfg, name_allocator, local_types, import_mode)?;
+                    let setter = self.generate_setter(
+                        cfg,
+                        name_allocator,
+                        local_types,
+                        import_mode,
+                        PropertyLoweringObservation {
+                            explicit_none: setter_declared,
+                            async_handle: false,
+                            typed_numpy_spelling: setter_typed_numpy_spelling.as_deref(),
+                            literal_union: LiteralUnionObservation {
+                                spelling: setter_literal_union_spelling.as_deref(),
+                                fallback: setter_literal_union_fallback,
+                            },
+                        },
+                    )?;
                     trait_fn.extend(setter.trait_fn);
                     impl_fn.extend(setter.impl_fn);
                     forwarders.extend(setter.forwarders);
@@ -740,7 +1000,18 @@ impl Property {
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
         import_mode: &ImportMode,
+        policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
+        let PropertyLoweringObservation {
+            explicit_none,
+            async_handle,
+            typed_numpy_spelling,
+            literal_union,
+        } = policy;
+        let LiteralUnionObservation {
+            spelling: literal_union_spelling,
+            fallback: literal_union_fallback,
+        } = literal_union;
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
         let mut forwarders = Vec::new();
@@ -770,13 +1041,67 @@ impl Property {
         };
         name_allocator.record_resolution(self.name.name(), &function_ident);
         let param_name = self.name.name().as_py();
-        let param_type = self.annotation.clone().into_rs_owned_observed(local_types);
+        let none_property = explicit_none
+            && (matches!(&self.annotation, Type::PyNone)
+                || matches!(&self.annotation, Type::Unknown));
+        let annotation = if async_handle {
+            Type::PyAny
+        } else if none_property {
+            Type::PyNone
+        } else if local_types.typed_numpy() {
+            typed_numpy_spelling.map_or_else(
+                || self.annotation.clone(),
+                |spelling| {
+                    Type::from_typed_numpy_spelling(spelling)
+                        .unwrap_or_else(|| Type::Other(spelling.to_owned()))
+                },
+            )
+        } else {
+            self.annotation.clone()
+        };
+        let param_type = if explicit_none {
+            if let Some(spelling) = literal_union_spelling.filter(|spelling| {
+                local_types.literal_unions_enabled()
+                    && !super::function::literal_spelling_has_local_shadow(spelling, local_types)
+            }) {
+                lower_property_literal_union(annotation, spelling, local_types, false, true)
+            } else if local_types.literal_unions_enabled() {
+                if let Some(reason) = literal_union_fallback {
+                    Type::mark_literal_union_fallback(
+                        annotation.into_rs_owned_observed_with_explicit_none(local_types, true),
+                        reason,
+                    )
+                } else {
+                    annotation.into_rs_owned_observed_with_explicit_none(local_types, true)
+                }
+            } else {
+                annotation.into_rs_owned_observed_with_explicit_none(local_types, true)
+            }
+        } else if let Some(spelling) = literal_union_spelling.filter(|spelling| {
+            local_types.literal_unions_enabled()
+                && !super::function::literal_spelling_has_local_shadow(spelling, local_types)
+        }) {
+            lower_property_literal_union(annotation, spelling, local_types, false, false)
+        } else if local_types.literal_unions_enabled() {
+            if let Some(reason) = literal_union_fallback {
+                Type::mark_literal_union_fallback(
+                    annotation.into_rs_owned_observed(local_types),
+                    reason,
+                )
+            } else {
+                annotation.into_rs_owned_observed(local_types)
+            }
+        } else {
+            annotation.into_rs_owned_observed(local_types)
+        };
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
             call_builder: None,
             member: self.name.clone(),
             kind: MemberKind::Getter,
             ident: function_ident.clone(),
+            receiver: matches!(&self.owner, PropertyOwner::Class),
+            signature_ordinal: None,
             parameters: Vec::new(),
             result: SignatureResult::Lowered(param_type),
         });
@@ -787,13 +1112,33 @@ impl Property {
             PropertyOwner::Module => {
                 let import =
                     import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?;
+                let result = if none_property {
+                    quote::quote! {
+                        let __pyo3_bindgen_result = ::pyo3::types::PyAnyMethods::getattr(
+                            #import.as_any(), ::pyo3::intern!(py, #param_name)
+                        )?;
+                        if ::pyo3::types::PyAnyMethods::is_none(&__pyo3_bindgen_result) {
+                            ::std::result::Result::Ok(())
+                        } else {
+                            ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
+                                "expected Python None for an explicitly declared None property",
+                            ))
+                        }
+                    }
+                } else {
+                    quote::quote! {
+                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
+                            &::pyo3::types::PyAnyMethods::getattr(
+                                #import.as_any(), ::pyo3::intern!(py, #param_name)
+                            )?
+                        )?)
+                    }
+                };
                 impl_fn.extend(quote::quote! {
                     pub fn #function_ident<'py>(
                         py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
-                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
-                            &::pyo3::types::PyAnyMethods::getattr(#import.as_any(), ::pyo3::intern!(py, #param_name))?
-                        )?)
+                        #result
                     }
                 });
             }
@@ -809,14 +1154,34 @@ impl Property {
                 } else {
                     quote::quote! { self.bind(py) }
                 };
+                let result = if none_property {
+                    quote::quote! {
+                        let __pyo3_bindgen_result = ::pyo3::types::PyAnyMethods::getattr(
+                            #obj_access, ::pyo3::intern!(py, #param_name)
+                        )?;
+                        if ::pyo3::types::PyAnyMethods::is_none(&__pyo3_bindgen_result) {
+                            ::std::result::Result::Ok(())
+                        } else {
+                            ::std::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err(
+                                "expected Python None for an explicitly declared None property",
+                            ))
+                        }
+                    }
+                } else {
+                    quote::quote! {
+                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
+                            &::pyo3::types::PyAnyMethods::getattr(
+                                #obj_access, ::pyo3::intern!(py, #param_name)
+                            )?
+                        )?)
+                    }
+                };
                 let method = quote::quote! {
                     fn #function_ident<'py>(
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                     ) -> ::pyo3::PyResult<#param_type> {
-                        ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
-                            &::pyo3::types::PyAnyMethods::getattr(#obj_access, ::pyo3::intern!(py, #param_name))?
-                        )?)
+                        #result
                     }
                 };
                 if uses_dedup_model {
@@ -858,7 +1223,18 @@ impl Property {
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
         import_mode: &ImportMode,
+        policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
+        let PropertyLoweringObservation {
+            explicit_none,
+            async_handle: _,
+            typed_numpy_spelling,
+            literal_union,
+        } = policy;
+        let LiteralUnionObservation {
+            spelling: literal_union_spelling,
+            fallback: literal_union_fallback,
+        } = literal_union;
         let mut trait_fn = proc_macro2::TokenStream::new();
         let mut impl_fn = proc_macro2::TokenStream::new();
         let mut forwarders = Vec::new();
@@ -883,10 +1259,59 @@ impl Property {
         // Use the setter's own annotation (the live path derives it from `fset`; the IR
         // path from `setter_type`, falling back to the getter type when absent) so the
         // accepted value type matches the property's actual setter, not the getter.
-        let param_type = self
-            .setter_annotation
-            .clone()
-            .into_rs_borrowed_observed(local_types);
+        let none_property = explicit_none
+            && (matches!(&self.setter_annotation, Type::PyNone)
+                || matches!(&self.setter_annotation, Type::Unknown));
+        let setter_annotation = if none_property {
+            Type::PyNone
+        } else if local_types.typed_numpy() {
+            typed_numpy_spelling.map_or_else(
+                || self.setter_annotation.clone(),
+                |spelling| {
+                    Type::from_typed_numpy_spelling(spelling)
+                        .unwrap_or_else(|| Type::Other(spelling.to_owned()))
+                },
+            )
+        } else {
+            self.setter_annotation.clone()
+        };
+        let param_type = if explicit_none {
+            if let Some(spelling) = literal_union_spelling.filter(|spelling| {
+                local_types.literal_unions_enabled()
+                    && !super::function::literal_spelling_has_local_shadow(spelling, local_types)
+            }) {
+                lower_property_literal_union(setter_annotation, spelling, local_types, true, true)
+            } else if local_types.literal_unions_enabled() {
+                if let Some(reason) = literal_union_fallback {
+                    Type::mark_literal_union_fallback(
+                        setter_annotation
+                            .into_rs_borrowed_observed_with_explicit_none(local_types, true),
+                        reason,
+                    )
+                } else {
+                    setter_annotation
+                        .into_rs_borrowed_observed_with_explicit_none(local_types, true)
+                }
+            } else {
+                setter_annotation.into_rs_borrowed_observed_with_explicit_none(local_types, true)
+            }
+        } else if let Some(spelling) = literal_union_spelling.filter(|spelling| {
+            local_types.literal_unions_enabled()
+                && !super::function::literal_spelling_has_local_shadow(spelling, local_types)
+        }) {
+            lower_property_literal_union(setter_annotation, spelling, local_types, true, false)
+        } else if local_types.literal_unions_enabled() {
+            if let Some(reason) = literal_union_fallback {
+                Type::mark_literal_union_fallback(
+                    setter_annotation.into_rs_borrowed_observed(local_types),
+                    reason,
+                )
+            } else {
+                setter_annotation.into_rs_borrowed_observed(local_types)
+            }
+        } else {
+            setter_annotation.into_rs_borrowed_observed(local_types)
+        };
         // Preprocessing must consume the finalized lowering decision. Resolving the
         // annotation a second time can select a different local alias after selection
         // has changed the retained namespace.
@@ -900,6 +1325,8 @@ impl Property {
             member: self.name.clone(),
             kind: MemberKind::Setter,
             ident: function_ident.clone(),
+            receiver: matches!(&self.owner, PropertyOwner::Class),
+            signature_ordinal: None,
             parameters: vec![(quote::format_ident!("p_value"), param_type)],
             result: SignatureResult::Setter,
         });
@@ -1252,6 +1679,9 @@ mod selection_annotation_scope_tests {
                 annotation: AnnotationObservation::Declared {
                     form: AnnotationForm::Text,
                     spelling: Some("Item".to_owned()),
+                    typed_numpy_spelling: None,
+                    literal_union_spelling: None,
+                    literal_union_fallback: None,
                     outcome: AnnotationOutcome::Parsed,
                     parse_facts: ParseFacts::default(),
                 },

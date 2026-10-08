@@ -3,6 +3,151 @@
   "title": "pyo3_bindgen analysis",
   "type": "object",
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "options": {
+            "properties": {
+              "type_families": {
+                "properties": {
+                  "async_tasks": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": ["async_tasks"]
+              }
+            },
+            "required": ["type_families"]
+          }
+        },
+        "required": ["options"]
+      },
+      "else": {
+        "not": {
+          "properties": {
+            "positions": {
+              "contains": {
+                "properties": {
+                  "identity": {
+                    "properties": {
+                      "position": {
+                        "properties": {
+                          "kind": { "const": "awaited_return" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "options": {
+            "properties": {
+              "type_families": {
+                "properties": {
+                  "overloads": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": ["overloads"]
+              }
+            },
+            "required": ["type_families"]
+          }
+        },
+        "required": ["options"]
+      },
+      "then": { "required": ["overloads"] },
+      "else": {
+        "allOf": [
+          { "not": { "required": ["overloads"] } },
+          {
+            "properties": {
+              "positions": {
+                "items": {
+                  "properties": {
+                    "identity": {
+                      "not": { "required": ["signature_ordinal"] }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "options": {
+            "properties": {
+              "type_families": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "flag_enum_values": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["flag_enum_values"]
+                  },
+                  {
+                    "properties": {
+                      "open_enum_values": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["open_enum_values"]
+                  }
+                ]
+              }
+            },
+            "required": ["type_families"]
+          }
+        },
+        "required": ["options"]
+      },
+      "then": { "required": ["enum_mappings"] },
+      "else": { "not": { "required": ["enum_mappings"] } }
+    },
+    {
+      "if": {
+        "properties": {
+          "options": {
+            "properties": {
+              "type_families": {
+                "properties": {
+                  "enum_alias_identity": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["enum_alias_identity"]
+              }
+            },
+            "required": ["type_families"]
+          }
+        },
+        "required": ["options"]
+      },
+      "else": {
+        "properties": {
+          "positions": {
+            "items": {
+              "properties": {
+                "mappings": {
+                  "items": { "not": { "required": ["enum_references"] } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "required": [
     "operation_id",
     "generator_version",
@@ -82,6 +227,18 @@
         },
         "call_builders": {
           "const": true
+        },
+        "type_families": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
         }
       }
     },
@@ -156,6 +313,14 @@
         }
       }
     },
+    "overloads": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/overload_group" }
+    },
+    "enum_mappings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/enum_mapping" }
+    },
     "precision": {
       "anyOf": [
         {
@@ -185,6 +350,9 @@
         "type_variable",
         "non_runtime_protocol",
         "unsupported_union",
+        "literal_union_ambiguous",
+        "literal_union_limit",
+        "literal_union_unsupported",
         "none_dynamic",
         "unsupported_builtin",
         "async_handle",
@@ -343,6 +511,7 @@
                 "getter",
                 "setter",
                 "setter_result",
+                "awaited_return",
                 "type_alias"
               ]
             }
@@ -675,6 +844,12 @@
             "$ref": "#/$defs/component"
           }
         },
+        "enum_references": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/enum_reference" }
+        },
         "locations": {
           "type": "array",
           "items": {
@@ -707,7 +882,109 @@
         },
         "position": {
           "$ref": "#/$defs/position"
+        },
+        "signature_ordinal": {
+          "type": "integer",
+          "minimum": 1
         }
+      }
+    },
+    "overload_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "symbol_kind", "signatures"],
+      "properties": {
+        "symbol": { "type": "string", "minLength": 1 },
+        "symbol_kind": {
+          "type": "string",
+          "enum": ["function", "method", "closure", "property", "type_alias"]
+        },
+        "signatures": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overload_signature" }
+        }
+      }
+    },
+    "enum_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "family", "outcome", "reason", "rust_locations"],
+      "properties": {
+        "symbol": { "type": "string", "minLength": 1 },
+        "family": { "type": "string", "enum": ["flag_bits", "open_integer", "open_string"] },
+        "outcome": { "type": "string", "enum": ["mapped", "fallback", "omitted"] },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "mapped",
+            "metadata_absent",
+            "metadata_unavailable",
+            "unsupported_policy",
+            "unsupported_value",
+            "configuration_disabled",
+            "class_fallback",
+            "mirror_fallback"
+          ]
+        },
+        "rust_locations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overload_location" }
+        }
+      }
+    },
+    "enum_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "bound_symbol", "symbol"],
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "bound_symbol": { "type": "string", "minLength": 1 },
+        "symbol": { "type": "string", "minLength": 1 }
+      }
+    },
+    "overload_signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ordinal", "parameters", "return_annotation", "rust_locations"],
+      "properties": {
+        "ordinal": { "type": "integer", "minimum": 1 },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overload_parameter" }
+        },
+        "return_annotation": { "type": ["string", "null"] },
+        "rust_locations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overload_location" }
+        }
+      }
+    },
+    "overload_parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "annotation", "has_default"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["positional_only", "positional_or_keyword", "var_positional", "keyword_only", "var_keyword"]
+        },
+        "annotation": { "type": ["string", "null"] },
+        "has_default": { "type": "boolean" }
+      }
+    },
+    "overload_location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bound_symbol", "rust_module", "scope", "member"],
+      "properties": {
+        "bound_symbol": { "type": "string", "minLength": 1 },
+        "rust_module": { "type": "string" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "member": { "type": "string", "minLength": 1 }
       }
     },
     "policy": {
@@ -741,6 +1018,9 @@
               "type_variable",
               "non_runtime_protocol",
               "unsupported_union",
+              "literal_union_ambiguous",
+              "literal_union_limit",
+              "literal_union_unsupported",
               "none_dynamic",
               "unsupported_builtin",
               "async_handle",

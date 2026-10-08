@@ -33,11 +33,52 @@ struct AnalysisSeed<'a, 'p> {
     effective_features: Vec<&'static str>,
     observations: &'a crate::annotation::AnnotationFacts,
     #[serde(skip_serializing_if = "Option::is_none")]
+    typed_numpy_observations: Option<Vec<crate::annotation::TypedNumpyIdentityFact>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    literal_union_observations: Option<Vec<crate::annotation::LiteralUnionIdentityFact>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overload_observations: Option<Vec<crate::annotation::OverloadIdentityFact<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    async_task_observations: Option<Vec<&'a crate::annotation::AsyncCallableFact>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enum_value_facts: Option<EnumValueIdentity<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     precision: Option<crate::analysis::PrecisionIdentity<'p>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation_options: Option<crate::codegen::GenerationIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection: Option<SelectionIdentity>,
+}
+
+#[derive(serde::Serialize)]
+struct EnumValueIdentity<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flag_enum_values: Option<Vec<EnumEntryIdentity<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_enum_values: Option<Vec<EnumEntryIdentity<'a>>>,
+}
+
+#[derive(serde::Serialize)]
+struct EnumEntryIdentity<'a> {
+    path: &'a str,
+    family: &'a crate::enum_metadata::EnumFamily,
+    storage: crate::enum_metadata::EnumStorage,
+    members: Vec<EnumMemberIdentity<'a>>,
+    support: crate::enum_metadata::MetadataSupport,
+}
+
+#[derive(serde::Serialize)]
+struct EnumMemberIdentity<'a> {
+    name: &'a str,
+    value: EnumValueIdentityValue<'a>,
+    alias_of: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum EnumValueIdentityValue<'a> {
+    Integer { negative: bool, magnitude: u64 },
+    String { value: &'a str },
 }
 
 impl<'a, 'p> AnalysisSeed<'a, 'p> {
@@ -47,17 +88,101 @@ impl<'a, 'p> AnalysisSeed<'a, 'p> {
         precision: Option<&'p crate::analysis::PrecisionPolicy>,
         options: &crate::GenerationOptions,
         selection: Option<SelectionIdentity>,
+        enum_values: Option<
+            &'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        >,
     ) -> Self {
+        let type_families = options.type_families();
         Self {
             algorithm: "pyo3_bindgen.operation",
             generation: Seed::new(graph, config),
             mode: "observed",
             effective_features: crate::analysis::effective_features(),
             observations: graph.annotations(),
+            typed_numpy_observations: type_families
+                .contains_key("numpy_dtype_rank")
+                .then(|| graph.annotations().typed_numpy_identity_facts()),
+            literal_union_observations: type_families
+                .contains_key("literal_unions")
+                .then(|| graph.annotations().literal_union_identity_facts()),
+            overload_observations: type_families
+                .contains_key("overloads")
+                .then(|| graph.annotations().overload_identity_facts()),
+            async_task_observations: type_families
+                .contains_key("async_tasks")
+                .then(|| graph.annotations().async_identity_facts()),
+            enum_value_facts: enum_values_identity(options, enum_values),
             precision: precision.map(crate::analysis::PrecisionPolicy::identity),
             generation_options: options.identity(),
             selection,
         }
+    }
+}
+
+fn enum_values_identity<'a>(
+    options: &crate::GenerationOptions,
+    entries: Option<&'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
+) -> Option<EnumValueIdentity<'a>> {
+    if !options.flag_enum_values() && !options.open_enum_values() {
+        return None;
+    }
+    let entries = entries.into_iter().flat_map(|entries| entries.values());
+    let flag_enum_values = options.flag_enum_values().then(|| {
+        entries
+            .clone()
+            .filter(|entry| {
+                matches!(
+                    entry.family,
+                    crate::enum_metadata::EnumFamily::FlagBits { .. }
+                )
+            })
+            .map(enum_entry_identity)
+            .collect()
+    });
+    let open_enum_values = options.open_enum_values().then(|| {
+        entries
+            .filter(|entry| {
+                matches!(
+                    entry.family,
+                    crate::enum_metadata::EnumFamily::OpenInteger
+                        | crate::enum_metadata::EnumFamily::OpenString
+                )
+            })
+            .map(enum_entry_identity)
+            .collect()
+    });
+    Some(EnumValueIdentity {
+        flag_enum_values,
+        open_enum_values,
+    })
+}
+
+fn enum_entry_identity(entry: &crate::enum_metadata::EnumValueEntry) -> EnumEntryIdentity<'_> {
+    EnumEntryIdentity {
+        path: &entry.path,
+        family: &entry.family,
+        storage: entry.storage,
+        members: entry
+            .members
+            .iter()
+            .map(|member| EnumMemberIdentity {
+                name: &member.name,
+                value: match &member.value {
+                    crate::enum_metadata::EnumValue::Integer {
+                        negative,
+                        magnitude,
+                    } => EnumValueIdentityValue::Integer {
+                        negative: *negative,
+                        magnitude: *magnitude,
+                    },
+                    crate::enum_metadata::EnumValue::String(value) => {
+                        EnumValueIdentityValue::String { value }
+                    }
+                },
+                alias_of: member.alias_of.as_deref(),
+            })
+            .collect(),
+        support: entry.support,
     }
 }
 
@@ -104,8 +229,11 @@ impl OperationId {
         precision: Option<&crate::analysis::PrecisionPolicy>,
         options: &crate::GenerationOptions,
         budget: &crate::resource::BudgetTracker,
+        enum_values: Option<
+            &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        >,
     ) -> Result<Self> {
-        let seed = AnalysisSeed::new(graph, config, precision, options, None);
+        let seed = AnalysisSeed::new(graph, config, precision, options, None, enum_values);
         Ok(Self(format!("op:{}", hash_observations(&seed, budget)?)))
     }
 
@@ -117,9 +245,19 @@ impl OperationId {
         options: &crate::GenerationOptions,
         request: &crate::selection::Request,
         budget: &crate::resource::BudgetTracker,
+        enum_values: Option<
+            &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        >,
     ) -> Result<Self> {
         let selection = selection_identity(request, budget)?;
-        let seed = AnalysisSeed::new(graph, config, precision, options, Some(selection));
+        let seed = AnalysisSeed::new(
+            graph,
+            config,
+            precision,
+            options,
+            Some(selection),
+            enum_values,
+        );
         Ok(Self(format!("op:{}", hash_observations(&seed, budget)?)))
     }
 
@@ -396,6 +534,117 @@ mod tests {
         .unwrap()
     }
 
+    fn enum_entry(
+        path: &str,
+        family: crate::enum_metadata::EnumFamily,
+        value: crate::enum_metadata::EnumValue,
+        storage: crate::enum_metadata::EnumStorage,
+    ) -> crate::enum_metadata::EnumValueEntry {
+        crate::enum_metadata::EnumValueEntry {
+            path: path.to_owned(),
+            family,
+            storage,
+            members: vec![crate::enum_metadata::EnumMember {
+                name: "VALUE".to_owned(),
+                value,
+                alias_of: None,
+            }],
+            support: crate::enum_metadata::MetadataSupport::Supported,
+        }
+    }
+
+    fn enum_identity(
+        options: &crate::GenerationOptions,
+        entries: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    ) -> String {
+        let graph = historical_graph();
+        OperationId::for_graph_with_analysis(
+            &graph,
+            &crate::Config::default(),
+            None,
+            options,
+            &crate::resource::BudgetTracker::new(crate::GenerationBudget::default()),
+            Some(entries),
+        )
+        .unwrap()
+        .as_str()
+        .to_owned()
+    }
+
+    #[test]
+    fn enum_value_identity_filters_sidefacts_by_enabled_family() {
+        use crate::enum_metadata::{
+            EnumFamily, EnumStorage, EnumValue, FlagBoundary, FlagClassKind, MetadataSupport,
+        };
+
+        let flag = |value| {
+            enum_entry(
+                "pkg.Mode",
+                EnumFamily::FlagBits {
+                    class_kind: FlagClassKind::IntFlag,
+                    boundary: FlagBoundary::Keep,
+                },
+                EnumValue::Integer {
+                    negative: false,
+                    magnitude: value,
+                },
+                EnumStorage::U64,
+            )
+        };
+        let open = |path: &str, value| {
+            enum_entry(
+                path,
+                EnumFamily::OpenInteger,
+                EnumValue::Integer {
+                    negative: false,
+                    magnitude: value,
+                },
+                EnumStorage::U64,
+            )
+        };
+        let entries = |flag_value, open_value| {
+            [flag(flag_value), open("pkg.Open", open_value)]
+                .into_iter()
+                .map(|entry| (entry.path.clone(), entry))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        let flag_options = crate::GenerationOptions::new().with_flag_enum_values(true);
+        assert_eq!(
+            enum_identity(&flag_options, &entries(1, 2)),
+            enum_identity(&flag_options, &entries(1, 3)),
+            "disabled open-enum values must not affect flag-only identity"
+        );
+        assert_ne!(
+            enum_identity(&flag_options, &entries(1, 2)),
+            enum_identity(&flag_options, &entries(4, 2)),
+            "enabled flag values must affect identity"
+        );
+
+        let open_options = crate::GenerationOptions::new().with_open_enum_values(true);
+        assert_eq!(
+            enum_identity(&open_options, &entries(1, 2)),
+            enum_identity(&open_options, &entries(4, 2)),
+            "disabled flag values must not affect open-only identity"
+        );
+        assert_ne!(
+            enum_identity(&open_options, &entries(1, 2)),
+            enum_identity(&open_options, &entries(1, 4)),
+            "enabled open-enum values must affect identity"
+        );
+
+        let alias_only = crate::GenerationOptions::new().with_enum_alias_identity(true);
+        assert_eq!(
+            enum_identity(&alias_only, &entries(1, 2)),
+            enum_identity(&alias_only, &entries(4, 4)),
+            "enum alias identity must not consume enum value sidefacts"
+        );
+        assert_eq!(
+            MetadataSupport::Supported,
+            entries(1, 2)["pkg.Mode"].support
+        );
+    }
+
     #[test]
     fn correlation_prefix_is_canonical() {
         let value = format!("op:{}", crate::stable_hash(b"seed"));
@@ -525,7 +774,7 @@ mod tests {
                 let budget =
                     crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
                 let actual = OperationId::for_graph_with_analysis(
-                    &graph, &config, precision, &options, &budget,
+                    &graph, &config, precision, &options, &budget, None,
                 )
                 .unwrap();
                 assert_eq!(

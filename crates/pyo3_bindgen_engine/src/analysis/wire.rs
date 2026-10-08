@@ -1,10 +1,13 @@
-//! Borrowed version-1 wire views and bounded serialization.
+//! Borrowed wire views and bounded serialization.
 
 use super::{
-    AnalysisByteLimitExceeded, AnnotationCause, AnnotationInfo, AnnotationOutcome,
-    AnnotationStatus, Direction, Export, ExportKind, GenerationAnalysis, PositionIdentity,
-    PositionKind, PositionMapping, PrecisionAssessment, PrecisionIdentity, Reason, RustLocation,
-    RustScope, SymbolKind, TypeComponent, TypeOrigin, TypePosition, UninspectedReason,
+    AnalysisByteLimitExceeded, AnalyzedEnumFamily, AnalyzedEnumMapping, AnalyzedEnumOutcome,
+    AnalyzedEnumReason, AnalyzedOverloadGroup, AnalyzedOverloadLocation, AnalyzedOverloadParameter,
+    AnalyzedOverloadSignature, AnnotationCause, AnnotationInfo, AnnotationOutcome,
+    AnnotationStatus, Direction, EnumReference, Export, ExportKind, GenerationAnalysis,
+    PositionIdentity, PositionKind, PositionMapping, PrecisionAssessment, PrecisionIdentity,
+    Reason, RustLocation, RustScope, SymbolKind, TypeComponent, TypeOrigin, TypePosition,
+    UninspectedReason,
 };
 use crate::{
     Config, PyBindgenError, RustArtifact, TextArtifact,
@@ -26,6 +29,10 @@ struct Document<'a> {
     model_nodes: usize,
     positions: WireSlice<'a, TypePosition>,
     exports: WireSlice<'a, Export>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overloads: Option<WireSlice<'a, AnalyzedOverloadGroup>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enum_mappings: Option<WireSlice<'a, AnalyzedEnumMapping>>,
     precision: Option<Assessment<'a>>,
 }
 
@@ -36,6 +43,8 @@ struct Options<'a> {
     generation: &'a Config,
     #[serde(skip_serializing_if = "Option::is_none")]
     call_builders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_families: Option<std::collections::BTreeMap<&'static str, u32>>,
 }
 
 /// Source options already retained by the operation's identity projection.
@@ -44,6 +53,7 @@ pub(crate) struct AnalysisSource<'a> {
     pub(crate) kind: &'a str,
     pub(crate) capture_ownership: bool,
     pub(crate) call_builders: bool,
+    pub(crate) type_families: std::collections::BTreeMap<&'static str, u32>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +100,9 @@ macro_rules! wire_string {
 
 wire_string!(Reason, value, value.code());
 wire_string!(AnnotationCause, value, value.code());
+wire_string!(AnalyzedEnumFamily, value, value.code());
+wire_string!(AnalyzedEnumOutcome, value, value.code());
+wire_string!(AnalyzedEnumReason, value, value.code());
 wire_string!(
     SymbolKind,
     value,
@@ -179,6 +192,7 @@ impl Serialize for Wire<'_, PositionKind> {
             Getter,
             Setter,
             SetterResult,
+            AwaitedReturn,
             TypeAlias,
         }
         match *self.0 {
@@ -190,6 +204,7 @@ impl Serialize for Wire<'_, PositionKind> {
             PositionKind::Getter => Position::Getter,
             PositionKind::Setter => Position::Setter,
             PositionKind::SetterResult => Position::SetterResult,
+            PositionKind::AwaitedReturn => Position::AwaitedReturn,
             PositionKind::TypeAlias => Position::TypeAlias,
         }
         .serialize(serializer)
@@ -253,11 +268,14 @@ impl Serialize for Wire<'_, PositionIdentity> {
             symbol: &'a str,
             symbol_kind: Wire<'a, SymbolKind>,
             position: Wire<'a, PositionKind>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signature_ordinal: Option<usize>,
         }
         Identity {
             symbol: &self.0.symbol,
             symbol_kind: Wire(&self.0.symbol_kind),
             position: Wire(&self.0.kind),
+            signature_ordinal: self.0.signature_ordinal,
         }
         .serialize(serializer)
     }
@@ -280,6 +298,8 @@ impl Serialize for Wire<'_, PositionMapping> {
             annotation_source: Option<&'a str>,
             origin: Wire<'a, TypeOrigin>,
             components: WireSlice<'a, TypeComponent>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            enum_references: Option<WireSlice<'a, EnumReference>>,
             locations: WireSlice<'a, RustLocation>,
         }
         let value = self.0;
@@ -297,6 +317,8 @@ impl Serialize for Wire<'_, PositionMapping> {
             annotation_source: value.annotation_source.as_deref(),
             origin: Wire(&value.origin),
             components: WireSlice(&value.components),
+            enum_references: (!value.enum_references.is_empty())
+                .then_some(WireSlice(&value.enum_references)),
             locations: WireSlice(&value.locations),
         }
         .serialize(serializer)
@@ -370,6 +392,119 @@ impl Serialize for Wire<'_, Export> {
             origin: &self.0.origin,
             target: &self.0.target,
             kind: Wire(&self.0.kind),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, AnalyzedOverloadGroup> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Group<'a> {
+            symbol: &'a str,
+            symbol_kind: Wire<'a, SymbolKind>,
+            signatures: WireSlice<'a, AnalyzedOverloadSignature>,
+        }
+        Group {
+            symbol: self.0.symbol(),
+            symbol_kind: Wire(&self.0.symbol_kind),
+            signatures: WireSlice(self.0.signatures()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, AnalyzedOverloadSignature> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Signature<'a> {
+            ordinal: usize,
+            parameters: WireSlice<'a, AnalyzedOverloadParameter>,
+            return_annotation: Option<&'a str>,
+            rust_locations: WireSlice<'a, AnalyzedOverloadLocation>,
+        }
+        Signature {
+            ordinal: self.0.ordinal(),
+            parameters: WireSlice(self.0.parameters()),
+            return_annotation: self.0.return_annotation(),
+            rust_locations: WireSlice(self.0.rust_locations()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, AnalyzedOverloadParameter> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Parameter<'a> {
+            name: &'a str,
+            kind: &'static str,
+            annotation: Option<&'a str>,
+            has_default: bool,
+        }
+        Parameter {
+            name: self.0.name(),
+            kind: self.0.kind(),
+            annotation: self.0.annotation(),
+            has_default: self.0.has_default(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, AnalyzedOverloadLocation> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Location<'a> {
+            bound_symbol: &'a str,
+            rust_module: &'a str,
+            scope: Wire<'a, RustScope>,
+            member: &'a str,
+        }
+        Location {
+            bound_symbol: self.0.bound_symbol(),
+            rust_module: self.0.rust_module(),
+            scope: Wire(self.0.scope()),
+            member: self.0.member(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, AnalyzedEnumMapping> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct EnumMapping<'a> {
+            symbol: &'a str,
+            family: Wire<'a, AnalyzedEnumFamily>,
+            outcome: Wire<'a, AnalyzedEnumOutcome>,
+            reason: Wire<'a, AnalyzedEnumReason>,
+            rust_locations: WireSlice<'a, AnalyzedOverloadLocation>,
+        }
+        let mapping = self.0;
+        EnumMapping {
+            symbol: &mapping.symbol,
+            family: Wire(&mapping.family),
+            outcome: Wire(&mapping.outcome),
+            reason: Wire(&mapping.reason),
+            rust_locations: WireSlice(&mapping.rust_locations),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Serialize for Wire<'_, EnumReference> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Reference<'a> {
+            path: &'a [usize],
+            bound_symbol: &'a str,
+            symbol: &'a str,
+        }
+        Reference {
+            path: &self.0.path,
+            bound_symbol: &self.0.bound_symbol,
+            symbol: &self.0.symbol,
         }
         .serialize(serializer)
     }
@@ -454,6 +589,27 @@ pub(crate) fn serialize_analysis(
     canonical_config.enum_raw_fallback_paths.dedup();
     canonical_config.blocklist_names.sort();
     canonical_config.blocklist_names.dedup();
+    let enum_values_enabled = source.type_families.contains_key("flag_enum_values")
+        || source.type_families.contains_key("open_enum_values");
+    if enum_values_enabled != analysis.enum_mappings.is_some() {
+        return Err(PyBindgenError::CodegenError(
+            "selected enum analysis does not match enabled enum-value families".into(),
+        )
+        .into());
+    }
+    let enum_alias_identity_enabled = source.type_families.contains_key("enum_alias_identity");
+    let has_enum_references = analysis.positions.iter().any(|position| {
+        position
+            .mappings
+            .iter()
+            .any(|mapping| !mapping.enum_references.is_empty())
+    });
+    if has_enum_references && !enum_alias_identity_enabled {
+        return Err(PyBindgenError::CodegenError(
+            "selected enum alias references exist without the enum alias identity family".into(),
+        )
+        .into());
+    }
     let document = Document {
         operation_id: analysis.operation_id(),
         generator_version: env!("CARGO_PKG_VERSION"),
@@ -465,6 +621,7 @@ pub(crate) fn serialize_analysis(
             capture_ownership: source.capture_ownership,
             generation: &canonical_config,
             call_builders: source.call_builders.then_some(true),
+            type_families: (!source.type_families.is_empty()).then_some(source.type_families),
         },
         rust: RustIdentity {
             sha256: rust_sha256(artifact.bytes(), budget)?,
@@ -473,6 +630,8 @@ pub(crate) fn serialize_analysis(
         model_nodes: analysis.model_nodes(),
         positions: WireSlice(analysis.positions()),
         exports: WireSlice(analysis.exports()),
+        overloads: analysis.overloads().map(WireSlice),
+        enum_mappings: analysis.enum_mappings().map(WireSlice),
         precision: assessment.map(|value| Assessment {
             policy: value.policy().identity(),
             positions: value.positions(),
@@ -515,6 +674,8 @@ mod tests {
             effective_features: Vec::new(),
             positions: Vec::new(),
             exports: Vec::new(),
+            overloads: None,
+            enum_mappings: None,
             model_nodes: 0,
         };
         let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
@@ -528,6 +689,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
+                type_families: std::collections::BTreeMap::new(),
             },
             usize::MAX,
             &budget,
@@ -550,6 +712,379 @@ mod tests {
             "\"model_nodes\":0,\"positions\":[],\"exports\":[],\"precision\":null}\n",
         );
         assert_eq!(result.contents(), expected);
+    }
+
+    #[test]
+    fn enabled_overload_family_serializes_correlated_signatures_and_ordinal_identity() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "single",
+            effective_features: Vec::new(),
+            positions: vec![TypePosition {
+                identity: PositionIdentity {
+                    symbol: "pkg.call".into(),
+                    symbol_kind: SymbolKind::Function,
+                    kind: PositionKind::Return,
+                    signature_ordinal: Some(1),
+                },
+                mappings: Vec::new(),
+            }],
+            exports: Vec::new(),
+            overloads: Some(vec![AnalyzedOverloadGroup {
+                symbol: "pkg.call".into(),
+                symbol_kind: SymbolKind::Function,
+                signatures: vec![AnalyzedOverloadSignature {
+                    ordinal: 1,
+                    parameters: vec![AnalyzedOverloadParameter {
+                        name: "x".into(),
+                        kind: "positional_or_keyword",
+                        annotation: None,
+                        has_default: false,
+                    }],
+                    return_annotation: Some("int".into()),
+                    rust_locations: vec![AnalyzedOverloadLocation {
+                        bound_symbol: "pkg.call".into(),
+                        rust_module: "pkg".into(),
+                        scope: RustScope::Module,
+                        member: "call_overload_1".into(),
+                    }],
+                }],
+            }]),
+            enum_mappings: None,
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let families = std::collections::BTreeMap::from([("overloads", 1)]);
+        let result = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: families,
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(result.contents()).unwrap();
+        assert_eq!(document["overloads"][0]["symbol"], "pkg.call");
+        assert_eq!(
+            document["overloads"][0]["signatures"][0]["return_annotation"],
+            "int"
+        );
+        assert_eq!(
+            document["overloads"][0]["signatures"][0]["parameters"][0]["annotation"],
+            serde_json::Value::Null
+        );
+        assert_eq!(document["positions"][0]["identity"]["signature_ordinal"], 1);
+        assert_eq!(
+            document["overloads"][0]["signatures"][0]["rust_locations"][0]["member"],
+            "call_overload_1"
+        );
+    }
+
+    #[test]
+    fn enabled_overload_family_with_no_groups_keeps_an_empty_array() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "single",
+            effective_features: Vec::new(),
+            positions: Vec::new(),
+            exports: Vec::new(),
+            overloads: Some(Vec::new()),
+            enum_mappings: None,
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let result = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: std::collections::BTreeMap::from([("overloads", 1)]),
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(result.contents()).unwrap();
+        assert_eq!(document["overloads"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn async_task_family_serializes_awaited_result_without_overload_correlation() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "single",
+            effective_features: Vec::new(),
+            positions: vec![TypePosition {
+                identity: PositionIdentity {
+                    symbol: "pkg.call".into(),
+                    symbol_kind: SymbolKind::Function,
+                    kind: PositionKind::AwaitedReturn,
+                    signature_ordinal: None,
+                },
+                mappings: Vec::new(),
+            }],
+            exports: Vec::new(),
+            overloads: None,
+            enum_mappings: None,
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let result = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: std::collections::BTreeMap::from([("async_tasks", 1)]),
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(result.contents()).unwrap();
+        assert_eq!(
+            document["positions"][0]["identity"]["position"]["kind"],
+            "awaited_return"
+        );
+        assert!(
+            document["positions"][0]["identity"]
+                .get("signature_ordinal")
+                .is_none()
+        );
+        assert_eq!(document["options"]["type_families"]["async_tasks"], 1);
+        let schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/analysis.json"
+        )))
+        .unwrap();
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        assert!(validator.is_valid(&document));
+
+        let disabled = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: std::collections::BTreeMap::new(),
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let disabled: serde_json::Value = serde_json::from_str(disabled.contents()).unwrap();
+        assert!(!validator.is_valid(&disabled));
+    }
+
+    #[test]
+    fn enabled_enum_value_family_serializes_selected_outcomes_and_locations() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "deduplicated",
+            effective_features: Vec::new(),
+            positions: Vec::new(),
+            exports: Vec::new(),
+            overloads: None,
+            enum_mappings: Some(vec![
+                AnalyzedEnumMapping {
+                    symbol: "pkg.Permissions".into(),
+                    family: AnalyzedEnumFamily::FlagBits,
+                    outcome: AnalyzedEnumOutcome::Mapped,
+                    reason: AnalyzedEnumReason::Mapped,
+                    rust_locations: vec![AnalyzedOverloadLocation {
+                        bound_symbol: "pkg.Permissions".into(),
+                        rust_module: "pkg".into(),
+                        scope: RustScope::Module,
+                        member: "Permissions".into(),
+                    }],
+                },
+                AnalyzedEnumMapping {
+                    symbol: "pkg.Status".into(),
+                    family: AnalyzedEnumFamily::OpenInteger,
+                    outcome: AnalyzedEnumOutcome::Fallback,
+                    reason: AnalyzedEnumReason::MetadataAbsent,
+                    rust_locations: Vec::new(),
+                },
+            ]),
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let document = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: std::collections::BTreeMap::from([("flag_enum_values", 1)]),
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(document.contents()).unwrap();
+        assert_analysis_schema(&document);
+        assert_eq!(document["enum_mappings"][0]["symbol"], "pkg.Permissions");
+        assert_eq!(document["enum_mappings"][0]["outcome"], "mapped");
+        assert_eq!(document["enum_mappings"][0]["reason"], "mapped");
+        assert_eq!(
+            document["enum_mappings"][0]["rust_locations"][0]["member"],
+            "Permissions"
+        );
+        assert_eq!(document["enum_mappings"][1]["outcome"], "fallback");
+        assert_eq!(document["enum_mappings"][1]["reason"], "metadata_absent");
+        assert_eq!(
+            document["enum_mappings"][1]["rust_locations"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn enum_family_requires_enum_mapping_observations() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "single",
+            effective_features: Vec::new(),
+            positions: Vec::new(),
+            exports: Vec::new(),
+            overloads: None,
+            enum_mappings: None,
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        assert!(
+            serialize_analysis(
+                &analysis,
+                None,
+                &artifact,
+                AnalysisSource {
+                    config: &Config::default(),
+                    kind: "external_ir",
+                    capture_ownership: false,
+                    call_builders: false,
+                    type_families: std::collections::BTreeMap::from([("open_enum_values", 1)]),
+                },
+                usize::MAX,
+                &budget,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enum_alias_identity_is_attached_to_its_source_position() {
+        let analysis = GenerationAnalysis {
+            operation_id: "op:fnv1a64:0000000000000000".into(),
+            selected_model: "deduplicated",
+            effective_features: Vec::new(),
+            positions: vec![TypePosition {
+                identity: PositionIdentity {
+                    symbol: "pkg.consume".into(),
+                    symbol_kind: SymbolKind::Function,
+                    kind: PositionKind::Parameter { ordinal: 0 },
+                    signature_ordinal: None,
+                },
+                mappings: vec![PositionMapping {
+                    bound_symbol: "pkg.consume".into(),
+                    declaring_member: None,
+                    rust_module: "pkg".into(),
+                    python_parameter: Some("value".into()),
+                    owned_type: "RealEnum".into(),
+                    parameter_type: "& RealEnum".into(),
+                    emitted_type: "& RealEnum".into(),
+                    direction: Direction::Parameter,
+                    annotation: AnnotationInfo {
+                        status: AnnotationStatus::Text,
+                        spelling: Some("PublicEnum".into()),
+                        outcome: Some(AnnotationOutcome::Parsed),
+                        uninspected_reason: None,
+                        causes: Vec::new(),
+                    },
+                    effective_annotation: AnnotationInfo {
+                        status: AnnotationStatus::Text,
+                        spelling: Some("PublicEnum".into()),
+                        outcome: Some(AnnotationOutcome::Parsed),
+                        uninspected_reason: None,
+                        causes: Vec::new(),
+                    },
+                    annotation_source: Some("pkg.consume".into()),
+                    origin: TypeOrigin::Annotation,
+                    components: Vec::new(),
+                    enum_references: vec![EnumReference {
+                        path: Vec::new(),
+                        bound_symbol: "pkg.PublicEnum".into(),
+                        symbol: "pkg.types.RealEnum".into(),
+                    }],
+                    locations: vec![RustLocation {
+                        scope: RustScope::Module,
+                        member: "consume".into(),
+                        parameter: Some("value".into()),
+                    }],
+                }],
+            }],
+            exports: Vec::new(),
+            overloads: None,
+            enum_mappings: None,
+            model_nodes: 0,
+        };
+        let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let document = serialize_analysis(
+            &analysis,
+            None,
+            &artifact,
+            AnalysisSource {
+                config: &Config::default(),
+                kind: "external_ir",
+                capture_ownership: false,
+                call_builders: false,
+                type_families: std::collections::BTreeMap::from([("enum_alias_identity", 1)]),
+            },
+            usize::MAX,
+            &budget,
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(document.contents()).unwrap();
+        assert_analysis_schema(&document);
+        assert_eq!(
+            document["positions"][0]["mappings"][0]["enum_references"][0]["bound_symbol"],
+            "pkg.PublicEnum"
+        );
+        assert_eq!(
+            document["positions"][0]["mappings"][0]["enum_references"][0]["symbol"],
+            "pkg.types.RealEnum"
+        );
+    }
+
+    fn assert_analysis_schema(document: &serde_json::Value) {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../schemas/analysis.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(document), "invalid analysis: {document}");
     }
 
     #[test]

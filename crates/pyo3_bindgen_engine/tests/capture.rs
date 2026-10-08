@@ -14,6 +14,87 @@ fn config() -> Config {
         .build()
 }
 
+#[cfg(feature = "numpy")]
+fn embedded_numpy_available() -> bool {
+    use pyo3::prelude::*;
+
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        let importlib_util = py.import("importlib.util").unwrap();
+        if importlib_util
+            .call_method1("find_spec", ("numpy",))
+            .unwrap()
+            .is_none()
+        {
+            return false;
+        }
+        py.import("numpy")
+            .expect("NumPy is installed but cannot be imported by the embedded interpreter");
+        true
+    })
+}
+
+#[cfg(feature = "numpy")]
+#[test]
+fn typed_numpy_capture_retains_exact_spelling_and_disabled_policy_keeps_default_bytes() {
+    if !embedded_numpy_available() {
+        eprintln!("skipping typed NumPy capture assertions: embedded Python has no NumPy");
+        return;
+    }
+    let source = "import numpy as np, typing\ndef array(value: typing.List[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]) -> typing.Optional[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]: return None\nclass Box:\n    @property\n    def value(self) -> np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]: return np.zeros((2, 2), dtype=np.float32)\n";
+    let capture = |typed_numpy: bool, disable_after_registration: bool| {
+        let codegen = Codegen::default()
+            .with_generation_options(GenerationOptions::new().with_typed_numpy(typed_numpy))
+            .with_capture(CaptureOptions::default().with_allow_partial(true))
+            .unwrap()
+            .module_from_str(source, "capture_typed_numpy")
+            .unwrap();
+        let codegen = if disable_after_registration {
+            codegen.with_generation_options(GenerationOptions::new().with_typed_numpy(false))
+        } else {
+            codegen
+        };
+        codegen.capture().unwrap()
+    };
+    let baseline = capture(false, false);
+    let disabled_after_normalization = capture(true, true);
+    assert_eq!(
+        disabled_after_normalization.artifact().bytes(),
+        baseline.artifact().bytes()
+    );
+    assert_eq!(
+        disabled_after_normalization.raw_sha256(),
+        baseline.raw_sha256()
+    );
+
+    let enabled = capture(true, false);
+    let canonical = "numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]";
+    let module = &enabled.schema().modules[0];
+    assert_eq!(
+        module.functions[0].return_type,
+        format!("Optional[{canonical}]")
+    );
+    assert_eq!(
+        module.functions[0].params[0].annotation,
+        format!("list[{canonical}]")
+    );
+    assert_eq!(module.classes[0].properties[0].py_type, canonical);
+    assert!(
+        !enabled.manifest().assessment().complete(),
+        "partial capture must preserve its existing representation losses"
+    );
+
+    let replay = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_typed_numpy(true))
+        .modules_from_ir(enabled.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert!(replay.artifact.contents().contains("PyArray2<f32>"));
+    assert!(replay.artifact.contents().contains("Option<"));
+    assert!(replay.artifact.contents().contains("&[::pyo3::Bound"));
+}
+
 fn empty(
     options: CaptureOptions,
 ) -> Result<CaptureOutput, pyo3_bindgen_engine::capture::CaptureFailure> {
@@ -55,7 +136,7 @@ fn capture_public_envelope_is_deterministic_bounded_and_independently_identified
     assert_eq!(first.artifact().bytes(), second.artifact().bytes());
     assert_eq!(first.raw_sha256(), second.raw_sha256());
     assert!(first.manifest().assessment().complete());
-    assert!(first.manifest().packages().is_empty());
+    assert_eq!((first.manifest().packages()).len(), 0);
     assert!(first.manifest().provenance().is_empty());
     let wire = first.artifact().bytes();
     assert!(wire.ends_with(b"}\n"));

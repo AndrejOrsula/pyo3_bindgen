@@ -244,7 +244,7 @@ fn duplicate_root_closure_exact_budget_preserves_finite_witness() {
         .reason_chain_metered(&selected_symbol, &mut witness_meter)
         .unwrap()
         .expect("finite predecessor witness");
-    assert!(!witness.is_empty());
+    assert_ne!((witness).len(), 0);
     let witness_nodes = witness_meter.nodes();
     assert!(witness_nodes > 0);
 

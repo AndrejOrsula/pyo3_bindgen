@@ -213,7 +213,7 @@ fn recovering_an_attempt_failure_reports_it_once() {
         "same attempt failure was recorded twice"
     );
     let legacy = outcome.into_legacy_outcome();
-    assert!(legacy.failure().unwrap().related.is_empty());
+    assert_eq!((legacy.failure().unwrap().related).len(), 0);
     assert!(matches!(legacy.state().report, DeliveryState::Published(_)));
     assert!(report.is_file());
 }
@@ -347,7 +347,7 @@ fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
         .reject_with_report(failure.into(), report_data);
     assert_eq!(outcome.exit_class(), ExitClass::Failure);
     assert_eq!(outcome.operation_id(), "rejected-operation");
-    assert!(outcome.failure().unwrap().related().is_empty());
+    assert_eq!((outcome.failure().unwrap().related()).len(), 0);
     assert_eq!(fs::read(&report).unwrap(), retained);
 
     let request = Request::new(None, None, None, true).with_analysis(analysis.clone());

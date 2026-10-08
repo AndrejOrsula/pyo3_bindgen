@@ -120,7 +120,7 @@ fn strict_capture_refuses_partial_source_before_file_or_stdout_delivery() {
         .arg(&path)
         .assert()
         .code(1);
-    assert!(file.get_output().stdout.is_empty());
+    assert_eq!((file.get_output().stdout).len(), 0);
     let error = String::from_utf8_lossy(&file.get_output().stderr);
     assert!(error.contains("ERROR[capture_incomplete]"));
     assert!(error.contains("representation_complete=false"));
@@ -129,7 +129,7 @@ fn strict_capture_refuses_partial_source_before_file_or_stdout_delivery() {
         .args(["-m", "lossy", "--no-traverse-submodules"])
         .assert()
         .code(1);
-    assert!(stdout.get_output().stdout.is_empty());
+    assert_eq!((stdout.get_output().stdout).len(), 0);
     let partial = command(&directory)
         .args(["-m", "lossy", "--no-traverse-submodules", "--allow-partial"])
         .assert()
@@ -185,7 +185,7 @@ fn capture_byte_limit_is_inclusive_and_never_replaces_on_rejection() {
             .arg(&path)
             .assert()
             .code(1);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
                 .contains("ERROR[capture_byte_limit_exceeded]")
@@ -204,7 +204,7 @@ fn capture_file_checks_and_conditional_writes_keep_exact_bytes() {
         .arg(&path)
         .assert()
         .code(file_exit());
-    assert!(initial.get_output().stdout.is_empty());
+    assert_eq!((initial.get_output().stdout).len(), 0);
     let bytes = fs::read(&path).unwrap();
     wire(&bytes);
     fs::File::options()
@@ -327,7 +327,7 @@ fn invalid_arguments_and_metadata_fail_before_python_or_output_effects() {
             .args(extra)
             .assert()
             .code(2);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
                 .contains("ERROR[invalid_arguments]")
@@ -361,7 +361,7 @@ fn unsafe_capture_path_is_rejected_before_python_startup() {
         .arg(&output)
         .assert()
         .code(1);
-    assert!(result.get_output().stdout.is_empty());
+    assert_eq!((result.get_output().stdout).len(), 0);
     assert!(
         String::from_utf8_lossy(&result.get_output().stderr)
             .contains("ERROR[unsafe_artifact_path]")
@@ -421,7 +421,7 @@ fn historical_capture_reports_producer_loss_separately_from_ir_generation() {
         .arg(&report)
         .assert()
         .code(file_exit());
-    assert!(!result.get_output().stdout.is_empty());
+    assert_ne!((result.get_output().stdout).len(), 0);
     let report: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(report["complete"], true);
     assert!(report["python"].is_null());
@@ -565,7 +565,7 @@ fn replay_warning_policy_precedes_rust_and_analysis_delivery() {
                 .args(&mode)
                 .assert()
                 .code(if cfg!(unix) { 1 } else { 3 });
-            assert!(result.get_output().stdout.is_empty());
+            assert_eq!((result.get_output().stdout).len(), 0);
             assert!(
                 String::from_utf8_lossy(&result.get_output().stderr)
                     .contains("ERROR[warning_policy_failed]")
@@ -606,7 +606,7 @@ fn replay_generation_and_precision_failures_retain_capture_diagnostics() {
             command.args(["--analysis", "analysis.json"]);
         }
         let result = command.assert().code(if cfg!(unix) { 1 } else { 3 });
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         let report = replay_report(&directory);
         assert_eq!(report["complete"], false);
         assert!(has_diagnostic(&report, "generation_failed"));
@@ -627,7 +627,7 @@ fn replay_generation_and_precision_failures_retain_capture_diagnostics() {
             command.args(["--analysis", "analysis.json"]);
         }
         let result = command.assert().code(if cfg!(unix) { 1 } else { 3 });
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         let report = replay_report(&directory);
         assert!(has_diagnostic(&report, "precision_limit_exceeded"));
         assert!(has_diagnostic(&report, "capture_manifest"));
@@ -719,7 +719,7 @@ fn capture_traces_correlate_delivery_without_rust_identity_or_provenance_payload
     assert!(!stderr.contains("CLI capture completed"));
     assert!(!stderr.contains("generation_failed"));
     assert!(!stderr.contains("generation completed"));
-    assert!(failure.get_output().stdout.is_empty());
+    assert_eq!((failure.get_output().stdout).len(), 0);
 }
 
 #[cfg(unix)]
@@ -760,7 +760,7 @@ fn capture_holds_the_output_lock_before_startup_and_revalidates_after_python() {
         String::from_utf8_lossy(&changed.get_output().stderr)
             .contains("ERROR[artifact_revalidation_failed]")
     );
-    assert!(changed.get_output().stdout.is_empty());
+    assert_eq!((changed.get_output().stdout).len(), 0);
     assert_eq!(fs::read(directory.join("victim.json")).unwrap(), b"victim");
 }
 

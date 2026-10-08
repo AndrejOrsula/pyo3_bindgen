@@ -79,11 +79,40 @@ pub(crate) enum AnnotationObservation {
         form: AnnotationForm,
         /// Only text already available without calling arbitrary Python formatting.
         spelling: Option<String>,
+        /// Canonical static NumPy spelling retained only for observed lowering.
+        #[serde(skip)]
+        typed_numpy_spelling: Option<String>,
+        /// Canonical literal/union spelling retained only for observed lowering.
+        #[serde(skip)]
+        literal_union_spelling: Option<String>,
+        /// Static reason retained when exact runtime metadata identifies a family
+        /// candidate whose value cannot be rendered as safe annotation text.
+        #[serde(skip)]
+        literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
         outcome: AnnotationOutcome,
         parse_facts: ParseFacts,
     },
     Unreadable,
     Uninspected(UninspectedReason),
+}
+
+/// Callable surface whose immediate result is a Python coroutine handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) enum AsyncRole {
+    Callable,
+    Getter,
+}
+
+/// Opt-in facts for one recognized async callable. Kept out of legacy model identity.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AsyncCallableFact {
+    pub(crate) source_path: String,
+    pub(crate) source_module: String,
+    pub(crate) role: AsyncRole,
+    pub(crate) awaited_type: crate::planning::Type,
+    pub(crate) observation: AnnotationObservation,
+    /// Portable text already obtained safely during annotation inspection.
+    pub(crate) source_spelling: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -112,6 +141,23 @@ pub(crate) struct CallableObservations {
     pub(crate) parameters: Vec<ParameterObservation>,
     pub(crate) return_annotation: AnnotationObservation,
     pub(crate) bindings: Vec<ParameterBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverloadCallableFact {
+    method_kind: Option<crate::schema::MethodKindIr>,
+    observations: CallableObservations,
+}
+
+/// One source-ordered overload signature included only in the opted-in operation identity.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct OverloadIdentityFact<'a> {
+    path: &'a str,
+    kind: CallableKind,
+    ordinal: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method_kind: Option<crate::schema::MethodKindIr>,
+    observations: &'a CallableObservations,
 }
 
 /// Origin of the type chosen during acquisition. Actual Rust lowering happens later.
@@ -250,11 +296,54 @@ pub(crate) struct AnnotationFacts {
     ir_properties: BTreeMap<String, PropertyObservations>,
     #[serde(skip)]
     ir_callables: BTreeMap<CallableKey, CallableObservations>,
+    /// Per-signature annotations kept outside the legacy callable map and model identity.
+    #[serde(skip)]
+    overload_callables: BTreeMap<(CallableKey, usize), OverloadCallableFact>,
+    #[serde(skip)]
+    overload_emission_groups: Vec<crate::overload::OverloadEmissionGroup>,
+    #[serde(skip)]
+    selection_overload_groups: Vec<crate::overload::ResolvedOverloadGroup>,
     #[serde(skip)]
     pub(crate) retain_ir_selection: bool,
+    /// Whether live parsing may retain exact static NumPy generic arguments.
+    #[serde(skip)]
+    typed_numpy_normalization: bool,
+    /// Whether live parsing may retain bounded literal/union facts.
+    #[serde(skip)]
+    literal_union_normalization: bool,
+    /// Whether live callable parsing may inspect public typing overload registrations.
+    #[serde(skip)]
+    overload_normalization: bool,
+    /// Opt-in async facts never enter the serialized legacy model.
+    #[serde(skip)]
+    async_callables: BTreeMap<(String, AsyncRole), AsyncCallableFact>,
+    #[serde(skip)]
+    async_normalization: bool,
+    /// Whether async dependency edges use canonical identities for imported enums.
+    #[serde(skip)]
+    enum_alias_identity: bool,
+    /// Whether live acquisition may retain nested class definitions.
+    #[serde(skip)]
+    nested_classes_enabled: bool,
     class_fields: BTreeMap<String, ClassFieldObservation>,
     class_failures: BTreeMap<String, Vec<ClassAnnotationFailure>>,
     type_declarations: BTreeMap<String, TypeDeclaration>,
+}
+
+/// Opt-in operation-identity projection for normalized NumPy annotation metadata.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) struct TypedNumpyIdentityFact {
+    path: String,
+    slot: String,
+    spelling: String,
+}
+
+/// Opt-in operation-identity projection for retained literal/union spellings.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) struct LiteralUnionIdentityFact {
+    path: String,
+    slot: String,
+    spelling: String,
 }
 
 // JSON object keys cannot hold CallableKey. Stream sorted pairs without an extra
@@ -267,6 +356,465 @@ fn serialize_callables<S: serde::Serializer>(
 }
 
 impl AnnotationFacts {
+    pub(crate) fn set_async_normalization(&mut self, enabled: bool) {
+        self.async_normalization = enabled;
+    }
+
+    pub(crate) fn async_normalization(&self) -> bool {
+        self.async_normalization
+    }
+
+    pub(crate) fn set_enum_alias_identity(&mut self, enabled: bool) {
+        self.enum_alias_identity = enabled;
+    }
+
+    pub(crate) fn enum_alias_identity(&self) -> bool {
+        self.enum_alias_identity
+    }
+
+    pub(crate) fn record_async_callable(&mut self, fact: AsyncCallableFact) {
+        self.async_callables
+            .insert((fact.source_path.clone(), fact.role), fact);
+    }
+
+    pub(crate) fn async_callables(&self) -> &BTreeMap<(String, AsyncRole), AsyncCallableFact> {
+        &self.async_callables
+    }
+
+    pub(crate) fn get_async_callable(
+        &self,
+        path: &str,
+        role: AsyncRole,
+    ) -> Option<&AsyncCallableFact> {
+        self.async_callables.get(&(path.to_owned(), role))
+    }
+
+    pub(crate) fn remove_async_callable(&mut self, path: &str, role: AsyncRole) {
+        self.async_callables.remove(&(path.to_owned(), role));
+    }
+
+    pub(crate) fn async_identity_facts(&self) -> Vec<&AsyncCallableFact> {
+        self.async_callables.values().collect()
+    }
+
+    pub(crate) fn declared_spelling(observation: &AnnotationObservation) -> Option<&str> {
+        match observation {
+            AnnotationObservation::Declared { spelling, .. } => spelling.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn overload_source_spelling(
+        annotation: &crate::planning::Type,
+        observation: &AnnotationObservation,
+    ) -> Option<String> {
+        match observation {
+            AnnotationObservation::Absent => Some(String::new()),
+            AnnotationObservation::Declared {
+                form: AnnotationForm::NoneValue,
+                ..
+            } => Some("None".to_owned()),
+            AnnotationObservation::Declared {
+                form: AnnotationForm::RuntimeObject,
+                ..
+            } => match annotation {
+                crate::planning::Type::PyBool => Some("builtins.bool".to_owned()),
+                crate::planning::Type::PyByteArray => Some("builtins.bytearray".to_owned()),
+                crate::planning::Type::PyBytes => Some("builtins.bytes".to_owned()),
+                crate::planning::Type::PyFloat => Some("builtins.float".to_owned()),
+                crate::planning::Type::PyInt => Some("builtins.int".to_owned()),
+                crate::planning::Type::PyString => Some("builtins.str".to_owned()),
+                _ => None,
+            },
+            AnnotationObservation::Declared {
+                form: AnnotationForm::Text,
+                spelling: Some(spelling),
+                ..
+            } => Some(spelling.clone()),
+            AnnotationObservation::Declared { .. }
+            | AnnotationObservation::Inferred
+            | AnnotationObservation::Unreadable
+            | AnnotationObservation::Uninspected(_) => None,
+        }
+    }
+
+    pub(crate) fn async_source_spelling(observation: &AnnotationObservation) -> Option<String> {
+        match observation {
+            AnnotationObservation::Absent => None,
+            AnnotationObservation::Declared {
+                form: AnnotationForm::NoneValue,
+                ..
+            } => Some("None".to_owned()),
+            AnnotationObservation::Declared {
+                spelling: Some(spelling),
+                ..
+            } => Some(spelling.clone()),
+            AnnotationObservation::Declared { .. }
+            | AnnotationObservation::Inferred
+            | AnnotationObservation::Unreadable
+            | AnnotationObservation::Uninspected(_) => None,
+        }
+    }
+
+    pub(crate) fn literal_union_identity_facts(&self) -> Vec<LiteralUnionIdentityFact> {
+        fn push(
+            facts: &mut Vec<LiteralUnionIdentityFact>,
+            path: &str,
+            slot: String,
+            observation: &AnnotationObservation,
+        ) {
+            let spelling = AnnotationFacts::literal_union_spelling(observation);
+            let fallback = AnnotationFacts::literal_union_fallback(observation);
+            let identity = spelling
+                .and_then(|spelling| {
+                    let plan = crate::typing::literal_union::parse_static(spelling).ok()?;
+                    plan.uses_helper().then(|| {
+                        format!(
+                            "{};optional={};fallback={}",
+                            plan.canonical_key(),
+                            plan.is_optional(),
+                            fallback.map_or("none", |reason| reason.analysis_code()),
+                        )
+                    })
+                })
+                .or_else(|| fallback.map(|reason| format!("fallback:{}", reason.analysis_code())));
+            if let Some(spelling) = identity {
+                facts.push(LiteralUnionIdentityFact {
+                    path: path.to_owned(),
+                    slot,
+                    spelling,
+                });
+            }
+        }
+
+        let mut facts = Vec::new();
+        for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
+            let kind = match key.kind {
+                CallableKind::Function => "function",
+                CallableKind::Method => "method",
+                CallableKind::Closure => "closure",
+            };
+            for (index, parameter) in callable.parameters.iter().enumerate() {
+                push(
+                    &mut facts,
+                    &key.path,
+                    format!("callable:{kind}:parameter:{index}"),
+                    &parameter.annotation,
+                );
+            }
+            push(
+                &mut facts,
+                &key.path,
+                format!("callable:{kind}:return"),
+                &callable.return_annotation,
+            );
+        }
+        for ((key, ordinal), callable) in &self.overload_callables {
+            let kind = match key.kind {
+                CallableKind::Function => "function",
+                CallableKind::Method => "method",
+                CallableKind::Closure => "closure",
+            };
+            for (index, parameter) in callable.observations.parameters.iter().enumerate() {
+                push(
+                    &mut facts,
+                    &key.path,
+                    format!("overload:{kind}:signature:{ordinal}:parameter:{index}"),
+                    &parameter.annotation,
+                );
+            }
+            push(
+                &mut facts,
+                &key.path,
+                format!("overload:{kind}:signature:{ordinal}:return"),
+                &callable.observations.return_annotation,
+            );
+        }
+        for (path, property) in self.properties.iter().chain(&self.ir_properties) {
+            push(
+                &mut facts,
+                path,
+                "property:getter".to_owned(),
+                &property.getter,
+            );
+            push(
+                &mut facts,
+                path,
+                "property:setter".to_owned(),
+                &property.setter,
+            );
+        }
+        for (path, field) in &self.class_fields {
+            push(
+                &mut facts,
+                path,
+                "class-field".to_owned(),
+                &field.annotation,
+            );
+        }
+        facts.sort();
+        facts.dedup();
+        facts
+    }
+
+    pub(crate) fn typed_numpy_identity_facts(&self) -> Vec<TypedNumpyIdentityFact> {
+        fn push(
+            facts: &mut Vec<TypedNumpyIdentityFact>,
+            path: &str,
+            slot: String,
+            observation: &AnnotationObservation,
+        ) {
+            if let Some(spelling) = AnnotationFacts::typed_numpy_spelling(observation) {
+                facts.push(TypedNumpyIdentityFact {
+                    path: path.to_owned(),
+                    slot,
+                    spelling: spelling.to_owned(),
+                });
+            }
+        }
+
+        let mut facts = Vec::new();
+        for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
+            let kind = match key.kind {
+                CallableKind::Function => "function",
+                CallableKind::Method => "method",
+                CallableKind::Closure => "closure",
+            };
+            for (index, parameter) in callable.parameters.iter().enumerate() {
+                push(
+                    &mut facts,
+                    &key.path,
+                    format!("callable:{kind}:parameter:{index}"),
+                    &parameter.annotation,
+                );
+            }
+            push(
+                &mut facts,
+                &key.path,
+                format!("callable:{kind}:return"),
+                &callable.return_annotation,
+            );
+        }
+        for ((key, ordinal), callable) in &self.overload_callables {
+            let kind = match key.kind {
+                CallableKind::Function => "function",
+                CallableKind::Method => "method",
+                CallableKind::Closure => "closure",
+            };
+            for (index, parameter) in callable.observations.parameters.iter().enumerate() {
+                push(
+                    &mut facts,
+                    &key.path,
+                    format!("overload:{kind}:signature:{ordinal}:parameter:{index}"),
+                    &parameter.annotation,
+                );
+            }
+            push(
+                &mut facts,
+                &key.path,
+                format!("overload:{kind}:signature:{ordinal}:return"),
+                &callable.observations.return_annotation,
+            );
+        }
+        for (path, property) in self.properties.iter().chain(&self.ir_properties) {
+            push(
+                &mut facts,
+                path,
+                "property:getter".to_owned(),
+                &property.getter,
+            );
+            push(
+                &mut facts,
+                path,
+                "property:setter".to_owned(),
+                &property.setter,
+            );
+        }
+        for (path, field) in &self.class_fields {
+            push(
+                &mut facts,
+                path,
+                "class_field".to_owned(),
+                &field.annotation,
+            );
+        }
+        facts.sort_unstable();
+        facts.dedup();
+        facts
+    }
+
+    pub(crate) fn set_typed_numpy_normalization(&mut self, enabled: bool) {
+        self.typed_numpy_normalization = enabled;
+    }
+
+    pub(crate) fn set_literal_union_normalization(&mut self, enabled: bool) {
+        self.literal_union_normalization = enabled;
+    }
+
+    pub(crate) fn set_overload_normalization(&mut self, enabled: bool) {
+        self.overload_normalization = enabled;
+    }
+
+    pub(crate) fn typed_numpy_normalization(&self) -> bool {
+        self.typed_numpy_normalization
+    }
+
+    pub(crate) fn literal_union_normalization(&self) -> bool {
+        self.literal_union_normalization
+    }
+
+    pub(crate) fn overload_normalization(&self) -> bool {
+        self.overload_normalization
+    }
+
+    pub(crate) fn typed_numpy_spelling(observation: &AnnotationObservation) -> Option<&str> {
+        match observation {
+            AnnotationObservation::Declared {
+                typed_numpy_spelling: Some(spelling),
+                ..
+            } => Some(spelling),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn literal_union_spelling(observation: &AnnotationObservation) -> Option<&str> {
+        match observation {
+            AnnotationObservation::Declared {
+                literal_union_spelling: Some(spelling),
+                ..
+            } => Some(spelling),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn literal_union_fallback(
+        observation: &AnnotationObservation,
+    ) -> Option<crate::typing::literal_union::FallbackReason> {
+        match observation {
+            AnnotationObservation::Declared {
+                literal_union_fallback,
+                ..
+            } => *literal_union_fallback,
+            _ => None,
+        }
+    }
+
+    /// Whether this retained observation is a successfully parsed declaration.
+    /// Inferred runtime values and absent external-IR strings are deliberately excluded.
+    pub(crate) fn is_parsed_declaration(observation: &AnnotationObservation) -> bool {
+        matches!(
+            observation,
+            AnnotationObservation::Declared {
+                outcome: AnnotationOutcome::Parsed,
+                ..
+            }
+        )
+    }
+
+    /// Runtime annotation value `None` is an explicit declaration even though the
+    /// legacy parser intentionally models it as `Type::Unknown` with Unmapped outcome.
+    pub(crate) fn is_none_value_declaration(observation: &AnnotationObservation) -> bool {
+        matches!(
+            observation,
+            AnnotationObservation::Declared {
+                form: AnnotationForm::NoneValue,
+                outcome: AnnotationOutcome::Unmapped | AnnotationOutcome::Parsed,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn property_annotation_is_declared(&self, path: &str, setter: bool) -> bool {
+        let Some(observed) = self.get_selected_property(path) else {
+            return false;
+        };
+        let (origin, direct) = if setter {
+            let direct = if observed.setter_origin == PropertyTypeOrigin::Getter {
+                &observed.getter
+            } else {
+                &observed.setter
+            };
+            (observed.setter_origin, direct)
+        } else {
+            (observed.getter_origin, &observed.getter)
+        };
+        match origin {
+            PropertyTypeOrigin::Annotation | PropertyTypeOrigin::Getter => {
+                Self::is_parsed_declaration(direct) || Self::is_none_value_declaration(direct)
+            }
+            PropertyTypeOrigin::ClassDeclaration => {
+                self.get_class_field(path).is_some_and(|field| {
+                    Self::is_parsed_declaration(&field.annotation)
+                        || Self::is_none_value_declaration(&field.annotation)
+                })
+            }
+            PropertyTypeOrigin::RuntimeValue
+            | PropertyTypeOrigin::Unknown
+            | PropertyTypeOrigin::AsyncHandle => false,
+        }
+    }
+
+    pub(crate) fn typed_numpy_property_spelling(&self, path: &str, setter: bool) -> Option<&str> {
+        let property = self.get_selected_property(path)?;
+        let (origin, observation) = if setter {
+            if property.setter_origin == PropertyTypeOrigin::Getter {
+                (property.getter_origin, &property.getter)
+            } else {
+                (property.setter_origin, &property.setter)
+            }
+        } else {
+            (property.getter_origin, &property.getter)
+        };
+        match origin {
+            PropertyTypeOrigin::Annotation | PropertyTypeOrigin::Getter => {
+                Self::typed_numpy_spelling(observation)
+            }
+            PropertyTypeOrigin::ClassDeclaration => self
+                .get_class_field(path)
+                .and_then(|field| Self::typed_numpy_spelling(&field.annotation)),
+            PropertyTypeOrigin::RuntimeValue
+            | PropertyTypeOrigin::Unknown
+            | PropertyTypeOrigin::AsyncHandle => None,
+        }
+    }
+
+    fn literal_union_property_observation(
+        &self,
+        path: &str,
+        setter: bool,
+    ) -> Option<&AnnotationObservation> {
+        let property = self.get_selected_property(path)?;
+        let (origin, observation) =
+            if setter && property.setter_origin != PropertyTypeOrigin::Getter {
+                (property.setter_origin, &property.setter)
+            } else {
+                (property.getter_origin, &property.getter)
+            };
+        match origin {
+            PropertyTypeOrigin::Annotation | PropertyTypeOrigin::Getter => Some(observation),
+            PropertyTypeOrigin::ClassDeclaration => {
+                self.get_class_field(path).map(|field| &field.annotation)
+            }
+            PropertyTypeOrigin::RuntimeValue
+            | PropertyTypeOrigin::Unknown
+            | PropertyTypeOrigin::AsyncHandle => None,
+        }
+    }
+
+    pub(crate) fn literal_union_property_spelling(&self, path: &str, setter: bool) -> Option<&str> {
+        self.literal_union_property_observation(path, setter)
+            .and_then(Self::literal_union_spelling)
+    }
+
+    pub(crate) fn literal_union_property_fallback(
+        &self,
+        path: &str,
+        setter: bool,
+    ) -> Option<crate::typing::literal_union::FallbackReason> {
+        self.literal_union_property_observation(path, setter)
+            .and_then(Self::literal_union_fallback)
+    }
+
     /// Retained observation entities, excluding string bytes and fixed enum fields.
     pub(crate) fn capture_resource_nodes(&self) -> usize {
         let mut nodes = self
@@ -286,6 +834,12 @@ impl AnnotationFacts {
                 .saturating_add(callable.parameters.len().saturating_mul(2))
                 .saturating_add(callable.bindings.len());
         }
+        for fact in self.async_callables.values() {
+            let (type_nodes, _) = fact.awaited_type.resource_shape();
+            // The retained record, source spelling, observation, and awaited type are
+            // independent sidefacts and must all participate in capture accounting.
+            nodes = nodes.saturating_add(3).saturating_add(type_nodes);
+        }
         for failures in self.class_failures.values() {
             nodes = nodes.saturating_add(1).saturating_add(failures.len());
         }
@@ -302,6 +856,14 @@ impl AnnotationFacts {
         self.enable_ownership();
         self.selection
             .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default);
+    }
+
+    pub(crate) fn set_nested_classes_enabled(&mut self, enabled: bool) {
+        self.nested_classes_enabled = enabled;
+    }
+
+    pub(crate) const fn nested_classes_enabled(&self) -> bool {
+        self.nested_classes_enabled
     }
 
     pub(crate) fn selection(&self) -> Option<&crate::selection::acquisition::LiveSelectionFacts> {
@@ -333,6 +895,12 @@ impl AnnotationFacts {
     pub(crate) fn new_scope(&self) -> Self {
         Self {
             capture_ownership: self.capture_ownership,
+            typed_numpy_normalization: self.typed_numpy_normalization,
+            literal_union_normalization: self.literal_union_normalization,
+            overload_normalization: self.overload_normalization,
+            async_normalization: self.async_normalization,
+            enum_alias_identity: self.enum_alias_identity,
+            nested_classes_enabled: self.nested_classes_enabled,
             capture: self.capture.as_ref().map(|_| CaptureFacts::default()),
             selection: self
                 .selection
@@ -387,6 +955,100 @@ impl AnnotationFacts {
             .or_else(|| self.get_callable(path, kind))
     }
 
+    pub(crate) fn record_overload_callable(
+        &mut self,
+        path: &str,
+        kind: CallableKind,
+        ordinal: usize,
+        method_kind: Option<crate::schema::MethodKindIr>,
+        observations: CallableObservations,
+    ) {
+        self.overload_callables.insert(
+            (
+                CallableKey {
+                    path: path.to_owned(),
+                    kind,
+                },
+                ordinal,
+            ),
+            OverloadCallableFact {
+                method_kind,
+                observations,
+            },
+        );
+    }
+
+    pub(crate) fn record_overload_emission_group(
+        &mut self,
+        group: crate::overload::OverloadEmissionGroup,
+    ) {
+        self.overload_emission_groups.push(group);
+    }
+
+    pub(crate) fn record_selection_overload_group(
+        &mut self,
+        group: crate::overload::ResolvedOverloadGroup,
+    ) {
+        self.selection_overload_groups.push(group);
+    }
+
+    pub(crate) fn overload_emission_groups(&self) -> &[crate::overload::OverloadEmissionGroup] {
+        &self.overload_emission_groups
+    }
+
+    pub(crate) fn selection_overload_groups(&self) -> &[crate::overload::ResolvedOverloadGroup] {
+        &self.selection_overload_groups
+    }
+
+    pub(crate) fn discard_overload_family_facts(&mut self) {
+        self.overload_callables.clear();
+        self.overload_emission_groups.clear();
+        self.selection_overload_groups.clear();
+    }
+
+    pub(crate) fn merge_overload_family_facts(&mut self, source: &Self) {
+        self.overload_callables.extend(
+            source
+                .overload_callables
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        self.overload_emission_groups
+            .extend(source.overload_emission_groups.iter().cloned());
+        self.selection_overload_groups
+            .extend(source.selection_overload_groups.iter().cloned());
+    }
+
+    pub(crate) fn get_selected_overload_callable(
+        &self,
+        path: &str,
+        kind: CallableKind,
+        ordinal: usize,
+    ) -> Option<&CallableObservations> {
+        self.overload_callables
+            .get(&(
+                CallableKey {
+                    path: path.to_owned(),
+                    kind,
+                },
+                ordinal,
+            ))
+            .map(|fact| &fact.observations)
+    }
+
+    pub(crate) fn overload_identity_facts(&self) -> Vec<OverloadIdentityFact<'_>> {
+        self.overload_callables
+            .iter()
+            .map(|((key, ordinal), fact)| OverloadIdentityFact {
+                path: &key.path,
+                kind: key.kind,
+                ordinal: *ordinal,
+                method_kind: fact.method_kind,
+                observations: &fact.observations,
+            })
+            .collect()
+    }
+
     pub(crate) fn qualify_ir_callable(
         &mut self,
         original: &str,
@@ -411,6 +1073,23 @@ impl AnnotationFacts {
         kind: CallableKind,
     ) -> Option<&CallableObservations> {
         let bound = member.bound_member.to_py();
+        if let Some(ordinal) = member.signature.signature_ordinal {
+            let declared = if self.retain_ir_selection {
+                member.declaring_class.as_ref().map_or_else(
+                    || bound.clone(),
+                    |owner| {
+                        format!(
+                            "{}.{}",
+                            owner.to_py(),
+                            member.signature.member.name().as_py()
+                        )
+                    },
+                )
+            } else {
+                bound
+            };
+            return self.get_selected_overload_callable(&declared, kind, ordinal);
+        }
         if self.retain_ir_selection {
             let declared = member.declaring_class.as_ref().map_or_else(
                 || bound.clone(),
@@ -481,6 +1160,7 @@ impl AnnotationFacts {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.capture_ownership |= other.capture_ownership;
+        self.nested_classes_enabled |= other.nested_classes_enabled;
         if let Some(other) = other.capture {
             let capture = self.capture.get_or_insert_with(CaptureFacts::default);
             capture.observations.extend(other.observations);
@@ -498,6 +1178,14 @@ impl AnnotationFacts {
         self.class_fields.extend(other.class_fields);
         self.class_failures.extend(other.class_failures);
         self.type_declarations.extend(other.type_declarations);
+        self.overload_callables.extend(other.overload_callables);
+        self.async_callables.extend(other.async_callables);
+        self.async_normalization |= other.async_normalization;
+        self.enum_alias_identity |= other.enum_alias_identity;
+        self.overload_emission_groups
+            .extend(other.overload_emission_groups);
+        self.selection_overload_groups
+            .extend(other.selection_overload_groups);
     }
 
     pub(crate) fn declare_type(&mut self, path: String, kind: TypeDeclarationKind) {
@@ -533,6 +1221,7 @@ impl AnnotationFacts {
     pub(crate) fn recover_property(&mut self, source: &mut Self, original: &str, target: &str) {
         if let Some(observations) = source.properties.remove(original) {
             self.properties.insert(target.to_owned(), observations);
+            self.recover_async_member(source, original, target, false);
             self.recover_capture(source, original, target, false);
             self.recover_selection(source, original, target, false);
         }
@@ -627,6 +1316,7 @@ impl AnnotationFacts {
         );
         self.recover_capture(source, original, target, true);
         self.recover_selection(source, original, target, true);
+        self.recover_async_member(source, original, target, true);
     }
 
     pub(crate) fn recover_callable(&mut self, source: &mut Self, original: &str, target: &str) {
@@ -647,6 +1337,29 @@ impl AnnotationFacts {
                 self.recover_capture(source, &original.path, &target_key.path, false);
                 self.recover_selection(source, &original.path, &target_key.path, false);
                 self.callables.insert(target_key, observations);
+            }
+        }
+        self.recover_async_member(source, original, target, false);
+    }
+
+    fn recover_async_member(
+        &mut self,
+        source: &mut Self,
+        original: &str,
+        target: &str,
+        descendants: bool,
+    ) {
+        let prefix = format!("{original}.");
+        let keys = source
+            .async_callables
+            .keys()
+            .filter(|(path, _)| path == original || (descendants && path.starts_with(&prefix)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(fact) = source.async_callables.remove(&key) {
+                let recovered = format!("{target}{}", &fact.source_path[original.len()..]);
+                self.async_callables.insert((recovered, fact.role), fact);
             }
         }
     }
@@ -737,6 +1450,34 @@ mod selection_tests {
     use super::*;
     use crate::planning::Path;
     use crate::selection::acquisition::BlockedKind;
+
+    #[test]
+    fn overload_identity_distinguishes_class_and_static_binding() {
+        let observations = CallableObservations {
+            source_member: "pkg.Widget.build".to_owned(),
+            signature_readable: true,
+            parameters: Vec::new(),
+            return_annotation: AnnotationObservation::Absent,
+            bindings: Vec::new(),
+        };
+        let identity = |method_kind| {
+            let mut facts = AnnotationFacts::default();
+            facts.record_overload_callable(
+                "pkg.Widget.build",
+                CallableKind::Method,
+                1,
+                Some(method_kind),
+                observations.clone(),
+            );
+            serde_json::to_value(facts.overload_identity_facts())
+                .expect("overload identity serializes")
+        };
+
+        assert_ne!(
+            identity(crate::schema::MethodKindIr::Class),
+            identity(crate::schema::MethodKindIr::Static),
+        );
+    }
 
     #[test]
     fn selection_scope_commits_only_after_child_success() {

@@ -123,7 +123,7 @@ fn precision_and_analysis_bounds_reject_the_entire_bundle() {
         .unwrap_err();
     assert_eq!(failure.code(), "precision_limit_exceeded");
     assert!(failure.precision_failure().is_some());
-    assert!(failure.report().outputs.is_empty());
+    assert_eq!((failure.report().outputs).len(), 0);
     let failure = generator()
         .generate_artifact_with_selection_output(
             SelectionOutputOptions::default()

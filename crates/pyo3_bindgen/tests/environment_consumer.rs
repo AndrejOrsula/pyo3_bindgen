@@ -18,14 +18,14 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
     assert_eq!(info, same_identity);
     assert_eq!(info.generator_version(), env!("CARGO_PKG_VERSION"));
     assert_eq!(info.pyo3_version(), Some("0.29.2"));
-    assert!(!info.host().is_empty());
-    assert!(!info.target().is_empty());
+    assert_ne!((info.host()).len(), 0);
+    assert_ne!((info.target()).len(), 0);
     assert!(info.rustc_version().unwrap().starts_with("rustc "));
-    assert!(!python.implementation().is_empty());
+    assert_ne!((python.implementation()).len(), 0);
     assert_eq!(python.version().0, 3);
     assert_eq!(python.target_version().0, 3);
-    assert!(!python.target_abi().is_empty());
-    assert!(!python.abi_kind().is_empty());
+    assert_ne!((python.target_abi()).len(), 0);
+    assert_ne!((python.abi_kind()).len(), 0);
     assert_eq!(python.pointer_width(), Some(usize::BITS));
     assert_eq!(
         python.initialization_supported(),

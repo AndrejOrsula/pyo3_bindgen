@@ -270,11 +270,9 @@ fn fatal_startup_and_early_success_exit_cannot_be_reported_as_success() {
     let document = json(&result);
     assert!(has_code(&document, "probe_exit_failed"));
     assert_eq!(document["inspection"]["runtime"], Value::Null);
-    assert!(
-        !document["inspection"]["stderr"]["value"]
-            .as_str()
-            .unwrap()
-            .is_empty()
+    assert_ne!(
+        (document["inspection"]["stderr"]["value"].as_str().unwrap()).len(),
+        0
     );
     captures_removed(&directory);
 
@@ -407,7 +405,7 @@ fn usage_validation_precedes_startup_and_help_keeps_the_private_protocol_hidden(
             .args(arguments)
             .assert()
             .code(2);
-        assert!(result.get_output().stdout.is_empty());
+        assert_eq!((result.get_output().stdout).len(), 0);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
                 .contains("ERROR[invalid_arguments]")
@@ -426,8 +424,8 @@ fn usage_validation_precedes_startup_and_help_keeps_the_private_protocol_hidden(
             .success();
         let stdout = String::from_utf8_lossy(&result.get_output().stdout);
         assert!(stdout.contains("pyo3_bindgen"));
-        assert!(!stdout.contains("__probe-v1"));
-        assert!(result.get_output().stderr.is_empty());
+        assert!(!stdout.contains("__probe"));
+        assert_eq!((result.get_output().stderr).len(), 0);
     }
     captures_removed(&directory);
 }

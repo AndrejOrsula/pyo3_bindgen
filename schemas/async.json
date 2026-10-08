@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/async.json",
+  "title": "pyo3_bindgen awaited-return metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "callables"
+  ],
+  "properties": {
+    "schema": {
+      "$ref": "#/$defs/schema_identity"
+    },
+    "callables": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/callable"
+      },
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "schema_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "const": "pyo3_bindgen.schema_ir.serde_json"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "callable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "role",
+        "kind",
+        "awaited_return"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "role": {
+          "enum": [
+            "callable",
+            "getter"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "const": "coroutine"
+        },
+        "awaited_return": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096
+        }
+      }
+    }
+  }
+}

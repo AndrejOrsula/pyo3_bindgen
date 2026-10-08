@@ -1,8 +1,10 @@
 //! Test-only acquired source inventory and candidate projection.
 //!
-//! The inventory is built from validated IR headers. It does not inspect annotations, lower a
-//! signature a second time, or mutate the normalized source graph. Normalized modules establish
-//! current availability and replay the existing class hierarchy and import-alias decisions.
+//! The ordinary inventory is built from validated IR headers. It does not inspect ordinary
+//! annotations, lower signatures a second time, or mutate the normalized source graph. The
+//! overload adapter adds only correlated metadata headers and their annotation dependencies.
+//! Normalized modules establish current availability and replay the existing class hierarchy
+//! and import-alias decisions.
 
 use super::meter::{SelectionMeter, SelectionResourceError};
 use super::{Edge, EdgeKind, Graph, ReferencedTypes, Selection, SelectionError};
@@ -15,6 +17,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 mod live;
+mod overloads;
 
 /// Python callable category. Constructors and callable objects retain their Python identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,6 +74,9 @@ pub(super) struct Declaration {
     pub(super) canonical_origin: Option<Path>,
     pub(super) inherited_from: Option<Path>,
     pub(super) unsupported_reason: Option<&'static str>,
+    /// The declaration is backed by validated correlated overload metadata rather than an
+    /// ordinary callable in the normalized candidate.
+    pub(super) metadata_overload_group: bool,
     pub(super) edges: Vec<Edge>,
 }
 
@@ -86,6 +92,7 @@ impl Declaration {
             canonical_origin: None,
             inherited_from: None,
             unsupported_reason: None,
+            metadata_overload_group: false,
             edges: Vec::new(),
         }
     }
@@ -274,11 +281,26 @@ impl SourceInventory {
         meter: &mut SelectionMeter<'_>,
     ) -> Result<Self, SelectionResourceError> {
         meter.entry()?;
+        let nested_owners = validated.nested_owners().clone();
         let schema = validated.into_schema();
         let mut capture = Capture::default();
         for module in &schema.modules {
             capture.module_metered(module, meter)?;
         }
+        meter.charge(nested_owners.len())?;
+        for (class_path, owner_path) in nested_owners {
+            meter.visit()?;
+            let class_path = Path::from_py(&class_path);
+            let owner_path = Path::from_py(&owner_path);
+            if let Some(class) = capture.declarations.get_mut(&class_path) {
+                class.owner = Some(owner_path.clone());
+                class.scope = owner_path.clone();
+                class.edges.retain(|edge| edge.kind != EdgeKind::Owner);
+                class.add_edge(EdgeKind::Owner, owner_path.clone());
+                capture.scope_member_metered(&owner_path, &class_path, meter)?;
+            }
+        }
+        capture.inherited_nested_aliases(schema, meter)?;
         let inventory = capture.finish_metered(meter)?;
         meter.exit()?;
         Ok(inventory)
@@ -409,7 +431,8 @@ impl SourceInventory {
             let (enabled, present) = match declaration.kind {
                 DeclarationKind::Function(_) => (
                     cfg.generate_functions,
-                    model.functions.contains(&declaration.path),
+                    model.functions.contains(&declaration.path)
+                        || declaration.metadata_overload_group,
                 ),
                 DeclarationKind::Method(kind) => {
                     (cfg.generate_functions, kind != CallableKind::Unknown)
@@ -439,7 +462,13 @@ impl SourceInventory {
                     continue;
                 }
             };
-            let availability = availability_for_member(declaration, enabled, &states, present);
+            let availability = if declaration.metadata_overload_group
+                && declaration.availability != Availability::Enabled
+            {
+                declaration.availability
+            } else {
+                availability_for_member(declaration, enabled, &states, present)
+            };
             meter.charge(1).map_err(SourceProjectionError::Resource)?;
             states.insert(declaration.path.clone(), availability);
         }
@@ -1049,13 +1078,46 @@ fn project_alias(
         None
     };
     let original_disabled = original.as_ref().is_some_and(|declaration| {
-        (declaration.kind == DeclarationKind::Alias && !cfg.generate_imports)
+        (declaration.kind == DeclarationKind::Alias
+            && !cfg.generate_imports
+            && (declaration.canonical_origin.is_none()
+                || declaration
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| declarations.get(owner))
+                    .is_some_and(|owner| owner.kind == DeclarationKind::Module)))
             || declaration.owner.as_ref().is_some_and(|owner| {
                 declarations
                     .get(owner)
                     .is_some_and(|owner| owner.availability == Availability::Disabled)
             })
     });
+    if let Some(alias) = original
+        .as_ref()
+        .filter(|declaration| declaration.kind == DeclarationKind::Alias)
+        .filter(|declaration| declaration.canonical_origin.is_some())
+    {
+        if let Some(origin) = alias.alias_origin.as_ref() {
+            if let Some(target) = declarations.get(origin) {
+                let canonical = target
+                    .inherited_from
+                    .clone()
+                    .unwrap_or_else(|| target.path.clone());
+                let availability = if original_disabled {
+                    Availability::Disabled
+                } else {
+                    target.availability
+                };
+                if let Some(declaration) = declarations.get_mut(path) {
+                    declaration.availability = availability;
+                    declaration.canonical_origin = Some(canonical);
+                    declaration.add_edge(EdgeKind::Alias, origin.clone());
+                }
+                meter.exit()?;
+                return Ok(());
+            }
+        }
+    }
     // Discover source addresses even in untraversed modules, then apply the candidate's
     // already-computed availability. This changes no production namespace or lowering.
     meter.charge(1)?;
@@ -1330,13 +1392,96 @@ struct AliasSpec {
     origin: Path,
     target: Path,
     owner: Path,
+    canonical_origin: Option<Path>,
+}
+
+fn collect_classes<'a>(
+    module: &'a ModuleIr,
+    classes: &mut BTreeMap<String, &'a crate::schema::ClassIr>,
+) {
+    for class in &module.classes {
+        classes.insert(class.name.clone(), class);
+    }
+    for submodule in &module.submodules {
+        collect_classes(submodule, classes);
+    }
 }
 
 impl Capture {
+    fn inherited_nested_aliases(
+        &mut self,
+        schema: &crate::schema::SchemaIr,
+        meter: &mut SelectionMeter<'_>,
+    ) -> Result<(), SelectionResourceError> {
+        let mut classes = BTreeMap::<String, &crate::schema::ClassIr>::new();
+        for module in &schema.modules {
+            collect_classes(module, &mut classes);
+        }
+        let mut nested = classes
+            .keys()
+            .filter_map(|path| {
+                let (owner, _) = path.rsplit_once('.')?;
+                classes
+                    .contains_key(owner)
+                    .then_some((owner.to_owned(), path.clone()))
+            })
+            .fold(
+                BTreeMap::<String, Vec<String>>::new(),
+                |mut map, (owner, child)| {
+                    map.entry(owner).or_default().push(child);
+                    map
+                },
+            );
+        for children in nested.values_mut() {
+            children.sort();
+        }
+        let mut plans = Vec::<(String, String, String)>::new();
+        let mut planned_aliases = BTreeSet::new();
+        for (class_path, class) in &classes {
+            let mut seen_bases = BTreeSet::new();
+            let mut pending = class.base_classes.iter().rev().cloned().collect::<Vec<_>>();
+            while let Some(base) = pending.pop() {
+                meter.visit()?;
+                if !seen_bases.insert(base.clone()) {
+                    continue;
+                }
+                if let Some(base_class) = classes.get(&base) {
+                    for ancestor in base_class.base_classes.iter().rev() {
+                        pending.push(ancestor.clone());
+                    }
+                }
+                let Some(children) = nested.get(&base) else {
+                    continue;
+                };
+                for child in children {
+                    meter.visit()?;
+                    let leaf = child.rsplit('.').next().ok_or_else(|| meter.overflow())?;
+                    let alias = format!("{class_path}.{leaf}");
+                    if classes.contains_key(&alias) || !planned_aliases.insert(alias.clone()) {
+                        continue;
+                    }
+                    plans.push((child.clone(), alias, class_path.clone()));
+                }
+            }
+        }
+        meter.charge(plans.len())?;
+        for (origin, target, owner) in plans {
+            meter.visit()?;
+            self.aliases.push(AliasSpec {
+                origin: Path::from_py(&origin),
+                target: Path::from_py(&target),
+                owner: Path::from_py(&owner),
+                canonical_origin: Some(Path::from_py(&origin)),
+            });
+        }
+        Ok(())
+    }
+
     fn finish_metered(
         mut self,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<SourceInventory, SelectionResourceError> {
+        self.expand_class_aliases(meter)?;
         let additional = self
             .aliases
             .len()
@@ -1346,7 +1491,12 @@ impl Capture {
         let aliases = std::mem::take(&mut self.aliases);
         for alias in &aliases {
             meter.visit()?;
-            self.insert_alias(&alias.target, &alias.origin, None, &alias.owner);
+            self.insert_alias(
+                &alias.target,
+                &alias.origin,
+                alias.canonical_origin.clone(),
+                &alias.owner,
+            );
         }
         Ok(SourceInventory {
             declarations: self.declarations,
@@ -1355,11 +1505,74 @@ impl Capture {
         })
     }
 
+    /// Give every class alias the same finite descendant surface as its canonical class.
+    fn expand_class_aliases(
+        &mut self,
+        meter: &mut SelectionMeter<'_>,
+    ) -> Result<(), SelectionResourceError> {
+        for alias in &mut self.aliases {
+            meter.visit()?;
+            if self
+                .declarations
+                .get(&alias.origin)
+                .is_some_and(|declaration| declaration.kind == DeclarationKind::Class)
+                && alias.canonical_origin.is_none()
+            {
+                meter.charge(1)?;
+                alias.canonical_origin = Some(alias.origin.clone());
+            }
+        }
+        let mut targets = self
+            .aliases
+            .iter()
+            .map(|alias| alias.target.clone())
+            .collect::<BTreeSet<_>>();
+        let mut plans = Vec::new();
+        for alias in &self.aliases {
+            meter.visit()?;
+            if self
+                .declarations
+                .get(&alias.origin)
+                .is_none_or(|declaration| declaration.kind != DeclarationKind::Class)
+            {
+                continue;
+            }
+            for path in self.declarations.keys() {
+                meter.visit()?;
+                if path == &alias.origin || !path.starts_with(&alias.origin) {
+                    continue;
+                }
+                let suffix = Path::from(&path[alias.origin.len()..]);
+                let target = alias.target.concat(&suffix);
+                if self.declarations.contains_key(&target) || !targets.insert(target.clone()) {
+                    continue;
+                }
+                let Some(owner) = target.parent() else {
+                    continue;
+                };
+                plans.push(AliasSpec {
+                    origin: path.clone(),
+                    target,
+                    owner,
+                    canonical_origin: Some(path.clone()),
+                });
+            }
+        }
+        meter.charge(plans.len())?;
+        self.aliases.extend(plans);
+        Ok(())
+    }
+
     #[allow(dead_code)]
     fn finish(mut self) -> SourceInventory {
         let aliases = std::mem::take(&mut self.aliases);
         for alias in &aliases {
-            self.insert_alias(&alias.target, &alias.origin, None, &alias.owner);
+            self.insert_alias(
+                &alias.target,
+                &alias.origin,
+                alias.canonical_origin.clone(),
+                &alias.owner,
+            );
         }
         SourceInventory {
             declarations: self.declarations,
@@ -1496,6 +1709,7 @@ impl Capture {
                 origin: Path::from_py(&import.origin),
                 target: Path::from_py(&import.target),
                 owner: module_path.clone(),
+                canonical_origin: None,
             });
         }
         for submodule in &module.submodules {
@@ -1591,6 +1805,7 @@ impl Capture {
                 origin: Path::from_py(&import.origin),
                 target: Path::from_py(&import.target),
                 owner: module_path.clone(),
+                canonical_origin: None,
             });
         }
         for submodule in &module.submodules {

@@ -154,18 +154,29 @@ impl<'py> LiveSession<'py> {
         Ok(self.py.import(path.to_py().as_str())?)
     }
 
-    /// Import and parse a module without exposing the live Python object to the caller.
-    pub(crate) fn import_module(
+    pub(crate) fn import_module_with_enum_values(
         &self,
         config: &Config,
         path: &Path,
         facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
     ) -> Result<Module> {
         let module = self.import_module_value(path)?;
-        self.inspect_module(config, &module, None, facts)
+        self.inspect_module_with_enum_values(
+            config,
+            &module,
+            None,
+            facts,
+            options,
+            observations,
+            remaining_members,
+        )
     }
 
     /// Execute and parse source as a module without exposing the live Python object.
+    #[cfg(test)]
     pub(crate) fn execute_module(
         &self,
         config: &Config,
@@ -187,7 +198,41 @@ impl<'py> LiveSession<'py> {
         self.inspect_module(config, &module, Some(module_path), facts)
     }
 
+    #[allow(clippy::too_many_arguments)] // Keeps per-call observation state explicit at the live boundary.
+    pub(crate) fn execute_module_with_enum_values(
+        &self,
+        config: &Config,
+        source_code: &str,
+        module_path: &Path,
+        facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
+    ) -> Result<Module> {
+        let canonical_name = module_path.to_py();
+        let source_code = python_c_string(source_code, "source")?;
+        let module_name = python_c_string(canonical_name.as_str(), "module name")?;
+        let file_name =
+            python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
+        let module = pyo3::types::PyModule::from_code(
+            self.py,
+            source_code.as_c_str(),
+            file_name.as_c_str(),
+            module_name.as_c_str(),
+        )?;
+        self.inspect_module_with_enum_values(
+            config,
+            &module,
+            Some(module_path),
+            facts,
+            options,
+            observations,
+            remaining_members,
+        )
+    }
+
     /// Parse a caller-created module into a Python-free domain value.
+    #[cfg(test)]
     pub(crate) fn inspect_module(
         &self,
         config: &Config,
@@ -204,6 +249,36 @@ impl<'py> LiveSession<'py> {
             }
         }
         Module::parse_named(config, module, actual_path, facts)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Keeps per-call observation state explicit at the live boundary.
+    pub(crate) fn inspect_module_with_enum_values(
+        &self,
+        config: &Config,
+        module: &Bound<'py, pyo3::types::PyModule>,
+        expected_path: Option<&Path>,
+        facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
+    ) -> Result<Module> {
+        let actual_path = Path::from_live_module(&module.name()?.to_string())?;
+        if let Some(expected_path) = expected_path {
+            if &actual_path != expected_path {
+                return Err(PyBindgenError::CodegenError(format!(
+                    "live module resolved to '{actual_path}', expected '{expected_path}'"
+                )));
+            }
+        }
+        Module::parse_named_with_enum_values(
+            config,
+            module,
+            actual_path,
+            facts,
+            options,
+            observations,
+            remaining_members,
+        )
     }
 
     /// Construct the live synthetic parents requested by normalization.
@@ -322,11 +397,34 @@ impl<'py> LiveSession<'py> {
     }
 
     /// Resolve and parse every external import while this session owns all Python access.
+    #[cfg(test)]
     pub(crate) fn discover_dependencies(
         &self,
         config: &Config,
         existing_modules: &[Module],
         facts: &mut crate::annotation::AnnotationFacts,
+    ) -> Result<LiveDependencyOutput> {
+        let options = crate::GenerationOptions::new();
+        let mut observations = Vec::new();
+        let mut remaining_members = crate::enum_metadata::MAX_MEMBERS;
+        self.discover_dependencies_with_enum_values(
+            config,
+            existing_modules,
+            facts,
+            &options,
+            &mut observations,
+            &mut remaining_members,
+        )
+    }
+
+    pub(crate) fn discover_dependencies_with_enum_values(
+        &self,
+        config: &Config,
+        existing_modules: &[Module],
+        facts: &mut crate::annotation::AnnotationFacts,
+        options: &crate::GenerationOptions,
+        enum_observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        remaining_members: &mut usize,
     ) -> Result<LiveDependencyOutput> {
         fn collect_origins(modules: &[Module], origins: &mut Vec<String>) {
             for module in modules {
@@ -453,7 +551,14 @@ impl<'py> LiveSession<'py> {
                 continue;
             }
 
-            match Module::parse(config, &resolved.module, facts) {
+            match Module::parse_with_enum_values(
+                config,
+                &resolved.module,
+                facts,
+                options,
+                enum_observations,
+                remaining_members,
+            ) {
                 Ok(module) => {
                     modules.push(module);
                     resolved_modules.insert(module_name.clone(), None);
@@ -605,6 +710,7 @@ pub(crate) fn observe_capture_definition(
     facts: &mut crate::annotation::AnnotationFacts,
 ) {
     use crate::annotation::{CaptureKey, CaptureMember, CaptureObservation};
+    let nested_classes = facts.nested_classes_enabled();
     let Some(capture) = facts.capture_mut() else {
         return;
     };
@@ -614,7 +720,7 @@ pub(crate) fn observe_capture_definition(
             member: CaptureMember::Definition,
         },
         CaptureObservation {
-            ownership: capture_qualified_ownership(value, class_member),
+            ownership: capture_qualified_ownership(value, path, class_member, nested_classes),
             overloads: None,
         },
     );
@@ -637,7 +743,9 @@ fn record_selection_boundary(
 
 fn capture_qualified_ownership(
     value: &Bound<'_, pyo3::types::PyAny>,
+    path: &Path,
     class_member: bool,
+    nested_classes: bool,
 ) -> crate::annotation::QualifiedOwnership {
     use crate::annotation::QualifiedOwnership;
     value
@@ -649,7 +757,19 @@ fn capture_qualified_ownership(
             if name.is_empty() || name.len() > 4096 {
                 return None;
             }
-            Some(if name.matches('.').count() <= usize::from(class_member) {
+            let fits = if class_member && nested_classes {
+                let module = value
+                    .getattr(pyo3::intern!(value.py(), "__module__"))
+                    .ok()?
+                    .extract::<String>()
+                    .ok()?;
+                let module = Path::from_live_metadata(&module).ok()?;
+                let relative_depth = path.len().checked_sub(module.len())?;
+                name.split('.').count() == relative_depth
+            } else {
+                name.matches('.').count() <= usize::from(class_member)
+            };
+            Some(if fits {
                 QualifiedOwnership::FitsBinding
             } else {
                 QualifiedOwnership::Nested
@@ -666,31 +786,47 @@ pub(crate) fn observe_capture_callable(
     member: crate::annotation::CaptureMember,
     facts: &mut crate::annotation::AnnotationFacts,
 ) -> Result<()> {
+    observe_capture_callable_with_overloads(value, path, class_member, member, None, facts)
+}
+
+pub(crate) fn observe_capture_callable_with_overloads(
+    value: &Bound<'_, pyo3::types::PyAny>,
+    path: &Path,
+    class_member: bool,
+    member: crate::annotation::CaptureMember,
+    overloads: Option<crate::annotation::OverloadObservation>,
+    facts: &mut crate::annotation::AnnotationFacts,
+) -> Result<()> {
     use crate::annotation::{CaptureKey, CaptureObservation, OverloadObservation};
     if facts.capture().is_none() {
         return Ok(());
     }
-    let inspection = crate::runtime_sentinels::optional_attr(
-        value.py(),
-        crate::runtime_sentinels::StdlibModule::Typing,
-        "get_overloads",
-    )?;
-    let observation = match inspection {
-        None => OverloadObservation::Unavailable,
-        Some(inspection) => match inspection.call1((value,)) {
-            Ok(overloads) => overloads.cast_exact::<pyo3::types::PyList>().map_or(
-                OverloadObservation::Unreadable,
-                |overloads| {
-                    if overloads.is_empty() {
-                        OverloadObservation::Empty
-                    } else {
-                        OverloadObservation::Present
-                    }
-                },
-            ),
-            Err(_) => OverloadObservation::Unreadable,
-        },
+    let observation = if let Some(observation) = overloads {
+        observation
+    } else {
+        let inspection = crate::runtime_sentinels::optional_attr(
+            value.py(),
+            crate::runtime_sentinels::StdlibModule::Typing,
+            "get_overloads",
+        )?;
+        match inspection {
+            None => OverloadObservation::Unavailable,
+            Some(inspection) => match inspection.call1((value,)) {
+                Ok(overloads) => overloads.cast_exact::<pyo3::types::PyList>().map_or(
+                    OverloadObservation::Unreadable,
+                    |overloads| {
+                        if overloads.is_empty() {
+                            OverloadObservation::Empty
+                        } else {
+                            OverloadObservation::Present
+                        }
+                    },
+                ),
+                Err(_) => OverloadObservation::Unreadable,
+            },
+        }
     };
+    let nested_classes = facts.nested_classes_enabled();
     if let Some(capture) = facts.capture_mut() {
         capture.observations.insert(
             CaptureKey {
@@ -698,7 +834,7 @@ pub(crate) fn observe_capture_callable(
                 member,
             },
             CaptureObservation {
-                ownership: capture_qualified_ownership(value, class_member),
+                ownership: capture_qualified_ownership(value, path, class_member, nested_classes),
                 overloads: Some(observation),
             },
         );

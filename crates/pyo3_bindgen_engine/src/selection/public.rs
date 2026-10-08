@@ -87,7 +87,7 @@ impl SemanticManifest {
         self.0.acquisition.complete
     }
 
-    /// Separate advisory producer facts when the semantic-manifest output terminal was used.
+    /// Separate advisory producer facts when the manifest carries them.
     pub const fn producer(&self) -> Option<&super::ProducerAssessment> {
         self.0.producer.as_ref()
     }

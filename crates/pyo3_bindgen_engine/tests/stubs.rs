@@ -1,0 +1,1466 @@
+#![cfg(feature = "stubs")]
+
+use jsonschema::Registry;
+use pyo3_bindgen_engine::{
+    Codegen, FunctionKindIr, MethodKindIr, ParameterKindIr, SchemaIr, StubFailure, StubLimits,
+    StubOptions, StubTargetProfile, produce_stubs,
+};
+use serde_json::Value;
+use std::{fs, path::PathBuf, process::Command};
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
+fn fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stubs")
+}
+
+fn profile(major: u8, minor: u8, platform: &str) -> StubTargetProfile {
+    StubTargetProfile::new(major, minor, platform).unwrap()
+}
+
+fn options(module: &str) -> StubOptions {
+    StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(fixture_root())
+        .with_module_name(module)
+}
+
+fn stub_validator() -> jsonschema::Validator {
+    let base = "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/";
+    let registry = Registry::new()
+        .add(
+            format!("{base}schema_ir.json"),
+            serde_json::from_str::<Value>(include_str!("../../../schemas/schema_ir.json")).unwrap(),
+        )
+        .unwrap()
+        .prepare()
+        .unwrap();
+    jsonschema::options()
+        .with_registry(&registry)
+        .build(&serde_json::from_str::<Value>(include_str!("../../../schemas/stub.json")).unwrap())
+        .unwrap()
+}
+
+fn module<'a>(schema: &'a SchemaIr, name: &str) -> &'a pyo3_bindgen_engine::ModuleIr {
+    schema
+        .modules
+        .iter()
+        .find(|item| item.name == name)
+        .unwrap()
+}
+
+#[test]
+fn static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracle() {
+    const CHILD: &str = "PYO3_BINDGEN_STUB_NO_PYTHON_CHILD";
+    const TEST: &str =
+        "static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracle";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        let output = produce_stubs(options("static_safe")).unwrap();
+        assert!(output.complete());
+        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        let wire: Value = serde_json::from_str(&output.to_json().unwrap()).unwrap();
+        assert!(stub_validator().is_valid(&wire), "invalid wire: {wire}");
+        return;
+    }
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .env("PYTHONHOME", "/path/that/does/not/exist/pyo3-bindgen-stubs")
+        .env("PYO3_PYTHON", "/path/that/does/not/exist/python")
+        .env("PYTHONPATH", fixture_root())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "static producer child failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn declarations_preserve_binding_shapes_defaults_properties_exports_and_public_calls() {
+    let output = produce_stubs(options("static_safe")).unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let root = module(output.schema(), "static_safe");
+    assert_eq!(root.prelude, ["convert", "Client"]);
+    let answer = root
+        .functions
+        .iter()
+        .find(|item| item.name == "static_safe.answer")
+        .unwrap();
+    assert_eq!(answer.kind, FunctionKindIr::Function);
+    assert_eq!(answer.params, [] as [pyo3_bindgen_engine::ParameterIr; 0]);
+    assert_eq!(answer.return_type, "int");
+
+    let convert = root
+        .functions
+        .iter()
+        .find(|item| item.name == "static_safe.convert")
+        .unwrap();
+    assert_eq!(convert.params.len(), 5);
+    assert_eq!(convert.params[0].kind, ParameterKindIr::PositionalOnly);
+    assert!(!convert.params[0].has_default);
+    assert_eq!(convert.params[1].kind, ParameterKindIr::PositionalOrKeyword);
+    assert!(convert.params[1].has_default);
+    assert_eq!(convert.params[2].kind, ParameterKindIr::VarPositional);
+    assert_eq!(convert.params[3].kind, ParameterKindIr::KeywordOnly);
+    assert!(convert.params[3].has_default);
+    assert_eq!(convert.params[4].kind, ParameterKindIr::VarKeyword);
+
+    let client = root
+        .classes
+        .iter()
+        .find(|item| item.name == "static_safe.Client")
+        .unwrap();
+    assert!(client.methods.iter().any(|item| {
+        item.name == "static_safe.Client.__init__"
+            && matches!(
+                &item.kind,
+                FunctionKindIr::Method {
+                    method_type: MethodKindIr::Constructor
+                }
+            )
+    }));
+    assert!(client.methods.iter().any(|item| {
+        item.name == "static_safe.Client.__call__"
+            && matches!(
+                &item.kind,
+                FunctionKindIr::Method {
+                    method_type: MethodKindIr::Callable
+                }
+            )
+    }));
+    assert!(client.methods.iter().any(|item| {
+        item.name == "static_safe.Client.read"
+            && matches!(
+                &item.kind,
+                FunctionKindIr::Method {
+                    method_type: MethodKindIr::Instance
+                }
+            )
+    }));
+    assert!(client.methods.iter().any(|item| {
+        item.name == "static_safe.Client.named"
+            && matches!(
+                &item.kind,
+                FunctionKindIr::Method {
+                    method_type: MethodKindIr::Class
+                }
+            )
+    }));
+    let named = client
+        .methods
+        .iter()
+        .find(|item| item.name == "static_safe.Client.named")
+        .unwrap();
+    assert_eq!(named.params.len(), 2);
+    assert_eq!(named.params[0].name, "self");
+    assert_eq!(named.params[1].name, "cls");
+    let read = client
+        .methods
+        .iter()
+        .find(|item| item.name == "static_safe.Client.read")
+        .unwrap();
+    assert_eq!(read.params[0].name, "self");
+    assert!(client.methods.iter().any(|item| {
+        item.name == "static_safe.Client.normalize"
+            && matches!(
+                &item.kind,
+                FunctionKindIr::Method {
+                    method_type: MethodKindIr::Static
+                }
+            )
+    }));
+    let ready = client
+        .properties
+        .iter()
+        .find(|item| item.name == "ready")
+        .unwrap();
+    assert_eq!(ready.py_type, "bool");
+    assert!(!ready.readonly);
+}
+
+#[test]
+fn properties_retain_readonly_state_and_reject_malformed_accessors() {
+    assert!(matches!(
+        produce_stubs(options("properties")),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let partial = produce_stubs(options("properties").allow_partial(true)).unwrap();
+    let properties = module(partial.schema(), "properties")
+        .classes
+        .iter()
+        .find(|item| item.name == "properties.Properties")
+        .unwrap();
+    let read_only = properties
+        .properties
+        .iter()
+        .find(|item| item.name == "read_only")
+        .unwrap();
+    assert!(read_only.readonly);
+    let writable = properties
+        .properties
+        .iter()
+        .find(|item| item.name == "writable")
+        .unwrap();
+    assert!(!writable.readonly);
+    assert!(
+        !properties
+            .properties
+            .iter()
+            .any(|item| item.name == "bad_getter")
+    );
+    let bad_setter = properties
+        .properties
+        .iter()
+        .find(|item| item.name == "bad_setter")
+        .unwrap();
+    assert!(
+        bad_setter.readonly,
+        "invalid setter must not make a property writable"
+    );
+    for code in ["invalid_property_getter", "invalid_property_setter"] {
+        assert!(
+            partial.diagnostics().iter().any(|item| {
+                item.code() == code
+                    && item.path() == Some("properties.pyi")
+                    && item.line().is_some()
+                    && item.column().is_some()
+            }),
+            "missing source-located {code}: {:?}",
+            partial.diagnostics()
+        );
+    }
+}
+
+#[test]
+fn profiles_choose_version_platform_and_type_checking_branches_without_guessing_unknowns() {
+    let root = fixture_root();
+    let read_profile = |major, minor, platform| {
+        let opts = StubOptions::new(profile(major, minor, platform))
+            .with_source_root(&root)
+            .with_module_name("profiles");
+        produce_stubs(opts.allow_partial(true)).unwrap()
+    };
+    let newer = read_profile(3, 12, "win32");
+    let older = read_profile(3, 11, "linux");
+    let newer_module = module(newer.schema(), "profiles");
+    let older_module = module(older.schema(), "profiles");
+    assert!(
+        newer_module
+            .functions
+            .iter()
+            .any(|item| item.name == "profiles.versioned" && item.return_type == "str")
+    );
+    assert!(
+        older_module
+            .functions
+            .iter()
+            .any(|item| item.name == "profiles.versioned" && item.return_type == "int")
+    );
+    assert!(
+        newer_module
+            .functions
+            .iter()
+            .any(|item| item.name == "profiles.platform_name" && item.return_type == "int")
+    );
+    assert!(
+        older_module
+            .functions
+            .iter()
+            .any(|item| item.name == "profiles.platform_name" && item.return_type == "str")
+    );
+    assert!(
+        newer_module
+            .imports
+            .iter()
+            .any(|item| item.target == "profiles.ProfileKind")
+    );
+    assert!(
+        newer
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "unknown_condition")
+    );
+    assert!(
+        newer
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "unsupported_decorator")
+    );
+    assert!(newer.diagnostics().iter().any(|item| {
+        item.code() == "unsupported_typing"
+            && item.path() == Some("profiles/__init__.pyi")
+            && item.line().is_some()
+            && item.column().is_some()
+    }));
+    assert!(
+        !newer_module
+            .functions
+            .iter()
+            .any(|item| item.name == "profiles.unresolved_feature")
+    );
+    assert!(!newer.complete());
+}
+
+#[test]
+fn conditional_imports_acquire_only_the_selected_platform_branch() {
+    for (platform, expected_path, excluded_path, selected_module) in [
+        (
+            "win32",
+            "selected_imports/windows.pyi",
+            "selected_imports/linux.pyi",
+            "windows",
+        ),
+        (
+            "linux",
+            "selected_imports/linux.pyi",
+            "selected_imports/windows.pyi",
+            "linux",
+        ),
+    ] {
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, platform))
+                .with_source_root(fixture_root())
+                .with_module_name("selected_imports"),
+        )
+        .unwrap();
+        assert!(output.complete(), "{platform}: {:?}", output.diagnostics());
+        assert!(
+            output
+                .sources()
+                .iter()
+                .any(|source| source.path() == expected_path)
+        );
+        assert!(
+            !output
+                .sources()
+                .iter()
+                .any(|source| source.path() == excluded_path)
+        );
+        let root = module(output.schema(), "selected_imports");
+        assert_eq!(root.imports.len(), 1, "{platform}: {:?}", root.imports);
+        assert_eq!(
+            root.imports[0].origin,
+            format!("selected_imports.{selected_module}.Item")
+        );
+        assert_eq!(root.imports[0].target, "selected_imports.Selected");
+        let selected = root
+            .functions
+            .iter()
+            .find(|item| item.name == "selected_imports.selected")
+            .unwrap();
+        assert_eq!(selected.params[0].annotation, root.imports[0].origin);
+        assert_eq!(selected.return_type, root.imports[0].origin);
+        let branch = module(
+            output.schema(),
+            &format!("selected_imports.{selected_module}"),
+        );
+        let item = branch
+            .classes
+            .iter()
+            .find(|item| item.name.ends_with(".Item"))
+            .unwrap();
+        let property = item
+            .properties
+            .iter()
+            .find(|item| item.name == "value")
+            .unwrap();
+        assert_eq!(
+            property.py_type,
+            if platform == "win32" { "int" } else { "str" }
+        );
+    }
+}
+
+#[test]
+fn overload_metadata_is_correlated_and_strict_mode_accepts_represented_groups() {
+    let partial = produce_stubs(options("overloads")).unwrap();
+    assert!(partial.complete(), "{:?}", partial.diagnostics());
+    assert!(
+        module(partial.schema(), "overloads")
+            .functions
+            .iter()
+            .all(|f| f.name != "overloads.lookup")
+    );
+    assert_eq!(partial.overloads().len(), 1);
+    let overload = &partial.overloads()[0];
+    assert_eq!(overload.path(), "overloads.lookup");
+    assert_eq!(overload.kind(), &FunctionKindIr::Function);
+    assert_eq!(overload.signatures().len(), 2);
+    assert_eq!(overload.signatures()[0].parameters()[0].name(), "value");
+    assert_eq!(overload.signatures()[0].parameters()[0].annotation(), "int");
+    assert_eq!(overload.signatures()[0].return_type(), "str");
+    assert_eq!(overload.signatures()[1].parameters()[0].annotation(), "str");
+    assert_eq!(overload.signatures()[1].return_type(), "int");
+    let wire: Value = serde_json::from_str(&partial.to_json().unwrap()).unwrap();
+    assert!(
+        stub_validator().is_valid(&wire),
+        "invalid overload wire: {wire}"
+    );
+}
+
+#[test]
+fn overload_preserves_callable_kinds_bound_receivers_defaults_and_correlation() {
+    let output = produce_stubs(options("overload_kinds")).unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    assert_eq!(output.overloads().len(), 5);
+    let schema = output.schema();
+    assert!(
+        module(schema, "overload_kinds")
+            .functions
+            .iter()
+            .all(|function| function.name != "overload_kinds.free")
+    );
+
+    let find = |path: &str| {
+        output
+            .overloads()
+            .iter()
+            .find(|overload| overload.path() == path)
+            .unwrap()
+    };
+    assert_eq!(
+        find("overload_kinds.free").kind(),
+        &FunctionKindIr::Function
+    );
+    assert_eq!(
+        find("overload_kinds.Factory.instance").kind(),
+        &FunctionKindIr::Method {
+            method_type: MethodKindIr::Instance
+        }
+    );
+    assert_eq!(
+        find("overload_kinds.Factory.class_method").kind(),
+        &FunctionKindIr::Method {
+            method_type: MethodKindIr::Class
+        }
+    );
+    assert_eq!(
+        find("overload_kinds.Factory.static").kind(),
+        &FunctionKindIr::Method {
+            method_type: MethodKindIr::Static
+        }
+    );
+    assert_eq!(
+        find("overload_kinds.Factory.__init__").kind(),
+        &FunctionKindIr::Method {
+            method_type: MethodKindIr::Constructor
+        }
+    );
+
+    let class_method = find("overload_kinds.Factory.class_method");
+    assert_eq!(class_method.signatures()[0].parameters()[0].name(), "self");
+    assert_eq!(class_method.signatures()[0].parameters().len(), 1);
+    assert!(class_method.signatures()[1].parameters()[0].has_default());
+    let static_method = find("overload_kinds.Factory.static");
+    assert_eq!(static_method.signatures()[0].parameters()[0].name(), "self");
+    let instance = find("overload_kinds.Factory.instance");
+    assert_eq!(instance.signatures()[0].parameters()[0].name(), "self");
+    let constructor = find("overload_kinds.Factory.__init__");
+    assert_eq!(constructor.signatures()[0].parameters()[0].name(), "self");
+
+    let wire: Value = serde_json::from_str(&output.to_json().unwrap()).unwrap();
+    assert!(stub_validator().is_valid(&wire), "invalid wire: {wire}");
+}
+
+#[test]
+fn contradictory_overload_kinds_are_diagnosed_and_not_retained() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_overload_kind_conflict").unwrap();
+    fs::write(
+        temp.path().join("conflict.pyi"),
+        "from typing import overload\nclass C:\n    @overload\n    def build(self, value: int) -> int: ...\n    @classmethod\n    @overload\n    def build(cls, value: str) -> str: ...\n    @overload\n    @classmethod\n    @staticmethod\n    def ambiguous(self, value: int) -> int: ...\n    @overload\n    @classmethod\n    @staticmethod\n    def ambiguous(self, value: str) -> str: ...\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name("conflict")
+        ),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let partial = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("conflict")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!partial.complete());
+    assert_eq!(partial.overloads(), []);
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "contradictory_overload_kind")
+    );
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code() == "unsupported_decorator")
+    );
+}
+
+#[test]
+fn overload_groups_colliding_with_noncallables_are_omitted_from_metadata() {
+    let temp =
+        bounded_consumer::OwnedTempDir::allocate("stub_overload_noncallable_collision").unwrap();
+    fs::write(temp.path().join("dep.pyi"), "class Item: ...\n").unwrap();
+    fs::write(
+        temp.path().join("collisions.pyi"),
+        "from typing import overload\nfrom dep import Item as Imported\n@overload\ndef free(value: int) -> int: ...\n@overload\ndef free(value: str) -> str: ...\n@overload\ndef attribute(value: int) -> int: ...\n@overload\ndef attribute(value: str) -> str: ...\nattribute: int\n@overload\ndef Imported(value: int) -> int: ...\n@overload\ndef Imported(value: str) -> str: ...\nclass C:\n    @overload\n    def value(self, item: int) -> int: ...\n    @overload\n    def value(self, item: str) -> str: ...\n    @property\n    def value(self) -> int: ...\n    from dep import Item as Member\n    @overload\n    def Member(self, item: int) -> int: ...\n    @overload\n    def Member(self, item: str) -> str: ...\n",
+    )
+    .unwrap();
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name("collisions");
+    assert!(matches!(
+        produce_stubs(options.clone()),
+        Err(StubFailure::Incomplete(_))
+    ));
+
+    let partial = produce_stubs(options.allow_partial(true)).unwrap();
+    assert!(!partial.complete());
+    assert_eq!(
+        partial
+            .overloads()
+            .iter()
+            .map(|group| group.path())
+            .collect::<Vec<_>>(),
+        ["collisions.free"]
+    );
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "overload_noncallable_collision")
+            .count()
+            >= 4,
+        "diagnostics: {:?}",
+        partial.diagnostics()
+    );
+    let schema_module = module(partial.schema(), "collisions");
+    assert!(
+        schema_module
+            .properties
+            .iter()
+            .any(|property| property.name == "attribute")
+    );
+    let class = schema_module
+        .classes
+        .iter()
+        .find(|class| class.name == "collisions.C")
+        .unwrap();
+    assert!(
+        class
+            .properties
+            .iter()
+            .any(|property| property.name == "value")
+    );
+
+    let wire: Value = serde_json::from_str(&partial.to_json().unwrap()).unwrap();
+    assert!(
+        stub_validator().is_valid(&wire),
+        "invalid collision wire: {wire}"
+    );
+    assert_eq!(
+        wire["extensions"]["pyo3_bindgen.stub"]["overloads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn malformed_unindented_class_body_is_rejected() {
+    let invalid_cases = [
+        ("class", "class Box:\n"),
+        ("class_comment", "class Box:\n    # only a comment\n"),
+        ("function", "def parse():\n"),
+        ("function_comment", "def parse():\n    # only a comment\n"),
+        ("if", "if True:\n"),
+        ("if_comment", "if True:\n    # only a comment\n"),
+        ("elif", "if False:\n    pass\nelif True:\n"),
+        (
+            "elif_comment",
+            "if False:\n    pass\nelif True:\n    # only a comment\n",
+        ),
+        ("else", "if False:\n    pass\nelse:\n"),
+        (
+            "else_comment",
+            "if True:\n    pass\nelse:\n    # only a comment\n",
+        ),
+        (
+            "unindented",
+            "from typing import overload\nclass Box:\n@overload\ndef parse(self, value: int) -> int: ...\n@overload\ndef parse(self, value: str) -> str: ...\n",
+        ),
+    ];
+    for (module_name, source) in invalid_cases {
+        let temp = bounded_consumer::OwnedTempDir::allocate(&format!(
+            "stub_malformed_empty_{module_name}"
+        ))
+        .unwrap();
+        fs::write(temp.path().join(format!("{module_name}.pyi")), source).unwrap();
+        let result = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name(module_name),
+        );
+        assert!(
+            matches!(result, Err(StubFailure::MalformedSyntax { .. })),
+            "producer accepted malformed {module_name} suite: {result:?}"
+        );
+        let partial = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name(module_name)
+                .allow_partial(true),
+        );
+        assert!(
+            matches!(partial, Err(StubFailure::MalformedSyntax { .. })),
+            "partial mode accepted malformed {module_name} suite: {partial:?}"
+        );
+    }
+
+    let temp =
+        bounded_consumer::OwnedTempDir::allocate("stub_malformed_empty_valid_bodies").unwrap();
+    fs::write(
+        temp.path().join("valid.pyi"),
+        "class Box:\n    ...\nclass Other:\n    pass\ndef parse(value: int) -> int: ...\nif True:\n    ...\nelse:\n    pass\n",
+    )
+    .unwrap();
+    let valid = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("valid"),
+    )
+    .unwrap();
+    assert!(valid.complete(), "{:?}", valid.diagnostics());
+
+    fs::write(
+        temp.path().join("docstrings.pyi"),
+        "class Documented:\n    \"class docs\"\ndef documented():\n    \"function docs\"\n",
+    )
+    .unwrap();
+    let docstrings = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("docstrings")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert_eq!(
+        module(docstrings.schema(), "docstrings").classes[0]
+            .docstring
+            .as_deref(),
+        Some("class docs")
+    );
+    assert_eq!(
+        module(docstrings.schema(), "docstrings").functions[0]
+            .docstring
+            .as_deref(),
+        Some("function docs")
+    );
+}
+
+#[test]
+fn absent_annotations_stay_distinct_from_any_and_declared_none() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_annotation_presence").unwrap();
+    fs::write(
+        temp.path().join("annotation_presence.pyi"),
+        "from typing import Any, overload\ndef missing(value): ...\ndef explicit_any(value: Any) -> Any: ...\ndef declared_none(value: None) -> None: ...\nclass C:\n    @property\n    def missing_property(self): ...\n    @property\n    def explicit_property(self) -> Any: ...\n@overload\ndef choose(value): ...\n@overload\ndef choose(value: Any) -> Any: ...\n",
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("annotation_presence")
+            .allow_partial(true),
+    )
+    .unwrap();
+    let ordinary = module(output.schema(), "annotation_presence");
+    let missing = ordinary
+        .functions
+        .iter()
+        .find(|function| function.name == "annotation_presence.missing")
+        .unwrap();
+    assert_eq!(missing.params[0].annotation, "");
+    assert_eq!(missing.return_type, "");
+    let explicit_any = ordinary
+        .functions
+        .iter()
+        .find(|function| function.name == "annotation_presence.explicit_any")
+        .unwrap();
+    assert_eq!(explicit_any.params[0].annotation, "Any");
+    assert_eq!(explicit_any.return_type, "Any");
+    let declared_none = ordinary
+        .functions
+        .iter()
+        .find(|function| function.name == "annotation_presence.declared_none")
+        .unwrap();
+    assert_eq!(declared_none.params[0].annotation, "None");
+    assert_eq!(declared_none.return_type, "None");
+    let class = &ordinary.classes[0];
+    assert_eq!(
+        class
+            .properties
+            .iter()
+            .find(|property| property.name == "missing_property")
+            .unwrap()
+            .py_type,
+        ""
+    );
+    assert_eq!(
+        class
+            .properties
+            .iter()
+            .find(|property| property.name == "explicit_property")
+            .unwrap()
+            .py_type,
+        "Any"
+    );
+
+    let overload = output
+        .overloads()
+        .iter()
+        .find(|overload| overload.path() == "annotation_presence.choose")
+        .unwrap();
+    assert_eq!(overload.signatures()[0].parameters()[0].annotation(), "");
+    assert_eq!(overload.signatures()[0].return_type(), "");
+    assert_eq!(overload.signatures()[1].parameters()[0].annotation(), "Any");
+    assert_eq!(overload.signatures()[1].return_type(), "Any");
+}
+
+#[test]
+fn codegen_from_stub_retains_producer_diagnostics_completeness_and_source_identity() {
+    let make_output = || produce_stubs(options("overloads")).unwrap();
+    let output = make_output();
+    assert!(output.complete());
+    let ordinary = Codegen::default()
+        .modules_from_ir(output.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let generated = Codegen::default()
+        .modules_from_stub(output)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert!(
+        generated.report.complete,
+        "IR generation completeness is separate from producer completeness"
+    );
+    assert!(!generated.report.diagnostics.iter().any(|item| {
+        item.code == "stub_source_incomplete" && item.path.as_deref() == Some("pyo3_bindgen.stub")
+    }));
+    assert_ne!(generated.report.operation_id, ordinary.report.operation_id);
+    let repeated = Codegen::default()
+        .modules_from_stub(make_output())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert_eq!(generated.report.operation_id, repeated.report.operation_id);
+}
+
+#[test]
+fn malformed_method_receivers_are_diagnosed_and_omitted() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_method_receivers").unwrap();
+    fs::write(
+        temp.path().join("bad_receivers.pyi"),
+        "class C:\n    @classmethod\n    def missing() -> int: ...\n    @classmethod\n    def keyword(*, cls: int) -> int: ...\n    def keyword_only(*, this: int) -> int: ...\n",
+    )
+    .unwrap();
+
+    let partial = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("bad_receivers")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!partial.complete());
+    let class = &module(partial.schema(), "bad_receivers").classes[0];
+    assert_eq!(class.methods, [] as [pyo3_bindgen_engine::FunctionIr; 0]);
+    assert_eq!(
+        partial
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == "invalid_method_receiver")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn imports_aliases_cycles_and_malformed_syntax_have_bounded_stable_outcomes() {
+    let imported = produce_stubs(options("import_graph")).unwrap();
+    assert!(imported.complete(), "{:?}", imported.diagnostics());
+    assert!(
+        module(imported.schema(), "import_graph")
+            .imports
+            .iter()
+            .any(|item| item.target.ends_with("PublicRecord"))
+    );
+    assert!(
+        imported
+            .sources()
+            .iter()
+            .any(|item| item.path() == "import_graph/models.pyi")
+    );
+    assert!(
+        !module(imported.schema(), "import_graph")
+            .imports
+            .iter()
+            .any(|item| item.target == "import_graph.model_module")
+    );
+
+    let typing_aliases = produce_stubs(options("aliases")).unwrap();
+    assert!(
+        typing_aliases.complete(),
+        "{:?}",
+        typing_aliases.diagnostics()
+    );
+    let accept = module(typing_aliases.schema(), "aliases")
+        .functions
+        .iter()
+        .find(|item| item.name == "aliases.accept")
+        .unwrap();
+    assert!(accept.params[0].annotation.contains("Optional"));
+    assert!(accept.params[0].annotation.contains("models.Record"));
+    assert!(accept.return_type.contains("Sequence"));
+    assert!(accept.return_type.contains("models.Record"));
+
+    let alias_chain = produce_stubs(options("aliases_chain")).unwrap();
+    let resolve = module(alias_chain.schema(), "aliases_chain")
+        .functions
+        .iter()
+        .find(|item| item.name == "aliases_chain.resolve")
+        .unwrap();
+    assert_eq!(resolve.params[0].annotation, "int");
+    assert_eq!(resolve.return_type, "int");
+
+    assert!(matches!(
+        produce_stubs(options("aliases_cycle")),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let alias_cycle = produce_stubs(options("aliases_cycle").allow_partial(true)).unwrap();
+    assert!(
+        alias_cycle
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "alias_cycle")
+    );
+
+    assert!(matches!(
+        produce_stubs(options("aliases_cycle_graph")),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let cycle_graph = produce_stubs(options("aliases_cycle_graph").allow_partial(true)).unwrap();
+    let cycle_diagnostic = cycle_graph
+        .diagnostics()
+        .iter()
+        .find(|item| item.code() == "alias_cycle")
+        .expect("three-node alias cycle must be diagnosed");
+    assert!(
+        cycle_diagnostic
+            .message()
+            .contains("Alpha -> Beta -> Gamma -> Alpha"),
+        "cycle diagnostic must report the full graph path: {}",
+        cycle_diagnostic.message()
+    );
+
+    let cyclic = produce_stubs(options("cycle_a").allow_partial(true)).unwrap();
+    assert!(
+        cyclic.sources().len() <= 2,
+        "cycle traversal must stop at visited source identities"
+    );
+
+    let first = produce_stubs(options("malformed").allow_partial(true)).unwrap_err();
+    let second = produce_stubs(options("malformed").allow_partial(true)).unwrap_err();
+    assert!(matches!(first, StubFailure::MalformedSyntax { .. }));
+    assert_eq!(first.to_string(), second.to_string());
+}
+
+#[test]
+fn duplicate_modules_and_ambiguous_aliases_are_reported_without_guessing() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_ambiguity").unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("same.pyi"), "def value() -> int: ...\n").unwrap();
+    fs::write(second.join("same.pyi"), "def value() -> str: ...\n").unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(&first)
+                .with_source_root(&second)
+                .with_module_name("same")
+        ),
+        Err(StubFailure::DuplicateModule(_))
+    ));
+
+    let aliases = temp.path().join("aliases");
+    fs::create_dir_all(&aliases).unwrap();
+    fs::write(aliases.join("left.pyi"), "class Item: ...\n").unwrap();
+    fs::write(aliases.join("right.pyi"), "class Item: ...\n").unwrap();
+    fs::write(
+        aliases.join("host.pyi"),
+        "from left import Item as Ref\nfrom right import Item as Ref\ndef accept(value: Ref) -> Ref: ...\n",
+    )
+    .unwrap();
+    let partial = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(&aliases)
+            .with_module_name("host")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!partial.complete());
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "ambiguous_alias")
+    );
+}
+
+#[test]
+fn adversarial_alias_accessors_guards_and_diagnostic_budgets_fail_closed() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_adversarial_lowering").unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("dep.pyi"),
+        "class Item:\n    pass\nclass T:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sample.pyi"),
+        "from dep import Item\ndef f(value: Item) -> Item: ...\n",
+    )
+    .unwrap();
+    let imported = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("sample")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(imported.complete(), "{:?}", imported.diagnostics());
+    let sample = module(imported.schema(), "sample");
+    let function = sample
+        .functions
+        .iter()
+        .find(|function| function.name == "sample.f")
+        .unwrap();
+    assert_eq!(function.params[0].annotation, "dep.Item");
+    assert_eq!(function.return_type, "dep.Item");
+    assert_eq!(sample.imports.len(), 1);
+    assert_eq!(sample.imports[0].target, "sample.Item");
+    assert_eq!(sample.imports[0].origin, "dep.Item");
+
+    fs::write(
+        root.join("properties_bad.pyi"),
+        "class C:\n    @property\n    def bad_getter(**kwargs: int) -> int: ...\n    @property\n    def writable(self) -> int: ...\n    @writable.setter\n    def writable(self, *, value: int) -> None: ...\n    @property\n    def bad_setter(self) -> int: ...\n    @bad_setter.setter\n    def bad_setter(self, **kwargs: int) -> None: ...\n    @property\n    def vararg_setter(self) -> int: ...\n    @vararg_setter.setter\n    def vararg_setter(self, *values: int) -> None: ...\n",
+    )
+    .unwrap();
+    let partial = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("properties_bad")
+            .allow_partial(true),
+    )
+    .unwrap();
+    let properties = &module(partial.schema(), "properties_bad").classes[0].properties;
+    assert!(
+        !properties
+            .iter()
+            .any(|property| property.name == "bad_getter")
+    );
+    for name in ["writable", "bad_setter", "vararg_setter"] {
+        assert!(
+            properties
+                .iter()
+                .find(|property| property.name == name)
+                .unwrap()
+                .readonly
+        );
+    }
+    assert!(partial.diagnostics().iter().any(|item| {
+        item.code() == "invalid_property_getter" && item.path() == Some("properties_bad.pyi")
+    }));
+    assert!(partial.diagnostics().iter().any(|item| {
+        item.code() == "invalid_property_setter" && item.path() == Some("properties_bad.pyi")
+    }));
+
+    fs::write(
+        root.join("profiles_bad.pyi"),
+        "import sys\nif sys.platform == 'win32':\n    def selected() -> int: ...\nelif sys.platform == 'darwin':\n    def selected() -> bytes: ...\nelif FEATURE:\n    def selected() -> str: ...\n",
+    )
+    .unwrap();
+    let guarded = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("profiles_bad")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!guarded.complete());
+    assert!(
+        guarded
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "unknown_condition")
+    );
+
+    let unsupported = (0..40)
+        .map(|index| format!("if FEATURE_{index}:\n    pass\n"))
+        .collect::<String>();
+    fs::write(root.join("diagnostics.pyi"), &unsupported).unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(root)
+                .with_module_name("diagnostics")
+                .allow_partial(true)
+                .with_limits(StubLimits::default().with_max_total_bytes(unsupported.len()))
+        ),
+        Err(StubFailure::Limit(_))
+    ));
+}
+
+#[test]
+fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_alias_scope").unwrap();
+    let root = temp.path();
+    fs::write(root.join("dep.pyi"), "class T: ...\n").unwrap();
+    fs::write(
+        root.join("user_id.pyi"),
+        "from typing import TypeAlias\nUserId: TypeAlias = int\ndef f(value: UserId) -> UserId: ...\n",
+    )
+    .unwrap();
+    let aliases = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("user_id"),
+    )
+    .unwrap();
+    let user_id = module(aliases.schema(), "user_id");
+    assert_eq!(
+        user_id.properties,
+        [] as [pyo3_bindgen_engine::PropertyIr; 0]
+    );
+    assert_eq!(user_id.functions[0].params[0].annotation, "int");
+    assert_eq!(user_id.functions[0].return_type, "int");
+
+    fs::write(
+        root.join("shadowed.pyi"),
+        "from dep import T\nclass T: ...\ndef f(value: T) -> T: ...\n",
+    )
+    .unwrap();
+    let shadowed = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("shadowed")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!shadowed.complete());
+    assert!(
+        shadowed
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "ambiguous_alias")
+    );
+    assert_eq!(
+        module(shadowed.schema(), "shadowed").imports,
+        [] as [pyo3_bindgen_engine::ImportIr; 0]
+    );
+
+    fs::write(
+        root.join("alias_import_collision.pyi"),
+        "from typing import TypeAlias\nfrom dep import T\nT: TypeAlias = str\ndef f(value: T) -> T: ...\n",
+    )
+    .unwrap();
+    let collision = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("alias_import_collision")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(!collision.complete());
+    assert!(collision.diagnostics().iter().any(|item| {
+        item.code() == "ambiguous_alias"
+            && item.message().contains("both a type alias and an import")
+    }));
+    assert_eq!(
+        module(collision.schema(), "alias_import_collision").imports,
+        [] as [pyo3_bindgen_engine::ImportIr; 0]
+    );
+
+    fs::write(
+        root.join("class_alias.pyi"),
+        "from typing import TypeAlias\nclass A:\n    Value: TypeAlias = int\n    def f(self, value: Value) -> Value: ...\n",
+    )
+    .unwrap();
+    let class_alias = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("class_alias")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(
+        class_alias
+            .diagnostics()
+            .iter()
+            .any(|item| { item.code() == "unsupported_type_alias_scope" })
+    );
+    assert!(
+        module(class_alias.schema(), "class_alias").classes[0]
+            .properties
+            .iter()
+            .all(|property| property.name != "Value")
+    );
+    let class_method = module(class_alias.schema(), "class_alias").classes[0]
+        .methods
+        .iter()
+        .find(|method| method.name == "class_alias.A.f")
+        .unwrap();
+    assert_eq!(class_method.params[1].annotation, "Any");
+    assert_eq!(class_method.return_type, "Any");
+
+    fs::write(
+        root.join("unicode_alias.pyi"),
+        "type π = int\ndef f(value: π) -> π: ...\n",
+    )
+    .unwrap();
+    let unicode = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("unicode_alias")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(
+        unicode
+            .diagnostics()
+            .iter()
+            .any(|item| { item.code() == "unsupported_alias_name" })
+    );
+
+    fs::write(
+        root.join("duplicate_class.pyi"),
+        "class C:\n    def first(self) -> int: ...\nclass C:\n    def second(self) -> str: ...\n",
+    )
+    .unwrap();
+    let duplicate = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("duplicate_class")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(
+        duplicate
+            .diagnostics()
+            .iter()
+            .any(|item| { item.code() == "duplicate_declaration" })
+    );
+    let classes = &module(duplicate.schema(), "duplicate_class").classes;
+    assert_eq!(classes.len(), 1);
+    assert!(
+        classes[0]
+            .methods
+            .iter()
+            .any(|method| method.name == "duplicate_class.C.second")
+    );
+
+    fs::write(
+        root.join("duplicate_function.pyi"),
+        "def value() -> int: ...\ndef value() -> str: ...\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(root)
+                .with_module_name("duplicate_function")
+        ),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let duplicate_function = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("duplicate_function")
+            .allow_partial(true),
+    )
+    .unwrap();
+    assert!(duplicate_function.diagnostics().iter().any(|item| {
+        item.code() == "duplicate_declaration"
+            && item.message().contains("duplicate function declaration")
+    }));
+    assert_eq!(
+        module(duplicate_function.schema(), "duplicate_function").functions[0].return_type,
+        "str"
+    );
+}
+
+#[test]
+fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
+    let limits = [
+        StubLimits::default().with_max_files(0),
+        StubLimits::default().with_max_file_bytes(1),
+        StubLimits::default().with_max_total_bytes(1),
+        StubLimits::default().with_max_syntax_nodes(1),
+        StubLimits::default().with_max_nesting(0),
+    ];
+    for limit in limits {
+        let result = produce_stubs(
+            options("static_safe")
+                .allow_partial(true)
+                .with_limits(limit),
+        );
+        assert!(
+            matches!(result, Err(StubFailure::Limit(_))),
+            "limit unexpectedly accepted"
+        );
+    }
+    assert!(matches!(
+        produce_stubs(options("import_graph").with_limits(StubLimits::default().with_max_files(1))),
+        Err(StubFailure::Limit(_))
+    ));
+
+    let expanded = bounded_consumer::OwnedTempDir::allocate("stub_alias_budget").unwrap();
+    let source_budget = 4_096;
+    let mut source = String::from("type T0 = int\n");
+    for index in 1..=14 {
+        source.push_str(&format!(
+            "type T{index} = tuple[T{}, T{}]\n",
+            index - 1,
+            index - 1
+        ));
+    }
+    source.push_str("def expand(value: T14) -> T14: ...\n");
+    assert!(source.len() < source_budget);
+    fs::write(expanded.path().join("expand.pyi"), &source).unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(expanded.path())
+                .with_module_name("expand")
+                .allow_partial(true)
+                .with_limits(StubLimits::default().with_max_total_bytes(source_budget))
+        ),
+        Err(StubFailure::Limit(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_roots_and_stub_files_are_rejected() {
+    use std::os::unix::fs::symlink;
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_symlink").unwrap();
+    let link = temp.path().join("root-link");
+    symlink(fixture_root(), &link).unwrap();
+    assert!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(&link)
+                .with_module_name("static_safe")
+        )
+        .is_err(),
+        "symlink root must be rejected"
+    );
+
+    let file_root = temp.path().join("files");
+    fs::create_dir(&file_root).unwrap();
+    symlink(
+        fixture_root().join("static_safe.pyi"),
+        file_root.join("static_safe.pyi"),
+    )
+    .unwrap();
+    assert!(matches!(
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(&file_root)
+                .with_module_name("static_safe")
+        ),
+        Err(StubFailure::Symlink(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unix_root_handle_remains_pinned_when_the_path_is_swapped_for_a_symlink() {
+    use std::os::unix::fs::symlink;
+    use std::time::Instant;
+
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_root_swap").unwrap();
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    let moved = temp.path().join("moved-root");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("victim.pyi"), "def value() -> int: ...\n").unwrap();
+    fs::write(outside.join("victim.pyi"), "def value() -> str: ...\n").unwrap();
+    let pinned_path = root.canonicalize().unwrap();
+    let watched_root = root.clone();
+    let watched_outside = outside.clone();
+    let moved_root = moved.clone();
+    let swapper = std::thread::spawn(move || {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let descriptors = match fs::read_dir("/proc/self/fd") {
+                Ok(descriptors) => descriptors,
+                Err(_) => return false,
+            };
+            for entry in descriptors.flatten() {
+                if fs::read_link(entry.path()).ok().as_deref() == Some(pinned_path.as_path()) {
+                    fs::rename(&watched_root, &moved_root).unwrap();
+                    symlink(&watched_outside, &watched_root).unwrap();
+                    return true;
+                }
+            }
+            std::thread::yield_now();
+        }
+        false
+    });
+
+    let mut request = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(&root)
+        .with_module_name("victim");
+    for index in 0..128 {
+        let empty_root = temp.path().join(format!("empty-{index}"));
+        fs::create_dir(&empty_root).unwrap();
+        request = request.with_source_root(empty_root);
+    }
+    let output = produce_stubs(request).unwrap();
+    assert!(
+        swapper.join().unwrap(),
+        "swapper did not observe the opened source-root handle"
+    );
+    let victim = module(output.schema(), "victim");
+    assert_eq!(victim.functions[0].return_type, "int");
+    assert_eq!(output.sources()[0].path(), "victim.pyi");
+}
+
+#[test]
+fn deterministic_output_ignores_source_root_location_and_default_ir_generation_stays_stable() {
+    let first = produce_stubs(options("static_safe")).unwrap();
+    let relocated = bounded_consumer::OwnedTempDir::allocate("stub_relocated").unwrap();
+    copy_tree(&fixture_root(), relocated.path());
+    let second = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(relocated.path())
+            .with_module_name("static_safe"),
+    )
+    .unwrap();
+    assert_eq!(first.to_json().unwrap(), second.to_json().unwrap());
+    assert_eq!(
+        first.to_json().unwrap(),
+        produce_stubs(options("static_safe"))
+            .unwrap()
+            .to_json()
+            .unwrap()
+    );
+
+    let ordinary: SchemaIr =
+        serde_json::from_str(r#"{"modules":[{"name":"unchanged","is_package":false}]}"#).unwrap();
+    let generated = Codegen::default()
+        .modules_from_ir(ordinary)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert!(generated.artifact.as_ref().contains("pub mod unchanged"));
+}
+
+fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if from.is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            fs::copy(from, to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_stub_generated_rust_consumer_compiles_and_calls_the_declared_function_in_both_editions() {
+    let output = produce_stubs(options("static_safe")).unwrap();
+    let generated = Codegen::default()
+        .modules_from_ir(output.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .as_ref()
+        .to_owned();
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("stub_consumer").unwrap();
+    fs::create_dir(consumer.path().join("src")).unwrap();
+    fs::write(consumer.path().join("src/bindings.rs"), generated).unwrap();
+    fs::write(
+        consumer.path().join("src/lib.rs"),
+        r#"
+use pyo3::{prelude::*, types::PyModule};
+include!("bindings.rs");
+
+#[test]
+fn generated_call_runs_against_a_runtime_module() -> PyResult<()> {
+    Python::attach(|py| {
+        let code = std::ffi::CString::new(
+            "def answer(): return 42\nclass Client:\n    def __init__(self, name='default'): self.name = name\n    @classmethod\n    def named(target, self, cls): return target(self + str(cls))\n    @staticmethod\n    def normalize(value): return value.upper()\n",
+        )
+        .unwrap();
+        let module = PyModule::from_code(
+            py,
+            &code,
+            pyo3::ffi::c_str!("static_safe.py"),
+            pyo3::ffi::c_str!("static_safe"),
+        )?;
+        py.import("sys")?.getattr("modules")?.set_item("static_safe", module)?;
+        assert_eq!(static_safe::answer(py)?, 42);
+        let _client = static_safe::Client::named(py, "bound", 3)?;
+        assert_eq!(static_safe::Client::normalize(py, "mixed")?, "MIXED");
+        Ok(())
+    })
+}
+"#,
+    )
+    .unwrap();
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    for edition in ["2021", "2024"] {
+        fs::write(
+            consumer.path().join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"pyo3_bindgen_stub_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={pyo3_version}\", features = [\"auto-initialize\"] }}\n"
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        command
+            .args(["test", "--offline", "--quiet"])
+            .current_dir(consumer.path())
+            .env("CARGO_TARGET_DIR", consumer.path().join("target"));
+        let result = consumer
+            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "edition-{edition} stub consumer failed:\n{}\n{}",
+            result.stdout,
+            result.stderr
+        );
+    }
+}

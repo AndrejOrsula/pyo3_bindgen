@@ -255,7 +255,7 @@ fn ordering_and_inclusive_resource_boundaries_are_deterministic() {
     old["requested"]["roots"] = json!(["api", "other"]);
     let mut new = old.clone();
     new["requested"]["roots"] = json!(["other", "api"]);
-    assert!(compare(&old, &new).changes().is_empty());
+    assert_eq!((compare(&old, &new).changes()).len(), 0);
     let bytes = OLD.as_bytes();
     assert!(
         Manifest::from_slice(
@@ -334,11 +334,12 @@ fn actual_writer_outputs_are_readable_with_builders_and_all_surfaces() {
             coordinated.selected().manifest_artifact().bytes(),
         ] {
             let manifest = Manifest::from_slice(bytes, &ComparisonOptions::default()).unwrap();
-            assert!(
-                comparison::compare(&manifest, &manifest, &ComparisonOptions::default())
+            assert_eq!(
+                (comparison::compare(&manifest, &manifest, &ComparisonOptions::default())
                     .unwrap()
-                    .changes()
-                    .is_empty()
+                    .changes())
+                .len(),
+                0
             );
         }
     }
@@ -379,11 +380,12 @@ fn retained_ir_and_builder_corpora_roundtrip_through_the_independent_reader() {
                 &ComparisonOptions::default(),
             )
             .unwrap();
-            assert!(
-                comparison::compare(&manifest, &manifest, &ComparisonOptions::default())
+            assert_eq!(
+                (comparison::compare(&manifest, &manifest, &ComparisonOptions::default())
                     .unwrap()
-                    .changes()
-                    .is_empty()
+                    .changes())
+                .len(),
+                0
             );
         }
     }

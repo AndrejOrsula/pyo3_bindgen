@@ -40,7 +40,16 @@ struct Document {
     precision: Precision,
 }
 
-object!(Profile { roots: Vec<String>, referenced_types: String, config: Config, call_builders: bool });
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    roots: Vec<String>,
+    referenced_types: String,
+    config: Config,
+    call_builders: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_families: Option<BTreeMap<String, u64>>,
+}
 object!(Config {
     traverse_submodules: bool, generate_preludes: bool, generate_imports: bool,
     generate_classes: bool, generate_enums: bool, enum_raw_fallback_paths: Vec<String>,
@@ -265,30 +274,42 @@ fn validate(d: &Document) -> Result<(), ComparisonError> {
             "invalid semantic artifact digest or operation identity",
         ));
     }
-    let producer = &d.producer;
+    if d.requested.type_families.as_ref().is_some_and(|families| {
+        families.is_empty()
+            || families
+                .iter()
+                .any(|(name, level)| name.is_empty() || *level == 0)
+    }) {
+        return Err(invalid(
+            "type families require stable names and positive levels",
+        ));
+    }
     one_of(
-        &producer.status,
+        &d.producer.status,
         &[
             "not_supplied",
             "absent",
-            "unsupported",
             "invalid",
             "schema_mismatch",
             "recognized",
         ],
     )?;
-    if producer.status == "recognized" {
-        if producer.source_complete.is_none()
-            || producer.representation_complete.is_none()
-            || !producer.schema_sha256.as_ref().is_some_and(|s| hex(s, 64))
+    if d.producer.status == "recognized" {
+        if d.producer.source_complete.is_none()
+            || d.producer.representation_complete.is_none()
+            || !d
+                .producer
+                .schema_sha256
+                .as_ref()
+                .is_some_and(|s| hex(s, 64))
         {
             return Err(invalid(
                 "recognized producer requires separate boolean assessments and schema SHA-256",
             ));
         }
-    } else if producer.source_complete.is_some()
-        || producer.representation_complete.is_some()
-        || producer.schema_sha256.is_some()
+    } else if d.producer.source_complete.is_some()
+        || d.producer.representation_complete.is_some()
+        || d.producer.schema_sha256.is_some()
     {
         return Err(invalid(
             "unknown producer assessment must contain null facts",

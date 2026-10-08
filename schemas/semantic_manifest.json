@@ -267,6 +267,18 @@
         },
         "call_builders": {
           "type": "boolean"
+        },
+        "type_families": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
         }
       }
     },
@@ -1496,7 +1508,6 @@
           "enum": [
             "not_supplied",
             "absent",
-            "unsupported",
             "invalid",
             "schema_mismatch",
             "recognized"

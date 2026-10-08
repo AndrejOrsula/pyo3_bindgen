@@ -124,7 +124,7 @@ impl SelectionOutputOptions {
     }
 }
 
-/// Immutable Rust, semantic manifest and optional analysis from one generation.
+/// Immutable Rust, a semantic manifest and optional analysis from one generation.
 #[derive(Debug, Clone)]
 pub struct SelectionOutput {
     pub(crate) selected: SelectedArtifact,

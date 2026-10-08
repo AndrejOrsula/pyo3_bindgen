@@ -373,7 +373,7 @@ fn flat_hierarchy_is_recorded_once_without_changing_legacy_model() {
         .iter()
         .find(|class| class.name == Path::from_py("live_acquisition_hierarchy.Child"))
         .expect("child class acquired");
-    assert!(child.base_class_paths().is_empty());
+    assert_eq!((child.base_class_paths()).len(), 0);
     let hierarchy = &facts
         .selection()
         .expect("selection sidecar enabled")
@@ -556,7 +556,7 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
         let module = Module::parse_named(&config, &package, Path::from_py(&unique), &mut facts)
             .expect("package parse");
         let alias = Path::from_py(&format!("{unique}.child"));
-        assert!(module.enums.is_empty());
+        assert_eq!((module.enums).len(), 0);
         let selection = facts.selection().expect("selection sidecar enabled");
         assert!(selection.enum_headers.contains(&alias));
         assert_eq!(selection.blocked[&alias].kind, BlockedKind::Disabled);
@@ -650,7 +650,7 @@ fn failed_child_discards_partial_model_but_records_boundary() {
         let boundary = blocked(&facts, &format!("{unique}.child"));
         assert_eq!(boundary.kind, BlockedKind::Unacquired);
         assert!(boundary.descendants);
-        assert!(module.submodules.is_empty());
+        assert_eq!((module.submodules).len(), 0);
         assert!(facts.capture().is_none());
         assert!(
             facts
@@ -724,7 +724,7 @@ fn failed_dependency_records_unacquired_deep_origin() {
         session.discover_dependencies(&config, &[module], &mut facts)
     })
     .expect("dependency discovery remains best effort");
-    assert!(output.modules.is_empty());
+    assert_eq!((output.modules).len(), 0);
     assert_eq!(
         blocked(&facts, "live_acquisition_missing.deep.Target"),
         BlockedLookup {

@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pyo3-bindgen.invalid/schemas/enum_values.json",
+  "title": "pyo3_bindgen enum value metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_identity", "enums"],
+  "properties": {
+    "schema_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "bytes", "sha256"],
+      "properties": {
+        "algorithm": { "const": "pyo3_bindgen.schema_ir.serde_json" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "enums": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "family", "storage", "class_kind", "boundary", "members"],
+            "properties": {
+              "path": { "$ref": "#/$defs/text" },
+              "family": { "const": "flag_bits" },
+              "storage": { "const": "u64" },
+              "class_kind": { "enum": ["Flag", "IntFlag"] },
+              "boundary": { "enum": ["legacy", "strict", "conform", "eject", "keep"] },
+              "members": { "$ref": "#/$defs/members" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "family", "storage", "members"],
+            "properties": {
+              "path": { "$ref": "#/$defs/text" },
+              "family": { "const": "open_integer" },
+              "storage": { "enum": ["i64", "u64"] },
+              "members": { "$ref": "#/$defs/members" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "family", "storage", "members"],
+            "properties": {
+              "path": { "$ref": "#/$defs/text" },
+              "family": { "const": "open_string" },
+              "storage": { "const": "string" },
+              "members": { "$ref": "#/$defs/members" }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "text": {
+      "description": "Structural oracle only: maxLength counts Unicode code points. The reader additionally caps each UTF-8 encoded string and object key at 4096 bytes.",
+      "type": "string",
+      "maxLength": 4096
+    },
+    "members": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "alias_of"],
+        "properties": {
+          "name": { "$ref": "#/$defs/text", "minLength": 1 },
+          "value": { "type": "string", "maxLength": 4096 },
+          "alias_of": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/text", "minLength": 1 }] }
+        }
+      }
+    }
+  }
+}

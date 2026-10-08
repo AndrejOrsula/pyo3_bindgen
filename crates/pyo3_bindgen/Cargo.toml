@@ -24,6 +24,7 @@ pyo3 = { workspace = true, features = ["macros"] }
 default = []
 # Enables `import_python!` macro from `pyo3_bindgen_macros` crate
 macros = ["dep:pyo3_bindgen_macros"]
+stubs = ["pyo3_bindgen_engine/stubs"]
 # Enables mapping unknown-dtype Python `numpy::ndarray` to `numpy::PyUntypedArray`
 numpy = [
     "pyo3_bindgen_engine/numpy",

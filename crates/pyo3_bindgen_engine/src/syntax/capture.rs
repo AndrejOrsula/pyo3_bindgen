@@ -31,9 +31,29 @@ pub(crate) struct Projection {
     pub(crate) schema: SchemaIr,
     pub(crate) losses: Vec<Loss>,
     pub(crate) discovery: DiscoveryStatus,
+    pub(crate) overloads: Option<Vec<crate::overload::OverloadGroup>>,
+    pub(crate) async_callables: Option<Vec<crate::async_metadata::AsyncCallable>>,
+    pub(crate) nested_owners: Option<crate::nested_metadata::NestedOwners>,
 }
 
 type AcquisitionKey = (String, Option<String>, Option<String>);
+
+enum AsyncAnnotationResult {
+    Available(Option<String>),
+    Unavailable(LossReason),
+}
+
+enum AsyncRecordFact {
+    Unique(Option<String>),
+    Conflicting,
+}
+
+fn async_position(role: crate::annotation::AsyncRole) -> Position {
+    match role {
+        crate::annotation::AsyncRole::Callable => Position::Return,
+        crate::annotation::AsyncRole::Getter => Position::Getter,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AnnotationSlot {
@@ -53,19 +73,42 @@ enum MemberKind {
 struct Projector<'a> {
     facts: &'a AnnotationFacts,
     include_docs: bool,
+    typed_numpy: bool,
     classes: BTreeMap<String, &'a Class>,
+    class_modules: BTreeMap<String, String>,
+    annotation_imports: BTreeMap<String, Option<String>>,
     nominal_paths: BTreeSet<String>,
     losses: BTreeSet<Loss>,
     discovery_complete: bool,
     acquisition_observations: BTreeMap<AcquisitionKey, u64>,
     budget: &'a BudgetTracker,
     nodes: usize,
+    metadata_nodes: usize,
     visits: usize,
+    represented_overloads: BTreeSet<String>,
+    async_metadata_sites: BTreeSet<(String, crate::async_metadata::AsyncRole)>,
+    emitted_async_sites: BTreeMap<(String, crate::annotation::AsyncRole), BTreeSet<String>>,
+    enum_value_entries: &'a BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    enum_value_observations: &'a BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    enum_alias_identity: bool,
+    enum_alias_paths: BTreeMap<(String, String), Option<String>>,
+    nested_owners: Option<&'a crate::nested_metadata::NestedOwners>,
+    nested_class_scopes: Option<BTreeSet<String>>,
 }
 
 pub(crate) fn checkpoint(budget: &BudgetTracker) -> Result<()> {
     budget.checkpoint_wall(ResourcePhase::Normalization)?;
     budget.checkpoint_peak_rss_delta(ResourcePhase::Normalization)
+}
+
+fn overload_annotation_nodes(annotation: &str) -> usize {
+    annotation.chars().fold(1usize, |nodes, character| {
+        nodes.saturating_add(match character {
+            '[' | '(' | ',' | ';' => 1,
+            '|' => 2,
+            _ => 0,
+        })
+    })
 }
 
 /// Reject excessive depth before any recursive projection or schema indexing.
@@ -129,34 +172,153 @@ pub(crate) fn project_with_diagnostics(
     dependency_diagnostics: &[DomainDiagnostic],
 ) -> Result<Projection> {
     let budget = BudgetTracker::new(crate::GenerationBudget::default());
-    project_metered(modules, facts, cfg, dependency_diagnostics, &budget)
+    project_metered(
+        modules,
+        facts,
+        cfg,
+        dependency_diagnostics,
+        &budget,
+        false,
+        false,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        false,
+        false,
+        false,
+    )
 }
 
+#[cfg(test)]
+// Keep each independent metering input visible at this test-only projection seam.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_metered(
     modules: &[Module],
     facts: &AnnotationFacts,
     cfg: &Config,
     dependency_diagnostics: &[DomainDiagnostic],
     budget: &BudgetTracker,
+    typed_numpy: bool,
+    include_overloads: bool,
+    enum_value_entries: &'_ BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    enum_value_observations: &'_ BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    flag_enum_values: bool,
+    open_enum_values: bool,
+    enum_alias_identity: bool,
+) -> Result<Projection> {
+    project_metered_with_nested(
+        modules,
+        facts,
+        cfg,
+        dependency_diagnostics,
+        budget,
+        typed_numpy,
+        include_overloads,
+        enum_value_entries,
+        enum_value_observations,
+        flag_enum_values,
+        open_enum_values,
+        enum_alias_identity,
+        None,
+    )
+}
+
+// Keep the existing capture projection inputs explicit: they represent independent
+// opt-ins and bounded sidecars, and are assembled at the Codegen boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_metered_with_nested(
+    modules: &[Module],
+    facts: &AnnotationFacts,
+    cfg: &Config,
+    dependency_diagnostics: &[DomainDiagnostic],
+    budget: &BudgetTracker,
+    typed_numpy: bool,
+    include_overloads: bool,
+    enum_value_entries: &'_ BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    enum_value_observations: &'_ BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    flag_enum_values: bool,
+    open_enum_values: bool,
+    enum_alias_identity: bool,
+    nested_owners: Option<&crate::nested_metadata::NestedOwners>,
 ) -> Result<Projection> {
     check_input(modules, facts, dependency_diagnostics, budget)?;
+    let capture_overloads = include_overloads;
+    let overloads_inspected = facts.overload_normalization();
     let mut projector = Projector {
         facts,
         include_docs: cfg.generate_docs,
+        typed_numpy,
         classes: BTreeMap::new(),
+        class_modules: BTreeMap::new(),
+        annotation_imports: BTreeMap::new(),
         nominal_paths: BTreeSet::new(),
         losses: BTreeSet::new(),
         discovery_complete: true,
         acquisition_observations: BTreeMap::new(),
         budget,
         nodes: 0,
+        metadata_nodes: 0,
         visits: 0,
+        represented_overloads: BTreeSet::new(),
+        async_metadata_sites: BTreeSet::new(),
+        emitted_async_sites: BTreeMap::new(),
+        enum_value_entries,
+        enum_value_observations,
+        enum_alias_identity,
+        enum_alias_paths: BTreeMap::new(),
+        nested_owners,
+        nested_class_scopes: None,
     };
-    projector.capture_observation_losses()?;
+    projector.capture_enum_value_losses()?;
+    if let Some(owners) = nested_owners {
+        projector.reserve_metadata(owners.len())?;
+        projector.reserve_metadata(owners.len().saturating_mul(2))?;
+        projector.nested_class_scopes = Some(
+            owners
+                .iter()
+                .flat_map(|(class, owner)| [class.clone(), owner.clone()])
+                .collect(),
+        );
+        let mut pending = modules.iter().collect::<Vec<_>>();
+        while let Some(module) = pending.pop() {
+            projector.tick()?;
+            let module_path = module.name.to_py();
+            for import in &module.imports {
+                projector.tick()?;
+                let origin = import.origin.to_py();
+                if !projector
+                    .nested_class_scopes
+                    .as_ref()
+                    .is_some_and(|scopes| scopes.contains(&origin))
+                {
+                    continue;
+                }
+                let target = import.target.to_py();
+                let Some(local) = target
+                    .strip_prefix(&module_path)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                else {
+                    continue;
+                };
+                if local.is_empty() || local.contains('.') {
+                    continue;
+                }
+                if let Some(existing) = projector.annotation_imports.get_mut(&target) {
+                    if existing.as_deref() != Some(origin.as_str()) {
+                        *existing = None;
+                    }
+                } else {
+                    projector.reserve_metadata(1)?;
+                    projector.annotation_imports.insert(target, Some(origin));
+                }
+            }
+            pending.extend(&module.submodules);
+        }
+    }
     for diagnostic in dependency_diagnostics {
         projector.acquisition_diagnostic(diagnostic, "<dependency>")?;
     }
     let mut pending = modules.iter().collect::<Vec<_>>();
+    let mut canonical_enum_paths = BTreeSet::new();
     while let Some(module) = pending.pop() {
         projector.tick()?;
         let module_path = module.name.to_py();
@@ -165,8 +327,15 @@ pub(crate) fn project_metered(
         }
         for class in &module.classes {
             projector.reserve(2)?;
-            projector.classes.insert(class.name.to_py(), class);
-            projector.nominal_paths.insert(class.name.to_py());
+            let class_path = class.name.to_py();
+            projector.classes.insert(class_path.clone(), class);
+            if nested_owners.is_some() {
+                projector.reserve_metadata(1)?;
+                projector
+                    .class_modules
+                    .insert(class_path.clone(), module.name.to_py());
+            }
+            projector.nominal_paths.insert(class_path);
             for failure in facts.class_failures(&class.name.to_py()) {
                 use crate::annotation::ClassAnnotationIssue;
                 let code = match failure.issue {
@@ -199,12 +368,38 @@ pub(crate) fn project_metered(
             }
         }
         for py_enum in &module.enums {
+            let enum_path = py_enum.name.to_py();
+            let is_supported_flag = enum_value_entries.get(&enum_path).is_some_and(|entry| {
+                entry.path == enum_path
+                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                    && matches!(
+                        &entry.family,
+                        crate::enum_metadata::EnumFamily::FlagBits { .. }
+                    )
+                    && enum_value_observations
+                        .get(&enum_path)
+                        .is_some_and(|outcome| {
+                            matches!(
+                                outcome,
+                                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
+                            )
+                        })
+                    && flag_enum_values
+            });
             if !matches!(
                 py_enum.kind,
                 super::enumeration::PyEnumKind::Flag | super::enumeration::PyEnumKind::IntFlag
             ) {
                 projector.reserve(1)?;
-                projector.nominal_paths.insert(py_enum.name.to_py());
+                projector.nominal_paths.insert(enum_path.clone());
+                if enum_alias_identity && canonical_enum_paths.insert(enum_path) {
+                    projector.reserve_metadata(1)?;
+                }
+            } else if is_supported_flag
+                && enum_alias_identity
+                && canonical_enum_paths.insert(enum_path)
+            {
+                projector.reserve_metadata(1)?;
             }
         }
         projector.reserve(module.type_vars.len())?;
@@ -213,12 +408,67 @@ pub(crate) fn project_metered(
             .extend(module.type_vars.iter().map(|item| item.name.to_py()));
         pending.extend(&module.submodules);
     }
+    if projector.enum_alias_identity {
+        let mut pending = modules.iter().collect::<Vec<_>>();
+        while let Some(module) = pending.pop() {
+            projector.tick()?;
+            for import in &module.imports {
+                projector.tick()?;
+                if canonical_enum_paths.contains(&import.origin.to_py()) {
+                    let alias_path = import.target.to_py();
+                    if projector.nominal_paths.insert(alias_path) {
+                        projector.reserve_metadata(1)?;
+                    }
+                    let key = (module.name.to_py(), import.origin.to_py());
+                    if let Some(existing) = projector.enum_alias_paths.get_mut(&key) {
+                        if existing.as_deref() != Some(import.target.to_py().as_str()) {
+                            *existing = None;
+                        }
+                    } else {
+                        projector.reserve_metadata(1)?;
+                        projector
+                            .enum_alias_paths
+                            .insert(key, Some(import.target.to_py()));
+                    }
+                }
+            }
+            pending.extend(&module.submodules);
+        }
+    }
     let mut schema = SchemaIr {
         modules: modules
             .iter()
             .map(|module| projector.module(module))
             .collect::<Result<_>>()?,
     };
+    let async_callables = projector.project_async_callables()?;
+    // Side facts are a separate derived capture graph even though they refer to members
+    // already represented by EnumIr. Charge them independently before retaining them.
+    let mut pending = schema.modules.iter().collect::<Vec<_>>();
+    while let Some(module) = pending.pop() {
+        projector.tick()?;
+        for item in &module.enums {
+            projector.tick()?;
+            if let Some(entry) = enum_value_entries.get(&item.name).filter(|entry| {
+                entry.path == item.name
+                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                    && match &entry.family {
+                        crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                            item.is_flag && !item.is_open && !item.string_backed
+                        }
+                        crate::enum_metadata::EnumFamily::OpenInteger => {
+                            item.is_open && !item.is_flag && !item.string_backed
+                        }
+                        crate::enum_metadata::EnumFamily::OpenString => {
+                            item.is_open && !item.is_flag && item.string_backed
+                        }
+                    }
+            }) {
+                projector.reserve_metadata(1usize.saturating_add(entry.members.len()))?;
+            }
+        }
+        pending.extend(module.submodules.iter());
+    }
     // Retained definitions are portable input for later emission policies. Do not
     // hide invalid captured surfaces behind this run's disabled Rust categories.
     let validation_cfg = Config::default();
@@ -230,7 +480,172 @@ pub(crate) fn project_metered(
         crate::external_ir::ExternalIrState::schema_resources(&schema)?,
     )?;
     checkpoint(budget)?;
-    crate::schema_validation::validate_schema(&schema, &validation_cfg)?;
+    // Rich enum semantics are valid only with matching supported side facts and an explicit
+    // producer opt-in. The validator still applies every ordinary schema and ownership check.
+    let validation_options = crate::GenerationOptions::new()
+        .with_flag_enum_values(flag_enum_values)
+        .with_open_enum_values(open_enum_values)
+        .with_enum_alias_identity(enum_alias_identity)
+        .with_nested_classes(nested_owners.is_some());
+    crate::schema_validation::validate_schema_with_enum_values(
+        &schema,
+        &validation_cfg,
+        &validation_options,
+        enum_value_entries,
+    )?;
+    let acquired_overload_nodes = if capture_overloads && overloads_inspected {
+        facts
+            .selection_overload_groups()
+            .iter()
+            .fold(0usize, |nodes, group| {
+                group
+                    .signatures
+                    .iter()
+                    .fold(nodes.saturating_add(1), |nodes, signature| {
+                        let annotation_nodes = signature.parameters.iter().fold(
+                            overload_annotation_nodes(&signature.return_type),
+                            |nodes, parameter| {
+                                nodes.saturating_add(overload_annotation_nodes(
+                                    &parameter.annotation,
+                                ))
+                            },
+                        );
+                        nodes
+                            .saturating_add(1)
+                            .saturating_add(signature.parameters.len())
+                            .saturating_add(annotation_nodes)
+                    })
+            })
+    } else {
+        0
+    };
+    budget.check_whole_resource(
+        ResourceKind::ModelNodes,
+        ResourcePhase::Normalization,
+        (facts
+            .capture_resource_nodes()
+            .saturating_add(projector.metadata_nodes)
+            .saturating_add(acquired_overload_nodes)) as u128,
+    )?;
+    let overloads = if capture_overloads && overloads_inspected {
+        let groups = facts.selection_overload_groups();
+        let estimated_bytes =
+            groups
+                .iter()
+                .filter(|group| group.kind.is_some())
+                .fold(0usize, |bytes, group| {
+                    let signatures = group.signatures.iter().fold(0usize, |bytes, signature| {
+                        signature.parameters.iter().fold(
+                            bytes
+                                .saturating_add(signature.return_type.len().saturating_mul(6))
+                                .saturating_add(128),
+                            |bytes, parameter| {
+                                bytes
+                                    .saturating_add(parameter.name.len().saturating_mul(6))
+                                    .saturating_add(parameter.annotation.len().saturating_mul(6))
+                                    .saturating_add(128)
+                            },
+                        )
+                    });
+                    bytes
+                        .saturating_add(group.path.len().saturating_mul(6))
+                        .saturating_add(signatures)
+                        .saturating_add(128)
+                });
+        let mut candidate = if estimated_bytes > 64 * 1024 * 1024 {
+            Vec::new()
+        } else {
+            groups
+                .iter()
+                .filter_map(|group| {
+                    if !group.capture_representable {
+                        return None;
+                    }
+                    Some(crate::overload::OverloadGroup {
+                        path: group.path.clone(),
+                        kind: group.kind.clone()?,
+                        signatures: group.signatures.clone(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        candidate.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut path_counts = BTreeMap::new();
+        for group in &candidate {
+            *path_counts.entry(group.path.clone()).or_insert(0usize) += 1;
+        }
+        candidate.retain(|group| path_counts.get(&group.path) == Some(&1));
+        let metadata = serde_json::to_value(&candidate)
+            .ok()
+            .and_then(|mut wire| {
+                let groups = wire.as_array_mut()?;
+                for group in groups {
+                    let signatures = group.get_mut("signatures")?.as_array_mut()?;
+                    for signature in signatures {
+                        let parameters = signature.get_mut("parameters")?.as_array_mut()?;
+                        for parameter in parameters {
+                            let kind = match parameter.get("kind")?.as_str()? {
+                                "PositionalOnly" => "positional_only",
+                                "PositionalOrKeyword" => "positional_or_keyword",
+                                "VarPositional" => "var_positional",
+                                "KeywordOnly" => "keyword_only",
+                                "VarKeyword" => "var_keyword",
+                                _ => return None,
+                            };
+                            parameter["kind"] = serde_json::Value::String(kind.to_owned());
+                        }
+                    }
+                }
+                serde_json::to_string(&wire).ok()
+            })
+            .and_then(|encoded| crate::overload::OverloadMetadata::parse_json_array(&encoded).ok());
+        let overloads = if let Some(metadata) = metadata {
+            let model_nodes = metadata.model_nodes().ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(
+                    "capture overload model node count overflow".into(),
+                )
+            })?;
+            budget.check_whole_resource(
+                ResourceKind::ModelNodes,
+                ResourcePhase::Normalization,
+                (facts
+                    .capture_resource_nodes()
+                    .saturating_add(projector.metadata_nodes)
+                    .saturating_add(model_nodes)) as u128,
+            )?;
+            let depth = metadata.max_recursion_depth().ok_or_else(|| {
+                crate::PyBindgenError::CodegenError(
+                    "capture overload recursion depth overflow".into(),
+                )
+            })?;
+            budget.check_whole_resource(
+                ResourceKind::RecursionDepth,
+                ResourcePhase::Normalization,
+                depth as u128,
+            )?;
+            if metadata.validate_against(&schema).is_ok() {
+                metadata.groups().to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        projector
+            .represented_overloads
+            .extend(overloads.iter().map(|group| group.path.clone()));
+        Some(overloads)
+    } else {
+        None
+    };
+    if capture_overloads && !overloads_inspected {
+        projector.loss(
+            "<overloads>",
+            Position::Definition,
+            LossReason::OverloadsUnavailable,
+        )?;
+    }
+    projector.capture_observation_losses(&schema)?;
     checkpoint(budget)?;
     Ok(Projection {
         schema,
@@ -250,10 +665,246 @@ pub(crate) fn project_metered(
                 )
                 .collect(),
         },
+        overloads,
+        async_callables: (!async_callables.is_empty()).then_some(async_callables),
+        nested_owners: nested_owners.cloned(),
     })
 }
 
 impl Projector<'_> {
+    fn project_async_callables(&mut self) -> Result<Vec<crate::async_metadata::AsyncCallable>> {
+        use crate::async_metadata::{AsyncCallable, AsyncRole as MetadataRole};
+
+        if !self.facts.async_normalization() {
+            return Ok(Vec::new());
+        }
+
+        let mut records = BTreeMap::<String, BTreeMap<MetadataRole, AsyncRecordFact>>::new();
+        for ((source_path, source_role), fact) in self.facts.async_callables() {
+            let awaited_return = match self.async_annotation(fact)? {
+                AsyncAnnotationResult::Available(awaited_return) => awaited_return,
+                AsyncAnnotationResult::Unavailable(reason) => {
+                    self.loss(&fact.source_path, async_position(*source_role), reason)?;
+                    continue;
+                }
+            };
+            let metadata_role = match source_role {
+                crate::annotation::AsyncRole::Callable => MetadataRole::Callable,
+                crate::annotation::AsyncRole::Getter => MetadataRole::Getter,
+            };
+            let metadata_position = match metadata_role {
+                MetadataRole::Callable => Position::Return,
+                MetadataRole::Getter => Position::Getter,
+            };
+            let metadata_site = (fact.source_path.clone(), metadata_role);
+            if !self.async_metadata_sites.contains(&metadata_site) {
+                self.reserve_metadata(1)?;
+                self.async_metadata_sites.insert(metadata_site);
+            }
+
+            // The capture walk records only bound IR sites that will actually be
+            // serialized. Inherent aliases have their own records; omitted trait
+            // aliases fall back to the proven declaring owner.
+            let bound_paths = self
+                .emitted_async_sites
+                .remove(&(source_path.clone(), *source_role))
+                .unwrap_or_else(|| {
+                    BTreeSet::from([self
+                        .facts
+                        .member_owner(source_path)
+                        .unwrap_or(source_path)
+                        .to_owned()])
+                });
+            for path in bound_paths {
+                self.tick()?;
+                if path.len() > crate::async_metadata::MAX_PATH_BYTES {
+                    self.loss(
+                        &fact.source_path,
+                        metadata_position.clone(),
+                        LossReason::AnnotationNotRepresentable,
+                    )?;
+                    continue;
+                }
+                if let Some(existing) = records
+                    .get(&path)
+                    .and_then(|records_for_path| records_for_path.get(&metadata_role))
+                {
+                    match existing {
+                        AsyncRecordFact::Unique(existing_return)
+                            if existing_return == &awaited_return =>
+                        {
+                            continue;
+                        }
+                        AsyncRecordFact::Unique(_) => {
+                            records
+                                .get_mut(&path)
+                                .expect("existing async path record")
+                                .insert(metadata_role, AsyncRecordFact::Conflicting);
+                            self.loss(
+                                &path,
+                                metadata_position.clone(),
+                                LossReason::AnnotationNotRepresentable,
+                            )?;
+                            self.loss(
+                                &fact.source_path,
+                                metadata_position.clone(),
+                                LossReason::AnnotationNotRepresentable,
+                            )?;
+                            continue;
+                        }
+                        AsyncRecordFact::Conflicting => {
+                            self.loss(
+                                &fact.source_path,
+                                metadata_position.clone(),
+                                LossReason::AnnotationNotRepresentable,
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                self.reserve_metadata(1usize.saturating_add(overload_annotation_nodes(
+                    awaited_return.as_deref().unwrap_or_default(),
+                )))?;
+                records.entry(path).or_default().insert(
+                    metadata_role,
+                    AsyncRecordFact::Unique(awaited_return.clone()),
+                );
+            }
+        }
+        Ok(records
+            .into_iter()
+            .flat_map(|(path, roles)| {
+                roles
+                    .into_iter()
+                    .filter_map(move |(role, record)| match record {
+                        AsyncRecordFact::Unique(awaited_return) => Some(AsyncCallable {
+                            path: path.clone(),
+                            role,
+                            awaited_return,
+                        }),
+                        AsyncRecordFact::Conflicting => None,
+                    })
+            })
+            .collect())
+    }
+
+    fn async_annotation(
+        &mut self,
+        fact: &crate::annotation::AsyncCallableFact,
+    ) -> Result<AsyncAnnotationResult> {
+        let safe = |annotation: String| {
+            (annotation.len() <= crate::async_metadata::MAX_ANNOTATION_BYTES).then_some(annotation)
+        };
+        match &fact.observation {
+            AnnotationObservation::Absent => {
+                return Ok(AsyncAnnotationResult::Available(None));
+            }
+            AnnotationObservation::Declared {
+                form: AnnotationForm::NoneValue,
+                ..
+            } => {
+                return Ok(AsyncAnnotationResult::Available(Some("None".to_owned())));
+            }
+            AnnotationObservation::Declared { .. } => {}
+            AnnotationObservation::Inferred
+            | AnnotationObservation::Unreadable
+            | AnnotationObservation::Uninspected(_) => {
+                return Ok(AsyncAnnotationResult::Unavailable(
+                    LossReason::AnnotationUnavailable,
+                ));
+            }
+        }
+
+        if self.facts.literal_union_normalization() {
+            if let Some(spelling) = AnnotationFacts::literal_union_spelling(&fact.observation) {
+                return Ok(match safe(spelling.to_owned()) {
+                    Some(spelling) => AsyncAnnotationResult::Available(Some(spelling)),
+                    None => {
+                        AsyncAnnotationResult::Unavailable(LossReason::AnnotationNotRepresentable)
+                    }
+                });
+            }
+            if AnnotationFacts::literal_union_fallback(&fact.observation).is_some() {
+                return Ok(AsyncAnnotationResult::Unavailable(
+                    LossReason::AnnotationNotRepresentable,
+                ));
+            }
+        }
+        if self.facts.typed_numpy_normalization()
+            && AnnotationFacts::is_parsed_declaration(&fact.observation)
+        {
+            if let Some(spelling) = AnnotationFacts::typed_numpy_spelling(&fact.observation) {
+                return Ok(match safe(spelling.to_owned()) {
+                    Some(spelling) => AsyncAnnotationResult::Available(Some(spelling)),
+                    None => {
+                        AsyncAnnotationResult::Unavailable(LossReason::AnnotationNotRepresentable)
+                    }
+                });
+            }
+        }
+
+        let AnnotationObservation::Declared {
+            outcome,
+            parse_facts,
+            ..
+        } = &fact.observation
+        else {
+            unreachable!("declared observation was checked above")
+        };
+        if *outcome != AnnotationOutcome::Parsed {
+            return Ok(AsyncAnnotationResult::Unavailable(
+                LossReason::AnnotationUnavailable,
+            ));
+        }
+        if [
+            ParseCause::Mapping,
+            ParseCause::Sequence,
+            ParseCause::Iterable,
+            ParseCause::Iterator,
+            ParseCause::Callable,
+            ParseCause::ForbiddenName,
+        ]
+        .into_iter()
+        .any(|cause| parse_facts.contains(cause))
+        {
+            return Ok(AsyncAnnotationResult::Unavailable(
+                LossReason::AnnotationNotRepresentable,
+            ));
+        }
+        // Async facts retain the declaration's annotation module. Nested lookup
+        // needs that scope so local names match ordinary annotation resolution.
+        let module = fact.source_module.clone();
+        let Some(spelling) = self
+            .annotation_text(&fact.awaited_type, &module, &fact.source_path)?
+            .and_then(safe)
+        else {
+            return Ok(AsyncAnnotationResult::Unavailable(
+                LossReason::AnnotationNotRepresentable,
+            ));
+        };
+        Ok(AsyncAnnotationResult::Available(Some(spelling)))
+    }
+
+    fn capture_enum_value_losses(&mut self) -> Result<()> {
+        for (path, observation) in self.enum_value_observations {
+            self.tick()?;
+            let reason = match observation {
+                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. } => continue,
+                crate::live_enum_values::LiveEnumValuesResult::Unsupported {
+                    shape: crate::live_enum_values::EnumClassShape::Flag(_),
+                    ..
+                } => LossReason::FlagEnum,
+                crate::live_enum_values::LiveEnumValuesResult::Unsupported { .. }
+                | crate::live_enum_values::LiveEnumValuesResult::Unreadable
+                | crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
+                    LossReason::MissingObservation
+                }
+            };
+            self.loss(path, Position::Definition, reason)?;
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> Result<()> {
         self.visits = self.visits.wrapping_add(1);
         if self.visits % 128 == 0 {
@@ -271,6 +922,12 @@ impl Projector<'_> {
             nodes as u128,
         )?;
         self.nodes = nodes;
+        Ok(())
+    }
+
+    fn reserve_metadata(&mut self, count: usize) -> Result<()> {
+        self.reserve(count)?;
+        self.metadata_nodes = self.metadata_nodes.saturating_add(count);
         Ok(())
     }
 
@@ -400,11 +1057,48 @@ impl Projector<'_> {
         Ok(())
     }
 
-    fn capture_observation_losses(&mut self) -> Result<()> {
+    fn capture_observation_losses(&mut self, schema: &SchemaIr) -> Result<()> {
         use crate::annotation::{CaptureMember, OverloadObservation, QualifiedOwnership};
         let Some(facts) = self.facts.capture() else {
             return Ok(());
         };
+        // An import can fully represent a nested class alias, but only when the
+        // imported canonical class and its owner both survived in this same
+        // real module. Keep descendant paths and aliases of unretained classes
+        // as explicit ownership losses.
+        let mut represented_nested_aliases = BTreeSet::new();
+        let mut pending = schema.modules.iter().collect::<Vec<_>>();
+        while let Some(module) = pending.pop() {
+            self.tick()?;
+            let classes = module
+                .classes
+                .iter()
+                .map(|class| class.name.as_str())
+                .collect::<BTreeSet<_>>();
+            self.reserve(classes.len())?;
+            for import in &module.imports {
+                self.tick()?;
+                let Some(owner) = self
+                    .nested_owners
+                    .and_then(|owners| owners.get(&import.origin))
+                else {
+                    continue;
+                };
+                let direct_module_target = import
+                    .target
+                    .strip_prefix(module.name.as_str())
+                    .and_then(|target| target.strip_prefix('.'))
+                    .is_some_and(|target| !target.is_empty() && !target.contains('.'));
+                if direct_module_target
+                    && classes.contains(import.origin.as_str())
+                    && classes.contains(owner.as_str())
+                    && represented_nested_aliases.insert(import.target.as_str())
+                {
+                    self.reserve(1)?;
+                }
+            }
+            pending.extend(&module.submodules);
+        }
         for (key, observation) in &facts.observations {
             self.tick()?;
             let position = match key.member {
@@ -412,8 +1106,14 @@ impl Projector<'_> {
                 CaptureMember::Getter => Position::Getter,
                 CaptureMember::Setter => Position::Setter,
             };
+            let represented_nested_definition = key.member == CaptureMember::Definition
+                && (self
+                    .nested_owners
+                    .is_some_and(|owners| owners.contains_key(&key.path))
+                    || represented_nested_aliases.contains(key.path.as_str()));
             let ownership = match observation.ownership {
                 QualifiedOwnership::FitsBinding => None,
+                QualifiedOwnership::Nested if represented_nested_definition => None,
                 QualifiedOwnership::Nested => Some(LossReason::NestedOwnership),
                 QualifiedOwnership::Unavailable => Some(LossReason::OwnershipUnavailable),
             };
@@ -422,6 +1122,11 @@ impl Projector<'_> {
             }
             let overloads = match observation.overloads {
                 None | Some(OverloadObservation::Empty) => None,
+                Some(OverloadObservation::Present)
+                    if self.represented_overloads.contains(&key.path) =>
+                {
+                    None
+                }
                 Some(OverloadObservation::Present) => Some(LossReason::Overloads),
                 Some(OverloadObservation::Unavailable) => Some(LossReason::OverloadsUnavailable),
                 Some(OverloadObservation::Unreadable) => Some(LossReason::OverloadsUnreadable),
@@ -600,9 +1305,66 @@ impl Projector<'_> {
         Ok(())
     }
 
+    fn record_emitted_async_site(
+        &mut self,
+        path: String,
+        role: crate::annotation::AsyncRole,
+    ) -> Result<()> {
+        if !self.facts.async_normalization() {
+            return Ok(());
+        }
+        let source_path = if self.facts.get_async_callable(&path, role).is_some() {
+            path.clone()
+        } else if let Some(owner) = self.facts.member_owner(&path) {
+            if self.facts.get_async_callable(owner, role).is_some() {
+                owner.to_owned()
+            } else {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        };
+        let metadata_role = match role {
+            crate::annotation::AsyncRole::Callable => crate::async_metadata::AsyncRole::Callable,
+            crate::annotation::AsyncRole::Getter => crate::async_metadata::AsyncRole::Getter,
+        };
+        let metadata_site = (path.clone(), metadata_role);
+        if !self.async_metadata_sites.contains(&metadata_site) {
+            self.reserve_metadata(1)?;
+            self.async_metadata_sites.insert(metadata_site);
+        }
+        let key = (source_path, role);
+        if !self
+            .emitted_async_sites
+            .get(&key)
+            .is_some_and(|paths| paths.contains(&path))
+        {
+            self.reserve_metadata(1)?;
+            self.emitted_async_sites
+                .entry(key)
+                .or_default()
+                .insert(path);
+        }
+        Ok(())
+    }
+
     fn module(&mut self, module: &Module) -> Result<ModuleIr> {
         self.reserve(1 + module.prelude.len() + module.imports.len() + module.type_vars.len())?;
         let name = module.name.to_py();
+        let mut functions = Vec::with_capacity(module.functions.len());
+        for function in &module.functions {
+            let path = function.name.to_py();
+            self.record_emitted_async_site(path.clone(), crate::annotation::AsyncRole::Callable)?;
+            functions.push(self.function(function, &name, path)?);
+        }
+        let mut properties = Vec::new();
+        for property in &module.properties {
+            let path = property.name.to_py();
+            if property.has_getter {
+                self.record_emitted_async_site(path.clone(), crate::annotation::AsyncRole::Getter)?;
+            }
+            properties.extend(self.property(property, &name, path, false)?);
+        }
         for item in &module.type_vars {
             // Bounds, variance and protocol details are not in the retained alias.
             self.loss(
@@ -628,19 +1390,8 @@ impl Projector<'_> {
                 .into_iter()
                 .flatten()
                 .collect(),
-            functions: module
-                .functions
-                .iter()
-                .map(|item| self.function(item, &name, item.name.to_py()))
-                .collect::<Result<_>>()?,
-            properties: module
-                .properties
-                .iter()
-                .map(|item| self.property(item, &name, item.name.to_py(), false))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect(),
+            functions,
+            properties,
             submodules: module
                 .submodules
                 .iter()
@@ -695,6 +1446,10 @@ impl Projector<'_> {
                 _ => MemberKind::Inherent,
             };
             if !self.inherited(&bound, &name, kind)? {
+                self.record_emitted_async_site(
+                    bound.clone(),
+                    crate::annotation::AsyncRole::Callable,
+                )?;
                 methods.push(self.function(method, module, bound)?);
             }
         }
@@ -702,6 +1457,12 @@ impl Projector<'_> {
         for property in &class.properties {
             let bound = format!("{name}.{}", property.name.name().as_py());
             if !self.inherited(&bound, &name, MemberKind::Property)? {
+                if property.has_getter {
+                    self.record_emitted_async_site(
+                        bound.clone(),
+                        crate::annotation::AsyncRole::Getter,
+                    )?;
+                }
                 properties.extend(self.property(property, module, bound, true)?);
             }
         }
@@ -807,9 +1568,11 @@ impl Projector<'_> {
                 source_module(
                     &item.source_member,
                     observation_kind == CallableKind::Method,
+                    &self.class_modules,
+                    self.nested_owners.is_some(),
                 )
             })
-            .unwrap_or(module);
+            .unwrap_or_else(|| module.to_owned());
         if let Some(observations) = observations {
             if !observations.signature_readable {
                 self.loss(
@@ -861,7 +1624,7 @@ impl Projector<'_> {
                 self.annotation(
                     &parameter.annotation,
                     observation.map(|item| &item.annotation),
-                    module,
+                    &module,
                     &name,
                     position,
                 )?
@@ -876,7 +1639,7 @@ impl Projector<'_> {
         let return_type = self.annotation(
             &function.return_annotation,
             observations.map(|item| &item.return_annotation),
-            module,
+            &module,
             &name,
             Position::Return,
         )?;
@@ -903,8 +1666,15 @@ impl Projector<'_> {
         }
         let observations = self.facts.get_property(&name);
         let module = observations
-            .and_then(|item| source_module(&item.source_member, class_member))
-            .unwrap_or(module);
+            .and_then(|item| {
+                source_module(
+                    &item.source_member,
+                    class_member,
+                    &self.class_modules,
+                    self.nested_owners.is_some(),
+                )
+            })
+            .unwrap_or_else(|| module.to_owned());
         let declaration = self.facts.get_class_field(&name);
         let getter_observation = observations.and_then(|item| {
             if item.getter_origin == PropertyTypeOrigin::ClassDeclaration {
@@ -924,7 +1694,7 @@ impl Projector<'_> {
         let py_type = self.annotation(
             &property.annotation,
             getter_observation,
-            module,
+            &module,
             &name,
             Position::Getter,
         )?;
@@ -940,7 +1710,7 @@ impl Projector<'_> {
                         PropertyTypeOrigin::Getter => getter_observation,
                         _ => Some(&item.setter),
                     }),
-                    module,
+                    &module,
                     &name,
                     Position::Setter,
                 )
@@ -960,15 +1730,58 @@ impl Projector<'_> {
         self.reserve(1 + py_enum.variants.len() + py_enum.aliases.len())?;
         use super::enumeration::PyEnumKind;
         let name = py_enum.name.to_py();
-        let kind = match py_enum.kind {
-            PyEnumKind::Enum => EnumKindIr::Enum,
-            PyEnumKind::IntEnum => EnumKindIr::IntEnum,
-            PyEnumKind::StrEnum => EnumKindIr::StrEnum,
-            PyEnumKind::Flag | PyEnumKind::IntFlag => {
-                self.loss(&name, Position::Definition, LossReason::FlagEnum)?;
-                return Ok(None);
-            }
+        let entry = self.enum_value_entries.get(&name).filter(|entry| {
+            entry.path == name
+                && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                && match &entry.family {
+                    crate::enum_metadata::EnumFamily::FlagBits { boundary, .. } => {
+                        matches!(py_enum.kind, PyEnumKind::Flag | PyEnumKind::IntFlag)
+                            && !matches!(
+                                boundary,
+                                crate::enum_metadata::FlagBoundary::Conform
+                                    | crate::enum_metadata::FlagBoundary::Eject
+                            )
+                    }
+                    crate::enum_metadata::EnumFamily::OpenInteger => {
+                        !matches!(py_enum.kind, PyEnumKind::Flag | PyEnumKind::IntFlag)
+                    }
+                    // Live class-backed string enums keep their established class transport.
+                    crate::enum_metadata::EnumFamily::OpenString => false,
+                }
+        });
+        let kind = match entry.map(|entry| &entry.family) {
+            Some(crate::enum_metadata::EnumFamily::FlagBits { class_kind, .. }) => match class_kind
+            {
+                crate::enum_metadata::FlagClassKind::Flag => EnumKindIr::Enum,
+                crate::enum_metadata::FlagClassKind::IntFlag => EnumKindIr::IntEnum,
+            },
+            _ => match py_enum.kind {
+                PyEnumKind::Enum => EnumKindIr::Enum,
+                PyEnumKind::IntEnum => EnumKindIr::IntEnum,
+                PyEnumKind::StrEnum => EnumKindIr::StrEnum,
+                PyEnumKind::Flag | PyEnumKind::IntFlag => {
+                    if entry.is_none() {
+                        self.loss(&name, Position::Definition, LossReason::FlagEnum)?;
+                        return Ok(None);
+                    }
+                    unreachable!("recognized flag metadata selects the flag family")
+                }
+            },
         };
+        let (is_flag, is_open) = match entry.map(|entry| &entry.family) {
+            Some(crate::enum_metadata::EnumFamily::FlagBits { .. }) => (true, false),
+            Some(crate::enum_metadata::EnumFamily::OpenInteger) => (false, true),
+            Some(crate::enum_metadata::EnumFamily::OpenString) => (false, true),
+            None => (false, false),
+        };
+        if entry.is_none() && self.enum_value_observations.contains_key(&name) {
+            let reason = if matches!(py_enum.kind, PyEnumKind::Flag | PyEnumKind::IntFlag) {
+                LossReason::FlagEnum
+            } else {
+                LossReason::MissingObservation
+            };
+            self.loss(&name, Position::Definition, reason)?;
+        }
         Ok(Some(EnumIr {
             name,
             kind,
@@ -990,8 +1803,8 @@ impl Projector<'_> {
                 })
                 .collect(),
             docstring: self.docstring(py_enum.docstring.as_deref()),
-            is_flag: false,
-            is_open: false,
+            is_flag,
+            is_open,
             string_backed: false,
             plain_mirror: false,
         }))
@@ -1007,6 +1820,22 @@ impl Projector<'_> {
     ) -> Result<String> {
         self.tick()?;
         use AnnotationObservation as Observation;
+        if self.facts.literal_union_normalization() {
+            if let Some(observation) = observation {
+                if let Some(spelling) = AnnotationFacts::literal_union_spelling(observation) {
+                    return Ok(spelling.to_owned());
+                }
+            }
+        }
+        if self.typed_numpy {
+            if let Some(observation) = observation {
+                if AnnotationFacts::is_parsed_declaration(observation) {
+                    if let Some(spelling) = AnnotationFacts::typed_numpy_spelling(observation) {
+                        return Ok(spelling.to_owned());
+                    }
+                }
+            }
+        }
         // The live runtime-value parser retains None as Unknown. Its explicit
         // observation distinguishes it from an absent or failed declaration.
         if matches!(
@@ -1019,6 +1848,12 @@ impl Projector<'_> {
             return Ok("None".to_owned());
         }
         let reason = match observation {
+            Some(observation)
+                if self.facts.literal_union_normalization()
+                    && AnnotationFacts::literal_union_fallback(observation).is_some() =>
+            {
+                Some(LossReason::AnnotationNotRepresentable)
+            }
             None => Some(LossReason::MissingObservation),
             Some(
                 Observation::Unreadable
@@ -1030,9 +1865,20 @@ impl Projector<'_> {
                     ..
                 },
             ) => Some(LossReason::AnnotationUnavailable),
-            Some(Observation::Uninspected(
-                UninspectedReason::AsyncResult | UninspectedReason::AsyncSetter,
-            )) => Some(LossReason::AsyncSemantics),
+            Some(Observation::Uninspected(UninspectedReason::AsyncResult))
+                if !self.async_metadata_sites.contains(&(
+                    symbol.to_owned(),
+                    match &position {
+                        Position::Getter => crate::async_metadata::AsyncRole::Getter,
+                        _ => crate::async_metadata::AsyncRole::Callable,
+                    },
+                )) =>
+            {
+                Some(LossReason::AsyncSemantics)
+            }
+            Some(Observation::Uninspected(UninspectedReason::AsyncSetter)) => {
+                Some(LossReason::AsyncSemantics)
+            }
             Some(Observation::Declared { parse_facts, .. })
                 if [
                     ParseCause::Mapping,
@@ -1052,7 +1898,7 @@ impl Projector<'_> {
         if let Some(reason) = reason {
             self.loss(symbol, position.clone(), reason)?;
         }
-        Ok(match annotation_text(typ, module, &self.nominal_paths, 0) {
+        Ok(match self.annotation_text(typ, module, symbol)? {
             Some(annotation) => annotation,
             None => {
                 self.loss(symbol, position, LossReason::AnnotationNotRepresentable)?;
@@ -1060,15 +1906,131 @@ impl Projector<'_> {
             }
         })
     }
+
+    fn annotation_text(
+        &mut self,
+        typ: &Type,
+        module: &str,
+        symbol: &str,
+    ) -> Result<Option<String>> {
+        let (Some(scopes), Type::Other(name)) = (&self.nested_class_scopes, typ) else {
+            return Ok(annotation_text(
+                typ,
+                module,
+                &self.nominal_paths,
+                &self.enum_alias_paths,
+                0,
+            ));
+        };
+        if self.nested_owners.is_some() {
+            let (alias, suffix) = name.split_once('.').unwrap_or((name, ""));
+            let alias_target = format!("{module}.{alias}");
+            if let Some(Some(origin)) = self.annotation_imports.get(&alias_target) {
+                let canonical = if suffix.is_empty() {
+                    origin.clone()
+                } else {
+                    format!("{origin}.{suffix}")
+                };
+                if scopes.contains(&canonical)
+                    && self.class_modules.get(&canonical).map(String::as_str) == Some(module)
+                {
+                    return Ok(Some(canonical));
+                }
+            }
+        }
+        if name.contains('.') {
+            return Ok(annotation_text(
+                typ,
+                module,
+                &self.nominal_paths,
+                &self.enum_alias_paths,
+                0,
+            ));
+        }
+        let Some((owner, _)) = symbol.rsplit_once('.') else {
+            return Ok(annotation_text(
+                typ,
+                module,
+                &self.nominal_paths,
+                &self.enum_alias_paths,
+                0,
+            ));
+        };
+        if self.class_modules.get(owner).map(String::as_str) != Some(module)
+            || !scopes.contains(owner)
+        {
+            return Ok(annotation_text(
+                typ,
+                module,
+                &self.nominal_paths,
+                &self.enum_alias_paths,
+                0,
+            ));
+        }
+        let mut scope = owner;
+        loop {
+            self.tick()?;
+            if scope
+                .rsplit_once('.')
+                .is_some_and(|(_, class_name)| class_name == name)
+                && self.nominal_paths.contains(scope)
+            {
+                return Ok(Some(scope.to_owned()));
+            }
+            let candidate = format!("{scope}.{name}");
+            if self.nominal_paths.contains(&candidate) {
+                return Ok(Some(candidate));
+            }
+            let Some((parent, _)) = scope.rsplit_once('.') else {
+                break;
+            };
+            scope = parent;
+        }
+        Ok(annotation_text(
+            typ,
+            module,
+            &self.nominal_paths,
+            &self.enum_alias_paths,
+            0,
+        ))
+    }
 }
 
-fn source_module(source_member: &str, class_member: bool) -> Option<&str> {
+fn source_module(
+    source_member: &str,
+    class_member: bool,
+    class_modules: &BTreeMap<String, String>,
+    nested_enabled: bool,
+) -> Option<String> {
     let (owner, _) = source_member.rsplit_once('.')?;
     if class_member {
-        owner.rsplit_once('.').map(|(module, _)| module)
+        if nested_enabled {
+            class_modules
+                .get(owner)
+                .cloned()
+                .or_else(|| owner.rsplit_once('.').map(|(module, _)| module.to_owned()))
+        } else {
+            owner.rsplit_once('.').map(|(module, _)| module.to_owned())
+        }
     } else {
-        Some(owner)
+        Some(owner.to_owned())
     }
+}
+
+#[test]
+fn source_module_uses_retained_class_module_for_nested_and_child_classes() {
+    let class_modules = BTreeMap::from([
+        ("pkg.Outer.Inner".to_owned(), "pkg".to_owned()),
+        ("pkg.sub.Base".to_owned(), "pkg.sub".to_owned()),
+    ]);
+    assert_eq!(
+        source_module("pkg.Outer.Inner.same_forward", true, &class_modules, true).as_deref(),
+        Some("pkg")
+    );
+    assert_eq!(
+        source_module("pkg.sub.Base.inherited", true, &class_modules, true).as_deref(),
+        Some("pkg.sub")
+    );
 }
 
 #[test]
@@ -1090,8 +2052,8 @@ fn capture_standard_looking_namespace_cannot_silently_reinterpret_native_types()
     module.functions[0].return_annotation = Type::PyInt;
     let projected = project(&[module], &AnnotationFacts::default(), &cfg).unwrap();
     let function = &projected.schema.modules[0].functions[0];
-    assert!(function.params[0].annotation.is_empty());
-    assert!(function.return_type.is_empty());
+    assert_eq!((function.params[0].annotation).len(), 0);
+    assert_eq!((function.return_type).len(), 0);
     for position in [Position::Parameter(0), Position::Return] {
         assert!(projected.losses.contains(&Loss {
             symbol: "builtins.echo".into(),
@@ -1107,12 +2069,14 @@ fn annotation_text(
     typ: &Type,
     module: &str,
     nominal_paths: &BTreeSet<String>,
+    enum_alias_paths: &BTreeMap<(String, String), Option<String>>,
     depth: usize,
 ) -> Option<String> {
     if depth >= 32 {
         return None;
     }
-    let child = |typ: &Type| annotation_text(typ, module, nominal_paths, depth + 1);
+    let child =
+        |typ: &Type| annotation_text(typ, module, nominal_paths, enum_alias_paths, depth + 1);
     let generic = |head: &str, typ: &Type| child(typ).map(|inner| format!("{head}[{inner}]"));
     let multiple = |head: &str, types: &[Type]| {
         let items = types.iter().map(child).collect::<Option<Vec<_>>>()?;
@@ -1121,6 +2085,9 @@ fn annotation_text(
     Some(match typ {
         Type::PyAny | Type::Unknown => "typing.Any".to_owned(),
         Type::Other(name) => {
+            if let Some(alias) = enum_alias_paths.get(&(module.to_owned(), name.clone())) {
+                return alias.clone();
+            }
             if nominal_paths.contains(name) || name == "numpy.ndarray" {
                 name.clone()
             } else {
@@ -1191,4 +2158,119 @@ fn annotation_text(
         Type::PyTraceback => "builtins.traceback".to_owned(),
         Type::PyType => "builtins.type".to_owned(),
     })
+}
+
+#[cfg(test)]
+mod async_projection_tests {
+    use super::*;
+
+    fn fact(
+        path: &str,
+        observation: AnnotationObservation,
+    ) -> crate::annotation::AsyncCallableFact {
+        crate::annotation::AsyncCallableFact {
+            source_path: path.to_owned(),
+            source_module: "pkg".to_owned(),
+            role: crate::annotation::AsyncRole::Callable,
+            awaited_type: Type::Unknown,
+            observation,
+            source_spelling: None,
+        }
+    }
+
+    fn project_facts(
+        facts: &AnnotationFacts,
+        budget: &BudgetTracker,
+    ) -> Result<(Vec<crate::async_metadata::AsyncCallable>, Vec<Loss>, usize)> {
+        let enum_value_entries = BTreeMap::new();
+        let enum_value_observations = BTreeMap::new();
+        let mut projector = Projector {
+            facts,
+            include_docs: false,
+            typed_numpy: false,
+            classes: BTreeMap::new(),
+            class_modules: BTreeMap::new(),
+            annotation_imports: BTreeMap::new(),
+            nominal_paths: BTreeSet::new(),
+            losses: BTreeSet::new(),
+            discovery_complete: true,
+            acquisition_observations: BTreeMap::new(),
+            budget,
+            nodes: 0,
+            metadata_nodes: 0,
+            visits: 0,
+            represented_overloads: BTreeSet::new(),
+            async_metadata_sites: BTreeSet::new(),
+            emitted_async_sites: BTreeMap::new(),
+            enum_value_entries: &enum_value_entries,
+            enum_value_observations: &enum_value_observations,
+            enum_alias_identity: false,
+            enum_alias_paths: BTreeMap::new(),
+            nested_owners: None,
+            nested_class_scopes: None,
+        };
+        let records = projector.project_async_callables()?;
+        Ok((
+            records,
+            projector.losses.into_iter().collect(),
+            projector.metadata_nodes,
+        ))
+    }
+
+    fn inherited_facts(observation: AnnotationObservation) -> AnnotationFacts {
+        let mut facts = AnnotationFacts::default();
+        facts.set_async_normalization(true);
+        facts.record_owners(
+            "pkg.Derived",
+            &[(
+                "fetch".to_owned(),
+                crate::planning::Path::from_py("pkg.Base"),
+            )],
+        );
+        facts.record_async_callable(fact("pkg.Base.fetch", AnnotationObservation::Absent));
+        facts.record_async_callable(fact("pkg.Derived.fetch", observation));
+        facts
+    }
+
+    #[test]
+    fn async_projection_coalesces_matches_and_omits_conflicts() {
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
+        let matching = inherited_facts(AnnotationObservation::Absent);
+        let (records, losses, _) = project_facts(&matching, &budget).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].path, "pkg.Base.fetch");
+        assert_eq!(records[0].awaited_return, None);
+        assert_eq!(losses.len(), 0);
+
+        let declared = crate::syntax::function::Function::ir_annotation_observation(
+            "builtins.int",
+            &Type::PyInt,
+            false,
+            crate::annotation::ParseFacts::default(),
+            false,
+        );
+        let conflicting = inherited_facts(declared);
+        let (records, losses, _) = project_facts(&conflicting, &budget).unwrap();
+        assert_eq!(records.len(), 0);
+        assert!(losses.iter().any(|loss| {
+            loss.symbol() == "pkg.Base.fetch"
+                && loss.reason() == LossReason::AnnotationNotRepresentable
+        }));
+    }
+
+    #[test]
+    fn async_projection_charges_derived_metadata_sites_and_records() {
+        let mut facts = AnnotationFacts::default();
+        facts.set_async_normalization(true);
+        facts.record_async_callable(fact("pkg.module.fetch", AnnotationObservation::Absent));
+        let budget = BudgetTracker::new(crate::GenerationBudget {
+            max_model_nodes: 1,
+            ..crate::GenerationBudget::default()
+        });
+        let error = project_facts(&facts, &budget).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::PyBindgenError::ResourceLimitExceeded(_)
+        ));
+    }
 }

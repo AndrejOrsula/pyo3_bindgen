@@ -3,6 +3,7 @@
 pub mod analysis;
 mod annotation;
 mod artifact;
+mod async_metadata;
 #[cfg(test)]
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -11,11 +12,17 @@ mod codegen;
 pub mod comparison;
 mod config;
 mod emission;
+mod enum_metadata;
 pub mod environment;
+mod extension_metadata;
 mod external_ir;
+mod live_enum_values;
 mod live_operation;
+mod live_overloads;
+mod nested_metadata;
 mod normalized;
 mod operation;
+mod overload;
 mod planning;
 mod publication;
 mod report;
@@ -25,6 +32,9 @@ mod schema;
 mod schema_validation;
 pub mod selection;
 mod source;
+#[cfg(feature = "stubs")]
+mod stub;
+mod stub_manifest;
 mod syntax;
 mod typing;
 mod utils;
@@ -43,6 +53,8 @@ pub use codegen::{
     GenerationOptions, GenerationWork,
 };
 pub use config::Config;
+#[doc(hidden)]
+pub use extension_metadata::{ExternalIrMetadata, MetadataFamily, MetadataStatus};
 pub use publication::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
     AnalysisOperationFailure, AnalysisPublicationAttempt, SemanticDeliveryReceipt,
@@ -111,4 +123,11 @@ pub use schema::{
 #[doc(hidden)]
 pub use source::ExternalIrSourceContext;
 pub use source::{BindingSource, LiveModules, SchemaSource};
+#[cfg(feature = "stubs")]
+pub use stub::{
+    StubDiagnostic, StubFailure, StubLimits, StubOptions, StubOutput, StubOverload,
+    StubOverloadParameter, StubOverloadSignature, StubSource, StubTargetProfile, produce_stubs,
+};
+#[doc(hidden)]
+pub use stub_manifest::{StubManifestError, StubManifestFacts, read_stub_manifest};
 pub use utils::{error::PyBindgenError, result::PyBindgenResult};

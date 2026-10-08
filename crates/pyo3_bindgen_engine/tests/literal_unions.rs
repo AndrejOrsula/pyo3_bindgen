@@ -1,0 +1,563 @@
+use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
+use serde_json::Value;
+use std::{fs, process::Command, time::Duration};
+
+#[path = "../test_support/bounded_consumer.rs"]
+mod bounded_consumer;
+
+const IR: &str = r#"{"modules":[{"name":"literal_probe","is_package":false,
+  "classes":[{"name":"literal_probe.Pyo3BindgenLiteralUnion","methods":[],"properties":[]}],
+  "functions":[
+    {"name":"literal_probe.echo","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal['ready', 1, True]","has_default":false}],
+      "return_type":"Literal['ready', 1, True]"},
+    {"name":"literal_probe.int_only","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[1]","has_default":false}],
+      "return_type":"Literal[1]"},
+    {"name":"literal_probe.bool_only","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[True]","has_default":false}],
+      "return_type":"Literal[True]"},
+    {"name":"literal_probe.bad_int","kind":"Function","params":[],"return_type":"Literal[1]"},
+    {"name":"literal_probe.bad_bool","kind":"Function","params":[],"return_type":"Literal[True]"},
+    {"name":"literal_probe.bad_overflow","kind":"Function","params":[],"return_type":"Literal[9223372036854775807]"},
+    {"name":"literal_probe.optional","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Optional[Literal['ready', 1, True]]","has_default":false}],
+      "return_type":"Optional[Literal['ready', 1, True]]"},
+    {"name":"literal_probe.broad","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"int","has_default":false}],
+      "return_type":"int"},
+    {"name":"literal_probe.ambiguous","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[1] | int","has_default":false}],
+      "return_type":"Literal[1] | int"},
+    {"name":"literal_probe.unsupported","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[None]","has_default":false}],
+      "return_type":"Literal[None]"},
+    {"name":"literal_probe.over_limit","kind":"Function","params":[
+      {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]","has_default":false}],
+      "return_type":"Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]"}
+  ]}]}"#;
+
+fn codegen(options: GenerationOptions) -> Codegen {
+    Codegen::default()
+        .with_generation_options(options)
+        .modules_from_ir(serde_json::from_str::<SchemaIr>(IR).expect("valid IR"))
+        .expect("external IR source")
+}
+
+#[test]
+fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
+    let baseline = codegen(GenerationOptions::new())
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let disabled = codegen(GenerationOptions::new().with_literal_unions(false))
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        disabled.analyzed().generated().artifact.bytes(),
+        baseline.analyzed().generated().artifact.bytes()
+    );
+    assert_eq!(disabled.sidecar().bytes(), baseline.sidecar().bytes());
+
+    let enabled = codegen(GenerationOptions::new().with_literal_unions(true))
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let rust = enabled.analyzed().generated().artifact.contents();
+    assert!(
+        rust.contains("pub enum Pyo3BindgenLiteralUnion1 {"),
+        "{rust}"
+    );
+    assert!(rust.contains("p_value: i64"), "{rust}");
+    assert!(rust.contains("p_value: ::std::option::Option<"), "{rust}");
+    assert_eq!(
+        rust.matches("pub enum Pyo3BindgenLiteralUnion1 {").count(),
+        1,
+        "{rust}"
+    );
+    let wire: Value = serde_json::from_slice(enabled.sidecar().bytes()).unwrap();
+    assert_eq!(wire["options"]["type_families"]["literal_unions"], 1);
+    let encoded = wire.to_string();
+    assert!(encoded.contains("literal_union_ambiguous"), "{encoded}");
+    assert!(encoded.contains("literal_union_unsupported"), "{encoded}");
+    assert!(encoded.contains("literal_union_limit"), "{encoded}");
+}
+
+#[test]
+fn late_disable_discards_literal_observation_and_restores_default_identity() {
+    let source = "from typing import Literal\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\n";
+    let baseline = Codegen::default()
+        .module_from_str(source, "late_literal_probe")
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let normalized_then_disabled = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .module_from_str(source, "late_literal_probe")
+        .unwrap()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(false))
+        .generate_artifact_with_report()
+        .unwrap();
+    assert_eq!(
+        normalized_then_disabled.artifact.bytes(),
+        baseline.artifact.bytes()
+    );
+    assert_eq!(
+        normalized_then_disabled.report.operation_id,
+        baseline.report.operation_id
+    );
+}
+
+#[test]
+fn nested_sources_agree_on_finite_scalar_and_container_fallbacks() {
+    let options = GenerationOptions::new().with_literal_unions(true);
+    let evaluated = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(
+            "from typing import Literal, Optional, List, Tuple\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\ndef optional(value: Optional[Literal['ready', 1, True]]) -> Optional[Literal['ready', 1, True]]: return value\ndef nested_list(value: List[Literal['a', 'b']]) -> List[Literal['a', 'b']]: return value\ndef nested_tuple(value: Tuple[Literal[1], int]) -> Tuple[Literal[1], int]: return value\n",
+            "literal_parity",
+        )
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let future = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(
+            "from __future__ import annotations\nfrom typing import Literal, Optional, List, Tuple\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\ndef optional(value: Optional[Literal['ready', 1, True]]) -> Optional[Literal['ready', 1, True]]: return value\ndef nested_list(value: List[Literal['a', 'b']]) -> List[Literal['a', 'b']]: return value\ndef nested_tuple(value: Tuple[Literal[1], int]) -> Tuple[Literal[1], int]: return value\n",
+            "literal_parity",
+        )
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let ir = Codegen::default()
+        .with_generation_options(options)
+        .modules_from_ir(
+            serde_json::from_str::<SchemaIr>(
+                r#"{"modules":[{"name":"literal_parity","is_package":false,"functions":[
+                {"name":"literal_parity.echo","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal['ready', 1, True]"}],"return_type":"Literal['ready', 1, True]"},
+                {"name":"literal_parity.optional","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Optional[Literal['ready', 1, True]]"}],"return_type":"Optional[Literal['ready', 1, True]]"},
+                {"name":"literal_parity.nested_list","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"list[Literal['a', 'b']]"}],"return_type":"list[Literal['a', 'b']]"},
+                {"name":"literal_parity.nested_tuple","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"tuple[Literal[1], int]"}],"return_type":"tuple[Literal[1], int]"}
+                ]}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let signatures = |rust: &str| {
+        let mut signatures = rust
+            .lines()
+            .filter(|line| line.contains("pub fn ") || line.trim_start().starts_with("p_value:"))
+            .filter(|line| !line.contains("pyo3_embed_python_source_code"))
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        signatures.sort();
+        signatures
+    };
+    assert_eq!(
+        signatures(evaluated.artifact.contents()),
+        signatures(future.artifact.contents())
+    );
+    assert_eq!(
+        signatures(evaluated.artifact.contents()),
+        signatures(ir.artifact.contents())
+    );
+    assert!(
+        evaluated
+            .artifact
+            .contents()
+            .contains("Pyo3BindgenLiteralUnion")
+    );
+}
+
+#[test]
+fn capture_keeps_static_literal_annotation_for_ir_replay() {
+    let options = GenerationOptions::new().with_literal_unions(true);
+    let captured = Codegen::default()
+        .with_generation_options(options.clone())
+        .with_capture(
+            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+        )
+        .unwrap()
+        .module_from_str(
+            "from typing import Literal\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\n",
+            "literal_capture",
+        )
+        .unwrap()
+        .capture()
+        .unwrap();
+    let function = &captured.schema().modules[0].functions[0];
+    assert_eq!(function.params[0].annotation, "Literal['ready', 1, True]");
+    assert_eq!(function.return_type, "Literal['ready', 1, True]");
+    let replay = Codegen::default()
+        .with_generation_options(options)
+        .modules_from_ir(captured.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert!(
+        replay
+            .artifact
+            .contents()
+            .contains("pub enum Pyo3BindgenLiteralUnion")
+    );
+}
+
+#[test]
+fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
+    let options = GenerationOptions::new().with_literal_unions(true);
+    let generated = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(
+            "from typing import Literal\ndef unsupported(value: Literal[1.5]) -> Literal[1.5]: return value\n",
+            "literal_unsupported_runtime",
+        )
+        .unwrap()
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let wire = String::from_utf8_lossy(generated.sidecar().bytes());
+    assert!(wire.contains("literal_union_unsupported"), "{wire}");
+    assert!(
+        !generated
+            .analyzed()
+            .generated()
+            .artifact
+            .contents()
+            .contains("Pyo3BindgenLiteralUnion")
+    );
+
+    let captured = Codegen::default()
+        .with_generation_options(options)
+        .with_capture(
+            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+        )
+        .unwrap()
+        .module_from_str(
+            "from typing import Literal\ndef unsupported(value): return value\nunsupported.__annotations__ = {'value': Literal[1.5], 'return': Literal[1.5]}\n",
+            "literal_unsupported_runtime_capture",
+        )
+        .unwrap()
+        .capture()
+        .unwrap();
+    let captured_function = &captured.schema().modules[0].functions[0];
+    let captured_annotation = captured_function.params[0].annotation.as_str();
+    let captured_textually = matches!(captured_annotation, "Literal[1.5]" | "typing.Literal[1.5]")
+        && captured_function.return_type == captured_annotation;
+    let expects_textual_capture = pyo3::Python::attach(|py| {
+        py.eval(
+            pyo3::ffi::c_str!("__import__('sys').version_info >= (3, 14)"),
+            None,
+            None,
+        )
+        .unwrap()
+        .extract::<bool>()
+        .unwrap()
+    });
+    assert_eq!(
+        captured_textually, expects_textual_capture,
+        "evaluated unsupported Literal capture behavior for the embedded CPython version: {captured_function:?}"
+    );
+    let runtime_value_was_lost = captured
+        .manifest()
+        .assessment()
+        .losses()
+        .iter()
+        .any(|loss| {
+            loss.reason()
+                == pyo3_bindgen_engine::capture::CaptureLossReason::AnnotationNotRepresentable
+        });
+    assert_eq!(
+        runtime_value_was_lost, !captured_textually,
+        "capture loss must reflect whether live introspection supplied representable annotation text: {captured_function:?}"
+    );
+
+    let string_captured = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .with_capture(
+            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+        )
+        .unwrap()
+        .module_from_str(
+            "from __future__ import annotations\nfrom typing import Literal\ndef unsupported(value: Literal[1.5]) -> Literal[1.5]: return value\n",
+            "literal_unsupported_runtime_string",
+        )
+        .unwrap()
+        .capture()
+        .unwrap();
+    let string_function = &string_captured.schema().modules[0].functions[0];
+    assert_eq!(string_function.params[0].annotation, "Literal[1.5]");
+    assert_eq!(string_function.return_type, "Literal[1.5]");
+    assert!(
+        !string_captured
+            .manifest()
+            .assessment()
+            .losses()
+            .iter()
+            .any(|loss| {
+                loss.reason()
+                    == pyo3_bindgen_engine::capture::CaptureLossReason::AnnotationNotRepresentable
+            }),
+        "unsupported spelling is still lossless capture text"
+    );
+}
+
+#[test]
+fn unsupported_nested_and_inherited_property_literals_keep_fallback_reasons() {
+    let options = GenerationOptions::new().with_literal_unions(true);
+    let evaluated_source = "from typing import Literal, List\nclass Box:\n    value: Literal[1.5]\n    @property\n    def value(self) -> Literal[1.5]: return 1.5\n    @value.setter\n    def value(self, value): pass\nclass Declared:\n    value: Literal[1.5] = 1.5\ndef nested(value: List[Literal[1.5]]) -> List[Literal[1.5]]: return value\n";
+    let future_source = format!("from __future__ import annotations\n{evaluated_source}");
+    let evaluated = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(evaluated_source, "literal_fallbacks")
+        .unwrap()
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let future = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(&future_source, "literal_fallbacks")
+        .unwrap()
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let ir_schema = r#"{"modules":[{"name":"literal_fallbacks","is_package":false,
+        "classes":[{"name":"literal_fallbacks.Box","properties":[
+          {"name":"$PROPERTY","py_type":"Literal[1.5]","readonly":false}]}],
+        "functions":[{"name":"literal_fallbacks.nested","kind":"Function",
+          "params":[{"name":"value","kind":"PositionalOrKeyword",
+            "annotation":"list[Literal[1.5]]"}],
+          "return_type":"list[Literal[1.5]]"}]}]}"#;
+    let ir_artifact = |property_name: &str| {
+        Codegen::default()
+            .with_generation_options(options.clone())
+            .modules_from_ir(
+                serde_json::from_str::<SchemaIr>(&ir_schema.replace("$PROPERTY", property_name))
+                    .unwrap(),
+            )
+            .unwrap()
+            .generate_artifact_with_analysis_output(
+                pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+            )
+            .unwrap()
+    };
+    let ir_local_name = ir_artifact("value");
+    let ir_full_name = ir_artifact("literal_fallbacks.Box.value");
+
+    for (source, artifact, has_declared_field) in [
+        ("evaluated", evaluated, true),
+        ("future", future, true),
+        ("external IR local property name", ir_local_name, false),
+        ("external IR full property name", ir_full_name, false),
+    ] {
+        let wire: Value = serde_json::from_slice(artifact.sidecar().bytes()).unwrap();
+        assert_literal_unsupported_at(&wire, "literal_fallbacks.Box.value", "getter", None);
+        assert_literal_unsupported_at(&wire, "literal_fallbacks.Box.value", "setter", None);
+        assert_literal_unsupported_at(&wire, "literal_fallbacks.nested", "parameter", Some(0));
+        assert_literal_unsupported_at(&wire, "literal_fallbacks.nested", "return", None);
+        if has_declared_field {
+            assert_literal_unsupported_at(
+                &wire,
+                "literal_fallbacks.Declared.value",
+                "getter",
+                None,
+            );
+        }
+        assert_eq!(
+            wire["options"]["type_families"]["literal_unions"], 1,
+            "{source}"
+        );
+    }
+}
+
+fn assert_literal_unsupported_at(
+    wire: &Value,
+    symbol: &str,
+    position_kind: &str,
+    ordinal: Option<u64>,
+) {
+    let position = wire["positions"]
+        .as_array()
+        .and_then(|positions| {
+            positions.iter().find(|position| {
+                position["identity"]["symbol"] == symbol
+                    && position["identity"]["position"]["kind"] == position_kind
+                    && ordinal.is_none_or(|ordinal| {
+                        position["identity"]["position"]["ordinal"].as_u64() == Some(ordinal)
+                    })
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!("missing {position_kind} position for {symbol} in analysis: {wire}")
+        });
+    let has_reason = position["mappings"].as_array().is_some_and(|mappings| {
+        mappings.iter().any(|mapping| {
+            mapping["components"].as_array().is_some_and(|components| {
+                components.iter().any(|component| {
+                    ["owned_reasons", "parameter_reasons"].iter().any(|field| {
+                        component[field].as_array().is_some_and(|reasons| {
+                            reasons
+                                .iter()
+                                .any(|reason| reason == "literal_union_unsupported")
+                        })
+                    })
+                })
+            })
+        })
+    });
+    assert!(
+        has_reason,
+        "missing literal_union_unsupported at {position_kind} position for {symbol}: {position}"
+    );
+}
+
+#[test]
+fn property_builder_and_selected_paths_share_literal_helpers() {
+    let options = GenerationOptions::new()
+        .with_literal_unions(true)
+        .with_call_builders(true);
+    let live = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(
+            "from typing import Literal\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\nclass Base:\n    def send(self, value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\nclass Derived(Base):\n    pass\nclass Box:\n    @property\n    def value(self) -> Literal['ready', 1, True]: return 'ready'\n    @value.setter\n    def value(self, value: Literal['ready', 1, True]) -> None: pass\n",
+            "literal_member_paths",
+        )
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let rust = live.artifact.contents();
+    assert!(rust.contains("echo_builder"), "{rust}");
+    assert!(rust.contains("p_value: &Pyo3BindgenLiteralUnion"), "{rust}");
+    assert!(rust.contains("set_value"), "{rust}");
+    assert!(rust.contains("fn send"), "{rust}");
+    assert!(rust.contains("&Pyo3BindgenLiteralUnion"), "{rust}");
+
+    let selected = Codegen::default()
+        .with_generation_options(options)
+        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+            "literal_probe.echo",
+        ]))
+        .unwrap()
+        .modules_from_ir(serde_json::from_str::<SchemaIr>(IR).unwrap())
+        .unwrap()
+        .generate_artifact_with_selection()
+        .unwrap();
+    let selected_rust = selected.generated().artifact.contents();
+    assert!(
+        selected_rust.contains("Pyo3BindgenLiteralUnion1"),
+        "{selected_rust}"
+    );
+    assert!(selected_rust.contains("echo_builder"), "{selected_rust}");
+}
+
+#[test]
+fn generated_literal_helpers_compile_and_round_trip_on_2021_and_2024() {
+    let generated = codegen(
+        GenerationOptions::new()
+            .with_literal_unions(true)
+            .with_call_builders(true),
+    )
+    .generate_artifact_with_report()
+    .unwrap()
+    .artifact
+    .contents()
+    .to_owned();
+    let runtime = format!(
+        r#"{generated}
+
+#[cfg(test)]
+mod literal_runtime {{
+    use pyo3::prelude::*;
+    use pyo3::types::{{PyAnyMethods, PyModule}};
+
+    #[test]
+    fn exact_literals_reject_bool_int_confusion_and_overflow() -> PyResult<()> {{
+        Python::initialize();
+        Python::attach(|py| {{
+            let module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!("import sys, types\nmodule = types.ModuleType('literal_probe')\nmodule.echo = lambda value: value\nmodule.int_only = lambda value: value\nmodule.bool_only = lambda value: value\nmodule.bad_int = lambda: True\nmodule.bad_bool = lambda: 1\nmodule.bad_overflow = lambda: 2**63\nsys.modules['literal_probe'] = module"),
+                pyo3::ffi::c_str!("literal_probe.py"),
+                pyo3::ffi::c_str!("literal_probe"),
+            )?;
+            let _ = module;
+            use crate::literal_probe::*;
+            for variant in [
+                Pyo3BindgenLiteralUnion1::Literal0,
+                Pyo3BindgenLiteralUnion1::Literal1,
+                Pyo3BindgenLiteralUnion1::Literal2,
+            ] {{
+                assert_eq!(crate::literal_probe::echo(py, &variant)?, variant);
+                assert_eq!(
+                    crate::literal_probe::echo_builder(py, &variant)?.call()?,
+                    variant,
+                );
+            }}
+            assert_eq!(
+                crate::literal_probe::int_only(py, &Pyo3BindgenLiteralUnion2::Literal0)?,
+                Pyo3BindgenLiteralUnion2::Literal0,
+            );
+            assert_eq!(
+                crate::literal_probe::bool_only(py, &Pyo3BindgenLiteralUnion3::Literal0)?,
+                Pyo3BindgenLiteralUnion3::Literal0,
+            );
+            assert!(crate::literal_probe::bad_int(py).is_err());
+            assert!(crate::literal_probe::bad_bool(py).is_err());
+            assert!(crate::literal_probe::bad_overflow(py).is_err());
+            Ok(())
+        }})
+    }}
+}}
+"#
+    );
+    for edition in ["2021", "2024"] {
+        assert_runtime_consumer(&runtime, edition);
+    }
+}
+
+fn assert_runtime_consumer(source: &str, edition: &str) {
+    let mut directory =
+        bounded_consumer::OwnedTempDir::allocate(&format!("literal_unions_{edition}"))
+            .expect("allocate isolated consumer directory");
+    let root = directory.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"literal_unions_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command
+        .args(["test", "--offline", "--quiet"])
+        .current_dir(root)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_BUILD_JOBS", "4")
+        .env("CARGO_TARGET_DIR", root.join("target"));
+    let output = directory
+        .run(&mut command, Duration::from_secs(900))
+        .expect("bounded generated consumer command");
+    assert!(
+        output.status.success(),
+        "edition {edition} consumer failed\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("1 passed"),
+        "edition {edition} consumer did not execute its runtime assertion:\n{}",
+        output.stdout
+    );
+}

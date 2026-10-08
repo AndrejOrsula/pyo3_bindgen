@@ -2,7 +2,7 @@
 
 use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen::{
-    ArtifactStatus, Codegen, Config,
+    ArtifactStatus, Codegen, Config, GenerationOptions,
     capture::{CaptureFailure, CaptureOptions},
     publication::{ExitClass, OperationCode, OperationFailure, Outcome, Request, Session},
 };
@@ -55,6 +55,30 @@ struct CaptureArgs {
     /// Omit Python docstrings from the captured schema
     #[arg(long)]
     no_docstrings: bool,
+    /// Retain supported typed NumPy annotation facts during acquisition
+    #[arg(long)]
+    typed_numpy: bool,
+    /// Retain bounded Literal and scalar-union facts during acquisition
+    #[arg(long)]
+    literal_unions: bool,
+    /// Retain supported overload signatures during acquisition
+    #[arg(long)]
+    overloads: bool,
+    /// Retain supported awaited-return metadata during acquisition
+    #[arg(long)]
+    async_adapters: bool,
+    /// Retain supported flag enum values during acquisition
+    #[arg(long)]
+    flag_enum_values: bool,
+    /// Retain supported open integer and string enum values during acquisition
+    #[arg(long)]
+    open_enum_values: bool,
+    /// Retain canonical identity for imported enum aliases during acquisition
+    #[arg(long)]
+    enum_alias_identity: bool,
+    /// Retain nested class ownership metadata during acquisition
+    #[arg(long)]
+    nested_classes: bool,
 }
 
 fn module_name(value: &str) -> Result<String, String> {
@@ -202,7 +226,20 @@ fn run_inner<W: Write>(
         Ok(session) => session,
         Err(outcome) => return outcome.into(),
     };
-    let mut codegen = match Codegen::new(args.config()).with_capture(options) {
+    let mut codegen = match Codegen::new(args.config())
+        .with_generation_options(
+            GenerationOptions::new()
+                .with_typed_numpy(args.typed_numpy)
+                .with_literal_unions(args.literal_unions)
+                .with_overloads(args.overloads)
+                .with_async_adapters(args.async_adapters)
+                .with_flag_enum_values(args.flag_enum_values)
+                .with_open_enum_values(args.open_enum_values)
+                .with_enum_alias_identity(args.enum_alias_identity)
+                .with_nested_classes(args.nested_classes),
+        )
+        .with_capture(options)
+    {
         Ok(codegen) => codegen,
         Err(error) => return CaptureRun::failure(session, "capture_failed", error.to_string()),
     };

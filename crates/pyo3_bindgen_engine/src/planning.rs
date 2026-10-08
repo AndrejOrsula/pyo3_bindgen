@@ -26,7 +26,7 @@ pub(crate) struct Ident {
 
 impl Ident {
     pub(crate) fn from_rs(value: &str) -> Self {
-        debug_assert!(!value.is_empty());
+        debug_assert_ne!((value).len(), 0);
         Self {
             rs: value.to_owned(),
             py_override: None,
@@ -34,7 +34,7 @@ impl Ident {
     }
 
     pub(crate) fn from_py(value: &str) -> Self {
-        debug_assert!(!value.is_empty());
+        debug_assert_ne!((value).len(), 0);
         let rs = Self::py_to_rs(value);
         let py_override = (Self::rs_as_py(&rs) != value).then(|| value.to_owned());
         Self { rs, py_override }
@@ -54,8 +54,8 @@ impl Ident {
     /// Construct an identifier whose Rust-side spelling (`as_rs()`) and Python-side spelling
     /// (`as_py()`) are independent strings, unlike the ordinary `r#`-prefix divergence.
     pub(crate) fn with_rs_override(py_name: &str, rs_name: &str) -> Self {
-        debug_assert!(!py_name.is_empty());
-        debug_assert!(!rs_name.is_empty());
+        debug_assert_ne!((py_name).len(), 0);
+        debug_assert_ne!((rs_name).len(), 0);
         Self {
             rs: rs_name.to_owned(),
             py_override: Some(py_name.to_owned()),
@@ -925,11 +925,70 @@ pub(crate) struct LocalTypes {
     /// scope while preserving this original emitting module.
     emission_scope: Option<std::rc::Rc<Path>>,
     collection_wrapper: Option<std::rc::Rc<LocalType>>,
+    nested_module_depth: usize,
     selection: Option<Rc<SelectionContext>>,
     selection_view: SelectionView,
+    enum_alias_identity: bool,
+    #[cfg(feature = "numpy")]
+    typed_numpy: bool,
+    literal_union_helpers: Option<std::rc::Rc<crate::typing::literal_union::HelperRegistry>>,
 }
 
 impl LocalTypes {
+    /// Rebase module-local type references for code emitted inside a nested wrapper module.
+    pub(crate) fn in_nested_module(&self, depth: usize, current_type: &Path) -> Self {
+        let mut prefix = Path::default();
+        for _ in 0..depth {
+            prefix = prefix.concat(&Path::from_rs("super"));
+        }
+        let rebase = |types: &HashMap<Path, LocalType>| {
+            types
+                .iter()
+                .map(|(python_path, local_type)| {
+                    let mut local_type = local_type.clone();
+                    if local_type
+                        .path
+                        .first()
+                        .is_none_or(|segment| segment.as_rs() != "crate")
+                    {
+                        local_type.path = prefix.concat(&local_type.path);
+                        local_type.rust_path = std::cell::OnceCell::new();
+                    }
+                    (python_path.clone(), local_type)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let global_by_python_path = rebase(&self.global_by_python_path);
+        let mut local_by_python_path = rebase(&self.local_by_python_path);
+        let local_name = Path::from(current_type.name().clone());
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            local_by_python_path.entry(local_name)
+        {
+            if let Some(local_type) = global_by_python_path.get(current_type) {
+                entry.insert(local_type.clone());
+            }
+        }
+        let collection_wrapper = self.collection_wrapper.as_ref().map(|wrapper| {
+            let mut wrapper = (**wrapper).clone();
+            if wrapper
+                .path
+                .first()
+                .is_none_or(|segment| segment.as_rs() != "crate")
+            {
+                wrapper.path = prefix.concat(&wrapper.path);
+                wrapper.rust_path = std::cell::OnceCell::new();
+            }
+            std::rc::Rc::new(wrapper)
+        });
+        Self {
+            local_by_python_path: std::rc::Rc::new(local_by_python_path),
+            global_by_python_path: std::rc::Rc::new(global_by_python_path),
+            collection_wrapper,
+            nested_module_depth: depth,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn from_maps(
         local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
         global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
@@ -942,9 +1001,91 @@ impl LocalTypes {
             annotation_scope: None,
             emission_scope: None,
             collection_wrapper,
+            nested_module_depth: 0,
             selection: None,
             selection_view: SelectionView::Selected,
+            enum_alias_identity: false,
+            #[cfg(feature = "numpy")]
+            typed_numpy: false,
+            literal_union_helpers: None,
         }
+    }
+
+    pub(crate) fn with_literal_union_helpers(
+        mut self,
+        registry: Option<std::rc::Rc<crate::typing::literal_union::HelperRegistry>>,
+    ) -> Self {
+        self.literal_union_helpers = registry;
+        self
+    }
+
+    pub(crate) fn literal_union_helper(
+        &self,
+        plan: crate::typing::literal_union::Plan,
+    ) -> Option<syn::Path> {
+        self.literal_union_helpers.as_ref().map(|registry| {
+            let mut path = Path::default();
+            for _ in 0..self.nested_module_depth {
+                path = path.concat(&Path::from_rs("super"));
+            }
+            path = path.concat(&Path::from_rs(&registry.ident_for(plan).to_string()));
+            (&path).try_into().expect("generated helper path is valid")
+        })
+    }
+
+    pub(crate) fn literal_unions_enabled(&self) -> bool {
+        self.literal_union_helpers.is_some()
+    }
+
+    pub(crate) fn literal_union_helpers(
+        &self,
+    ) -> Vec<(syn::Ident, crate::typing::literal_union::Plan)> {
+        self.literal_union_helpers
+            .as_ref()
+            .map_or_else(Vec::new, |registry| registry.helpers())
+    }
+
+    pub(crate) fn with_enum_alias_identity(mut self, enabled: bool) -> Self {
+        self.enum_alias_identity = enabled;
+        self
+    }
+
+    pub(crate) const fn enum_alias_identity(&self) -> bool {
+        self.enum_alias_identity
+    }
+
+    pub(crate) fn bound_lookup_path(&self, path: &Path) -> Path {
+        if let Some(scope) = &self.lookup_scope {
+            return scope.concat(path);
+        }
+        match (&self.annotation_scope, path.parent()) {
+            (Some(scope), None) => scope.concat(path),
+            _ => path.clone(),
+        }
+    }
+
+    pub(crate) fn with_typed_numpy(self, enabled: bool) -> Self {
+        #[cfg(feature = "numpy")]
+        {
+            let mut this = self;
+            this.typed_numpy = enabled;
+            this
+        }
+        #[cfg(not(feature = "numpy"))]
+        {
+            let _ = enabled;
+            self
+        }
+    }
+
+    #[cfg(feature = "numpy")]
+    pub(crate) const fn typed_numpy(&self) -> bool {
+        self.typed_numpy
+    }
+
+    #[cfg(not(feature = "numpy"))]
+    pub(crate) const fn typed_numpy(&self) -> bool {
+        false
     }
 
     /// Record this module's annotation scope without changing its local lookup rules.
@@ -1007,8 +1148,13 @@ impl LocalTypes {
             annotation_scope: self.annotation_scope.clone(),
             emission_scope: self.emission_scope.clone(),
             collection_wrapper: self.collection_wrapper.clone(),
+            nested_module_depth: self.nested_module_depth,
             selection: self.selection.clone(),
             selection_view: self.selection_view,
+            enum_alias_identity: self.enum_alias_identity,
+            #[cfg(feature = "numpy")]
+            typed_numpy: self.typed_numpy,
+            literal_union_helpers: self.literal_union_helpers.clone(),
         }
     }
 
@@ -1094,6 +1240,34 @@ impl LocalTypes {
         }
     }
 
+    /// Return a selected type path finalized for the current Rust emission module.
+    /// `KnownType` records are planned at the real Python module scope, while nested
+    /// class members are emitted below companion namespaces. Keep the source identity
+    /// and selection decision unchanged, but rebase relative Rust paths at use time.
+    pub(crate) fn selected_local_for_emission<'a>(
+        &self,
+        known: &'a KnownType,
+    ) -> Option<std::borrow::Cow<'a, LocalType>> {
+        let local_type = self.selected_local(known)?;
+        if self.nested_module_depth == 0
+            || local_type
+                .path
+                .first()
+                .is_some_and(|segment| segment.as_rs() == "crate")
+        {
+            // Preserve the planned type's lazy syntax cache when no rebasing is needed.
+            return Some(std::borrow::Cow::Borrowed(local_type));
+        }
+        let mut local_type = local_type.clone();
+        let mut prefix = Path::default();
+        for _ in 0..self.nested_module_depth {
+            prefix = prefix.concat(&Path::from_rs("super"));
+        }
+        local_type.path = prefix.concat(&local_type.path);
+        local_type.rust_path = std::cell::OnceCell::new();
+        Some(std::borrow::Cow::Owned(local_type))
+    }
+
     pub(crate) fn selected_is_enum(&self, known: &KnownType) -> bool {
         self.selected_local(known)
             .is_some_and(|local| local.is_enum && known.is_enum)
@@ -1117,8 +1291,13 @@ impl LocalTypes {
             lookup_scope: Some(scope),
             emission_scope: self.emission_scope.clone(),
             collection_wrapper: self.collection_wrapper.clone(),
+            nested_module_depth: self.nested_module_depth,
             selection: self.selection.clone(),
             selection_view: self.selection_view,
+            enum_alias_identity: self.enum_alias_identity,
+            #[cfg(feature = "numpy")]
+            typed_numpy: self.typed_numpy,
+            literal_union_helpers: self.literal_union_helpers.clone(),
         }
     }
 }
@@ -1205,6 +1384,74 @@ mod tests {
         assert_eq!(
             emitting.scoped_to(Path::from_py("pkg")).namespace_key(),
             (Some(Path::from_py("root")), Some(Path::from_py("pkg")))
+        );
+    }
+
+    #[test]
+    fn bound_lookup_path_qualifies_local_names_but_preserves_qualified_paths() {
+        let local_types = LocalTypes::from_maps(
+            std::rc::Rc::new(HashMap::default()),
+            std::rc::Rc::new(HashMap::default()),
+            None,
+        )
+        .in_module(Path::from_py("enum_analysis_runtime"));
+
+        assert_eq!(
+            local_types
+                .bound_lookup_path(&Path::from_py("PublicMode"))
+                .to_py(),
+            "enum_analysis_runtime.PublicMode"
+        );
+        assert_eq!(
+            local_types
+                .bound_lookup_path(&Path::from_py("enum_analysis_owner.Mode"))
+                .to_py(),
+            "enum_analysis_owner.Mode"
+        );
+        assert_eq!(
+            local_types
+                .scoped_to(Path::from_py("enum_analysis_runtime"))
+                .bound_lookup_path(&Path::from_py("PublicMode"))
+                .to_py(),
+            "enum_analysis_runtime.PublicMode"
+        );
+    }
+
+    #[test]
+    fn selected_known_type_path_rebases_inside_nested_emission_scope() {
+        let known = KnownType::new(
+            Rc::new(Path::from_py("mixed_family_owner.Mode")),
+            None,
+            true,
+            Some(
+                LocalType::try_from_path(Path::from_rs("super::mixed_family_owner::Mode"), true)
+                    .unwrap(),
+            ),
+            KnownTypeAvailability::Enabled,
+        );
+        let types = LocalTypes::default().with_selection(
+            HashMap::default(),
+            HashMap::default(),
+            SelectedTypePolicy::Include,
+            Rc::new(BTreeSet::new()),
+        );
+        let nested = types.in_nested_module(3, &Path::from_py("mixed_family_runtime.Outer.Inner"));
+
+        assert_eq!(
+            types
+                .selected_local_for_emission(&known)
+                .unwrap()
+                .path
+                .to_rs(),
+            "super::mixed_family_owner::Mode"
+        );
+        assert_eq!(
+            nested
+                .selected_local_for_emission(&known)
+                .unwrap()
+                .path
+                .to_rs(),
+            "super::super::super::super::mixed_family_owner::Mode"
         );
     }
 }

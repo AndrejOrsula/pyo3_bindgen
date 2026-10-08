@@ -661,7 +661,7 @@ fn repeated_stdout_attempt_preserves_uncertain_prefix() {
         .write_stdout(&generated, &mut second_writer)
         .unwrap_err();
     assert_eq!(repeat.code, OperationCode::InvalidArguments);
-    assert!(second_writer.is_empty());
+    assert_eq!((second_writer).len(), 0);
     assert_eq!(first_writer.bytes, generated.bytes()[..4]);
     let outcome: RunOutcome = session.finish(vec![initial, repeat]).into();
     assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);

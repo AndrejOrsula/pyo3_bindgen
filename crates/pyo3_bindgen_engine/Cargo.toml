@@ -24,6 +24,10 @@ sha2 = { workspace = true }
 syn = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tree-sitter = { workspace = true, optional = true }
+# Bound this transitive dependency explicitly to retain the workspace MSRV.
+tree-sitter-language = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
 typed-builder = { workspace = true }
 unicode-normalization = { workspace = true }
 
@@ -41,10 +45,13 @@ libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -54,6 +61,7 @@ windows-sys = { workspace = true, features = [
 default = []
 numpy = []
 num-complex = ["pyo3/num-complex"]
+stubs = ["dep:tree-sitter", "dep:tree-sitter-language", "dep:tree-sitter-python"]
 # Publication fault injection and lock instrumentation for this workspace's own tests.
 # Never enable it for a published consumer: it exposes a way to fail a real publication.
 internal-test-hooks = []
