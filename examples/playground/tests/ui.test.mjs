@@ -11,12 +11,13 @@
 // Needs network access for Pyodide from jsDelivr.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
@@ -102,6 +103,14 @@ async function openPlayground({ viewport = { width: 1280, height: 800 }, colorSc
   return { context, page, problems };
 }
 
+async function tabTo(page, selector, limit = 100) {
+  for (let index = 0; index < limit; index += 1) {
+    if (await page.evaluate((target) => document.activeElement === document.querySelector(target), selector)) return;
+    await page.keyboard.press('Tab');
+  }
+  assert.fail(`Tab did not reach ${selector}`);
+}
+
 const waitForReady = (page) =>
   page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
 
@@ -131,6 +140,32 @@ function zipEntries(bytes) {
     offset += 46 + name + extra + comment;
   }
   return names;
+}
+
+function zipFile(bytes, wanted) {
+  const end = bytes.lastIndexOf(Buffer.from('PK\x05\x06', 'latin1'));
+  assert.ok(end >= 0, 'not a ZIP archive');
+  let offset = bytes.readUInt32LE(end + 16);
+  for (let index = bytes.readUInt16LE(end + 10); index > 0; index--) {
+    assert.equal(bytes.readUInt32LE(offset), 0x02014b50);
+    const nameLength = bytes.readUInt16LE(offset + 28);
+    const extraLength = bytes.readUInt16LE(offset + 30);
+    const commentLength = bytes.readUInt16LE(offset + 32);
+    const name = bytes.toString('utf8', offset + 46, offset + 46 + nameLength);
+    const method = bytes.readUInt16LE(offset + 10);
+    const compressedSize = bytes.readUInt32LE(offset + 20);
+    const local = bytes.readUInt32LE(offset + 42);
+    if (name === wanted) {
+      assert.equal(bytes.readUInt32LE(local), 0x04034b50);
+      const data = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+      const compressed = bytes.subarray(data, data + compressedSize);
+      if (method === 0) return compressed.toString('utf8');
+      assert.equal(method, 8, `unsupported ZIP compression method ${method}`);
+      return inflateRawSync(compressed).toString('utf8');
+    }
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  assert.fail(`ZIP archive does not contain ${wanted}`);
 }
 
 before(async () => {
@@ -164,7 +199,7 @@ describe('playground', () => {
       assert.deepEqual(await page.$$eval('#steps li', (items) => items.map((item) => item.dataset.state)), ['done', 'done', 'active']);
       assert.equal(await page.getAttribute('#view-overview', 'aria-selected'), 'true');
       assert.match(await page.textContent('#view'), /mod orbit/);
-      assert.match(await page.textContent('#stats'), /\d+ functions? · \d+ class(es)? · .* lines of Rust · \d+ ms/);
+      assert.match(await page.textContent('#stats'), /\d+ functions? · \d+ class(es)? · .* lines of Rust · \d+(?:,\d{3})* ms/);
       assert.equal(await page.isVisible('#view-types'), true, 'the type map offers itself');
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       assert.ok(overflow <= 0, `page overflows by ${overflow}px`);
@@ -212,6 +247,350 @@ describe('playground', () => {
       });
       assert.deepEqual(open, { source: true, run: true });
       await shot(page, `short-${viewport.width}-options`);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
+
+  for (const viewport of [{ width: 320, height: 800 }, { width: 640, height: 800 }]) {
+    it(`reflows without horizontal scrolling at ${viewport.width}px${viewport.width === 640 ? ' (200% zoom equivalent)' : ''}`, async () => {
+      const { context, page, problems } = await openPlayground({ viewport });
+      await waitForOutput(page);
+      const layout = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - innerWidth,
+        columns: document.querySelector('#editor').getBoundingClientRect().right <= document.querySelector('#code-wrap').getBoundingClientRect().left,
+        generateVisible: document.querySelector('#generate').getBoundingClientRect().width > 0,
+      }));
+      assert.ok(layout.overflow <= 0, `page overflows by ${layout.overflow}px`);
+      assert.equal(layout.columns, viewport.width > 640, 'the panes stack at narrow widths');
+      assert.equal(layout.generateVisible, true);
+      await shot(page, `reflow-${viewport.width}`, true);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
+
+  it('checks actual Chromium browser zoom when available', async (t) => {
+    if (ENGINE !== 'chromium') return t.skip('actual browser zoom check uses Chromium');
+    const control = await openPlayground({ viewport: { width: 1280, height: 800 } });
+    await waitForOutput(control.page);
+    const baseline = await control.page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio }));
+    await control.context.close();
+
+    // Chromium persists its page zoom in a profile preference. Keep this profile
+    // disposable and separate from the browser context used by the other tests.
+    const profile = join(scratch, 'browser-zoom-profile');
+    mkdirSync(join(profile, 'Default'), { recursive: true });
+    writeFileSync(join(profile, 'Default', 'Preferences'), JSON.stringify({
+      partition: { default_zoom_level: { x: Math.log(2) / Math.log(1.2) } },
+    }));
+    const context = await chromium.launchPersistentContext(profile, {
+      executablePath: process.env.PLAYGROUND_BROWSER || undefined,
+      headless: true,
+      viewport: null,
+      args: ['--window-size=1280,800'],
+    });
+    const page = await context.newPage();
+    const problems = recordProblems(page);
+    await page.goto(`${origin}${ROUTE}`);
+    await waitForOutput(page);
+    const zoom = await page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio, viewportScale: visualViewport.scale }));
+    const widthRatio = baseline.width / zoom.width;
+    const scaleRatio = zoom.scale / baseline.scale;
+    const actualZoom = Math.abs(widthRatio - 2) <= 0.15 && Math.abs(scaleRatio - 2) <= 0.15 && zoom.viewportScale === 1;
+    if (actualZoom) {
+      const layout = await page.evaluate(() => {
+        const selectors = ['#generate', '#copy', '#download', '#show-example-call'];
+        return {
+          overflow: document.documentElement.scrollWidth - innerWidth,
+          actions: Object.fromEntries(selectors.map((selector) => {
+            const box = document.querySelector(selector).getBoundingClientRect();
+            return [selector, { left: box.left, right: box.right, visible: box.width > 0 }];
+          })),
+        };
+      });
+      assert.ok(layout.overflow <= 0, `page overflows by ${layout.overflow}px at actual browser zoom`);
+      for (const [selector, box] of Object.entries(layout.actions)) {
+        assert.equal(box.visible, true, `${selector} remains visible at actual browser zoom`);
+        assert.ok(box.left >= 0 && box.right <= zoom.width, `${selector} stays within the viewport at actual browser zoom`);
+      }
+      const cdp = await context.newCDPSession(page);
+      const capture = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      writeFileSync(join(evidence, `${ENGINE}-browser-zoom-200.png`), Buffer.from(capture.data, 'base64'));
+      assert.deepEqual(await page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio, viewportScale: visualViewport.scale })), zoom,
+        'capturing the zoomed viewport does not change browser zoom');
+      await page.locator('#generate').scrollIntoViewIfNeeded();
+      const actionsCapture = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      writeFileSync(join(evidence, `${ENGINE}-browser-zoom-200-actions.png`), Buffer.from(actionsCapture.data, 'base64'));
+      assert.deepEqual(await page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio, viewportScale: visualViewport.scale })), zoom,
+        'scrolling to the actions does not change browser zoom');
+      console.log(`actual browser zoom evidence: ${JSON.stringify({ baseline, zoom })}`);
+    } else {
+      await context.close();
+      return t.skip(`Chromium did not apply actual 200% browser zoom: ${JSON.stringify({ baseline, zoom })}`);
+    }
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('reaches Generate and the executable example with Tab and Enter', async () => {
+    const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await page.uncheck('#live');
+    await page.fill('#source', 'def tab_generated() -> int:\n    return 7\n');
+    assert.equal(await page.isVisible('#stale'), true, 'editing with Live off marks prior output stale immediately');
+    await tabTo(page, '#generate');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'generate');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.getElementById('stale').hidden && document.getElementById('view').textContent.includes('tab_generated'));
+    await tabTo(page, '#show-example-call');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'show-example-call');
+    await page.keyboard.press('Enter');
+    assert.equal(await page.getAttribute('#view-crate', 'aria-selected'), 'true');
+    assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/main.rs');
+    assert.match(await page.textContent('#code-text'), /pyo3_embed_python_source_code|Python::attach/);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('opens each curated example in the live generator with matching options', async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+    const page = await context.newPage();
+    const problems = recordProblems(page);
+    const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
+    await page.goto(`${origin}${ROUTE}curated/`);
+    for (const { id, title, options } of manifest.examples) {
+      await page.click(`#tab-${id}`);
+      const liveLink = page.locator('a.curated-live-link').filter({ hasText: `Try ${title} live` });
+      await liveLink.waitFor({ state: 'visible' });
+      assert.equal(await liveLink.getAttribute('href'), `../#example=${id}`);
+      await liveLink.click();
+      await page.waitForURL(new RegExp(`/pyo3_bindgen/playground/#example=${id}$`));
+      await waitForOutput(page);
+      assert.equal(await page.inputValue('#example'), id);
+      assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), !options.includes('--no-traverse-submodules'), id);
+      assert.equal(await page.isChecked('[data-option="call_builders"]'), options.includes('--call-builders'), id);
+      if (id === 'greeting') {
+        await page.click('#view-crate');
+        assert.match(await page.textContent('#code-text'), /greet_builder/);
+      }
+      await page.goto(`${origin}${ROUTE}curated/`);
+    }
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('does not replace input edited while a preset is loading', async () => {
+    const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await page.click('#view-crate');
+    await page.uncheck('#live');
+    await page.click('#options summary');
+    await page.check('[data-option="call_builders"]');
+
+    let interceptedRequest;
+    const intercepted = new Promise((resolve) => { interceptedRequest = resolve; });
+    let releaseRequest;
+    const gate = new Promise((resolve) => { releaseRequest = resolve; });
+    await page.route('**/examples/greeting.py', async (route) => {
+      interceptedRequest();
+      await gate;
+      await route.continue();
+    });
+    await page.selectOption('#example', 'greeting');
+    try {
+      await intercepted;
+      await page.fill('#source', 'def edited_while_loading(value: int) -> int:\n    """Keep the visitor\'s edit."""\n    return value + 3\n');
+      await page.fill('#source-module', 'late_edit');
+      await page.uncheck('[data-option="call_builders"]');
+      releaseRequest();
+
+      assert.equal(await page.isChecked('#live'), false);
+      assert.equal(await page.inputValue('#example'), '', 'the delayed preset no longer owns the editor');
+      assert.equal(await page.inputValue('#source-module'), 'late_edit');
+      assert.match(await page.inputValue('#source'), /def edited_while_loading/);
+      assert.equal(await page.isChecked('[data-option="call_builders"]'), false);
+      assert.doesNotMatch(await page.textContent('#code-text'), /pub fn edited_while_loading/, 'discarding a superseded preset does not auto-run edited input with Live off');
+      await page.click('#generate');
+      await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn edited_while_loading'));
+      assert.match(await page.textContent('#code-text'), /pub mod late_edit/);
+      assert.doesNotMatch(await page.textContent('#code-text'), /pub mod greeting/);
+      assert.deepEqual(problems, []);
+    } finally {
+      releaseRequest();
+      await context.close();
+    }
+  });
+
+  it('keeps mid-flight edits and options stale until the next generation', async () => {
+    const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await page.click('#view-crate');
+    await page.uncheck('#live');
+    await page.fill('#source', 'import time\ntime.sleep(2)\ndef in_flight() -> int:\n    """The request already running."""\n    return 1\n');
+    await page.fill('#source-module', 'in_flight');
+    await page.click('#generate');
+    await page.waitForSelector('#cancel:not([hidden])');
+
+    await page.fill('#source', 'def changed_midflight() -> int:\n    """The latest user input."""\n    return 2\n');
+    await page.fill('#source-module', 'changed_midflight');
+    await page.click('#options summary');
+    await page.uncheck('[data-option="generate_docs"]');
+    const pendingHash = page.url();
+    await page.waitForFunction(() => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn in_flight'));
+
+    assert.equal(await page.inputValue('#source-module'), 'changed_midflight');
+    assert.match(await page.inputValue('#source'), /def changed_midflight/);
+    assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
+    assert.match(await page.textContent('#code-text'), /\/\/\/ The request already running\./, 'the result reflects the options captured when that run started');
+    assert.equal(await page.isVisible('#stale'), true, 'the completed old request stays stale against the current inputs');
+    assert.equal(await page.isDisabled('#copy'), true);
+    assert.equal(await page.isDisabled('#download'), true);
+    assert.equal(page.url(), pendingHash, 'an old result does not replace the link for current edits');
+
+    await page.click('#generate');
+    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn changed_midflight') && document.getElementById('stale').hidden);
+    assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
+    assert.doesNotMatch(await page.textContent('#code-text'), /\/\/\/ The latest user input\./);
+    await page.waitForURL(/#name=changed_midflight&z=[\w-]+&opt=no-generate_docs$/);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('runs a newly selected example after an in-flight request, but not a source edit', async () => {
+    const selected = await openPlayground();
+    await waitForOutput(selected.page);
+    await selected.page.click('#view-crate');
+    await selected.page.uncheck('#live');
+    await selected.page.fill('#source', 'import time\ntime.sleep(2)\ndef before_selection() -> int:\n    return 1\n');
+    await selected.page.fill('#source-module', 'before_selection');
+    await selected.page.click('#generate');
+    await selected.page.waitForSelector('#cancel:not([hidden])');
+    selected.page.once('dialog', (dialog) => dialog.accept());
+    await selected.page.selectOption('#example', 'shapes');
+    await selected.page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod shapes'));
+    assert.equal(await selected.page.inputValue('#example'), 'shapes');
+    assert.match(await selected.page.inputValue('#source'), /class Circle/);
+    assert.equal(await selected.page.isChecked('#live'), false);
+    assert.equal(await selected.page.isHidden('#stale'), true, 'the selected example receives its queued generation');
+    assert.deepEqual(selected.problems, []);
+    await selected.context.close();
+
+    const edited = await openPlayground();
+    await waitForOutput(edited.page);
+    await edited.page.click('#view-crate');
+    await edited.page.uncheck('#live');
+    await edited.page.fill('#source', 'import time\ntime.sleep(2)\ndef before_edit() -> int:\n    return 1\n');
+    await edited.page.fill('#source-module', 'before_edit');
+    await edited.page.click('#generate');
+    await edited.page.waitForSelector('#cancel:not([hidden])');
+    const currentHash = edited.page.url();
+    await edited.page.fill('#source', 'def edit_during_run() -> int:\n    return 2\n');
+    await edited.page.fill('#source-module', 'edit_during_run');
+    await edited.page.waitForFunction(() => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn before_edit'));
+    assert.match(await edited.page.inputValue('#source'), /def edit_during_run/);
+    assert.equal(await edited.page.inputValue('#source-module'), 'edit_during_run');
+    assert.match(await edited.page.textContent('#code-text'), /pub fn before_edit/);
+    assert.doesNotMatch(await edited.page.textContent('#code-text'), /pub fn edit_during_run/);
+    assert.equal(await edited.page.isVisible('#stale'), true, 'a source edit with Live off does not queue another run');
+    assert.equal(edited.page.url(), currentHash);
+    assert.deepEqual(edited.problems, []);
+    await edited.context.close();
+  });
+
+  for (const [failure, response] of [
+    ['request failure', { status: 503, body: 'temporarily unavailable' }],
+    ['invalid JSON', { status: 200, contentType: 'application/json', body: '{' }],
+  ]) {
+    it(`recovers from a playground configuration ${failure}`, async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+      const page = await context.newPage();
+      const problems = recordProblems(page);
+      let failed = false;
+      await page.route('**/playground.json', async (route) => {
+        if (!failed) {
+          failed = true;
+          await route.fulfill(response);
+        } else {
+          await route.continue();
+        }
+      });
+      await page.goto(`${origin}${ROUTE}#example=greeting&opt=call_builders`);
+      await page.waitForSelector('#retry:not([hidden])');
+      assert.equal(await page.isVisible('#retry'), true);
+      if (failure === 'request failure') {
+        await shot(page, 'startup-error');
+        await tabTo(page, '#retry');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'retry');
+        await page.keyboard.press('Enter');
+      } else {
+        await page.click('#retry');
+      }
+      await waitForReady(page);
+      assert.equal(await page.textContent('#stats'), '', 'retry returns to the interactive shell before generation');
+      await page.click('#generate');
+      await waitForOutput(page);
+      await page.click('#view-crate');
+      assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
+      assert.match(await page.textContent('#code-text'), /greet_builder/);
+      if (failure === 'request failure') {
+        assert.deepEqual(problems, ['error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)']);
+      } else {
+        assert.deepEqual(problems, []);
+      }
+      await context.close();
+    });
+  }
+
+  for (const [failure, pattern, failResponse] of [
+    ['CDN request', 'https://cdn.jsdelivr.net/pyodide/**', null],
+    ['generator wheel request', null, { status: 503, body: 'temporarily unavailable' }],
+  ]) {
+    it(`retries after a ${failure} failure and generates the preserved edits`, async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+      const page = await context.newPage();
+      const problems = recordProblems(page);
+      let blocked = false;
+      let attempts = 0;
+      const selectedPattern = failure === 'generator wheel request'
+        ? new URL(JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8')).wheel, `${origin}${ROUTE}`).href
+        : pattern;
+      await page.route(selectedPattern, async (route) => {
+        attempts += 1;
+        if (!blocked) {
+          blocked = true;
+          if (failResponse) await route.fulfill(failResponse);
+          else await route.abort();
+        } else {
+          await route.continue();
+        }
+      });
+      await page.goto(`${origin}${ROUTE}#example=greeting&opt=call_builders`);
+      await page.waitForSelector('#retry:not([hidden])', { timeout: READY_TIMEOUT });
+      await page.fill('#source', 'def recovered(value: int) -> int:\n    """Returns the edited value."""\n    return value + 1\n');
+      await page.fill('#source-module', 'recovered');
+      await page.uncheck('#live');
+      await page.click('#retry');
+      await waitForReady(page);
+      assert.equal(await page.inputValue('#source-module'), 'recovered');
+      assert.match(await page.inputValue('#source'), /def recovered/);
+      assert.equal(await page.isChecked('#live'), false);
+      assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
+      assert.equal(await page.textContent('#stats'), '', 'retry preserves edits without running Python automatically');
+      await page.click('#generate');
+      await waitForOutput(page);
+      await page.click('#view-crate');
+      assert.match(await page.textContent('#code-text'), /pub fn recovered/);
+      await page.fill('#source', 'def recovered_again(value: int) -> int:\n    """Returns the edited value again."""\n    return value + 2\n');
+      assert.equal(await page.isVisible('#stale'), true, 'editing with Live off marks prior output stale immediately');
+      assert.equal(await page.isDisabled('#copy'), true, 'the old result cannot be copied while edited');
+      await page.click('#generate');
+      await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn recovered_again'));
+      await page.click('#view-crate');
+      assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
+      assert.match(await page.textContent('#code-text'), /pub fn recovered_again/);
+      assert.match(await page.textContent('#code-text'), /Returns the edited value again/);
+      assert.ok(attempts >= 2, `expected the blocked request and its retry; saw ${attempts}`);
       assert.deepEqual(problems, []);
       await context.close();
     });
@@ -329,6 +708,10 @@ describe('playground', () => {
     if (ENGINE === 'chromium') {
       await page.click('#copy');
       assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^mod orbit\nclass Orbit\tstruct Orbit\n/);
+      await page.click('#show-example-call');
+      await page.waitForTimeout(1600);
+      assert.equal(await page.textContent('#copy'), 'Copy src/main.rs', 'copy feedback restores the current file name after changing views');
+      await page.click('#files [data-path="src/bindings.rs"]');
     }
     await page.click('#view-crate');
     await page.click('#copy');
@@ -351,6 +734,160 @@ describe('playground', () => {
     await context.close();
   });
 
+  it('does not download a crate after inputs change while packing', async () => {
+    const { context, page, problems } = await openPlayground();
+    await page.addInitScript(() => {
+      const NativeWorker = window.Worker;
+      window.__holdZipResponse = true;
+      window.__heldZipResponse = false;
+      window.__zipDownloadClicks = [];
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download.endsWith('.zip')) window.__zipDownloadClicks.push(this.download);
+        return anchorClick.call(this);
+      };
+      window.Worker = class extends NativeWorker {
+        constructor(...args) {
+          super(...args);
+          this.zipRequests = new Set();
+          this.responseHandler = null;
+        }
+
+        postMessage(message, transfer) {
+          if (message?.command === 'crateZip') this.zipRequests.add(message.id);
+          return super.postMessage(message, transfer);
+        }
+
+        set onmessage(handler) {
+          this.responseHandler = handler;
+          super.onmessage = (event) => {
+            if (this.zipRequests.has(event.data?.id) && window.__holdZipResponse) {
+              window.__heldZipResponse = true;
+              window.__releaseZipResponse = () => {
+                window.__holdZipResponse = false;
+                handler.call(this, event);
+              };
+              return;
+            }
+            handler.call(this, event);
+          };
+        }
+
+        get onmessage() {
+          return this.responseHandler;
+        }
+      };
+    });
+    await page.reload();
+    await waitForOutput(page);
+    await page.uncheck('#live');
+    await page.click('#download');
+    await page.waitForFunction(() => window.__heldZipResponse, null, { timeout: READY_TIMEOUT });
+
+    const source = 'def fresh_download() -> int:\n    """Only the current input should be packaged."""\n    return 42\n';
+    await page.fill('#source', source);
+    await page.click('#options summary');
+    assert.equal(await page.isChecked('[data-option="generate_docs"]'), true, 'the held pack starts with generated docs enabled');
+    await page.uncheck('[data-option="generate_docs"]');
+    assert.equal(await page.isVisible('#stale'), true, 'editing during crate packing marks the result stale');
+    await page.evaluate(() => window.__releaseZipResponse());
+    await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready');
+    const staleAfterPack = await page.isVisible('#stale');
+    const staleZipAnchorClicks = await page.evaluate(() => window.__zipDownloadClicks);
+    assert.equal(staleAfterPack, true, 'the completed pack still belongs to stale inputs');
+    assert.deepEqual(staleZipAnchorClicks, [], 'a stale crate is never offered for download');
+
+    await page.click('#view-crate');
+    await page.click('#generate');
+    await page.waitForFunction(() => document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn fresh_download'));
+    assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#download')]);
+    assert.equal(download.suggestedFilename(), 'orbit_bindings.zip');
+    const zip = join(scratch, 'fresh_download_bindings.zip');
+    await download.saveAs(zip);
+    const bytes = readFileSync(zip);
+    const freshBindings = zipFile(bytes, 'orbit_bindings/src/bindings.rs');
+    const freshPython = zipFile(bytes, 'orbit_bindings/orbit.py');
+    assert.deepEqual(
+      zipEntries(bytes),
+      ['.gitignore', 'Cargo.toml', 'README.md', 'orbit.py', 'src/bindings.rs', 'src/main.rs'].map((path) => `orbit_bindings/${path}`),
+    );
+    assert.match(freshBindings, /pub fn fresh_download/);
+    assert.doesNotMatch(freshBindings, /pub fn period/);
+    assert.match(freshPython, /def fresh_download\(\)/);
+    writeFileSync(join(evidence, 'stalezip-race-proof.json'), JSON.stringify({
+      heldRealCrateZipResponse: true,
+      sourceEditedDuringPack: true,
+      generateDocsChangedDuringPack: true,
+      staleAfterPack,
+      staleZipAnchorClicks,
+      freshDownload: {
+        filename: download.suggestedFilename(),
+        entries: zipEntries(bytes),
+        bindingsRust: freshBindings,
+        sourcePython: freshPython,
+      },
+    }, null, 2));
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('highlights the generated Python file as Python and clears preview state between files', async () => {
+    const source = '# literal <b>comment</b>\ndef summarize(value: int) -> str:\n    """Return <b>literal</b> safely."""\n    if value < 3:\n        return str(value + 42)\n    return "done"\n';
+    const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+    await waitForOutput(page);
+    await page.click('#view-crate');
+    await page.fill('#source', source);
+    await page.fill('#source-module', 'preview_example');
+    await page.click('#generate');
+    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod preview_example'));
+    const expectedRust = await page.locator('#code-text').textContent();
+    await page.click('#files [data-path="preview_example.py"]');
+
+    const python = page.locator('#code-text');
+    assert.equal(await python.textContent(), source, 'the Python preview preserves the source exactly');
+    for (const kind of ['keyword', 'fn', 'comment', 'string', 'number', 'builtin']) {
+      assert.ok(await python.locator(`.tok-${kind}`).count() > 0, `Python preview has ${kind} tokens`);
+    }
+    assert.equal(await python.locator('b').count(), 0, 'HTML-like Python text stays text');
+    assert.equal(await page.isHidden('#jump'), true, 'Python files do not show the Rust outline');
+    await shot(page, 'python-preview-desktop-light', true);
+
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await shot(page, 'python-preview-desktop-dark', true);
+    await page.setViewportSize({ width: 320, height: 844 });
+    await shot(page, 'python-preview-mobile-320', true);
+
+    await page.click('#files [data-path="src/bindings.rs"]');
+    const rust = page.locator('#code-text');
+    assert.equal(await rust.textContent(), expectedRust, 'the Rust preview is unchanged after switching from Python');
+    assert.ok(await rust.locator('.tok-keyword').count() > 0, 'Rust remains highlighted after Python');
+    assert.ok(await page.locator('#jump').isVisible(), 'the Rust outline returns for Rust');
+
+    for (const path of ['Cargo.toml', 'README.md']) {
+      await page.click(`#files [data-path="${path}"]`);
+      const plain = page.locator('#code-text');
+      assert.ok((await plain.textContent()).length > 0, `${path} is shown`);
+      assert.equal(await plain.locator('[class^="tok-"]').count(), 0, `${path} has no syntax spans`);
+      assert.equal(await page.isHidden('#jump'), true, `${path} has no Rust outline`);
+    }
+
+    const oversizedPython = `#${'x'.repeat(400_001)}\n`;
+    await page.uncheck('#live');
+    await page.fill('#source', oversizedPython);
+    await page.click('#generate');
+    await page.click('#files [data-path="preview_example.py"]');
+    await page.waitForFunction(() => document.getElementById('code-text').textContent.length > 400_000);
+    const oversizedPreview = page.locator('#code-text');
+    const oversizedText = await oversizedPreview.textContent();
+    assert.equal(oversizedText.length, oversizedPython.length, 'large Python file text is not truncated');
+    assert.equal(oversizedText, oversizedPython, 'large Python files are shown without changing their text');
+    assert.equal(await oversizedPreview.locator('[class^="tok-"]').count(), 0, 'large Python files skip syntax spans');
+    assert.equal(await page.textContent('#gutter'), '1', 'the large Python file keeps its line number');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
   it('cancels a long generation and recovers', async () => {
     const { context, page, problems } = await openPlayground();
     await waitForOutput(page);
@@ -363,6 +900,9 @@ describe('playground', () => {
     assert.equal(await page.isDisabled('#generate'), true);
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => document.getElementById('note').textContent.startsWith('Cancelled'));
+    assert.equal(await page.isVisible('#stale'), true, 'cancelling a new run marks the previous output stale');
+    assert.equal(await page.isDisabled('#copy'), true, 'a cancelled run cannot leave an old copy target active');
+    assert.equal(await page.isDisabled('#download'), true, 'a cancelled run cannot leave an old download target active');
     await waitForReady(page);
     await page.fill('#source', 'def awake() -> bool:\n    return True\n');
     await page.click('#generate');
@@ -382,7 +922,17 @@ describe('playground', () => {
     const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
     assert.deepEqual(message, { type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build: config.build });
     const frame = page.frame({ url: new RegExp(ROUTE) });
-    await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+    try {
+      await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+    } catch (error) {
+      const state = await frame.evaluate(() => ({
+        status: document.getElementById('status').dataset.state,
+        statusText: document.getElementById('status').textContent,
+        stats: document.getElementById('stats').textContent,
+        message: document.getElementById('message').textContent,
+      })).catch((frameError) => ({ frameError: frameError.message }));
+      assert.fail(`${error.message}; embedded state=${JSON.stringify(state)}; browser problems=${JSON.stringify(problems)}`);
+    }
     await page.screenshot({ path: join(evidence, 'embedded.png') });
     assert.equal(await page.evaluate(() => window.messages.length), 1, 'no error follows the ready message');
     // Embedded, the page drops what the host page already says, and follows the host's theme.
@@ -394,6 +944,44 @@ describe('playground', () => {
     await page.screenshot({ path: join(evidence, 'embedded-dark.png') });
     assert.deepEqual(problems, []);
     await context.close();
+  });
+
+  it('keeps the embedded shell interactive while Python startup is blocked', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const problems = recordProblems(page);
+    let blockedRequest;
+    const intercepted = new Promise((resolveBlocked) => { blockedRequest = resolveBlocked; });
+    let releaseRequest;
+    const gate = new Promise((resolveGate) => { releaseRequest = resolveGate; });
+    await context.route('https://cdn.jsdelivr.net/pyodide/**', async (route) => {
+      blockedRequest();
+      await gate;
+      await route.continue();
+    });
+
+    await page.goto(`${origin}/embed.html`);
+    try {
+      await page.waitForFunction(() => window.messages.some((message) => message.type === 'wasm-demo-ready'), null, { timeout: READY_TIMEOUT });
+      const frame = page.frame({ url: new RegExp(ROUTE) });
+      await intercepted;
+      const [message] = await page.evaluate(() => window.messages);
+      const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
+      assert.deepEqual(message, { type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build: config.build });
+      assert.equal(await frame.getAttribute('#status', 'data-state'), 'loading');
+      assert.equal(await frame.textContent('#stats'), '');
+      await frame.click('#options summary');
+      assert.equal(await frame.evaluate(() => document.getElementById('options').open), true, 'the shell responds while the worker request is held');
+
+      releaseRequest();
+      await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+      assert.match(await frame.textContent('#view'), /mod orbit/);
+      assert.deepEqual(await page.evaluate(() => window.messages.map((item) => item.type)), ['wasm-demo-ready']);
+      assert.deepEqual(problems, []);
+    } finally {
+      releaseRequest();
+      await context.close();
+    }
   });
 
   it('offers the generator options and keeps them in the link', async () => {
@@ -471,8 +1059,11 @@ describe('playground', () => {
     assert.equal(await page.inputValue('#example'), '', 'edited code is no longer the example');
     await page.fill('#source', `${await page.inputValue('#source')}def broken(:\n`);
     await page.waitForSelector('#stale:not([hidden])');
+    await page.waitForFunction(() => document.getElementById('message').textContent.startsWith('SyntaxError'));
     assert.match(await page.textContent('#code-text'), /pub fn extra/);
     assert.match(await page.textContent('#message'), /^SyntaxError/);
+    assert.equal(await page.isDisabled('#copy'), true, 'copy cannot target stale bindings');
+    assert.equal(await page.isDisabled('#download'), true, 'download cannot target stale bindings');
     await shot(page, 'stale');
     // Without live generation, edits wait for the button.
     await page.uncheck('#live');
@@ -496,6 +1087,7 @@ describe('playground', () => {
       ['inventory', /pub struct Item\b/],
       ['greeting', /fn greet_builder/],
     ]) {
+      page.once('dialog', (dialog) => dialog.accept());
       await page.selectOption('#example', name);
       await page.waitForFunction((module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
       assert.match(await page.textContent('#code-text'), expected, name);
@@ -504,7 +1096,9 @@ describe('playground', () => {
     // The greeting example turns call builders on, and says so.
     assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
     assert.match(await page.textContent('#note'), /call builders/);
-    await page.waitForURL(/#example=greeting&opt=call_builders$/);
+    await page.waitForFunction(() => location.hash.includes('example=greeting'));
+    const finalOptions = new URLSearchParams(page.url().split('#')[1]).get('opt').split(',').sort();
+    assert.deepEqual(finalOptions, ['call_builders', 'no-traverse_submodules']);
     assert.deepEqual(problems, []);
     await context.close();
   });

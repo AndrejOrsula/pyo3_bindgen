@@ -150,10 +150,203 @@ fn pre_commit_ci_version(workflow: &str) -> &str {
         .expect("pre-commit workflow should install a pinned version")
 }
 
+#[test]
+fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_guards() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should exist");
+    let build_position = workflow
+        .find("name: Build the playground")
+        .expect("playground build step should exist");
+    let root_position = workflow
+        .find("name: Stage the curated site root")
+        .expect("site root should be staged");
+    let corpus_position = workflow
+        .find("name: Test the corpus on Pyodide")
+        .expect("corpus test step should exist");
+    let ui_position = workflow
+        .find("name: Test the page in a browser")
+        .expect("UI test step should exist");
+    let curated_position = workflow
+        .find("name: Test the curated page in a browser")
+        .expect("curated test step should exist");
+    assert!(build_position < root_position && root_position < corpus_position);
+    assert!(root_position < ui_position && root_position < curated_position);
+    assert!(workflow.contains(
+        "run: cp examples/playground/site/root.html \"${PLAYGROUND_WORK}/pages/index.html\""
+    ));
+    assert!(workflow.contains("PLAYGROUND_PAGES_ROOT: ${{ env.PLAYGROUND_WORK }}/pages"));
+    assert!(!workflow.contains("name: Add the site root"));
+
+    assert!(workflow.contains("fromJSON('[\"GitHub-hosted runner\", \"Linux\", \"X64\"]')"));
+    assert!(workflow.contains("Enforce public main Pages source"));
+    assert!(workflow.contains("Enforce public main Pages deployment"));
+    assert!(workflow.contains("github-pages"));
+    assert!(workflow.contains("pages: write"));
+    assert!(workflow.contains("id-token: write"));
+}
+
+#[test]
+fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should exist");
+    let build = workflow_job(&workflow, "build");
+    let install = workflow_step(build, "Install test dependencies");
+
+    assert!(
+        install.contains("if browser=\"$(command -v google-chrome)\"; then")
+            && install.contains("echo \"PLAYGROUND_BROWSER=${browser}\" >> \"${GITHUB_ENV}\""),
+        "the installed Chrome path should keep setting PLAYGROUND_BROWSER"
+    );
+    assert!(
+        install.contains(
+            "node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell"
+        ),
+        "the pinned Playwright CLI fallback should load the scoped IPv4 preload"
+    );
+    assert!(
+        install.contains("npm ci --ignore-scripts --no-audit --no-fund")
+            && install.contains("set -euo pipefail")
+            && !install.contains("continue-on-error")
+            && !install.contains("|| true"),
+        "dependency install and browser fallback must remain required"
+    );
+    assert!(
+        !workflow.contains("NODE_OPTIONS")
+            && workflow.matches("playwright-install-ipv4.cjs").count() == 1,
+        "the preload must not leak into browser runtime or corpus steps"
+    );
+}
+
+fn workflow_line_start(source: &str, marker: &str) -> Option<usize> {
+    source.match_indices(marker).find_map(|(start, _)| {
+        (start == 0 || source.as_bytes().get(start - 1) == Some(&b'\n')).then_some(start)
+    })
+}
+
+fn workflow_step<'a>(job: &'a str, name: &str) -> &'a str {
+    let marker = format!("      - name: {name}\n");
+    let start = workflow_line_start(job, &marker)
+        .unwrap_or_else(|| panic!("playground build job should define the {name} step"));
+    let body = &job[start + marker.len()..];
+    body.match_indices("\n      - ")
+        .next()
+        .map_or(body, |(end, _)| &body[..end])
+}
+
+fn workflow_mapping_entry<'a>(mapping: &'a str, indent: usize, name: &str) -> &'a str {
+    let marker = format!("{}{name}:\n", " ".repeat(indent));
+    let start = workflow_line_start(mapping, &marker)
+        .unwrap_or_else(|| panic!("workflow mapping should define {name}"));
+    let body = &mapping[start + marker.len()..];
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let leading_spaces = content.len() - content.trim_start_matches(' ').len();
+        if !content.trim().is_empty() && leading_spaces <= indent {
+            return &body[..offset];
+        }
+        offset += line.len();
+    }
+    body
+}
+
+fn workflow_dispatch_input<'a>(workflow: &'a str, name: &str) -> &'a str {
+    let events = workflow
+        .split_once("on:\n")
+        .map(|(_, body)| body)
+        .expect("playground workflow should define event triggers");
+    let dispatch = workflow_mapping_entry(events, 2, "workflow_dispatch");
+    let inputs = workflow_mapping_entry(dispatch, 4, "inputs");
+    workflow_mapping_entry(inputs, 6, name)
+}
+
+#[test]
+fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should exist");
+    let build = workflow_job(&workflow, "build");
+    let deploy = workflow_job(&workflow, "deploy");
+
+    let deploy_input = workflow_dispatch_input(&workflow, "deploy");
+    assert!(
+        deploy_input.contains("type: boolean") && deploy_input.contains("default: false"),
+        "Pages deployment must remain an opt-in manual input"
+    );
+    assert!(
+        deploy.contains(
+            "if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}"
+        ) && !deploy
+            .split_once("    steps:")
+            .expect("deploy job should define steps")
+            .0
+            .contains("continue-on-error"),
+        "Pages deployment must require explicit dispatch and propagate job failure"
+    );
+
+    let upload_artifacts = workflow_dispatch_input(&workflow, "upload_artifacts");
+    assert!(
+        upload_artifacts.contains("type: boolean") && upload_artifacts.contains("default: false"),
+        "review artifact uploads must be an opt-in manual input"
+    );
+
+    let screenshots = workflow_step(build, "Upload screenshots");
+    assert!(screenshots.contains("id: screenshots"));
+    assert!(screenshots.contains(
+        "if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}"
+    ));
+    assert!(screenshots.contains("continue-on-error: true"));
+
+    let site = workflow_step(build, "Upload the site");
+    assert!(site.contains("id: site_artifact"));
+    assert!(site.contains(
+        "if: ${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}"
+    ));
+    assert!(site.contains("continue-on-error: ${{ !inputs.deploy }}"));
+    assert!(site.contains("if-no-files-found: error"));
+
+    let upload_report = workflow_step(build, "Report optional artifact upload failures");
+    assert!(upload_report.contains(
+        "if: ${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}"
+    ));
+    assert!(upload_report.contains("DEPLOY_REQUESTED: ${{ inputs.deploy }}"));
+    assert!(upload_report.contains(
+        "if [[ \"${SITE_ARTIFACT_OUTCOME}\" == failure && \"${DEPLOY_REQUESTED}\" != true ]]; then"
+    ));
+
+    for name in [
+        "Build the native CLI for comparison",
+        "Build the playground",
+        "Test the corpus on Pyodide",
+        "Test the page in a browser",
+        "Test the curated page in a browser",
+        "Verify and reproduce curated starters",
+    ] {
+        assert!(
+            !workflow_step(build, name).contains("continue-on-error"),
+            "required functional step {name} must fail the build"
+        );
+    }
+    assert!(
+        !build
+            .split_once("    steps:")
+            .expect("build job should define steps")
+            .0
+            .contains("continue-on-error"),
+        "the required build job must not mask failures"
+    );
+
+    assert!(deploy.contains("needs: build"));
+    assert!(deploy.contains("Enforce public main Pages deployment"));
+    assert!(deploy.contains("name: playground-site"));
+    assert!(deploy.contains("uses: actions/download-artifact@"));
+}
+
 fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
     let marker = format!("  {name}:\n");
-    let start = workflow
-        .find(&marker)
+    let start = workflow_line_start(workflow, &marker)
         .unwrap_or_else(|| panic!("Rust workflow should define the {name} job"));
     let body = &workflow[start + marker.len()..];
     body.match_indices("\n  ")

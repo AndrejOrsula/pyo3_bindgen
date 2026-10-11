@@ -1,10 +1,13 @@
 # pyo3_bindgen playground
 
-A static web page that runs `pyo3_bindgen` entirely in the browser. Visitors paste
-Python source, install a package from PyPI, or name an importable module, and get
-the generated Rust bindings to read, copy, or download as a starter crate. Nothing
-is sent to a server: Python runs in [Pyodide](https://pyodide.org), and the
-generator is the real `pyo3_bindgen` compiled to WebAssembly.
+A static web page that runs `pyo3_bindgen` in the browser. Visitors paste Python
+source, install a package from PyPI, or name an importable module, and get the
+generated Rust bindings to read, copy, or download as a starter crate. The
+application does not upload source for generation: Python and the real
+`pyo3_bindgen` generator compiled to WebAssembly run locally in
+[Pyodide](https://pyodide.org). Pasted Python and imported packages execute in
+the browser and may make network requests themselves. Shared links include the
+source when it fits in the URL fragment.
 
 This directory is unpublished and is not a workspace member. It has its own Cargo
 workspace and lock file, so that the root workspace, its packaging, and its
@@ -35,6 +38,8 @@ editor; selecting a row opens its line in `bindings.rs`, with a way back. The
 other views show the starter crate's files, a **Type map** of how each Python
 type became a Rust type (with the reason wherever the generator fell back to a
 more general type), and a **Report** of what was generated and any warnings.
+The crate preview colours `.py` and `.rs` files with Python and Rust syntax;
+files over 400,000 characters and other file types stay plain text.
 
 The page keeps its input in the URL fragment, so a link reproduces a result:
 unmodified examples by name, pasted code compressed, and options that differ
@@ -53,11 +58,19 @@ What the browser cannot do, and how the page reports it:
 
 ## Starter crate
 
+The live page downloads only the fresh result that was current when packing
+started. If the input or options change while the archive is being packed, the
+archive is discarded and the page asks you to generate the current bindings
+before downloading.
+
 **Download crate** produces `<module>_bindings.zip` with:
 
 - `src/bindings.rs`: the generated bindings, byte for byte what the native CLI
   produces for the same module and Python version.
-- `src/main.rs`: imports the module and shows how to call the first function.
+- `src/main.rs`: imports the module and provides the starter entry point. A
+  generic first-function call may be commented out when it cannot be generated
+  safely. The live page's **Show starter src/main.rs** action opens this file;
+  curated starters separately execute and assert their example calls.
 - `Cargo.toml`: pins PyO3 to the version the bindings were generated for.
 - `README.md`: how to install the Python package at the version used
   (`pip install <name>==<version>`), and how to regenerate the bindings with the
@@ -73,12 +86,38 @@ What the browser cannot do, and how the page reports it:
 
 ### Curated examples contract
 
-A static examples page sits beside the live playground. It uses the
-existing `greeting`, `shapes`, and `palette` Python fixtures and the real native
-generator, with the same pinned Python 3.14.2/PyO3 toolchain as the browser corpus.
-Each example shows its source, complete generated Rust, an executable Rust call,
-the asserted result, generation options, provenance, and limitations. Output is
-labeled precomputed; static examples do not execute visitor input.
+The static curated examples page beside the live playground is the first visit.
+It uses the `greeting`, `shapes`, and `palette` Python fixtures and the
+real native generator, with the same pinned Python 3.14.2/PyO3 toolchain as the
+browser corpus. Each example shows its source, complete generated Rust, a Rust
+call that the native starter executes and asserts, generation options, provenance,
+and limitations. Output is labeled precomputed; static examples do not execute
+visitor input. The selected example's prominent live action carries its source
+and generation options into the live playground, including Greeting's
+call-builder option.
+
+The site-root page redirects to `/pyo3_bindgen/playground/curated/`.
+`/pyo3_bindgen/playground/` remains the direct live route for returning visitors,
+shared fragments, and same-origin embeds. The curated browser test checks the
+root redirect when `PLAYGROUND_PAGES_ROOT` points to a staged Pages directory.
+The workflow copies `site/root.html` to `pages/index.html` and sets this variable
+before running that test. Curated examples and downloads remain usable when the
+Pyodide CDN is unavailable. Both pages share a type scale, controls, focus
+treatment, and theme; the browser suites save fixed desktop light/dark and mobile
+captures.
+
+The live page generates Rust in the browser; it does not compile or execute that
+Rust there. A useful next action stays available while Python loads, after
+generation, and after edits. A failed startup offers retry, and recovery shows
+fresh generated output after connectivity returns without replacing custom code
+with an example. Edits mark previous output stale; copying and downloading stay
+disabled until it matches the current input and options. Shared links and
+curated-to-live navigation retain the selected example, source, and options. The
+live page's **Show starter src/main.rs** action opens that generated file for
+inspection; its generic example call may be commented out. Curated starters
+execute and assert their example calls natively. The UI browser suite exercises
+failed CDN or wheel startup and retry after connectivity returns, then checks
+fresh output and preserved user input/options.
 
 A repeatable build produces each starter archive with fixed entry order, paths,
 permissions, and timestamps. Starters include the original Python, generated
@@ -113,12 +152,20 @@ generator's sources (`crates/`, `Cargo.toml`, `Cargo.lock`) are unmodified, the
 commit that the starter crate's README pins. Pyodide itself
 loads from jsDelivr at that version.
 
-To try it locally, serve the output under the same path as on GitHub Pages:
+To try it locally, serve the output under the same paths as on GitHub Pages. This
+uses a fresh system temporary directory, copies the root redirect template and
+built site into it, and leaves existing preview files alone:
 
 ```bash
-mkdir -p /tmp/serve/pyo3_bindgen && ln -sfn "$PWD/examples/playground/target/site" /tmp/serve/pyo3_bindgen/playground
-python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/serve
-# open http://127.0.0.1:8000/pyo3_bindgen/playground/
+PREVIEW="$(mktemp -d /tmp/pyo3-bindgen-preview.XXXXXX)"
+printf 'Preview root: %s\n' "$PREVIEW"
+mkdir -p "$PREVIEW/pyo3_bindgen"
+cp examples/playground/site/root.html "$PREVIEW/pyo3_bindgen/index.html"
+cp -a examples/playground/target/site "$PREVIEW/pyo3_bindgen/playground"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$PREVIEW"
+# root:    http://127.0.0.1:8000/pyo3_bindgen/
+# curated: http://127.0.0.1:8000/pyo3_bindgen/playground/curated/
+# live:    http://127.0.0.1:8000/pyo3_bindgen/playground/
 ```
 
 ## Test
@@ -132,9 +179,19 @@ npm run test:ui       # the page in headless Chrome
 ```
 
 The browser suites read the built site from `target/site`, or from
-`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. CI
-also runs the curated builder twice, compiles and executes each starter with
-`--locked`, and compares both manifests and archive bytes.
+`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. Set
+`PLAYGROUND_PAGES_ROOT` to the staged Pages directory (the `pyo3_bindgen`
+directory under the preview root printed by the preview recipe) to enable the
+curated test of the root redirect. In another terminal, set `PREVIEW` to the
+printed path, then run this from `examples/playground`:
+
+```bash
+PLAYGROUND_SITE="$PREVIEW/pyo3_bindgen/playground" PLAYGROUND_PAGES_ROOT="$PREVIEW/pyo3_bindgen" npm run test:curated
+```
+
+CI copies the root template to `pages/index.html` and sets this variable before
+the browser suite. It also runs the curated builder twice, compiles and executes
+each starter with `--locked`, and compares both manifests and archive bytes.
 
 - **Corpus** (`tests/corpus.test.mjs`) runs the glue and wheel on real Pyodide.
   `PLAYGROUND_OFFLINE=1` skips PyPI installs. `PLAYGROUND_NATIVE_CLI` (a native
@@ -143,24 +200,38 @@ also runs the curated builder twice, compiles and executes each starter with
   starter crates; it needs Python 3.14 for PyO3 (`PYO3_PYTHON`, plus
   `LD_LIBRARY_PATH` or `PYTHONHOME` for a relocatable interpreter).
 - **Curated** (`tests/curated.test.mjs`) checks the static page, keyboard tabs,
-  starter downloads, console errors, and desktop/mobile screenshots.
+  starter downloads, console errors, desktop/mobile screenshots, and, when
+  `PLAYGROUND_PAGES_ROOT` is set, the staged root redirect.
 - **UI** (`tests/ui.test.mjs`) serves the live page under `/pyo3_bindgen/playground/`
   and drives it with `playwright-core`: the Chromium build from
   `npx playwright-core install chromium-headless-shell`, the Chrome executable in
   `PLAYGROUND_BROWSER`, or Firefox/WebKit via `PLAYGROUND_ENGINE`. It fails on
   console errors and warnings (except Firefox's deprecation warning for Pyodide's
   WebAssembly exception handling) and saves screenshots in `PLAYGROUND_EVIDENCE`
-  (default: a temporary directory).
+  (default: a temporary directory). Responsive reflow tests use narrower
+  viewport widths. A separate Chromium check measures actual 200% browser zoom
+  when the browser exposes it; it reports zoom as unavailable otherwise.
+
+In CI, when `google-chrome` is absent, the pinned Playwright browser installer
+runs with `scripts/playwright-install-ipv4.cjs` preloaded for that Node process
+and its downloader subprocesses. The preload suppresses only IPv6 DNS lookup
+results, for every hostname, so installer endpoints must have working IPv4
+responses; IPv6-only endpoints are unavailable during installation. Browser
+runtime and application requests do not use this preload. Recheck the workaround
+when updating Playwright.
 
 ## Embedding
 
 The page announces itself to a same-origin parent page, such as the author's
 portfolio, with `postMessage`:
 
-- `{type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build}` once the page
-  is interactive. Python continues to load afterwards, with progress in the page.
+- `{type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build}` once the
+  page shell is interactive. Python may still be loading; progress remains in
+  the page. Preserve this existing protocol-1 meaning.
 - `{type: 'wasm-demo-error', protocol: 1, id: 'pyo3_bindgen', ...}` with `message`,
-  and `phase: 'startup'` when the configuration cannot load.
+  and `phase: 'startup'` when the configuration cannot load. A later Python
+  startup failure can include `build` without changing the ready message or
+  protocol.
 
 `build` is the revision recorded in `playground.json`. Embedded, the page hides
 its tagline and the paragraph about how it works, which the host page presents,
@@ -175,3 +246,13 @@ checked on `main` of `AndrejOrsula/pyo3_bindgen`, it also publishes the site to
 GitHub Pages at `https://andrejorsula.github.io/pyo3_bindgen/playground/`, with a
 redirect from the site root. Publishing needs the repository's Pages source set to
 GitHub Actions.
+
+Manual runs also accept the boolean `upload_artifacts` input, default `false`.
+Push, pull-request, and default manual runs upload no review artifacts. Set the
+input to `true` to request screenshot and site review artifacts. Screenshot
+upload runs only when this input is `true` and is best-effort, including during
+deployment. The site review artifact is uploaded only after functional steps
+succeed; its upload is best-effort
+when `deploy` is unchecked, so storage exhaustion does not fail the required
+checks. With `deploy` checked, the site artifact is required and a failed upload
+blocks the guarded Pages deployment.

@@ -32,6 +32,11 @@ on:
         required: true
         type: boolean
         default: false
+      upload_artifacts:
+        description: Upload the playground site and screenshots for review
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,6 +93,9 @@ jobs:
           echo "PLAYGROUND_WORK=${work}" >> "${GITHUB_ENV}"
           PYTHON="${PYO3_PYTHON}" examples/playground/build.sh "${work}/pages/playground"
 
+      - name: Stage the curated site root
+        run: cp examples/playground/site/root.html "${PLAYGROUND_WORK}/pages/index.html"
+
       - name: Install test dependencies
         working-directory: examples/playground
         run: |
@@ -96,7 +104,7 @@ jobs:
           if browser="$(command -v google-chrome)"; then
             echo "PLAYGROUND_BROWSER=${browser}" >> "${GITHUB_ENV}"
           else
-            npx --no-install playwright-core install --no-progress chromium-headless-shell
+            node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell
           fi
       - name: Test the corpus on Pyodide
         working-directory: examples/playground
@@ -115,6 +123,7 @@ jobs:
         working-directory: examples/playground
         env:
           PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
+          PLAYGROUND_PAGES_ROOT: ${{ env.PLAYGROUND_WORK }}/pages
           PLAYGROUND_EVIDENCE: ${{ env.PLAYGROUND_WORK }}/evidence
         run: npm run test:curated
       - name: Verify and reproduce curated starters
@@ -135,7 +144,9 @@ jobs:
             cmp "${first}/archives/${example}.zip" "${PLAYGROUND_WORK}/pages/playground/curated/archives/${example}.zip"
           done
       - name: Upload screenshots
-        if: ${{ always() }}
+        id: screenshots
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}
+        continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: playground-screenshots
@@ -143,24 +154,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Add the site root
-        run: |
-          set -euo pipefail
-          cat > "${PLAYGROUND_WORK}/pages/index.html" <<'EOF'
-          <!doctype html>
-          <meta charset="utf-8">
-          <title>pyo3_bindgen</title>
-          <meta http-equiv="refresh" content="0; url=playground/">
-          <link rel="canonical" href="playground/">
-          <p><a href="playground/">pyo3_bindgen playground</a></p>
-          EOF
       - name: Upload the site
+        id: site_artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}
+        continue-on-error: ${{ !inputs.deploy }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: playground-site
           path: ${{ env.PLAYGROUND_WORK }}/pages
           if-no-files-found: error
           retention-days: 1
+
+      - name: Report optional artifact upload failures
+        if: ${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}
+        env:
+          SCREENSHOTS_OUTCOME: ${{ steps.screenshots.outcome }}
+          SITE_ARTIFACT_OUTCOME: ${{ steps.site_artifact.outcome }}
+          DEPLOY_REQUESTED: ${{ inputs.deploy }}
+        run: |
+          {
+            echo '### Optional artifact upload failed'
+            if [[ "${SCREENSHOTS_OUTCOME}" == failure ]]; then
+              echo '- Screenshot upload failed; this best-effort upload does not fail the job.'
+            fi
+            if [[ "${SITE_ARTIFACT_OUTCOME}" == failure && "${DEPLOY_REQUESTED}" != true ]]; then
+              echo '- Review site upload failed; this best-effort upload does not fail the job.'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
 
   deploy:
     needs: build

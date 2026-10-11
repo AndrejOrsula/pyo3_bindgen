@@ -90,19 +90,24 @@ function codeCard(title, value, kind, extraClass = '') {
 function renderExample(example, manifest) {
   content.replaceChildren();
   content.setAttribute('aria-busy', 'false');
+  content.setAttribute('aria-labelledby', `tab-${example.id}`);
   const summary = document.createElement('section');
   summary.className = 'summary';
   const heading = document.createElement('h2');
   heading.textContent = example.title;
   const description = document.createElement('p');
   description.textContent = example.summary;
+  const liveLink = document.createElement('a');
+  liveLink.className = 'curated-live-link';
+  liveLink.href = `../#example=${encodeURIComponent(example.id)}`;
+  liveLink.textContent = `Try ${example.title} live`;
   const metadata = document.createElement('div');
   metadata.className = 'metadata';
   for (const [label, value] of [
     ['Python', manifest.python],
     ['Generator', `pyo3_bindgen ${manifest.generator.version}`],
     ['PyO3', manifest.generator.pyo3],
-    ['Source SHA-256', manifest.generator.source_sha256],
+    ['Generator source tree SHA-256', manifest.generator.source_sha256],
   ]) {
     const item = document.createElement('span');
     const strong = document.createElement('strong');
@@ -125,7 +130,21 @@ function renderExample(example, manifest) {
     item.textContent = option;
     optionList.append(item);
   }
-  summary.append(heading, description, metadata, download, optionTitle, optionList);
+  const details = document.createElement('details');
+  details.className = 'generation-details';
+  const detailsLabel = document.createElement('summary');
+  detailsLabel.textContent = 'Provenance and generation options';
+  details.append(detailsLabel, metadata, optionTitle, optionList);
+  const result = document.createElement('div');
+  result.className = 'result';
+  const resultItem = document.createElement('div');
+  const resultTitle = document.createElement('h4');
+  resultTitle.textContent = 'Expected result';
+  const resultValue = document.createElement('pre');
+  resultValue.textContent = example.expected_output;
+  resultItem.append(resultTitle, resultValue);
+  result.append(resultItem);
+  summary.append(heading, description, liveLink, download, result, details);
 
   const columns = document.createElement('div');
   columns.className = 'columns';
@@ -151,7 +170,7 @@ function renderExample(example, manifest) {
 
   const right = document.createElement('div');
   right.className = 'column';
-  right.append(codeCard('Complete generated Rust', example.rust, 'rust'));
+  right.append(codeCard('Complete generated Rust', example.rust, 'rust', 'generated-rust'));
   const callCard = document.createElement('section');
   callCard.className = 'card';
   const callHead = document.createElement('div');
@@ -167,24 +186,25 @@ function renderExample(example, manifest) {
   const callText = document.createElement('code');
   callText.append(highlightRust(example.call));
   call.append(callText);
-  const result = document.createElement('div');
-  result.className = 'result';
-  for (const [label, value] of [['Expected result', example.expected_output]]) {
-    const item = document.createElement('div');
-    const title = document.createElement('h4');
-    title.textContent = label;
-    const pre = document.createElement('pre');
-    pre.textContent = value;
-    item.append(title, pre);
-    result.append(item);
-  }
-  callCard.append(callHead, call, result);
+  callCard.append(callHead, call);
   right.append(callCard);
   columns.append(left, right);
   content.append(summary, columns);
 }
 
-function selectExample(manifest, index, focus = false) {
+function exampleFromHash(manifest) {
+  const id = new URLSearchParams(location.hash.slice(1)).get('example');
+  const index = manifest.examples.findIndex((example) => example.id === id);
+  return index < 0 ? 0 : index;
+}
+
+function writeExampleHash(example, replace = false) {
+  const hash = `#example=${encodeURIComponent(example.id)}`;
+  if (location.hash === hash) return;
+  history[replace ? 'replaceState' : 'pushState'](null, '', hash);
+}
+
+function selectExample(manifest, index, focus = false, { updateHash = true, replaceHash = false } = {}) {
   const buttons = [...tabs.querySelectorAll('[role="tab"]')];
   buttons.forEach((button, buttonIndex) => {
     const selected = buttonIndex === index;
@@ -192,7 +212,9 @@ function selectExample(manifest, index, focus = false) {
     button.tabIndex = selected ? 0 : -1;
   });
   if (focus) buttons[index].focus();
-  renderExample(manifest.examples[index], manifest);
+  const example = manifest.examples[index];
+  renderExample(example, manifest);
+  if (updateHash) writeExampleHash(example, replaceHash);
 }
 
 async function start() {
@@ -222,7 +244,12 @@ async function start() {
     }
     loading.hidden = true;
     examples.hidden = false;
-    renderExample(manifest.examples[0], manifest);
+    selectExample(manifest, exampleFromHash(manifest), false, { replaceHash: true });
+    const restoreFromLocation = () => {
+      selectExample(manifest, exampleFromHash(manifest), false, { replaceHash: true });
+    };
+    window.addEventListener('popstate', restoreFromLocation);
+    window.addEventListener('hashchange', restoreFromLocation);
   } catch (error) {
     fail(error instanceof Error ? error.message : 'Could not display curated examples.');
   }

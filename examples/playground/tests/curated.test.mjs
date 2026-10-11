@@ -14,6 +14,7 @@ import { chromium, firefox, webkit } from 'playwright-core';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
+const pagesRoot = process.env.PLAYGROUND_PAGES_ROOT ? resolve(process.env.PLAYGROUND_PAGES_ROOT) : null;
 const evidence = resolve(process.env.PLAYGROUND_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'pyo3-bindgen-curated-')));
 const ENGINE = process.env.PLAYGROUND_ENGINE || 'chromium';
 const ROUTE = '/pyo3_bindgen/playground/';
@@ -33,6 +34,16 @@ let browser;
 
 function serve(request, response) {
   const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+  if (path === '/pyo3_bindgen/' && pagesRoot) {
+    try {
+      const body = readFileSync(join(pagesRoot, 'index.html'));
+      response.writeHead(200, { 'content-type': TYPES['.html'] });
+      response.end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+    return;
+  }
   if (!path.startsWith(ROUTE)) {
     response.writeHead(404).end();
     return;
@@ -115,22 +126,45 @@ describe('curated examples page', () => {
     assert.equal(await page.getByText('Precomputed output · no visitor code runs here').count(), 1);
     assert.equal(await page.locator('#example-tabs [role="tab"]').count(), 3);
     assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');
+    assert.equal(await page.locator('#tab-greeting').textContent(), 'Greeting');
+    assert.equal(await page.locator('#tab-shapes').textContent(), 'Shapes');
+    assert.equal(await page.locator('#tab-palette').textContent(), 'Palette');
+    assert.equal(await page.getAttribute('#example-content', 'role'), 'tabpanel');
+    assert.equal(await page.getAttribute('#example-content', 'aria-labelledby'), 'tab-greeting');
+    assert.equal(await page.locator('.curated-live-link').getAttribute('href'), '../#example=greeting');
+    assert.equal(await page.locator('.curated-live-link').textContent(), 'Try Greeting live');
+    await shot(page, 'desktop-light');
 
     for (const [index, id] of EXAMPLES.entries()) {
       if (index > 0) await page.click(`#tab-${id}`);
       const item = manifest.examples[index];
+      assert.equal(await page.locator('#example-content').getAttribute('aria-labelledby'), `tab-${id}`);
+      assert.equal(new URL(page.url()).hash, `#example=${id}`);
+      assert.equal(await page.locator('.curated-live-link').getAttribute('href'), `../#example=${id}`);
+      assert.equal(await page.locator('.curated-live-link').textContent(), `Try ${item.title} live`);
       assert.equal(await page.locator('#example-content h2').textContent(), item.title);
       assert.equal(await page.locator('.code code').nth(0).textContent(), item.python);
-      assert.equal(await page.locator('.code code').nth(1).textContent(), item.rust);
+      assert.equal(await page.locator('.generated-rust code').textContent(), item.rust);
       assert.equal(await page.locator('.call-code code').textContent(), item.call);
       assert.equal(await page.locator('.result pre').textContent(), item.expected_output);
       assert.equal(await page.locator('.limitations li').count(), item.limitations.length);
       assert.equal(await page.locator('.option-list li').count(), item.options.length);
-      assert.match(await page.locator('.metadata').first().textContent(), /Source SHA-256:/);
+      assert.match(await page.locator('.metadata').first().textContent(), /Generator source tree SHA-256:/);
       assert.equal(await page.locator('.download').getAttribute('href'), `archives/${id}.zip`);
     }
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#example=shapes');
+    assert.equal(await page.getAttribute('#tab-shapes', 'aria-selected'), 'true');
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#example=greeting');
+    assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');
+    await page.goForward();
+    await page.waitForFunction(() => location.hash === '#example=shapes');
+    assert.equal(await page.getAttribute('#tab-shapes', 'aria-selected'), 'true');
+    await page.goForward();
+    await page.waitForFunction(() => location.hash === '#example=palette');
+    assert.equal(await page.getAttribute('#tab-palette', 'aria-selected'), 'true');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, 'desktop page fits the viewport');
-    await shot(page, 'desktop');
 
     const [download] = await Promise.all([page.waitForEvent('download'), page.click('.download')]);
     assert.equal(download.suggestedFilename(), 'palette.zip');
@@ -152,7 +186,7 @@ describe('curated examples page', () => {
 
   it('supports keyboard tabs and fixed mobile layout', async () => {
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
-    const { context, page, problems } = await openPage({ viewport: { width: 390, height: 844 } });
+    const { context, page, problems } = await openPage({ viewport: { width: 320, height: 844 } });
     await page.waitForSelector('#examples:not([hidden])');
     await page.focus('#tab-greeting');
     await page.keyboard.press('ArrowRight');
@@ -171,10 +205,41 @@ describe('curated examples page', () => {
     }));
     assert.equal(layout.overflow, 0, 'mobile page has no horizontal overflow');
     assert.ok(layout.rust >= layout.python, 'code columns stack in reading order');
-    await shot(page, 'mobile', true);
+    await shot(page, 'mobile-320', true);
+    assert.deepEqual(problems, []);
+    await context.close();
+
+    const dark = await openPage({ viewport: { width: 1280, height: 850 }, colorScheme: 'dark' });
+    await dark.page.waitForSelector('#examples:not([hidden])');
+    assert.equal(await dark.page.locator('html').getAttribute('data-theme'), 'dark');
+    await shot(dark.page, 'desktop-dark');
+    assert.deepEqual(dark.problems, []);
+    await dark.context.close();
+  });
+
+  it('opens curated examples from the staged site root', { skip: !pagesRoot }, async () => {
+    assert.ok(statSync(join(pagesRoot, 'index.html')).isFile(), 'staged root index.html exists');
+    const { context, page, problems } = await openPage();
+    await page.goto(`${origin}/pyo3_bindgen/`);
+    await page.waitForURL(`**${CURATED_ROUTE}`);
+    await page.waitForSelector('#examples:not([hidden])');
+    assert.equal(await page.locator('#example-content h2').textContent(), 'Greeting');
     assert.deepEqual(problems, []);
     await context.close();
   });
+
+  for (const fragment of ['#example=unknown', '#example=%E0%A4%A']) {
+    it(`falls back to Greeting for ${fragment}`, async () => {
+      const { context, page, problems } = await openPage();
+      await page.goto(`${origin}${CURATED_ROUTE}${fragment}`);
+      await page.waitForSelector('#examples:not([hidden])');
+      assert.equal(await page.locator('#example-content h2').textContent(), 'Greeting');
+      assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');
+      assert.equal(new URL(page.url()).hash, '#example=greeting');
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
 
   for (const [name, mutate, message] of [
     ['invalid format', () => [], /unsupported format/],

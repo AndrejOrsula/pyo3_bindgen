@@ -13,7 +13,9 @@
   --ok: #18794e;
   --danger: #b42318;
   --python: #3776ab;
-  --rust: #e8590c;
+  --rust: #b54708;
+  --python-action: #2b5e8f;
+  --python-action-text: #fff;
   --tok-keyword: #8a3ffc;
   --tok-type: #087e96;
   --tok-string: #a3530b;
@@ -50,6 +52,10 @@
   --tok-attr: #7f8791;
   --tok-fn: #82aaff;
   --tok-builtin: #7ee2a8;
+  --python: #8bbcef;
+  --rust: #ff995c;
+  --python-action: #3776ab;
+  --python-action-text: #fff;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -96,11 +102,22 @@ h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.12; letter
 .summary { margin: 1rem 0; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: 0.75rem; background: var(--surface); }
 .summary h2 { margin: 0; font-size: 1.25rem; }
 .summary p { margin: 0.35rem 0 0; color: var(--muted); }
+.curated-live-link { display: inline-flex; align-items: center; margin-top: 0.8rem; padding: 0.55rem 0.85rem; border: 1px solid var(--python-action); border-radius: 0.4rem; background: var(--python-action); color: var(--python-action-text); font-weight: 700; text-decoration: none; }
+.curated-live-link:hover { filter: brightness(0.94); }
 .metadata { display: flex; flex-wrap: wrap; gap: 0.4rem 1.1rem; margin-top: 0.75rem; color: var(--muted); font-size: 0.85rem; }
 .metadata span { min-width: 0; overflow-wrap: anywhere; }
 .metadata strong { color: var(--text); }
-.download { display: inline-flex; align-items: center; gap: 0.45rem; margin-top: 0.8rem; padding: 0.5rem 0.75rem; border: 1px solid var(--primary); border-radius: 0.4rem; background: var(--primary); color: var(--bg); font: inherit; font-weight: 700; text-decoration: none; }
+.download { display: inline-flex; align-items: center; gap: 0.45rem; margin: 0.8rem 0 0 0.55rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 0.4rem; background: var(--surface-2); color: var(--text); font: inherit; font-weight: 650; text-decoration: none; }
 .download:hover { filter: brightness(0.94); }
+.summary .result { display: flex; margin-top: 0.75rem; padding: 0.55rem 0.7rem; border-radius: 0.4rem; background: var(--code-bg); }
+.summary .result h4 { margin: 0; }
+.summary .result pre { padding: 0; background: transparent; font-size: 0.82rem; }
+.generation-details { margin-top: 0.8rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.86rem; }
+.generation-details > summary { width: fit-content; padding: 0.55rem 0; color: var(--muted); font-weight: 650; cursor: pointer; }
+.generation-details[open] > summary { color: var(--text); }
+.generation-details .metadata { margin-top: 0.35rem; }
+.generation-details > .metadata { margin-top: 0.35rem; }
+.generation-details > p.metadata { margin: 0.7rem 0 0; }
 .option-list { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.7rem 0 0; padding: 0; list-style: none; }
 .option-list li { padding: 0.18rem 0.45rem; border-radius: 0.25rem; background: var(--surface-2); color: var(--text); font: 0.8rem/1.55 var(--mono); overflow-wrap: anywhere; }
 .columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 1rem; align-items: start; }
@@ -109,6 +126,8 @@ h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.12; letter
 .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; padding: 0.65rem 0.8rem; border-bottom: 1px solid var(--border); }
 .card h3 { margin: 0; font-size: 0.95rem; }
 .card-head span { color: var(--muted); font-size: 0.78rem; }
+.column:first-child .card-head span { color: var(--python); font-weight: 700; }
+.column:last-child .card-head span { color: var(--rust); font-weight: 700; }
 .code { max-height: 34rem; margin: 0; overflow: auto; padding: 0.85rem; background: var(--code-bg); color: var(--text); font: 0.82rem/1.55 var(--mono); tab-size: 4; white-space: pre; }
 .call-code { max-height: 20rem; }
 .result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.75rem; padding: 0.8rem; }
@@ -142,5 +161,6 @@ h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.12; letter
   .back-link { margin-left: auto; font-size: 0.85rem; }
   .result { grid-template-columns: minmax(0, 1fr); }
   .precomputed { border-radius: 0.45rem; }
+  .summary { padding: 0.85rem; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; } }
