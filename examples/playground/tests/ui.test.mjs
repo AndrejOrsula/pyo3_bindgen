@@ -111,6 +111,30 @@ async function tabTo(page, selector, limit = 100) {
   assert.fail(`Tab did not reach ${selector}`);
 }
 
+async function triggerWithDialog(page, action, trigger) {
+  const dialogPromise = page.waitForEvent('dialog');
+  const triggerPromise = trigger();
+  const dialog = await dialogPromise;
+  await dialog[action]();
+  await triggerPromise;
+}
+
+async function assertInputTabGeometry(page, state) {
+  const geometry = await page.evaluate(() => {
+    const tabs = document.querySelector('.pane.input > .tabs').getBoundingClientRect();
+    const buttons = [...document.querySelectorAll('.pane.input > .tabs [role="tab"]')].map((button) => {
+      const rect = button.getBoundingClientRect();
+      return { id: button.id, width: rect.width, height: rect.height, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
+    });
+    return { tabs: { top: tabs.top, bottom: tabs.bottom, left: tabs.left, right: tabs.right }, buttons };
+  });
+  for (const button of geometry.buttons) {
+    assert.ok(button.width > 0 && button.height > 0, `${state}: ${button.id} has visible dimensions`);
+    assert.ok(button.top >= geometry.tabs.top - 1 && button.bottom <= geometry.tabs.bottom + 1, `${state}: ${button.id} fits vertically in the tab row`);
+    assert.ok(button.left >= geometry.tabs.left - 1 && button.right <= geometry.tabs.right + 1, `${state}: ${button.id} fits horizontally in the tab row`);
+  }
+}
+
 const waitForReady = (page) =>
   page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
 
@@ -195,17 +219,21 @@ describe('playground', () => {
     it(`generates the example on load (${name})`, async () => {
       const { context, page, problems } = await openPlayground({ viewport, colorScheme });
       await waitForOutput(page);
+      await assertInputTabGeometry(page, name);
       // The page opens on the overview, after the steps of getting ready.
       assert.deepEqual(await page.$$eval('#steps li', (items) => items.map((item) => item.dataset.state)), ['done', 'done', 'active']);
       assert.equal(await page.getAttribute('#view-overview', 'aria-selected'), 'true');
-      assert.match(await page.textContent('#view'), /mod orbit/);
+      assert.equal(await page.inputValue('#example'), 'greeting');
+      assert.equal(await page.inputValue('#source-module'), 'greeting');
+      assert.equal(await page.getAttribute('#example-guide', 'data-example'), 'greeting');
+      assert.match(await page.textContent('#view'), /greet_builder/);
       assert.match(await page.textContent('#stats'), /\d+ functions? · \d+ class(es)? · .* lines of Rust · \d+(?:,\d{3})* ms/);
       assert.equal(await page.isVisible('#view-types'), true, 'the type map offers itself');
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       assert.ok(overflow <= 0, `page overflows by ${overflow}px`);
       await shot(page, name, name === 'mobile');
       await page.click('#view-crate');
-      assert.match(await page.textContent('#code-text'), /pub mod orbit \{/);
+      assert.match(await page.textContent('#code-text'), /pub mod greeting \{/);
       assert.equal(await page.locator('#files [role="tab"]').count(), 6);
       assert.equal(await page.getAttribute('#files [role="tab"][aria-selected="true"]', 'data-path'), 'src/bindings.rs');
       assert.deepEqual(problems, []);
@@ -226,13 +254,16 @@ describe('playground', () => {
         };
         return {
           columns: box('#editor').top < box('#code-wrap').bottom && box('#editor').right <= box('#code-wrap').left,
+          stacked: box('#editor').bottom <= box('#code-wrap').top,
           source: box('#editor').bottom <= box('.options').top,
           run: box('.run').bottom <= box('.foot').top,
           code: box('#code-wrap').bottom <= box('#stats').top,
           tabs: fits('.tabs') && fits('#views'),
         };
       });
-      assert.deepEqual(layout, { columns: true, source: true, run: true, code: true, tabs: true });
+      assert.equal(layout.columns, viewport.width > 850, 'the editor and output columns reflow at the narrow breakpoint');
+      assert.equal(layout.stacked, viewport.width <= 850, 'the stacked editor and output do not overlap');
+      assert.deepEqual({ source: layout.source, run: layout.run, code: layout.code, tabs: layout.tabs }, { source: true, run: true, code: true, tabs: true });
       await shot(page, `short-${viewport.width}`, true);
       // Open options leave the source its height; the input pane scrolls instead,
       // with the run controls kept in view.
@@ -380,8 +411,190 @@ describe('playground', () => {
     await context.close();
   });
 
-  it('does not replace input edited while a preset is loading', async () => {
+  it('guides each example through its real API experiment and confirmed reset', async () => {
     const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await page.click('#view-crate');
+    const examples = [
+      ['greeting', 'greet_many', /pub fn greet_many\b/, true],
+      ['shapes', 'Rectangle', /pub struct Rectangle\b/, false],
+      ['palette', 'is_warm', /pub fn is_warm\b/, false],
+      ['inventory', 'affordable', /pub fn affordable\b/, false],
+      ['orbit', 'low_earth_orbit', /pub fn low_earth_orbit\b/, false],
+    ];
+    const experimentGuideStates = [];
+    const resetOptionFailures = [];
+    const appliedGeometryFailures = [];
+
+    for (const [name, item, rustItem, callBuilders] of examples) {
+      if (await page.inputValue('#example') !== name) {
+        const currentName = await page.inputValue('#source-module');
+        const fixture = currentName ? readFileSync(join(site, 'examples', `${currentName}.py`), 'utf8') : '';
+        const pristine = await page.inputValue('#source') === fixture;
+        if (pristine) await page.selectOption('#example', name);
+        else await triggerWithDialog(page, 'accept', () => page.selectOption('#example', name));
+        await page.waitForFunction((module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
+        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+      }
+      const guide = page.locator('#example-guide');
+      assert.equal(await guide.getAttribute('data-example'), name);
+      assert.ok((await page.textContent('#example-description')).trim().length > 20, `${name} has readable guidance`);
+      assert.ok((await page.locator('#example-concepts').textContent()).trim().length > 0, `${name} names its concepts`);
+      assert.ok((await page.textContent('#example-experiment')).trim().length > 0, `${name} labels its experiment`);
+      assert.ok((await page.textContent('#example-experiment-description')).trim().length > 20, `${name} explains its experiment`);
+      assert.match(await page.textContent('#example-state'), /original example/i);
+      const fixture = await page.inputValue('#source');
+      const optionDefaults = await page.isChecked('[data-option="call_builders"]');
+      assert.equal(optionDefaults, callBuilders, `${name} loads its fixture options`);
+      assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), false, `${name} disables submodule traversal`);
+      const resultAction = page.locator('#example-result');
+      assert.equal(await resultAction.count(), 1, 'the guide has one result action');
+      assert.ok(await resultAction.isHidden() || await resultAction.isDisabled(), `${name} has no result action before its experiment`);
+
+      if (name === 'greeting') {
+        await page.focus('#source-module');
+        await tabTo(page, '#example-experiment');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'example-experiment');
+        await page.keyboard.press('Enter');
+      } else {
+        await page.click('#example-experiment');
+      }
+      assert.match(await page.inputValue('#source'), new RegExp(`(?:def|class) ${item}\\b`), `${name} experiment appends its Python item`);
+      try {
+        await page.waitForFunction((pattern) => new RegExp(pattern).test(document.getElementById('code-text').textContent), rustItem.source, { timeout: 10_000 });
+      } catch (error) {
+        const state = await page.evaluate(() => ({
+          status: document.getElementById('status').dataset.state,
+          module: document.getElementById('source-module').value,
+          stale: !document.getElementById('stale').hidden,
+          message: document.getElementById('message').textContent,
+          rust: document.getElementById('code-text').textContent.slice(0, 160),
+        }));
+        assert.fail(`${name} experiment did not generate ${item}: ${error.message}; state=${JSON.stringify(state)}`);
+      }
+      await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready');
+      assert.match(await page.inputValue('#source'), new RegExp(`(?:def|class) ${item}\\b`), `${name} experiment changes Python`);
+      assert.match(await page.textContent('#code-text'), rustItem, `${name} experiment changes generated Rust`);
+      const experimentState = await page.textContent('#example-state');
+      assert.match(experimentState, /experiment/i);
+      experimentGuideStates.push(`${name}: ${experimentState}`);
+      assert.equal(await resultAction.isVisible(), true, `${name} exposes its fresh Rust result`);
+      assert.equal(await resultAction.isDisabled(), false, `${name} result action is enabled`);
+      assert.match(await resultAction.textContent(), new RegExp(`View ${item} in Rust`, 'i'));
+      if (name === 'greeting') {
+        await page.focus('#source-module');
+        await tabTo(page, '#example-result');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'example-result');
+        await page.keyboard.press('Enter');
+      } else {
+        await resultAction.click();
+      }
+      await page.waitForSelector('#line-mark:not([hidden])');
+      assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/bindings.rs');
+      const lineTitle = await page.getAttribute('#toolbar-note button', 'title');
+      assert.match(lineTitle, new RegExp(`^${item}, line \\d+$`));
+      const line = Number(lineTitle.match(/line (\d+)$/)[1]);
+      assert.match((await page.textContent('#code-text')).split('\n')[line - 1], rustItem, `${name} action opens its exact generated item`);
+      if (name === 'greeting') {
+        await page.click('#toolbar-note button');
+        await page.click('#files [data-path="greeting.py"]');
+        await resultAction.click();
+        await page.waitForSelector('#line-mark:not([hidden])');
+        assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/bindings.rs');
+        await page.click('#toolbar-note button');
+        assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'greeting.py', 'Back restores the prior Python file');
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.path), 'greeting.py', 'Back restores focus to the prior file tab');
+        assert.match(await page.textContent('#code-text'), /def greet\(/);
+        await page.click('#view-crate');
+      }
+      const experimented = await page.inputValue('#source');
+      assert.equal(await page.isDisabled('#example-experiment'), true, `${name} experiment is unavailable after applying it`);
+      assert.equal(await page.inputValue('#source'), experimented, `${name} experiment does not append twice`);
+      if (name === 'greeting') {
+        const sharedExperiment = page.url();
+        await page.goto('about:blank');
+        await page.goto(sharedExperiment);
+        await waitForOutput(page);
+        assert.equal(await page.inputValue('#source'), experimented, 'the shared experiment restores its source');
+        assert.equal(await page.getAttribute('#example-guide', 'data-example'), 'greeting', 'the shared experiment restores its guide');
+        assert.equal(await page.isDisabled('#example-reset'), false, 'the shared experiment keeps its reset action');
+        assert.equal(await resultAction.isVisible(), true, 'the shared experiment exposes its matching Rust result');
+        await page.click('#view-crate');
+        try {
+          await assertInputTabGeometry(page, 'applied experiment');
+        } catch (error) {
+          appliedGeometryFailures.push(error.message);
+        }
+      }
+
+      if (name === 'greeting') {
+        await shot(page, 'guide-experiment-desktop-light', true);
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await shot(page, 'guide-experiment-desktop-dark', true);
+        await page.setViewportSize({ width: 320, height: 844 });
+        assert.equal(await page.isVisible('#example-guide'), true, 'the guide remains available on mobile');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the experiment guide fits at 320px');
+        await shot(page, 'guide-experiment-mobile-320', true);
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.emulateMedia({ colorScheme: 'light' });
+
+        await page.click('#options summary');
+        await page.uncheck('[data-option="generate_functions"]');
+        try {
+          await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && !document.getElementById('code-text').textContent.includes('pub fn greet_many'), null, { timeout: 10_000 });
+        } catch (error) {
+          const state = await page.evaluate(() => ({
+            status: document.getElementById('status').dataset.state,
+            stale: !document.getElementById('stale').hidden,
+            functions: document.querySelector('[data-option="generate_functions"]').checked,
+            message: document.getElementById('message').textContent,
+            code: document.getElementById('code-text').textContent.slice(-600),
+          }));
+          assert.fail(`function-off output did not settle: ${error.message}; state=${JSON.stringify(state)}`);
+        }
+        assert.ok(await resultAction.isHidden() || await resultAction.isDisabled(), 'omitted Rust items have no result action');
+        assert.doesNotMatch(await page.textContent('#example-state'), /generated Rust includes greet_many/i);
+        await page.check('[data-option="generate_functions"]');
+        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn greet_many'));
+        assert.equal(await resultAction.isVisible(), true, 'a fresh result restores the matching action');
+        await page.click('#options summary');
+
+        await page.click('#options summary');
+        await page.uncheck('[data-option="call_builders"]');
+        await page.click('#generate');
+        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+        await page.click('#options summary');
+
+        await page.uncheck('#live');
+        const custom = `${experimented}\n# visitor edit\n`;
+        await page.fill('#source', custom);
+        assert.match(await page.textContent('#example-state'), /modified/i);
+        assert.equal(await page.isVisible('#stale'), true, 'Live off leaves experiment output stale after edits');
+        assert.ok(await resultAction.isHidden() || await resultAction.isDisabled(), 'stale output has no result action');
+        await triggerWithDialog(page, 'dismiss', () => page.click('#example-reset'));
+        assert.equal(await page.inputValue('#source'), custom, 'cancelled reset preserves custom source');
+        assert.equal(await page.isVisible('#stale'), true, 'cancelled reset keeps the edited result stale');
+        await triggerWithDialog(page, 'accept', () => page.click('#example-reset'));
+        await page.waitForFunction((expected) => document.getElementById('source').value === expected, fixture);
+        assert.equal(await page.inputValue('#source'), fixture, 'confirmed reset restores the selected fixture');
+        if (await page.isChecked('[data-option="call_builders"]') !== callBuilders) resetOptionFailures.push(name);
+        if (await page.isChecked('[data-option="traverse_submodules"]') !== false) resetOptionFailures.push(`${name}:traverse_submodules`);
+        await page.click('#generate');
+        await page.waitForFunction(() => document.getElementById('stale').hidden);
+        await page.check('#live');
+      }
+    }
+    assert.deepEqual({
+      pendingGuideStates: experimentGuideStates.filter((state) => /generating/i.test(state)),
+      resetOptionFailures,
+      appliedGeometryFailures,
+    }, { pendingGuideStates: [], resetOptionFailures: [], appliedGeometryFailures: [] }, 'completed generation clears guide status, reset restores preset options, and applied tabs fit');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('does not replace input edited while a preset is loading', async () => {
+    const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
     await waitForOutput(page);
     await page.click('#view-crate');
     await page.uncheck('#live');
@@ -422,6 +635,60 @@ describe('playground', () => {
     }
   });
 
+  it('keeps the latest example controls disabled while an older load finishes first', async () => {
+    const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await page.uncheck('#live');
+    let releaseShapes;
+    let releasePalette;
+    let shapeStarted;
+    let paletteStarted;
+    const shapeGate = new Promise((resolve) => { releaseShapes = resolve; });
+    const paletteGate = new Promise((resolve) => { releasePalette = resolve; });
+    const shapesIntercepted = new Promise((resolve) => { shapeStarted = resolve; });
+    const paletteIntercepted = new Promise((resolve) => { paletteStarted = resolve; });
+    const shapesResponse = page.waitForResponse('**/examples/shapes.py');
+    const paletteResponse = page.waitForResponse('**/examples/palette.py');
+    await page.route('**/examples/shapes.py', async (route) => {
+      shapeStarted();
+      await shapeGate;
+      await route.continue();
+    });
+    await page.route('**/examples/palette.py', async (route) => {
+      paletteStarted();
+      await paletteGate;
+      await route.continue();
+    });
+
+    try {
+      await page.selectOption('#example', 'shapes');
+      await shapesIntercepted;
+      await page.selectOption('#example', 'palette');
+      await paletteIntercepted;
+      assert.equal(await page.inputValue('#example'), 'palette');
+      releaseShapes();
+      await shapesResponse;
+      await page.waitForTimeout(50);
+      assert.equal(await page.inputValue('#example'), 'palette', 'the older response cannot replace the latest selection');
+      assert.equal(await page.inputValue('#source-module'), 'greeting', 'the older response cannot replace current source');
+      assert.equal(await page.isDisabled('#example-experiment'), true, 'the experiment stays disabled while the latest preset is loading');
+      assert.equal(await page.isDisabled('#example-reset'), true, 'reset stays disabled while the latest preset is loading');
+
+      releasePalette();
+      await paletteResponse;
+      await page.waitForFunction(() => document.getElementById('source-module').value === 'palette' && document.getElementById('example-guide').dataset.example === 'palette');
+      await page.waitForFunction(() => !document.getElementById('example-experiment').disabled);
+      assert.equal(await page.isChecked('#live'), false);
+      assert.equal(await page.isDisabled('#example-experiment'), false, 'the current example becomes actionable after its load completes');
+      assert.equal(await page.isDisabled('#example-reset'), true, 'the current pristine fixture does not need reset');
+      assert.deepEqual(problems, []);
+    } finally {
+      releaseShapes();
+      releasePalette();
+      await context.close();
+    }
+  });
+
   it('keeps mid-flight edits and options stale until the next generation', async () => {
     const { context, page, problems } = await openPlayground();
     await waitForOutput(page);
@@ -452,7 +719,12 @@ describe('playground', () => {
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn changed_midflight') && document.getElementById('stale').hidden);
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
     assert.doesNotMatch(await page.textContent('#code-text'), /\/\/\/ The latest user input\./);
-    await page.waitForURL(/#name=changed_midflight&z=[\w-]+&opt=no-generate_docs$/);
+    await page.waitForFunction(() => {
+      const hash = new URLSearchParams(location.hash.slice(1));
+      return hash.get('name') === 'changed_midflight' && hash.has('z') && hash.has('opt');
+    });
+    const shared = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.deepEqual(new Set(shared.opt.split(',')), new Set(['no-generate_docs', 'no-traverse_submodules', 'call_builders']));
     assert.deepEqual(problems, []);
     await context.close();
   });
@@ -534,7 +806,12 @@ describe('playground', () => {
       assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
       assert.match(await page.textContent('#code-text'), /greet_builder/);
       if (failure === 'request failure') {
-        assert.deepEqual(problems, ['error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)']);
+        const expectedProblems = {
+          chromium: ['error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)'],
+          firefox: [],
+          webkit: ['error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)'],
+        }[ENGINE];
+        assert.deepEqual(problems, expectedProblems);
       } else {
         assert.deepEqual(problems, []);
       }
@@ -542,9 +819,9 @@ describe('playground', () => {
     });
   }
 
-  for (const [failure, pattern, failResponse] of [
-    ['CDN request', 'https://cdn.jsdelivr.net/pyodide/**', null],
-    ['generator wheel request', null, { status: 503, body: 'temporarily unavailable' }],
+  for (const [failure, failResponse] of [
+    ['CDN request', null],
+    ['generator wheel request', { status: 503, body: 'temporarily unavailable' }],
   ]) {
     it(`retries after a ${failure} failure and generates the preserved edits`, async () => {
       const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
@@ -552,13 +829,16 @@ describe('playground', () => {
       const problems = recordProblems(page);
       let blocked = false;
       let attempts = 0;
+      const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
       const selectedPattern = failure === 'generator wheel request'
-        ? new URL(JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8')).wheel, `${origin}${ROUTE}`).href
-        : pattern;
+        ? new URL(config.wheel, `${origin}${ROUTE}`).href
+        : new URL('pyodide.mjs', config.pyodide_url).href;
+      let blockedRequest;
       await page.route(selectedPattern, async (route) => {
         attempts += 1;
         if (!blocked) {
           blocked = true;
+          blockedRequest = route.request().url();
           if (failResponse) await route.fulfill(failResponse);
           else await route.abort();
         } else {
@@ -590,8 +870,21 @@ describe('playground', () => {
       assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
       assert.match(await page.textContent('#code-text'), /pub fn recovered_again/);
       assert.match(await page.textContent('#code-text'), /Returns the edited value again/);
+      assert.equal(blocked, true, 'the intended startup request was intercepted');
+      assert.equal(blockedRequest, selectedPattern, 'the exact configured request was intercepted');
       assert.ok(attempts >= 2, `expected the blocked request and its retry; saw ${attempts}`);
-      assert.deepEqual(problems, []);
+      const expectedProblems = failure === 'CDN request'
+        ? {
+          chromium: [],
+          firefox: [`error: [JavaScript Error: "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at ${blockedRequest}. (Reason: CORS request did not succeed). Status code: (null)."]`],
+          webkit: [],
+        }[ENGINE]
+        : {
+          chromium: [],
+          firefox: [],
+          webkit: ["error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)"],
+        }[ENGINE];
+      assert.deepEqual(problems, expectedProblems);
       await context.close();
     });
   }
@@ -617,6 +910,9 @@ describe('playground', () => {
     assert.equal(await page.isVisible('#source-error'), true, 'the editor marks the line');
     assert.equal(await page.isVisible('#empty'), true, 'a failed run clears the old output');
     assert.equal(await page.isDisabled('#copy'), true);
+    const failedResultAction = page.locator('#example-result');
+    assert.equal(await failedResultAction.count(), 1, 'the guide keeps its result action available');
+    assert.ok(await failedResultAction.isHidden() || await failedResultAction.isDisabled(), 'failed generation cannot expose an old Rust item');
     // The message points at the line in the pasted code.
     await page.click('#message button');
     assert.equal(
@@ -645,6 +941,10 @@ describe('playground', () => {
     await page.waitForSelector('#message:not([hidden])');
     assert.equal(await page.textContent('#message'), "ModuleNotFoundError: No module named 'does_not_exist'");
     await page.fill('#modules', 'xml');
+    await page.click('#options summary');
+    await page.check('[data-option="traverse_submodules"]');
+    await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+    await page.click('#options summary');
     await page.keyboard.press('Control+Enter');
     await page.waitForSelector('#warnings:not([hidden])', { timeout: READY_TIMEOUT });
     assert.match(await page.textContent('#warnings'), /^\d+ warnings?( · incomplete)?$/);
@@ -667,11 +967,15 @@ describe('playground', () => {
     await page.click('#tab-module');
     await page.click('.chip[data-modules="json"]');
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod json'));
-    assert.match(page.url(), /#modules=json$/);
+    const shared = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.equal(shared.modules, 'json');
+    assert.deepEqual(new Set(shared.opt.split(',')), new Set(['no-traverse_submodules', 'call_builders']));
     await page.reload();
     await waitForOutput(page);
     await page.click('#view-crate');
     assert.equal(await page.getAttribute('#tab-module', 'aria-selected'), 'true');
+    assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), false);
+    assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
     assert.match(await page.textContent('#code-text'), /pub mod json \{/);
     assert.deepEqual(problems, []);
     await context.close();
@@ -682,24 +986,33 @@ describe('playground', () => {
     const { context, page, problems } = await openPlayground();
     await waitForOutput(page);
     await page.click('#view-crate');
+    await page.uncheck('#live');
+    await page.click('#options summary');
+    await page.uncheck('[data-option="generate_docs"]');
     await page.fill('#source', source);
     await page.fill('#source-module', 'optics');
     await page.click('#generate');
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod optics'));
-    await page.waitForURL(/#name=optics&z=[\w-]+$/);
+    await page.waitForFunction(() => {
+      const hash = new URLSearchParams(location.hash.slice(1));
+      return hash.get('name') === 'optics' && hash.has('z') && hash.has('opt');
+    });
+    const shared = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.deepEqual(new Set(shared.opt.split(',')), new Set(['no-generate_docs', 'no-traverse_submodules', 'call_builders']));
     const link = page.url();
     await page.goto('about:blank');
     await page.goto(link);
     await waitForOutput(page);
     await page.click('#view-crate');
     assert.equal(await page.inputValue('#source'), source);
+    assert.equal(await page.isChecked('[data-option="generate_docs"]'), false, 'the share link preserves changed options with custom source');
     assert.match(await page.textContent('#code-text'), /Returns 1 Å\./);
     assert.deepEqual(problems, []);
     await context.close();
   });
 
   it('copies the file and downloads a crate that unpacks', async () => {
-    const { context, page, problems } = await openPlayground();
+    const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
     // Only Chromium lets a test grant clipboard access; elsewhere the page falls
     // back to selecting the text, which the button says.
     if (ENGINE === 'chromium') await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
@@ -802,15 +1115,15 @@ describe('playground', () => {
     await page.waitForFunction(() => document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn fresh_download'));
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
     const [download] = await Promise.all([page.waitForEvent('download'), page.click('#download')]);
-    assert.equal(download.suggestedFilename(), 'orbit_bindings.zip');
+    assert.equal(download.suggestedFilename(), 'greeting_bindings.zip');
     const zip = join(scratch, 'fresh_download_bindings.zip');
     await download.saveAs(zip);
     const bytes = readFileSync(zip);
-    const freshBindings = zipFile(bytes, 'orbit_bindings/src/bindings.rs');
-    const freshPython = zipFile(bytes, 'orbit_bindings/orbit.py');
+    const freshBindings = zipFile(bytes, 'greeting_bindings/src/bindings.rs');
+    const freshPython = zipFile(bytes, 'greeting_bindings/greeting.py');
     assert.deepEqual(
       zipEntries(bytes),
-      ['.gitignore', 'Cargo.toml', 'README.md', 'orbit.py', 'src/bindings.rs', 'src/main.rs'].map((path) => `orbit_bindings/${path}`),
+      ['.gitignore', 'Cargo.toml', 'README.md', 'greeting.py', 'src/bindings.rs', 'src/main.rs'].map((path) => `greeting_bindings/${path}`),
     );
     assert.match(freshBindings, /pub fn fresh_download/);
     assert.doesNotMatch(freshBindings, /pub fn period/);
@@ -975,7 +1288,7 @@ describe('playground', () => {
 
       releaseRequest();
       await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
-      assert.match(await frame.textContent('#view'), /mod orbit/);
+      assert.match(await frame.textContent('#view'), /mod greeting/);
       assert.deepEqual(await page.evaluate(() => window.messages.map((item) => item.type)), ['wasm-demo-ready']);
       assert.deepEqual(problems, []);
     } finally {
@@ -985,20 +1298,24 @@ describe('playground', () => {
   });
 
   it('offers the generator options and keeps them in the link', async () => {
-    const { context, page, problems } = await openPlayground();
+    const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
     await waitForOutput(page);
     await page.click('#view-crate');
     const checked = (key) => page.isChecked(`[data-option="${key}"]`);
     assert.equal(await checked('generate_docs'), true);
     assert.equal(await checked('include_private'), false);
     assert.equal(await checked('call_builders'), false);
-    assert.equal(await page.textContent('#options-changed'), '');
+    const baselineChanged = await page.textContent('#options-changed');
+    assert.equal(baselineChanged, '1 changed', 'Orbit preset records its nondefault traversal option');
     // A changed option generates again by itself.
     await page.click('#options summary');
     await page.uncheck('[data-option="generate_docs"]');
     await page.waitForFunction(() => !document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
-    assert.equal(await page.textContent('#options-changed'), '1 changed');
-    await page.waitForURL(/#example=orbit&opt=no-generate_docs$/);
+    assert.equal(await page.textContent('#options-changed'), '2 changed');
+    await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get('opt')?.includes('no-generate_docs'));
+    const optionHash = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.equal(optionHash.example, 'orbit');
+    assert.deepEqual(new Set(optionHash.opt.split(',')), new Set(['no-generate_docs', 'no-traverse_submodules']));
     await page.reload();
     await waitForOutput(page);
     await page.click('#view-crate');
@@ -1011,7 +1328,7 @@ describe('playground', () => {
     await page.click('#options summary');
     await page.click('#options-reset');
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
-    assert.equal(await page.textContent('#options-changed'), '');
+    assert.equal(await page.textContent('#options-changed'), '', 'reset returns to generator defaults');
     assert.deepEqual(problems, []);
     await context.close();
   });
@@ -1049,13 +1366,18 @@ describe('playground', () => {
   });
 
   it('generates while the code is edited and keeps the last good output', async () => {
-    const { context, page, problems } = await openPlayground();
+    const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
     await waitForOutput(page);
     await page.click('#view-crate');
     const source = await page.inputValue('#source');
     await page.fill('#source', `${source}\n\ndef extra(n: int) -> list[int]:\n    return list(range(n))\n`);
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn extra'));
-    await page.waitForURL(/#name=orbit&z=[\w-]+$/);
+    await page.waitForFunction(() => {
+      const hash = new URLSearchParams(location.hash.slice(1));
+      return hash.get('name') === 'orbit' && hash.has('z') && hash.has('opt');
+    });
+    const editedShare = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.deepEqual(new Set(editedShare.opt.split(',')), new Set(['no-traverse_submodules']));
     assert.equal(await page.inputValue('#example'), '', 'edited code is no longer the example');
     await page.fill('#source', `${await page.inputValue('#source')}def broken(:\n`);
     await page.waitForSelector('#stale:not([hidden])');
@@ -1104,7 +1426,7 @@ describe('playground', () => {
   });
 
   it('pairs each Python item with its Rust in the overview', async () => {
-    const { context, page, problems } = await openPlayground();
+    const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
     await waitForOutput(page);
     const rows = page.locator('#view .api-row');
     const row = (text) => rows.filter({ hasText: text }).first();
@@ -1171,7 +1493,10 @@ describe('playground', () => {
       timeout: READY_TIMEOUT,
     });
     assert.match(await page.textContent('#installed-title'), /^attrs \d+\.\d+\.\d+: modules to bind$/);
-    assert.match(page.url(), /#package=attrs&modules=attr$/);
+    const packageShare = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+    assert.equal(packageShare.package, 'attrs');
+    assert.equal(packageShare.modules, 'attr');
+    assert.deepEqual(new Set(packageShare.opt.split(',')), new Set(['no-traverse_submodules', 'call_builders']));
     await shot(page, 'pypi');
 
     await page.fill('#requirement', 'pyyaml-include==0.0.0');

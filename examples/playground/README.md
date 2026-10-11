@@ -22,7 +22,8 @@ release checks stay unchanged.
 | [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. Cancelling terminates the worker and starts a new one; Python cannot be interrupted otherwise without cross-origin isolation, which a static host cannot provide. |
 | [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust and Python. All submitted, generated, and docstring text is rendered as text, never as HTML. |
 | [`site/theme.js`](site/theme.js) | Picks the light or dark theme before the page paints: the theme of a same-origin embedding page when it sets `data-theme`, otherwise the system's. |
-| [`site/examples/`](site/examples) | The examples: `orbit` (shown on first load), `shapes` (inheritance), `palette` (enums), `inventory` (dataclasses and containers), and `greeting` (optional arguments, with call builders). |
+| [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, and Python experiments. Each experiment extends its unchanged fixture and generates a new API through the same worker as visitor edits. |
+| [`site/examples/`](site/examples) | The live examples: `greeting` (shown on first load, functions and optional arguments), `shapes` (inheritance), `palette` (enums), `inventory` (dataclasses and containers), and `orbit` (properties and constants). |
 
 The page offers the generator's options (what to generate, the scope, and the
 shape of the Rust API) with their defaults from the generator itself, and
@@ -84,22 +85,42 @@ before downloading.
 
 ## Build
 
-### Curated examples contract
+### Interactive examples and reference contract
 
-The static curated examples page beside the live playground is the first visit.
-It uses the `greeting`, `shapes`, and `palette` Python fixtures and the
-real native generator, with the same pinned Python 3.14.2/PyO3 toolchain as the
-browser corpus. Each example shows its source, complete generated Rust, a Rust
-call that the native starter executes and asserts, generation options, provenance,
-and limitations. Output is labeled precomputed; static examples do not execute
-visitor input. The selected example's prominent live action carries its source
-and generation options into the live playground, including Greeting's
-call-builder option.
+The interactive playground is the main experience and first visit. Each of its
+five examples pairs a short explanation with a concrete experiment that edits
+Python and changes the generated API. Experiments apply to unchanged matching
+fixtures only; edited input stays under the visitor's control. An explicit
+reset restores the example, with confirmation before replacing custom code.
+Each example selects its own Call builders setting and disables submodule
+traversal; reset restores those preset keys without overwriting option changes
+made while an example is loading. Other generator options stay under the
+visitor's control.
+With Live off, edits and experiments mark previous output stale until the
+visitor chooses Generate Rust. Startup, retry, and asynchronous example loads
+preserve intervening edits and option changes. Example guidance is not another
+generation backend: all live output still comes from the real browser worker.
+After an experiment generates fresh output, its result action opens the new
+item in the Rust bindings. Stale or failed output cannot enable that action.
+Shared links to an exact catalog experiment recover its guide and reset action;
+other custom source stays unclassified and is never replaced to match an example.
 
-The site-root page redirects to `/pyo3_bindgen/playground/curated/`.
-`/pyo3_bindgen/playground/` remains the direct live route for returning visitors,
-shared fragments, and same-origin embeds. The curated browser test checks the
-root redirect when `PLAYGROUND_PAGES_ROOT` points to a staged Pages directory.
+The static curated page is a secondary precomputed reference and optional
+fallback. It bundles the `greeting`, `shapes`, and `palette` Python fixtures, generated
+bindings, and runnable starters built with the real native generator and pinned
+Python 3.14.2/PyO3 0.29.2 toolchain. Each starter executes and asserts its example
+call without needing the generator. The page shows each example's source,
+complete generated Rust, generation options, provenance, and limitations. Output
+is labeled precomputed; static examples do not execute visitor input. Exact
+regeneration requires the matching generator release or its source to be
+available. The selected example's prominent live action carries its source and
+generation options into the live playground, including Greeting's call-builder
+option.
+
+The site-root page redirects to `/pyo3_bindgen/playground/`, preserving its
+query and URL fragment. The live route remains valid for shared links and
+same-origin embeds. The browser tests check the root redirect and state
+restoration when `PLAYGROUND_PAGES_ROOT` points to a staged Pages directory.
 The workflow copies `site/root.html` to `pages/index.html` and sets this variable
 before running that test. Curated examples and downloads remain usable when the
 Pyodide CDN is unavailable. Both pages share a type scale, controls, focus
@@ -126,8 +147,8 @@ Fresh builds must reproduce the same files and archive bytes. CI compiles and ru
 every consumer with `--locked` and asserts a binding-call result, then the existing
 headless harness checks the static page, keyboard access, downloads, console
 errors, and fixed desktop/mobile captures. Build output stays under the existing
-site target or a caller-selected system temporary directory. Deployment uses
-the Pages workflow.
+site target or a caller-selected system temporary directory. Deployment is
+separate from the build and qualification checks.
 
 ### Browser build
 
@@ -206,11 +227,16 @@ each starter with `--locked`, and compares both manifests and archive bytes.
   and drives it with `playwright-core`: the Chromium build from
   `npx playwright-core install chromium-headless-shell`, the Chrome executable in
   `PLAYGROUND_BROWSER`, or Firefox/WebKit via `PLAYGROUND_ENGINE`. It fails on
-  console errors and warnings (except Firefox's deprecation warning for Pyodide's
-  WebAssembly exception handling) and saves screenshots in `PLAYGROUND_EVIDENCE`
-  (default: a temporary directory). Responsive reflow tests use narrower
-  viewport widths. A separate Chromium check measures actual 200% browser zoom
-  when the browser exposes it; it reports zoom as unavailable otherwise.
+  unexpected console errors, warnings, and page errors, except Firefox's upstream
+  deprecation warning for Pyodide's WebAssembly exception handling. Intentional
+  failure and recovery cases assert their expected browser diagnostics:
+  for example, Firefox can report CORS for an
+  aborted CDN request, while WebKit reports the deliberate wheel 503. These
+  expectations are scoped to those cases; they do not suppress other failures.
+  The suite saves screenshots in `PLAYGROUND_EVIDENCE` (default: a temporary
+  directory). Responsive reflow tests use narrower viewport widths. A separate
+  Chromium check measures actual 200% browser zoom when the browser exposes it;
+  it reports zoom as unavailable otherwise.
 
 In CI, when `google-chrome` is absent, the pinned Playwright browser installer
 runs with `scripts/playwright-install-ipv4.cjs` preloaded for that Node process
@@ -240,12 +266,10 @@ and follows the host's `data-theme` attribute.
 ## Deploy
 
 [`.github/workflows/playground.yml`](../../.github/workflows/playground.yml) builds
-the site and runs both suites, with the native comparison and the starter crates,
-whenever the playground or the crates change. When run manually with `deploy`
-checked on `main` of `AndrejOrsula/pyo3_bindgen`, it also publishes the site to
-GitHub Pages at `https://andrejorsula.github.io/pyo3_bindgen/playground/`, with a
-redirect from the site root. Publishing needs the repository's Pages source set to
-GitHub Actions.
+the site and runs the corpus, live UI, and curated suites, with native comparison
+and starter crates, whenever the playground or crates change. Its guarded
+`deploy` path deploys from a manual run with `deploy=true` on public `main`,
+with Pages configured to use GitHub Actions.
 
 Manual runs also accept the boolean `upload_artifacts` input, default `false`.
 Push, pull-request, and default manual runs upload no review artifacts. Set the

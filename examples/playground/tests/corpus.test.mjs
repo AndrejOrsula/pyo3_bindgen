@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -23,6 +23,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
 const fixtures = join(here, 'fixtures');
 const scratch = mkdtempSync(join(tmpdir(), 'pyo3-bindgen-playground-'));
+const catalogFile = existsSync(join(site, 'examples.js'))
+  ? join(site, 'examples.js')
+  : join(here, '..', 'site', 'examples.js');
+const { DEFAULT_EXAMPLE, EXAMPLES } = await import(pathToFileURL(catalogFile).href);
 
 let pyodide;
 let playground;
@@ -30,6 +34,11 @@ let playground;
 let overview;
 
 const example = (name) => readFileSync(join(site, 'examples', `${name}.py`), 'utf8');
+const experiment = (name) => {
+  const entry = EXAMPLES[name];
+  assert.ok(entry, `catalog has ${name}`);
+  return `${example(name).trimEnd()}\n\n${entry.experiment.append}`;
+};
 // The fenced block of a README that follows `marker`.
 const fenced = (text, marker) => text.slice(text.indexOf(marker)).match(/```\w*\n([\s\S]*?)\n```/)[1];
 
@@ -149,6 +158,81 @@ describe('normal', () => {
     assert.doesNotMatch(result.code, /pub mod units/);
     assert.match(result.files['README.md'], /Make `catalog` importable by the Python interpreter that PyO3 uses/);
     assert.doesNotMatch(result.files['README.md'], /standard library|pip install/);
+  });
+});
+
+describe('interactive example experiments', () => {
+  it('keeps the default, examples, options, and base fixtures in the shipping catalog', () => {
+    assert.equal(DEFAULT_EXAMPLE, 'greeting');
+    assert.deepEqual(Object.keys(EXAMPLES), ['greeting', 'shapes', 'palette', 'inventory', 'orbit']);
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(EXAMPLES).map(([name, entry]) => [name, entry.options])),
+      {
+        greeting: { call_builders: true, traverse_submodules: false },
+        shapes: { call_builders: false, traverse_submodules: false },
+        palette: { call_builders: false, traverse_submodules: false },
+        inventory: { call_builders: false, traverse_submodules: false },
+        orbit: { call_builders: false, traverse_submodules: false },
+      },
+    );
+    for (const name of Object.keys(EXAMPLES)) {
+      assert.equal(typeof EXAMPLES[name].experiment.label, 'string', name);
+      assert.ok(EXAMPLES[name].experiment.append.endsWith('\n'), `${name} experiment ends with a newline`);
+      assert.equal(EXAMPLES[name].experiment.item, {
+        greeting: 'greet_many',
+        shapes: 'Rectangle',
+        palette: 'is_warm',
+        inventory: 'affordable',
+        orbit: 'low_earth_orbit',
+      }[name]);
+    }
+    assert.match(example('greeting'), /def greet\(/);
+    assert.match(example('shapes'), /class Shape:/);
+    assert.match(example('palette'), /class Colour\(enum\.Enum\):/);
+    assert.match(example('inventory'), /class Item:/);
+    assert.match(example('orbit'), /class Orbit:/);
+  });
+
+  it('generates all five catalog additions as the expected Rust APIs', () => {
+    const generated = Object.fromEntries(Object.keys(EXAMPLES).map((name) => {
+      const result = generateSource(experiment(name), name, EXAMPLES[name].options);
+      assert.equal(result.report.complete, true, name);
+      return [name, result.code];
+    }));
+
+    assert.match(generated.greeting, /pub fn greet_many</);
+    assert.match(generated.greeting, /p_names: &\[::std::string::String\]/);
+    assert.match(generated.greeting, /PyResult<Vec<::std::string::String>>/);
+
+    assert.match(generated.shapes, /pub struct Rectangle/);
+    assert.match(generated.shapes, /pub struct Shape/);
+    assert.match(generated.shapes, /fn describe\b/, 'inherited Shape method remains available');
+    assert.match(generated.shapes, /fn area\b/);
+
+    assert.match(generated.palette, /pub enum Colour/);
+    assert.match(generated.palette, /pub fn is_warm</);
+    assert.match(generated.palette, /colour: Colour/);
+    assert.match(generated.palette, /PyResult<bool>/);
+
+    assert.match(generated.inventory, /pub struct Item/);
+    assert.match(generated.inventory, /items: &\[Item\]/);
+    assert.match(generated.inventory, /pub fn affordable</);
+    assert.match(generated.inventory, /PyResult<Vec<Item>>/);
+
+    assert.match(generated.orbit, /pub struct Orbit/);
+    assert.match(generated.orbit, /pub fn low_earth_orbit</);
+    assert.match(generated.orbit, /altitude: f64/);
+    assert.match(generated.orbit, /PyResult<Orbit>/);
+  });
+
+  it('treats pasted text as Python source, never JavaScript', () => {
+    const marker = '__pyo3_bindgen_corpus_js_probe';
+    delete globalThis[marker];
+    assert.match(
+      errorOf(() => generateSource(`globalThis.${marker} = true\n`, 'js_probe')),
+      /^RuntimeError: NameError: name 'true' is not defined$/,
+    );
+    assert.equal(globalThis[marker], undefined);
   });
 });
 
@@ -469,6 +553,40 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
       assert.match(run.stdout, new RegExp(`^Python module ready: <module '${name}'`));
     });
   }
+
+  it('compiles every interactive experiment and runs the new list function', () => {
+    const names = Object.keys(EXAMPLES);
+    const results = Object.fromEntries(names.map((name) => [
+      name,
+      generateSource(experiment(name), name, EXAMPLES[name].options),
+    ]));
+    const folder = join(scratch, 'interactive-experiments');
+    mkdirSync(join(folder, 'src'), { recursive: true });
+    writeFileSync(join(folder, 'Cargo.toml'), results.greeting.files['Cargo.toml']);
+    writeFileSync(join(folder, 'src', 'bindings.rs'), names.map((name) => results[name].code).join('\n'));
+    writeFileSync(join(folder, 'src', 'main.rs'), [
+      'include!("bindings.rs");',
+      'fn main() -> pyo3::PyResult<()> {',
+      '    pyo3::Python::attach(|py| {',
+      ...names.map((name) => `        ${name}::pyo3_embed_python_source_code(py)?;`),
+      '        let names = [String::from("Ada"), String::from("Grace")];',
+      '        assert_eq!(',
+      '            greeting::greet_many(py, &names)?,',
+      '            [String::from("Hello, Ada!"), String::from("Hello, Grace!")],',
+      '        );',
+      '        println!("interactive experiments ready");',
+      '        Ok(())',
+      '    })',
+      '}',
+      '',
+    ].join('\n'));
+    const run = spawnSync('cargo', ['run', '--quiet', '--manifest-path', join(folder, 'Cargo.toml')], {
+      env: { ...process.env, CARGO_TARGET_DIR: join(scratch, 'target-interactive'), PYTHONPATH: fixtures },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, 'interactive experiments ready\n');
+  });
 
   // The README's build script, with this checkout's generator in place of the
   // published version, generates the same bindings at build time.

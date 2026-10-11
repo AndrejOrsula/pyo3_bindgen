@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
@@ -63,10 +64,17 @@ function serve(request, response) {
   }
 }
 
+// Firefox deprecates the legacy WebAssembly exception handling that Pyodide's own
+// build still uses; the warning names no defect of this page.
+const UPSTREAM_WARNINGS = [/The WebAssembly exception handling 'try' instruction is deprecated/];
+
 function recordProblems(page) {
   const problems = [];
   page.on('console', (message) => {
-    if (message.type() === 'error' || message.type() === 'warning') problems.push(`${message.type()}: ${message.text()}`);
+    const text = message.text();
+    if (message.type() === 'error' || (message.type() === 'warning' && !UPSTREAM_WARNINGS.some((known) => known.test(text)))) {
+      problems.push(`${message.type()}: ${text}`);
+    }
   });
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
   page.on('requestfailed', (request) => problems.push(`requestfailed: ${request.url()} (${request.failure()?.errorText})`));
@@ -87,11 +95,11 @@ function zipEntries(bytes) {
   return names;
 }
 
-async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light' } = {}) {
+async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light', initialPath = CURATED_ROUTE } = {}) {
   const context = await browser.newContext({ viewport, colorScheme, acceptDownloads: true });
   const page = await context.newPage();
   const problems = recordProblems(page);
-  await page.goto(`${origin}${CURATED_ROUTE}`);
+  await page.goto(`${origin}${initialPath}`);
   return { context, page, problems };
 }
 
@@ -124,6 +132,8 @@ describe('curated examples page', () => {
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
     await page.waitForSelector('#examples:not([hidden])');
     assert.equal(await page.getByText('Precomputed output · no visitor code runs here').count(), 1);
+    assert.equal(await page.locator('.eyebrow').textContent(), 'Precomputed reference');
+    assert.equal(await page.getByRole('link', { name: 'Open interactive editor' }).count(), 1);
     assert.equal(await page.locator('#example-tabs [role="tab"]').count(), 3);
     assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');
     assert.equal(await page.locator('#tab-greeting').textContent(), 'Greeting');
@@ -217,21 +227,56 @@ describe('curated examples page', () => {
     await dark.context.close();
   });
 
-  it('opens curated examples from the staged site root', { skip: !pagesRoot }, async () => {
+  it('opens the live playground with default Greeting from the staged root and generates Rust', { skip: !pagesRoot }, async () => {
     assert.ok(statSync(join(pagesRoot, 'index.html')).isFile(), 'staged root index.html exists');
-    const { context, page, problems } = await openPage();
-    await page.goto(`${origin}/pyo3_bindgen/`);
-    await page.waitForURL(`**${CURATED_ROUTE}`);
-    await page.waitForSelector('#examples:not([hidden])');
-    assert.equal(await page.locator('#example-content h2').textContent(), 'Greeting');
+    const { context, page, problems } = await openPage({ initialPath: '/pyo3_bindgen/?from=default' });
+    await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=default', ROUTE);
+    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    assert.equal(new URL(page.url()).pathname, ROUTE);
+    assert.equal(new URL(page.url()).search, '?from=default');
+    assert.equal(await page.inputValue('#example'), 'greeting');
+    await page.click('#view-crate');
+    assert.match(await page.textContent('#code-text'), /greet_builder/);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('preserves a built-in example and its generation options through the staged root', { skip: !pagesRoot }, async () => {
+    const { context, page, problems } = await openPage({ initialPath: '/pyo3_bindgen/?from=reference#example=shapes&opt=no-traverse_submodules' });
+    await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=reference', ROUTE);
+    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    assert.equal(new URL(page.url()).pathname, ROUTE);
+    assert.equal(new URL(page.url()).search, '?from=reference');
+    assert.equal(await page.inputValue('#example'), 'shapes');
+    assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), false);
+    assert.match(new URL(page.url()).hash, /example=shapes/);
+    assert.match(new URL(page.url()).hash, /no-traverse_submodules/);
+    await page.click('#view-crate');
+    assert.match(await page.textContent('#code-text'), /ShapeMethods/);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('preserves compressed custom source through the staged root', { skip: !pagesRoot }, async () => {
+    const source = 'def routed_custom(value: int) -> int:\n    """Proves root URL source forwarding."""\n    return value + 7\n';
+    const compressed = deflateRawSync(Buffer.from(source)).toString('base64url');
+    const fragment = `name=routed_custom&z=${compressed}&opt=call_builders`;
+    const { context, page, problems } = await openPage({ initialPath: `/pyo3_bindgen/?from=custom#${fragment}` });
+    await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=custom', ROUTE);
+    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    assert.equal(new URL(page.url()).search, '?from=custom');
+    assert.equal(await page.inputValue('#source-module'), 'routed_custom');
+    assert.equal(await page.inputValue('#source'), source);
+    assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
+    await page.click('#view-crate');
+    assert.match(await page.textContent('#code-text'), /pub fn routed_custom/);
     assert.deepEqual(problems, []);
     await context.close();
   });
 
   for (const fragment of ['#example=unknown', '#example=%E0%A4%A']) {
     it(`falls back to Greeting for ${fragment}`, async () => {
-      const { context, page, problems } = await openPage();
-      await page.goto(`${origin}${CURATED_ROUTE}${fragment}`);
+      const { context, page, problems } = await openPage({ initialPath: `${CURATED_ROUTE}${fragment}` });
       await page.waitForSelector('#examples:not([hidden])');
       assert.equal(await page.locator('#example-content h2').textContent(), 'Greeting');
       assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');

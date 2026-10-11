@@ -92,7 +92,7 @@ generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.ar
 
 rm -rf "${output}"
 mkdir -p "${output}/wheels" "${output}/examples" "${output}/curated"
-cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,highlight.js,overview.js,playground.py} "${output}/"
+cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,highlight.js,overview.js,examples.js,playground.py} "${output}/"
 cp "${here}"/site/examples/*.py "${output}/examples/"
 cp "${here}"/site/curated/{index.html,style.css,app.js} "${output}/curated/"
 cp "${work}/curated/examples.json" "${output}/curated/"

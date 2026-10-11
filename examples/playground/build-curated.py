@@ -262,7 +262,9 @@ Run the executable consumer with `cargo run --locked`. It embeds `{ident}.py`, c
 {example['expected_output']}
 ```
 
-Regenerate `src/bindings.rs` from this directory with a native `pyo3_bindgen` executable built against Python {PYTHON_VERSION}:
+This starter runs without the generator. Regeneration requires a matching `pyo3_bindgen` {generator['version']} executable built natively against Python {PYTHON_VERSION}. Obtain the matching release or source from [pyo3_bindgen](https://github.com/AndrejOrsula/pyo3_bindgen) when available; if it is not yet public, keep using the included bindings.
+
+With that executable available, regenerate `src/bindings.rs` from this directory:
 
 ```sh
 PYTHONPATH=. pyo3_bindgen --module-name {ident} {opts} --output src/bindings.rs
