@@ -104,16 +104,19 @@ impl Options {
 /// its size limit, the type-mapping analysis as JSON.
 type Generated = (String, String, Option<String>);
 
-/// Generates once, with analysis when requested; analysis beyond its size limit
-/// is dropped by generating again without it.
+/// Generates from one acquired source snapshot. If bounded analysis output is
+/// too large, ordinary generation reuses that snapshot without analysis.
 fn generate(
     options: &Options,
-    source: impl Fn(Codegen) -> Result<Codegen, PyBindgenError>,
+    source: impl FnOnce(Codegen) -> Result<Codegen, PyBindgenError>,
 ) -> PyResult<Generated> {
+    let codegen = source(options.codegen(options.analysis)?).map_err(error)?;
     if options.analysis {
-        let codegen = source(options.codegen(true)?).map_err(error)?;
         let limit = AnalysisOutputOptions::default().with_max_bytes(MAX_ANALYSIS_BYTES);
-        match codegen.generate_artifact_with_analysis_output(limit) {
+        match codegen
+            .clone()
+            .generate_artifact_with_analysis_output(limit)
+        {
             Ok(output) => {
                 let generated = output.analyzed().generated();
                 let report = report_json(&generated.report)?;
@@ -127,10 +130,7 @@ fn generate(
             Err(failure) => return Err(PyRuntimeError::new_err(failure.to_string())),
         }
     }
-    let generated = source(options.codegen(false)?)
-        .map_err(error)?
-        .generate_artifact_with_report()
-        .map_err(error)?;
+    let generated = codegen.generate_artifact_with_report().map_err(error)?;
     let report = report_json(&generated.report)?;
     Ok((generated.artifact.as_ref().to_owned(), report, None))
 }

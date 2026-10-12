@@ -149,6 +149,7 @@ fn parser_dependencies_and_semantic_policy_errors_precede_generation() {
         ("--precision-reason", "mapped"),
         ("--precision-reason", "EXPLICIT_ANY"),
         ("--precision-reason", "missing_annotation,explicit_any"),
+        ("--precision-reason", "literal_union_unsupported"),
         ("--precision-symbol", "bad..symbol"),
         ("--precision-symbol", "bad?symbol"),
     ] {
@@ -235,6 +236,56 @@ fn precision_without_sidecar_obeys_filters_reasons_and_inclusive_limit() {
         );
     }
     assert!(!dir.join("analysis.json").exists());
+}
+
+#[test]
+fn literal_union_fallback_reasons_are_defaulted_and_cli_selectable() {
+    let dir = fixture();
+    let schema = r#"{"modules":[{"name":"literal_precision","is_package":false,"functions":[
+      {"name":"literal_precision.ambiguous","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[1] | int"}],"return_type":"int"},
+      {"name":"literal_precision.over_limit","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]"}],"return_type":"int"},
+      {"name":"literal_precision.unsupported","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[None]"}],"return_type":"int"}
+    ]}]}"#;
+    fs::write(dir.join("literal-schema.json"), schema).unwrap();
+
+    let default = command(&dir)
+        .args([
+            "--ir",
+            "literal-schema.json",
+            "--literal-unions",
+            "--precision-budget",
+            "0",
+        ])
+        .assert()
+        .code(1);
+    assert!(
+        String::from_utf8_lossy(&default.get_output().stderr)
+            .contains("ERROR[precision_limit_exceeded]")
+    );
+
+    for reason in [
+        "literal_union_ambiguous",
+        "literal_union_limit",
+        "literal_union_unsupported",
+    ] {
+        let selected = command(&dir)
+            .args([
+                "--ir",
+                "literal-schema.json",
+                "--literal-unions",
+                "--precision-budget",
+                "0",
+                "--precision-reason",
+                reason,
+            ])
+            .assert()
+            .code(1);
+        assert!(
+            String::from_utf8_lossy(&selected.get_output().stderr)
+                .contains("ERROR[precision_limit_exceeded]"),
+            "{reason} was not recognized and applied"
+        );
+    }
 }
 
 #[test]

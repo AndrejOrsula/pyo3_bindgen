@@ -607,9 +607,9 @@ impl Codegen {
                 .set_async_normalization(options.async_adapters);
             self.annotation_facts
                 .set_enum_alias_identity(options.enum_alias_identity);
-            self.late_enum_alias_identity |= options.enum_alias_identity;
-            self.late_flag_enum_values |= options.flag_enum_values;
-            self.late_open_enum_values |= options.open_enum_values;
+            self.late_enum_alias_identity = options.enum_alias_identity;
+            self.late_flag_enum_values = options.flag_enum_values;
+            self.late_open_enum_values = options.open_enum_values;
             self.late_nested_classes |=
                 self.generation_options.nested_classes || options.nested_classes;
         } else if self.source_mode == SourceMode::Unset {
@@ -1592,11 +1592,24 @@ impl Codegen {
         mut self,
         policy: EmissionPolicy,
         operation_id_out: Option<&mut Option<String>>,
-        precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
-        analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+        mut precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
+        mut analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
     ) -> Result<crate::emission::EmittedBindings> {
         self.validate_generation_option_timing()?;
-        let mut policy = policy.with_generation_options(self.generation_options.clone());
+        let policy = policy.with_generation_options(self.generation_options.clone());
+        let mut policy = match policy.resolve_precision_for_options() {
+            Ok(policy) => policy,
+            Err(error) => {
+                let failure = crate::analysis::PrecisionFailure::invalid_policy(error);
+                let message = failure.to_string();
+                if let Some(destination) = analysis_failure_out.as_deref_mut() {
+                    *destination = Some(crate::analysis::AnalysisOutputFailure::precision(failure));
+                } else if let Some(destination) = precision_failure_out.as_deref_mut() {
+                    *destination = Some(failure);
+                }
+                return Err(PyBindgenError::CodegenError(message));
+            }
+        };
         let mut enum_value_entries = std::mem::take(&mut self.enum_value_entries);
         if let Some(selection) = &self.selection_request {
             policy = policy.with_selection(selection.clone());
@@ -1753,6 +1766,20 @@ impl Codegen {
                         return Err(PyBindgenError::CodegenError(format!(
                             "requested async metadata is {async_status:?} for the terminal SchemaIr"
                         )));
+                    }
+                    if !async_enabled
+                        && matches!(
+                            async_status,
+                            crate::MetadataStatus::Invalid | crate::MetadataStatus::SchemaMismatch
+                        )
+                    {
+                        self.dependency_diagnostics.push(DomainDiagnostic::warning(
+                            "async_metadata_unconsumed",
+                            "pyo3_bindgen.async",
+                            format!(
+                                "async metadata is {async_status:?} and was not consumed because async adapters are disabled"
+                            ),
+                        ));
                     }
                     if async_enabled && async_status == crate::MetadataStatus::Recognized {
                         async_metadata_facts = metadata.async_facts().cloned();
@@ -3257,20 +3284,34 @@ mod tests {
             .callable("annotation_bindings.Owner.ordinary", CallableKind::Method);
         assert_eq!(ordinary.bindings[0].original, Some(0));
         assert_eq!(ordinary.bindings[0].python_name, "self");
-        for (path, kind) in [
-            ("annotation_bindings.wildcard", CallableKind::Function),
-            ("annotation_bindings.Owner.ambiguous", CallableKind::Method),
-        ] {
-            let replaced = codegen.annotation_facts.callable(path, kind);
-            assert_ne!((replaced.parameters).len(), 0);
-            assert_eq!(replaced.bindings.len(), 2);
-            assert!(
-                replaced
-                    .bindings
-                    .iter()
-                    .all(|binding| binding.original.is_none())
-            );
-        }
+        let wildcard = codegen
+            .annotation_facts
+            .callable("annotation_bindings.wildcard", CallableKind::Function);
+        assert_eq!(wildcard.parameters.len(), 1);
+        assert_eq!(wildcard.parameters[0].python_name, "self");
+        assert_eq!(
+            wildcard.parameters[0].kind,
+            crate::syntax::function::ParameterKind::VarPositional
+        );
+        assert_eq!(
+            wildcard.parameters[0].annotation,
+            AnnotationObservation::Uninspected(UninspectedReason::Variadic)
+        );
+        assert_eq!(wildcard.bindings.len(), 1);
+        assert_eq!(wildcard.bindings[0].original, Some(0));
+        assert_eq!(wildcard.bindings[0].python_name, "self");
+
+        let ambiguous = codegen
+            .annotation_facts
+            .callable("annotation_bindings.Owner.ambiguous", CallableKind::Method);
+        assert_ne!(ambiguous.parameters.len(), 0);
+        assert_eq!(ambiguous.bindings.len(), 2);
+        assert!(
+            ambiguous
+                .bindings
+                .iter()
+                .all(|binding| binding.original.is_none())
+        );
     }
 
     #[test]

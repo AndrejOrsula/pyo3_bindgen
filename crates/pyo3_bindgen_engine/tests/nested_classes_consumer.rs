@@ -513,6 +513,25 @@ fn selected_nested_method_retains_canonical_owners() {
 }
 
 #[test]
+fn selected_nested_typed_property_runs_in_generated_consumer() {
+    let source = "class Outer:\n    class Item:\n        pass\n    class Inner:\n        item: 'Outer.Item | None' = None\n";
+    let selected = Codegen::new(config())
+        .with_generation_options(options())
+        .with_selection(SelectionOptions::new([
+            "nested_property_consumer.Outer.Inner.item",
+        ]))
+        .expect("select nested typed property")
+        .module_from_str(source, "nested_property_consumer")
+        .expect("register nested typed property fixture")
+        .generate_artifact_with_selection()
+        .expect("generate selected nested typed property");
+    let generated = selected.generated().artifact.contents();
+    assert!(generated.contains("ItemClass"), "{generated}");
+    assert!(generated.contains("fn set_item"), "{generated}");
+    run_selected_property_consumer(generated);
+}
+
+#[test]
 fn companion_namespace_is_allocated_after_ordinary_names() {
     let rust = artifact(
         Codegen::new(config())
@@ -693,6 +712,91 @@ fn run_compile_consumer(generated: &str, edition: &str) {
         directory.retain();
         panic!(
             "edition {edition} deduplicated parity artifact failed compilation; retained {}\nstdout:\n{}\nstderr:\n{}",
+            root.display(),
+            output.stdout,
+            output.stderr,
+        );
+    }
+}
+
+fn run_selected_property_consumer(generated: &str) {
+    let mut directory =
+        bounded_consumer::OwnedTempDir::allocate("selected_nested_property_consumer")
+            .expect("allocate selected nested-property consumer directory");
+    let root = directory.path().to_path_buf();
+    fs::create_dir(root.join("src")).expect("create selected consumer source directory");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"selected_nested_property_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\npyo3 = { version = \"=0.29.2\", features = [\"auto-initialize\"] }\n",
+    )
+    .expect("write selected consumer manifest");
+    fs::write(
+        root.join("src/lib.rs"),
+        format!(
+            r#"
+{generated}
+
+#[cfg(test)]
+mod tests {{
+    use super::nested_property_consumer::__nested_classes::Outer::Inner::InnerClassMethods;
+    use super::nested_property_consumer;
+    use pyo3::types::PyAnyMethods;
+
+    #[test]
+    fn selected_property_uses_the_nested_wrapper_type() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            nested_property_consumer::pyo3_embed_python_source_code(py)?;
+            let python_item = py
+                .import("nested_property_consumer")?
+                .getattr("Outer")?
+                .getattr("Item")?
+                .call0()?;
+            let item = super::nested_property_consumer::__nested_classes::Outer::Item::ItemClass::from_py_any(
+                python_item,
+            )?;
+            let python_inner = py
+                .import("nested_property_consumer")?
+                .getattr("Outer")?
+                .getattr("Inner")?
+                .call0()?;
+            let inner = super::nested_property_consumer::__nested_classes::Outer::Inner::InnerClass::from_py_any(
+                python_inner,
+            )?;
+            inner.set_item(py, Some(item.clone_ref(py)))?;
+            let observed = inner.item(py)?.expect("typed property value");
+            assert!(observed.as_any(py).is(item.as_any(py)));
+            inner.set_item(py, None)?;
+            assert!(inner.item(py)?.is_none());
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .expect("write selected consumer source");
+
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command
+        .args(["test", "--offline", "--quiet"])
+        .current_dir(&root)
+        .env_remove("LD_PRELOAD")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_BUILD_JOBS", "2")
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env(
+            "CARGO_TARGET_DIR",
+            std::env::var_os("CARGO_TARGET_DIR")
+                .unwrap_or_else(|| root.join("target").into_os_string()),
+        );
+    let output = directory
+        .run(&mut command, Duration::from_secs(900))
+        .unwrap_or_else(|error| panic!("bounded selected-property consumer failed: {error}"));
+    if !output.status.success() {
+        directory.retain();
+        panic!(
+            "selected nested-property consumer failed; retained {}\nstdout:\n{}\nstderr:\n{}",
             root.display(),
             output.stdout,
             output.stderr,

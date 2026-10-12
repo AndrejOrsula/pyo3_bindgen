@@ -116,10 +116,11 @@ fail without partial stdout. Producers choose ownership conventions.
 
 Invalid requests return exit 2 with `ERROR[invalid_arguments]`. Input I/O failures
 return exit 1 with `ERROR[input_read_failed]` and no response. Response write or
-flush failures return exit 3 with `ERROR[output_publication_uncertain]`; discard
-any partial response. Successful output remains one JSON document followed by a
-newline. The legacy `run_name_plan() -> Result<(), String>` library entry point
-is retained; `run_name_plan_detailed` exposes the typed failure categories.
+flush failures return exit 3 with `ERROR[output_publication_uncertain]`; consumers
+must discard stdout on exit 3 because some or all response bytes may already have
+been written. Successful output remains one JSON document followed by a newline.
+The legacy `run_name_plan() -> Result<(), String>` library entry point is retained;
+`run_name_plan_detailed` exposes the typed failure categories.
 
 ## Report/provenance consumers
 

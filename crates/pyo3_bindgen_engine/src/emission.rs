@@ -318,6 +318,19 @@ impl EmissionPolicy {
         self
     }
 
+    pub(crate) fn resolve_precision_for_options(
+        mut self,
+    ) -> std::result::Result<Self, crate::analysis::PrecisionConfigError> {
+        if let Some(precision) = self.precision.as_deref() {
+            self.precision = Some(std::sync::Arc::new(
+                precision
+                    .clone()
+                    .resolve_for_options(&self.generation_options)?,
+            ));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn generation_options(&self) -> &crate::GenerationOptions {
         &self.generation_options
     }

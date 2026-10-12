@@ -54,6 +54,16 @@ impl TempPackage {
         )
     }
 
+    fn broken_path_iteration() -> Self {
+        Self::with_files(
+            "broken_path_iteration",
+            &[(
+                "__init__.py",
+                "class _BrokenPath:\n    def __iter__(self):\n        raise RuntimeError('intentional __path__ iteration failure')\n\n__path__ = _BrokenPath()\n\ndef direct(value: int) -> int:\n    return value\n",
+            )],
+        )
+    }
+
     fn shadowed() -> Self {
         Self::with_files(
             "shadowed",
@@ -225,6 +235,62 @@ fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
     assert_eq!(best_effort.kind(), PrecisionFailureKind::EmptySelection);
     assert!(!best_effort.report().complete);
     assert!(best_effort.analysis().is_some());
+}
+
+#[test]
+fn root_enumeration_failure_keeps_direct_members_and_respects_discovery_policy() {
+    let _fixture = python_fixture::isolate();
+    let package = TempPackage::broken_path_iteration();
+    package.add_to_sys_path();
+    let root_path = package.name.clone();
+
+    let generated = Codegen::default()
+        .module_name(&package.name)
+        .unwrap()
+        .generate_with_report()
+        .expect("best-effort generation should retain direct package members");
+    let generated_tokens = generated.tokens.to_string();
+    assert!(generated_tokens.contains("fn direct"), "{generated_tokens}");
+    assert!(!generated.report.complete);
+    let failure = generated
+        .report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "discovery_submodule_failed")
+        .expect("enumeration failure must be reported as incomplete discovery");
+    assert_eq!(failure.path.as_deref(), Some(root_path.as_str()));
+    assert!(
+        failure
+            .message
+            .contains("intentional __path__ iteration failure")
+    );
+
+    let strict_failure = Codegen::new(Config::builder().strict_completeness(true).build())
+        .module_name(&package.name)
+        .unwrap()
+        .generate_artifact_with_report()
+        .expect_err("strict completeness must reject a failed package enumeration");
+    assert!(
+        strict_failure
+            .to_string()
+            .contains("strict completeness failed")
+    );
+
+    let no_traverse = Codegen::new(Config::builder().traverse_submodules(false).build())
+        .module_name(&package.name)
+        .unwrap()
+        .generate_with_report()
+        .expect("disabled traversal must not enumerate the package path");
+    let no_traverse_tokens = no_traverse.tokens.to_string();
+    assert!(
+        no_traverse_tokens.contains("fn direct"),
+        "{no_traverse_tokens}"
+    );
+    assert!(no_traverse.report.complete);
+    assert!(!no_traverse.report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "discovery_submodule_failed"
+            && diagnostic.path.as_deref() == Some(root_path.as_str())
+    }));
 }
 
 #[test]

@@ -280,6 +280,13 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         output.stdout,
         output.stderr,
     );
+
+    let tier = if batch.starts_with("heavy_") {
+        "heavy"
+    } else {
+        "stdlib"
+    };
+    eprintln!("PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier={tier} batch={batch}");
 }
 
 #[test]

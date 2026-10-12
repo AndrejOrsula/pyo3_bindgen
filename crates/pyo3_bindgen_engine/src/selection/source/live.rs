@@ -63,11 +63,15 @@ impl SourceInventory {
         let observations = observations.clone();
         let mut capture = Capture::default();
         let mut property_scopes = BTreeMap::new();
+        let mut class_modules = BTreeMap::new();
+        for module in modules {
+            collect_class_modules(module, &mut class_modules, meter)?;
+        }
         for module in modules {
             capture.live_module_metered(module, meter)?;
             let shape = live_property_scope_shape(module, meter)?;
             meter.charge(shape)?;
-            collect_property_scopes(module, facts, &mut property_scopes, meter)?;
+            collect_property_scopes(module, facts, &class_modules, &mut property_scopes, meter)?;
         }
         meter.charge(observations.enum_headers.len())?;
         for path in &observations.enum_headers {
@@ -374,6 +378,7 @@ fn enclosing_module(declarations: &BTreeMap<Path, Declaration>, start: &Path) ->
 fn collect_property_scopes(
     module: &Module,
     facts: &AnnotationFacts,
+    class_modules: &BTreeMap<Path, Option<Path>>,
     scopes: &mut BTreeMap<Path, Result<Option<Path>, &'static str>>,
     meter: &mut SelectionMeter<'_>,
 ) -> Result<(), SelectionResourceError> {
@@ -384,7 +389,7 @@ fn collect_property_scopes(
             let path = class.name.concat(&Path::from(property.name.name().clone()));
             scopes.insert(
                 path.clone(),
-                property.selection_annotation_scope(&path, facts),
+                property.selection_annotation_scope(&path, facts, class_modules),
             );
         }
     }
@@ -392,11 +397,35 @@ fn collect_property_scopes(
         meter.visit()?;
         scopes.insert(
             property.name.clone(),
-            property.selection_annotation_scope(&property.name, facts),
+            property.selection_annotation_scope(&property.name, facts, class_modules),
         );
     }
     for child in &module.submodules {
-        collect_property_scopes(child, facts, scopes, meter)?;
+        collect_property_scopes(child, facts, class_modules, scopes, meter)?;
+    }
+    Ok(())
+}
+
+fn collect_class_modules(
+    module: &Module,
+    class_modules: &mut BTreeMap<Path, Option<Path>>,
+    meter: &mut SelectionMeter<'_>,
+) -> Result<(), SelectionResourceError> {
+    meter.visit()?;
+    for class in &module.classes {
+        meter.visit()?;
+        meter.charge(1)?;
+        class_modules
+            .entry(class.name.clone())
+            .and_modify(|existing| {
+                if existing.as_ref().is_some_and(|owner| owner != &module.name) {
+                    *existing = None;
+                }
+            })
+            .or_insert_with(|| Some(module.name.clone()));
+    }
+    for child in &module.submodules {
+        collect_class_modules(child, class_modules, meter)?;
     }
     Ok(())
 }

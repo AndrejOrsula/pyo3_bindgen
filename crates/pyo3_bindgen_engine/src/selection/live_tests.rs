@@ -73,6 +73,88 @@ fn live_selection_retains_only_requested_function_and_original_type_dependency()
 }
 
 #[test]
+fn live_flat_selection_retains_complete_local_ancestor_chain() {
+    let source = "class Root: pass\nclass Middle(Root): pass\nclass Leaf(Middle, list): pass\ndef keep(): return 1\n";
+    for deduplicate in [false, true] {
+        for referenced in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
+            let emitted = selected(
+                "fx_live_ancestor_closure",
+                source,
+                &["fx_live_ancestor_closure.Leaf"],
+                referenced,
+                deduplicate,
+                false,
+            )
+            .unwrap();
+            let selection = emitted.selection.unwrap();
+            assert_eq!(
+                selection
+                    .selection
+                    .retained
+                    .get("fx_live_ancestor_closure.Root"),
+                Some(&Extent::Structure)
+            );
+            assert_eq!(
+                selection
+                    .selection
+                    .retained
+                    .get("fx_live_ancestor_closure.Middle"),
+                Some(&Extent::Structure)
+            );
+            assert_eq!(
+                selection
+                    .selection
+                    .retained
+                    .get("fx_live_ancestor_closure.Leaf"),
+                Some(&Extent::Surface)
+            );
+            assert!(
+                !selection
+                    .selection
+                    .retained
+                    .keys()
+                    .any(|path| path.starts_with("builtins.")),
+                "external list ancestry must not become a local dependency"
+            );
+        }
+    }
+
+    let mut disabled_config = config(false);
+    disabled_config.generate_classes = false;
+    let emitted = Codegen::new(disabled_config)
+        .with_live_selection(&["fx_live_ancestor_closure.keep"], ReferencedTypes::Include)
+        .unwrap()
+        .module_from_str(source, "fx_live_ancestor_closure")
+        .unwrap()
+        .generate_selected_fixture()
+        .unwrap();
+    assert_eq!(
+        emitted
+            .selection
+            .unwrap()
+            .selection
+            .retained
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["fx_live_ancestor_closure", "fx_live_ancestor_closure.keep"]
+    );
+
+    let emitted = selected(
+        "fx_live_disabled_ancestor",
+        "class _HiddenBase: pass\nclass Public(_HiddenBase): pass\n",
+        &["fx_live_disabled_ancestor.Public"],
+        ReferencedTypes::Include,
+        false,
+        false,
+    )
+    .unwrap();
+    let retained = emitted.selection.unwrap().selection.retained;
+    assert!(retained.contains_key("fx_live_disabled_ancestor.Public"));
+    assert!(!retained.contains_key("fx_live_disabled_ancestor._HiddenBase"));
+}
+
+#[test]
 fn live_selection_full_roots_preserve_same_scope_bytes_and_report() {
     let source = "class Item:\n    def __init__(self, value: int = 2): self.value = value\n    def get(self) -> int: return self.value\ndef identity(value: 'Item') -> 'Item': return value\n";
     for deduplicate in [false, true] {

@@ -167,7 +167,14 @@ impl PyEnum {
         }
         let missing = class.getattr(pyo3::intern!(py, "_missing_"))?;
         let inherited = enum_type.getattr(pyo3::intern!(py, "_missing_"))?;
-        let missing = missing.getattr(pyo3::intern!(py, "__func__"))?;
+        let missing = match missing.getattr(pyo3::intern!(py, "__func__")) {
+            Ok(function) => function,
+            // `classmethod` access produces a bound method with `__func__`; staticmethod
+            // access produces the underlying function directly. Treat that callable as the
+            // override, while preserving errors raised by other reflection paths.
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => missing,
+            Err(error) => return Err(error.into()),
+        };
         let inherited = inherited.getattr(pyo3::intern!(py, "__func__"))?;
         Ok(!missing.is(&inherited))
     }

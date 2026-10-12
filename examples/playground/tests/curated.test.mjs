@@ -294,6 +294,7 @@ describe('curated examples page', () => {
     it(`shows an accessible error for ${name}`, async () => {
       const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
       const { context, page, problems } = await openPage();
+      await page.waitForSelector('#examples:not([hidden])');
       await page.route('**/curated/examples.json', (route) => route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -310,6 +311,7 @@ describe('curated examples page', () => {
 
   it('rejects an oversized manifest without rendering partial data', async () => {
     const { context, page, problems } = await openPage();
+    await page.waitForSelector('#examples:not([hidden])');
     await page.route('**/curated/examples.json', (route) => route.fulfill({
       status: 200,
       contentType: 'application/json',

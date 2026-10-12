@@ -2628,62 +2628,34 @@ impl Function {
             }
             FunctionType::Method { .. } => {}
             FunctionType::Function | FunctionType::Closure => {
-                if parameters.first().map(|p| p.name.as_rs()) == Some("r#self") {
-                    if [
+                if parameters.first().map(|p| p.name.as_rs()) == Some("r#self")
+                    && [
                         ParameterKind::PositionalOnly,
                         ParameterKind::PositionalOrKeyword,
                     ]
                     .contains(&parameters[0].kind)
-                    {
-                        crate::report::warn(
-                            diagnostics,
-                            "function_self_parameter_renamed",
-                            name.to_py(),
-                            format!(
-                                "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
-                            ),
-                        );
-                        // Route the rename through the same collision-avoiding
-                        // allocation as the `_` -> `_arg{N}` branch above. A parameter
-                        // literally named `__unknown_self__` alongside this renamed
-                        // receiver would otherwise share the binding `p___unknown_self__`
-                        // (E0415: identifier bound more than once). `taken` already holds
-                        // every other parameter's Rust name; the un-collided common case
-                        // keeps the name `__unknown_self__` verbatim.
-                        let mut candidate = String::from("__unknown_self__");
-                        while !taken.insert(candidate.clone()) {
-                            candidate.push('_');
-                        }
-                        parameters[0].name = Ident::from_rs(&candidate);
-                        parameters[0].annotation = Type::Unknown;
-                    } else {
-                        crate::report::warn(
-                            diagnostics,
-                            "function_self_parameters_replaced",
-                            name.to_py(),
-                            format!(
-                                "Function '{name}' has the first parameter named 'self', but is not marked as a method. All parameters are replaced with '*args' and '**kwargs'."
-                            ),
-                        );
-                        *parameters = vec![
-                            Parameter {
-                                name: Ident::from_rs("args"),
-                                kind: ParameterKind::VarPositional,
-                                annotation: Type::PyTuple(vec![Type::Unknown]),
-                                has_default: false,
-                            },
-                            Parameter {
-                                name: Ident::from_rs("kwargs"),
-                                kind: ParameterKind::VarKeyword,
-                                annotation: Type::Optional(Box::new(Type::PyDict {
-                                    key_type: Box::new(Type::Unknown),
-                                    value_type: Box::new(Type::Unknown),
-                                })),
-                                has_default: false,
-                            },
-                        ];
-                        origins = vec![None; parameters.len()];
+                {
+                    crate::report::warn(
+                        diagnostics,
+                        "function_self_parameter_renamed",
+                        name.to_py(),
+                        format!(
+                            "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
+                        ),
+                    );
+                    // Route the rename through the same collision-avoiding
+                    // allocation as the `_` -> `_arg{N}` branch above. A parameter
+                    // literally named `__unknown_self__` alongside this renamed
+                    // receiver would otherwise share the binding `p___unknown_self__`
+                    // (E0415: identifier bound more than once). `taken` already holds
+                    // every other parameter's Rust name; the un-collided common case
+                    // keeps the name `__unknown_self__` verbatim.
+                    let mut candidate = String::from("__unknown_self__");
+                    while !taken.insert(candidate.clone()) {
+                        candidate.push('_');
                     }
+                    parameters[0].name = Ident::from_rs(&candidate);
+                    parameters[0].annotation = Type::Unknown;
                 }
             }
         }

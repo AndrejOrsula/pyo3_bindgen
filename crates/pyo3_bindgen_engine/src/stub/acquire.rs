@@ -411,7 +411,7 @@ fn local_imports(
     let mut imports = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if node.kind() == "function_definition" {
+        if matches!(node.kind(), "class_definition" | "function_definition") {
             continue;
         }
         if node.kind() == "if_statement" {
@@ -427,6 +427,31 @@ fn local_imports(
                 if !from.starts_with('.') {
                     if !is_external_stdlib(from) {
                         imports.insert(from.to_owned());
+                        for index in 0..node.child_count() {
+                            let Ok(child_index) = u32::try_from(index) else {
+                                continue;
+                            };
+                            let Some(imported) = node.child(child_index) else {
+                                continue;
+                            };
+                            if node.field_name_for_child(child_index) != Some("name") {
+                                continue;
+                            }
+                            let name = if imported.kind() == "aliased_import" {
+                                imported
+                                    .child_by_field_name("name")
+                                    .and_then(|child| source.get(child.byte_range()))
+                                    .unwrap_or("")
+                            } else {
+                                source.get(imported.byte_range()).unwrap_or("")
+                            };
+                            if !name.is_empty()
+                                && name != "*"
+                                && find_module(roots, &format!("{from}.{name}"))?.is_some()
+                            {
+                                imports.insert(format!("{from}.{name}"));
+                            }
+                        }
                     }
                 } else if let Some(base) = resolve_relative_import(module, package, from) {
                     imports.insert(base.clone());
@@ -521,4 +546,86 @@ pub(super) fn resolve_relative_import(module: &str, package: bool, import: &str)
         parts.extend(suffix.split('.'));
     }
     Some(parts.join("."))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{StubFailure, checked_roots, find_module, open_regular_at};
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::symlink,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct OwnedTempDir(PathBuf);
+
+    impl OwnedTempDir {
+        fn new() -> Self {
+            for _ in 0..1000 {
+                let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "pyo3-bindgen-stub-root-pin-{}-{id}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("could not create test directory: {error}"),
+                }
+            }
+            panic!("could not allocate a unique test directory")
+        }
+    }
+
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).expect("remove test directory");
+        }
+    }
+
+    #[test]
+    fn pinned_root_lookup_survives_path_swap_and_rejects_symlinks() {
+        let temp = OwnedTempDir::new();
+        let root = temp.0.join("root");
+        let outside = temp.0.join("outside");
+        let moved = temp.0.join("moved-root");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("victim.pyi"), "def value() -> int: ...\n").unwrap();
+        fs::write(outside.join("victim.pyi"), "def value() -> str: ...\n").unwrap();
+        fs::write(outside.join("linked.pyi"), "def value() -> str: ...\n").unwrap();
+
+        let roots = checked_roots(std::slice::from_ref(&root), 1).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        symlink(&outside, &root).unwrap();
+
+        let (root_index, relative_path, is_package) =
+            find_module(&roots, "victim").unwrap().unwrap();
+        assert_eq!(root_index, 0);
+        assert_eq!(relative_path, "victim.pyi");
+        assert!(!is_package);
+        let mut source = Vec::new();
+        open_regular_at(
+            &roots[root_index].directory,
+            std::path::Path::new(&relative_path),
+        )
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+        assert_eq!(source, b"def value() -> int: ...\n");
+
+        symlink(outside.join("linked.pyi"), moved.join("linked.pyi")).unwrap();
+        assert!(matches!(
+            find_module(&roots, "linked"),
+            Err(StubFailure::Symlink(path)) if path == "linked.pyi"
+        ));
+        assert!(matches!(
+            checked_roots(std::slice::from_ref(&root), 1),
+            Err(StubFailure::Symlink(_))
+        ));
+    }
 }

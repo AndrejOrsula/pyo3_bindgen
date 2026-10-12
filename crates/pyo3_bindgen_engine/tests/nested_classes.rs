@@ -72,6 +72,32 @@ fn direct_ir_selection_aliases_inherited_nested_class_to_defining_wrapper() {
 }
 
 #[test]
+fn live_selection_accepts_nested_class_declaration_property() {
+    let config = Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build();
+    let source = "class Item:\n    pass\nclass Flat:\n    item: 'Item | None' = None\nclass Outer:\n    class Item:\n        pass\n    class Inner:\n        item: 'Outer.Item | None' = None\n        value: int = 0\n";
+    let generated = Codegen::new(config)
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .with_selection(SelectionOptions::new([
+            "nested_property.Flat.item",
+            "nested_property.Outer.Inner.item",
+            "nested_property.Outer.Inner.value",
+        ]))
+        .expect("select nested and top-level properties")
+        .module_from_str(source, "nested_property")
+        .expect("acquire nested property fixture")
+        .generate()
+        .expect("selected nested typed property must be acquirable")
+        .to_string();
+
+    assert!(generated.contains("fn item"), "{generated}");
+    assert!(generated.contains("fn set_item"), "{generated}");
+    assert!(generated.contains("ItemClass"), "{generated}");
+}
+
+#[test]
 fn nested_owner_namespaces_are_bounded_before_ir_lowering_and_live_normalization() {
     let config = Config::builder()
         .traverse_submodules(false)

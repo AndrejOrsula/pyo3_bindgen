@@ -183,12 +183,29 @@ pub(super) fn decorators(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
-pub(super) fn decode_annotation(node: Node<'_>, source: &str) -> String {
+pub(super) fn decode_annotation_checked(node: Node<'_>, source: &str) -> Option<String> {
     let raw = text(node, source).trim();
-    if node.kind() == "string" || node.kind() == "concatenated_string" {
-        decode_string_literal(raw).unwrap_or_else(|| raw.to_owned())
+    if node.kind() == "type" {
+        let children = named_children(node);
+        if children.len() == 1 && matches!(children[0].kind(), "string" | "concatenated_string") {
+            return decode_annotation_checked(children[0], source);
+        }
+    }
+    if node.kind() == "concatenated_string" {
+        let strings = named_children(node);
+        if !strings.is_empty() && strings.iter().all(|child| child.kind() == "string") {
+            return strings
+                .into_iter()
+                .try_fold(String::new(), |mut result, child| {
+                    result.push_str(&decode_string_literal(text(child, source).trim())?);
+                    Some(result)
+                });
+        }
+    }
+    if node.kind() == "string" {
+        decode_string_literal(raw)
     } else {
-        raw.to_owned()
+        Some(raw.to_owned())
     }
 }
 
@@ -209,24 +226,69 @@ fn decode_string_literal(raw: &str) -> Option<String> {
         return None;
     }
     let body = &raw[quote_start + delimiter..end];
-    if raw[..quote_start].contains('r') || raw[..quote_start].contains('R') {
-        return Some(body.to_owned());
+    let prefix = &raw[..quote_start];
+    match prefix {
+        "" | "u" | "U" => {}
+        "r" | "R" => return Some(body.to_owned()),
+        _ => return None,
     }
     let mut result = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(character) = chars.next() {
+    let chars = body.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        index += 1;
         if character != '\\' {
             result.push(character);
             continue;
         }
-        let escaped = chars.next()?;
+        let escaped = *chars.get(index)?;
+        index += 1;
         match escaped {
             '\\' => result.push('\\'),
             '\'' => result.push('\''),
             '"' => result.push('"'),
+            'a' => result.push('\u{0007}'),
+            'b' => result.push('\u{0008}'),
+            'f' => result.push('\u{000c}'),
             'n' => result.push('\n'),
             'r' => result.push('\r'),
             't' => result.push('\t'),
+            'v' => result.push('\u{000b}'),
+            '\n' => {}
+            '\r' => {
+                if chars.get(index) == Some(&'\n') {
+                    index += 1;
+                }
+            }
+            'x' | 'u' | 'U' => {
+                let digits = match escaped {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let end = index.checked_add(digits)?;
+                let number = chars
+                    .get(index..end)?
+                    .iter()
+                    .try_fold(0u32, |value, digit| {
+                        value.checked_mul(16)?.checked_add(digit.to_digit(16)?)
+                    })?;
+                result.push(char::from_u32(number)?);
+                index = end;
+            }
+            'N' => return None,
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8)?;
+                for _ in 0..2 {
+                    let Some(digit) = chars.get(index).and_then(|digit| digit.to_digit(8)) else {
+                        break;
+                    };
+                    value = value * 8 + digit;
+                    index += 1;
+                }
+                result.push(char::from_u32(value)?);
+            }
             other => {
                 result.push('\\');
                 result.push(other);

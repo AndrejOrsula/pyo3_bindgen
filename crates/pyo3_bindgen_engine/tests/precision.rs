@@ -1,6 +1,6 @@
 use pyo3_bindgen_engine::{
-    Codegen, Config, SchemaIr,
-    analysis::{PrecisionFailureKind, PrecisionPolicy, Reason},
+    Codegen, Config, GenerationOptions, SchemaIr,
+    analysis::{AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason},
 };
 
 fn codegen() -> Codegen {
@@ -19,6 +19,51 @@ fn codegen() -> Codegen {
     )
     .unwrap();
     Codegen::default().modules_from_ir(schema).unwrap()
+}
+
+fn literal_union_codegen(enabled: bool) -> Codegen {
+    let schema: SchemaIr = serde_json::from_str(
+        r#"{"modules":[{"name":"literal_precision","is_package":false,"functions":[
+          {"name":"literal_precision.ambiguous","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[1] | int"}],"return_type":"int"},
+          {"name":"literal_precision.over_limit","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]"}],"return_type":"int"},
+          {"name":"literal_precision.unsupported","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[None]"}],"return_type":"int"}
+        ]}]}"#,
+    )
+    .unwrap();
+    Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(enabled))
+        .modules_from_ir(schema)
+        .unwrap()
+}
+
+fn legacy_precision_reasons() -> [Reason; 25] {
+    [
+        Reason::MissingAnnotation,
+        Reason::UnreadableAnnotation,
+        Reason::UninspectedAnnotation,
+        Reason::UntrustedAnnotation,
+        Reason::InvalidAnnotation,
+        Reason::MissingTypeInformation,
+        Reason::DynamicAnnotation,
+        Reason::UnresolvedReference,
+        Reason::KnownTypeUnavailable,
+        Reason::TypeVariable,
+        Reason::NonRuntimeProtocol,
+        Reason::UnsupportedUnion,
+        Reason::NoneDynamic,
+        Reason::UnsupportedBuiltin,
+        Reason::AsyncHandle,
+        Reason::DictionaryUnhashableKey,
+        Reason::DictionaryDynamicValue,
+        Reason::SetElementErased,
+        Reason::FrozenSetElementErased,
+        Reason::TupleElementsErased,
+        Reason::CollectionWrapperUnavailable,
+        Reason::NumpyUntyped,
+        Reason::LocalArgumentsErased,
+        Reason::CallableSignatureErased,
+        Reason::IpAddressWidened,
+    ]
 }
 
 #[test]
@@ -51,6 +96,157 @@ fn inclusive_precision_counts_separate_intentional_any_and_keep_rust() {
         rejected.report().operation_id.as_deref(),
         Some(rejected.analysis().unwrap().operation_id())
     );
+}
+
+#[test]
+fn default_precision_selects_each_literal_union_fallback() {
+    let failure = literal_union_codegen(true)
+        .generate_artifact_with_precision(PrecisionPolicy::new(0))
+        .unwrap_err();
+    let assessment = failure.assessment().unwrap();
+    assert!(assessment.fallback_positions() > 0);
+    assert_eq!(
+        assessment.matching_positions(),
+        assessment.fallback_positions()
+    );
+    let mut explanations = Vec::new();
+    for position in failure.analysis().unwrap().positions() {
+        for mapping in position.mappings() {
+            for component in mapping.components() {
+                explanations.extend(component.reasons(mapping.direction()).iter().copied());
+            }
+        }
+    }
+    for reason in [
+        Reason::LiteralUnionAmbiguous,
+        Reason::LiteralUnionLimit,
+        Reason::LiteralUnionUnsupported,
+    ] {
+        assert!(explanations.contains(&reason), "missing {}", reason.code());
+        assert!(PrecisionPolicy::new(0).reasons().contains(&reason));
+    }
+
+    let output = literal_union_codegen(true)
+        .generate_artifact_with_analysis_output(
+            AnalysisOutputOptions::default().with_precision(PrecisionPolicy::new(3)),
+        )
+        .unwrap();
+    let document: serde_json::Value = serde_json::from_slice(output.sidecar().bytes()).unwrap();
+    let selected_reasons = document["precision"]["policy"]["reasons"]
+        .as_array()
+        .unwrap();
+    for reason in [
+        "literal_union_ambiguous",
+        "literal_union_limit",
+        "literal_union_unsupported",
+    ] {
+        assert!(selected_reasons.iter().any(|value| value == reason));
+    }
+    assert_eq!(
+        document["precision"]["matching_positions"],
+        document["precision"]["fallback_positions"]
+    );
+    let schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/analysis.json"
+    )))
+    .unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&document)
+        .unwrap();
+}
+
+#[test]
+fn default_precision_preserves_legacy_bytes_and_identity_without_literal_unions() {
+    let all_default_reasons = PrecisionPolicy::new(2).reasons().to_vec();
+    let explicit_all = PrecisionPolicy::new(2)
+        .with_reasons(all_default_reasons)
+        .unwrap();
+    assert_ne!(PrecisionPolicy::new(2), explicit_all);
+
+    let default = codegen()
+        .generate_artifact_with_analysis_output(
+            AnalysisOutputOptions::default().with_precision(PrecisionPolicy::new(2)),
+        )
+        .unwrap();
+    let explicit_legacy = codegen()
+        .generate_artifact_with_analysis_output(
+            AnalysisOutputOptions::default().with_precision(
+                PrecisionPolicy::new(2)
+                    .with_reasons(legacy_precision_reasons())
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(default.sidecar().bytes(), explicit_legacy.sidecar().bytes());
+    assert_eq!(
+        default.analyzed().analysis().operation_id(),
+        explicit_legacy.analyzed().analysis().operation_id()
+    );
+    let document: serde_json::Value = serde_json::from_slice(default.sidecar().bytes()).unwrap();
+    let schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/analysis.json"
+    )))
+    .unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&document)
+        .unwrap();
+}
+
+#[test]
+fn resolved_default_policy_rebuilds_fallback_reasons_when_reused_with_enabled_family() {
+    let disabled = literal_union_codegen(false)
+        .generate_artifact_with_precision(PrecisionPolicy::new(10))
+        .unwrap();
+    let assessment = disabled.assessment();
+    assert_eq!(
+        assessment.matching_positions(),
+        assessment.fallback_positions()
+    );
+    assert!(
+        !assessment
+            .policy()
+            .reasons()
+            .contains(&Reason::LiteralUnionUnsupported)
+    );
+    let reused_default = assessment.policy().clone();
+
+    let enabled = literal_union_codegen(true)
+        .generate_artifact_with_precision(reused_default)
+        .unwrap();
+    assert_eq!(
+        enabled.assessment().matching_positions(),
+        enabled.assessment().fallback_positions()
+    );
+    assert!(
+        enabled
+            .assessment()
+            .policy()
+            .reasons()
+            .contains(&Reason::LiteralUnionUnsupported)
+    );
+}
+
+#[test]
+fn explicitly_selected_literal_union_reason_requires_its_generation_family() {
+    let policy = PrecisionPolicy::new(0)
+        .with_reasons([Reason::LiteralUnionUnsupported])
+        .unwrap();
+    let failure = codegen()
+        .generate_artifact_with_precision(policy)
+        .unwrap_err();
+    assert_eq!(failure.kind(), PrecisionFailureKind::InvalidPolicy);
+    assert_eq!(failure.code(), "invalid_precision_policy");
+    assert!(failure.analysis().is_none());
+    assert!(failure.assessment().is_none());
+    assert_eq!(
+        failure.report().operation_id.as_deref(),
+        Some("unavailable")
+    );
+    assert!(failure.configuration_error().is_some());
 }
 
 #[test]

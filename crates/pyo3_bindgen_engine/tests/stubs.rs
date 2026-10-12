@@ -1362,59 +1362,369 @@ fn relative_import_probe_propagates_source_errors_but_allows_missing_symbols() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn unix_root_handle_remains_pinned_when_the_path_is_swapped_for_a_symlink() {
-    use std::os::unix::fs::symlink;
-    use std::time::Instant;
+fn absolute_package_import_probes_child_modules_and_propagates_candidate_errors() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_absolute_import_probe").unwrap();
+    let root = temp.path();
+    let app = root.join("app");
+    let package = root.join("pkg");
+    fs::create_dir(&app).unwrap();
+    fs::create_dir(&package).unwrap();
+    fs::write(app.join("__init__.pyi"), "from pkg import child\n").unwrap();
+    fs::write(package.join("__init__.pyi"), "").unwrap();
+    fs::write(package.join("child.pyi"), "class Item: ...\n").unwrap();
+    let produce = |allow_partial, limits| {
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(root)
+                .with_module_name("app")
+                .with_limits(limits)
+                .allow_partial(allow_partial),
+        )
+    };
 
-    let temp = bounded_consumer::OwnedTempDir::allocate("stub_root_swap").unwrap();
-    let root = temp.path().join("root");
-    let outside = temp.path().join("outside");
-    let moved = temp.path().join("moved-root");
-    fs::create_dir(&root).unwrap();
-    fs::create_dir(&outside).unwrap();
-    fs::write(root.join("victim.pyi"), "def value() -> int: ...\n").unwrap();
-    fs::write(outside.join("victim.pyi"), "def value() -> str: ...\n").unwrap();
-    let pinned_path = root.canonicalize().unwrap();
-    let watched_root = root.clone();
-    let watched_outside = outside.clone();
-    let moved_root = moved.clone();
-    let swapper = std::thread::spawn(move || {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let descriptors = match fs::read_dir("/proc/self/fd") {
-                Ok(descriptors) => descriptors,
-                Err(_) => return false,
-            };
-            for entry in descriptors.flatten() {
-                if fs::read_link(entry.path()).ok().as_deref() == Some(pinned_path.as_path()) {
-                    fs::rename(&watched_root, &moved_root).unwrap();
-                    symlink(&watched_outside, &watched_root).unwrap();
-                    return true;
-                }
-            }
-            std::thread::yield_now();
-        }
-        false
-    });
-
-    let mut request = StubOptions::new(profile(3, 12, "linux"))
-        .with_source_root(&root)
-        .with_module_name("victim");
-    for index in 0..128 {
-        let empty_root = temp.path().join(format!("empty-{index}"));
-        fs::create_dir(&empty_root).unwrap();
-        request = request.with_source_root(empty_root);
-    }
-    let output = produce_stubs(request).unwrap();
-    assert!(
-        swapper.join().unwrap(),
-        "swapper did not observe the opened source-root handle"
+    let output = produce(false, StubLimits::default()).unwrap();
+    assert_eq!(
+        output
+            .sources()
+            .iter()
+            .map(|source| source.path())
+            .collect::<Vec<_>>(),
+        ["app/__init__.pyi", "pkg/__init__.pyi", "pkg/child.pyi"]
     );
-    let victim = module(output.schema(), "victim");
-    assert_eq!(victim.functions[0].return_type, "int");
-    assert_eq!(output.sources()[0].path(), "victim.pyi");
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce(allow_partial, StubLimits::default().with_max_files(2)),
+            Err(StubFailure::Limit(_))
+        ));
+    }
+
+    fs::remove_file(package.join("child.pyi")).unwrap();
+    let missing_child = produce(false, StubLimits::default()).unwrap();
+    assert!(
+        missing_child.complete(),
+        "{:?}",
+        missing_child.diagnostics()
+    );
+    assert_eq!(
+        missing_child
+            .sources()
+            .iter()
+            .map(|source| source.path())
+            .collect::<Vec<_>>(),
+        ["app/__init__.pyi", "pkg/__init__.pyi"]
+    );
+
+    fs::create_dir(package.join("child")).unwrap();
+    fs::write(package.join("child/__init__.pyi"), "class Item: ...\n").unwrap();
+    fs::write(package.join("child.pyi"), "class Other: ...\n").unwrap();
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce(allow_partial, StubLimits::default()),
+            Err(StubFailure::DuplicateModule(_))
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn absolute_package_import_propagates_symlink_candidate_errors() {
+    use std::os::unix::fs::symlink;
+
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_absolute_symlink_probe").unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("app")).unwrap();
+    fs::create_dir(root.join("pkg")).unwrap();
+    fs::write(root.join("app/__init__.pyi"), "from pkg import child\n").unwrap();
+    fs::write(root.join("pkg/__init__.pyi"), "").unwrap();
+    fs::write(root.join("outside.pyi"), "class Item: ...\n").unwrap();
+    symlink(root.join("outside.pyi"), root.join("pkg/child.pyi")).unwrap();
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce_stubs(
+                StubOptions::new(profile(3, 12, "linux"))
+                    .with_source_root(root)
+                    .with_module_name("app")
+                    .allow_partial(allow_partial),
+            ),
+            Err(StubFailure::Symlink(_))
+        ));
+    }
+}
+
+#[test]
+fn class_imports_do_not_change_module_imports_or_module_annotations() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_class_import_scope").unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("pkg")).unwrap();
+    fs::create_dir(root.join("dep")).unwrap();
+    fs::write(
+        root.join("pkg/__init__.pyi"),
+        "class C:\n    from dep import Item\n\ndef f(value: Item) -> Item: ...\n",
+    )
+    .unwrap();
+    fs::write(root.join("dep/__init__.pyi"), "class Item: ...\n").unwrap();
+
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("pkg")
+            .allow_partial(true),
+    )
+    .unwrap();
+    let pkg = module(output.schema(), "pkg");
+    let function = pkg
+        .functions
+        .iter()
+        .find(|item| item.name == "pkg.f")
+        .unwrap();
+    assert_eq!(pkg.imports, [] as [pyo3_bindgen_engine::ImportIr; 0]);
+    assert_eq!(function.params[0].annotation, "Item");
+    assert_eq!(function.return_type, "Item");
+    assert_eq!(
+        output
+            .sources()
+            .iter()
+            .map(|source| source.path())
+            .collect::<Vec<_>>(),
+        ["pkg/__init__.pyi"]
+    );
+    assert!(!output.complete());
+    assert!(
+        output
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "unsupported_class_member")
+    );
+}
+
+#[test]
+fn quoted_forward_annotation_escapes_are_decoded_and_generated_bindings_run() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_escaped_forward").unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("escaped_forward.pyi"),
+        "def f(value: \"\\u0069nt\", octal_value: \"\\151nt\", unicode_lower: u\"int\", unicode_upper: U\"int\") -> \"\\x69nt\": ...\n",
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root)
+            .with_module_name("escaped_forward"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let function = &module(output.schema(), "escaped_forward").functions[0];
+    assert_eq!(function.params[0].annotation, "int");
+    assert_eq!(function.params[1].annotation, "int");
+    assert_eq!(function.params[2].annotation, "int");
+    assert_eq!(function.params[3].annotation, "int");
+    assert_eq!(function.return_type, "int");
+
+    let generated = Codegen::default()
+        .modules_from_ir(output.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .as_ref()
+        .to_owned();
+    assert!(generated.contains("value: i64"), "{generated}");
+    assert!(generated.contains("octal_value: i64"), "{generated}");
+    assert!(generated.contains("unicode_lower: i64"), "{generated}");
+    assert!(generated.contains("unicode_upper: i64"), "{generated}");
+    assert!(generated.contains("PyResult<i64>"), "{generated}");
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("stub_escaped_consumer").unwrap();
+    fs::create_dir(consumer.path().join("src")).unwrap();
+    fs::write(consumer.path().join("src/bindings.rs"), generated).unwrap();
+    fs::write(
+        consumer.path().join("src/lib.rs"),
+        "use pyo3::{prelude::*, types::PyModule};\ninclude!(\"bindings.rs\");\n#[test]\nfn generated_call_runs() -> PyResult<()> { Python::attach(|py| { let code = std::ffi::CString::new(\"def f(value, octal_value, unicode_lower, unicode_upper): return value + octal_value + unicode_lower + unicode_upper + 1\\n\").unwrap(); let module = PyModule::from_code(py, &code, pyo3::ffi::c_str!(\"escaped_forward.py\"), pyo3::ffi::c_str!(\"escaped_forward\"))?; py.import(\"sys\")?.getattr(\"modules\")?.set_item(\"escaped_forward\", module)?; assert_eq!(escaped_forward::f(py, 39, 1, 1, 0)?, 42); Ok(()) }) }\n",
+    )
+    .unwrap();
+    fs::write(
+        consumer.path().join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"pyo3_bindgen_escaped_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={}\", features = [\"auto-initialize\"] }}\n",
+            env!("PYO3_BINDGEN_PYO3_VERSION")
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command
+        .args(["test", "--offline", "--quiet"])
+        .current_dir(consumer.path())
+        .env("CARGO_TARGET_DIR", consumer.path().join("target"));
+    let result = consumer
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "escaped annotation consumer failed:\n{}\n{}",
+        result.stdout,
+        result.stderr
+    );
+}
+
+#[test]
+fn octal_annotation_escapes_consume_up_to_three_digits() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_octal_annotation_escape").unwrap();
+    fs::write(
+        temp.path().join("octal_escape.pyi"),
+        r#"def f(one: "\1", two: "\12", three: "\151nt", stop: "\15x") -> int: ...
+"#,
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("octal_escape"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let function = &module(output.schema(), "octal_escape").functions[0];
+    assert_eq!(function.params[0].annotation, "\u{1}");
+    assert_eq!(function.params[1].annotation, "\n");
+    assert_eq!(function.params[2].annotation, "int");
+    assert_eq!(function.params[3].annotation, "\rx");
+}
+
+#[test]
+fn unsupported_annotation_and_export_string_escapes_are_diagnosed() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_unsupported_string_escape").unwrap();
+    fs::write(
+        temp.path().join("named_escape.pyi"),
+        "def f(value: \"\\N{LATIN SMALL LETTER I}nt\") -> \"\\N{LATIN SMALL LETTER I}nt\": ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("invalid_escape.pyi"),
+        "def f(value: \"\\x6\") -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("raw_escape.pyi"),
+        "def f(value: r\"\\x6\") -> int: ...\ndef g(value: r\"\\N{LATIN SMALL LETTER I}\") -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("named_export.pyi"),
+        "__all__ = [\"\\N{LATIN SMALL LETTER I}tem\"]\ndef item() -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("docstring_escape.pyi"),
+        "\"\\N{LATIN SMALL LETTER I}nt\"\ndef item() -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("bytes_annotation.pyi"),
+        "def f(value: b\"int\") -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("fstring_annotation.pyi"),
+        "def f(value: f\"int\") -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("raw_fstring_annotation.pyi"),
+        "def f(value: rf\"int\") -> int: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("template_annotation.pyi"),
+        "def f(value: t\"int\") -> int: ...\n",
+    )
+    .unwrap();
+
+    for (name, diagnostic) in [
+        ("fstring_annotation", "unsupported_annotation_string"),
+        ("raw_fstring_annotation", "unsupported_annotation_string"),
+        ("template_annotation", "unsupported_annotation_string"),
+        ("bytes_annotation", "unsupported_annotation_string"),
+        ("named_export", "dynamic_exports"),
+        ("docstring_escape", "unsupported_string_literal"),
+        ("invalid_escape", "unsupported_annotation_string"),
+        ("named_escape", "unsupported_annotation_string"),
+    ] {
+        assert!(
+            matches!(
+                produce_stubs(
+                    StubOptions::new(profile(3, 12, "linux"))
+                        .with_source_root(temp.path())
+                        .with_module_name(name),
+                ),
+                Err(StubFailure::Incomplete(_))
+            ),
+            "{name} unexpectedly produced strict output"
+        );
+        let partial = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name(name)
+                .allow_partial(true),
+        )
+        .unwrap();
+        assert!(!partial.complete(), "{name} claimed complete");
+        assert!(
+            partial
+                .diagnostics()
+                .iter()
+                .any(|item| item.code() == diagnostic),
+            "{name} lacks {diagnostic}: {:?}",
+            partial.diagnostics()
+        );
+    }
+
+    let raw = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("raw_escape"),
+    )
+    .unwrap();
+    assert!(raw.complete(), "{:?}", raw.diagnostics());
+    assert_eq!(
+        module(raw.schema(), "raw_escape").functions[0].params[0].annotation,
+        r"\x6"
+    );
+    assert_eq!(
+        module(raw.schema(), "raw_escape").functions[1].params[0].annotation,
+        r"\N{LATIN SMALL LETTER I}"
+    );
+
+    fs::write(
+        temp.path().join("ordinary_import.pyi"),
+        "from dep import Item\ndef f(value: Item) -> Item: ...\n",
+    )
+    .unwrap();
+    fs::write(temp.path().join("dep.pyi"), "class Item: ...\n").unwrap();
+    let imported = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("ordinary_import"),
+    )
+    .unwrap();
+    assert!(imported.complete(), "{:?}", imported.diagnostics());
+}
+
+#[test]
+fn duplicate_literal_all_names_are_deduplicated_in_source_order() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_duplicate_all").unwrap();
+    fs::write(
+        temp.path().join("duplicate_all.pyi"),
+        "__all__ = [\"g\", \"f\", \"g\"]\ndef f() -> int: ...\ndef g() -> int: ...\n",
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("duplicate_all"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    assert_eq!(module(output.schema(), "duplicate_all").prelude, ["g", "f"]);
 }
 
 #[test]

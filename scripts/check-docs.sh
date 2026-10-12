@@ -70,5 +70,5 @@ for source in sorted({index.resolve(), *documents, *indexed}):
 if errors:
     raise SystemExit("\n".join(errors))
 
-print(f"documentation contract OK: {len(active)} documents indexed; local Markdown links valid")
+print(f"documentation contract OK: {len(active)} documents indexed; local Markdown file targets exist (fragments unchecked)")
 PY

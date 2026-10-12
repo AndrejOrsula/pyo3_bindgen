@@ -347,7 +347,7 @@ fn live_candidates_compile_independently_and_adaptively() {
                 let flat = observed(&observations, "flat");
                 if case.name == "shadow-closure-flat" {
                     assert_shadow_closure(deduplicated, true);
-                    assert_shadow_closure(flat, false);
+                    assert_shadow_closure(flat, true);
                 }
                 let expected_model = if deduplicated.artifact.len() < flat.artifact.len() {
                     "deduplicated"

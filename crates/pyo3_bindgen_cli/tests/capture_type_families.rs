@@ -16,10 +16,18 @@ fn command(directory: &TempDir) -> assert_cmd::Command {
 import pathlib as _pathlib
 import sys as _sys
 import typing as _typing
+try:
+    import typing_extensions as _typing_extensions
+except ImportError:
+    _typing_extensions = None
 
 _pathlib.Path("_capture_runtime_probe.json").write_text(_json.dumps({
     "path": _sys.path,
+    "version": list(_sys.version_info[:3]),
     "typing_provider": callable(getattr(_typing, "get_overloads", None)),
+    "typing_extensions_provider": callable(
+        getattr(_typing_extensions, "get_overloads", None)
+    ),
 }))
 "#,
     )
@@ -72,6 +80,10 @@ fn capture_bytes(directory: &TempDir, args: &[&str]) -> Vec<u8> {
     capture_bytes_with_expected_annotation_loss(directory, args, None)
 }
 
+fn stdlib_overload_provider_available(runtime: &Value) -> bool {
+    runtime["typing_provider"] == true
+}
+
 fn capture_bytes_with_expected_annotation_loss(
     directory: &TempDir,
     args: &[&str],
@@ -95,8 +107,8 @@ fn capture_bytes_with_expected_annotation_loss(
     let stderr = String::from_utf8_lossy(&strict.stderr);
     assert!(stderr.contains("capture_incomplete"), "{stderr}");
     if expected_annotation_loss.is_none() {
-        assert_eq!(
-            runtime["typing_provider"], false,
+        assert!(
+            !stdlib_overload_provider_available(&runtime),
             "strict capture failed without the expected overload capability: {runtime}"
         );
     }
@@ -119,7 +131,7 @@ fn capture_bytes_with_expected_annotation_loss(
         .any(|loss| loss["reason"] == "overloads_unavailable");
     assert_eq!(
         has_overloads_loss,
-        runtime["typing_provider"] == false,
+        !stdlib_overload_provider_available(&runtime),
         "overload loss did not match runtime provider availability: {captured}"
     );
     if let Some((symbol, position)) = expected_annotation_loss {
@@ -275,6 +287,7 @@ else:
 
 _pathlib.Path("runtime-probe.json").write_text(_json.dumps({
     "path": _sys.path,
+    "version": list(_sys.version_info[:3]),
     "typing_provider": _typing_provider,
     "typing_extensions_provider": _extensions_provider,
     "provider": _provider,
@@ -293,9 +306,15 @@ def choose(value):
         .args(["-m", "sample", "--no-traverse-submodules", "--overloads"])
         .output()
         .unwrap();
-    let _child_runtime = child_runtime(&directory);
+    let child_runtime = child_runtime(&directory);
     let probe: Value =
         serde_json::from_slice(&fs::read(directory.join("runtime-probe.json")).unwrap()).unwrap();
+    assert_eq!(probe["version"], child_runtime["version"]);
+    assert_eq!(probe["typing_provider"], child_runtime["typing_provider"]);
+    assert_eq!(
+        probe["typing_extensions_provider"],
+        child_runtime["typing_extensions_provider"]
+    );
     let expected_provider = if probe["typing_provider"] == true {
         Some("typing")
     } else if probe["typing_extensions_provider"] == true {
@@ -304,7 +323,7 @@ def choose(value):
         None
     };
     assert_eq!(probe["provider"].as_str(), expected_provider);
-    let capability = probe["typing_provider"] == true;
+    let capability = stdlib_overload_provider_available(&probe);
     if !capability {
         assert!(!result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -326,6 +345,10 @@ def choose(value):
         )
     };
     let value = envelope(&captured);
+    assert_eq!(
+        value["extensions"]["pyo3_bindgen.capture"]["runtime"]["version"],
+        probe["version"]
+    );
     let groups = value["extensions"][OVERLOADS]["groups"].as_array().unwrap();
     let expected_groups = usize::from(expected_provider.is_some());
     assert_eq!(groups.len(), expected_groups);

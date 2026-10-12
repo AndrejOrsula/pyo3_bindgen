@@ -1,9 +1,14 @@
 use pyo3_bindgen_engine::{
-    Codegen, GenerationOptions,
+    Codegen, Config, GenerationOptions,
     comparison::{self, ComparisonOptions, FailurePolicy, Impact, Manifest},
     selection::{SelectionOptions, SelectionOutputOptions},
 };
 use serde_json::{Value, json};
+use std::{
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 const OLD: &str = include_str!("fixtures/semantic_comparison_old.json");
 const NEW: &str = include_str!("fixtures/semantic_comparison_new.json");
@@ -39,6 +44,21 @@ fn category(result: &comparison::Comparison, name: &str, rust: Impact, python: I
     );
 }
 
+fn writer_manifest(source: &str) -> Value {
+    let selected = Codegen::new(Config {
+        generate_dependencies: false,
+        traverse_submodules: false,
+        ..Config::default()
+    })
+    .with_selection(SelectionOptions::new(["comparison_fixture"]))
+    .unwrap()
+    .module_from_str(source, "comparison_fixture")
+    .unwrap()
+    .generate_artifact_with_selection()
+    .unwrap();
+    serde_json::from_slice(selected.manifest_artifact().bytes()).unwrap()
+}
+
 #[test]
 fn independently_authored_equal_length_signature_break_has_no_python_requirement_change() {
     let old = fixture();
@@ -49,7 +69,52 @@ fn independently_authored_equal_length_signature_break_has_no_python_requirement
     category(&result, "signature", Impact::Breaking, Impact::None);
     assert!(FailurePolicy::Breaking.rejects(&result));
     assert!(!FailurePolicy::None.rejects(&result));
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+}
+
+#[test]
+fn comparison_reader_does_not_initialize_python() {
+    const CHILD: &str = "PYO3_BINDGEN_COMPARISON_NO_PYTHON_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "comparison_reader_does_not_initialize_python",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let _ = child.wait();
+                panic!("isolated comparison reader exceeded 10-second timeout");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.contains("test comparison_reader_does_not_initialize_python ... ok"),
+            "isolated comparison reader failed: {}{}",
+            stdout,
+            stderr
+        );
+    } else {
+        let manifest = read(&fixture());
+        let result =
+            comparison::compare(&manifest, &manifest, &ComparisonOptions::default()).unwrap();
+        assert_eq!(result.changes(), []);
+        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    }
 }
 
 #[test]
@@ -343,6 +408,67 @@ fn actual_writer_outputs_are_readable_with_builders_and_all_surfaces() {
             );
         }
     }
+}
+
+#[test]
+fn unreadable_writer_signatures_make_parameter_changes_uncertain() {
+    let readable = writer_manifest("def keep(value):\n    return value\n");
+    let unreadable = writer_manifest(
+        "def keep(*args, **kwargs):\n    return args, kwargs\nkeep.__signature__ = 'unreadable'\n",
+    );
+    assert_eq!(readable["callables"][0]["signature_readable"], true);
+    assert_eq!(unreadable["callables"][0]["signature_readable"], false);
+    assert!(
+        unreadable["callables"][0]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|parameter| parameter["kind"] == "synthetic"
+                && parameter["original_ordinal"].is_null())
+    );
+
+    for (old, new) in [(&readable, &unreadable), (&unreadable, &readable)] {
+        let result = compare(old, new);
+        category(
+            &result,
+            "calling_requirements",
+            Impact::Review,
+            Impact::Review,
+        );
+        assert!(
+            result
+                .changes()
+                .iter()
+                .filter(|change| [
+                    "required_argument_added",
+                    "optional_argument_added",
+                    "argument_removed",
+                    "argument_renamed",
+                    "default_presence",
+                ]
+                .contains(&change.category()))
+                .all(|change| change.python_impact() != Impact::Breaking),
+            "unreadable parameters must not create definite Python breaks: {:?}",
+            result.changes()
+        );
+        assert!(result.changes().iter().any(|change| {
+            change.category() == "signature" && change.rust_impact() == Impact::Breaking
+        }));
+    }
+}
+
+#[test]
+fn readable_required_argument_addition_remains_python_breaking() {
+    let old = writer_manifest("def keep(value):\n    return value\n");
+    let new = writer_manifest("def keep(value, extra):\n    return value, extra\n");
+    assert_eq!(old["callables"][0]["signature_readable"], true);
+    assert_eq!(new["callables"][0]["signature_readable"], true);
+    category(
+        &compare(&old, &new),
+        "required_argument_added",
+        Impact::None,
+        Impact::Breaking,
+    );
 }
 
 #[test]

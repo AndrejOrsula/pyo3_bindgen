@@ -1,22 +1,9 @@
-use assert_cmd::cargo::cargo_bin_cmd;
-use std::{
-    fs,
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[path = "support/owned_temp.rs"]
+mod owned_temp;
 
-fn temp_dir() -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "pyo3_bindgen_cli_annotation_stability_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
-}
+use assert_cmd::cargo::cargo_bin_cmd;
+use owned_temp::TempDir;
+use std::fs;
 
 fn expected_file_publication_exit_code() -> i32 {
     if cfg!(unix) { 0 } else { 3 }
@@ -24,7 +11,7 @@ fn expected_file_publication_exit_code() -> i32 {
 
 #[test]
 fn opaque_annotations_are_reproducible_across_processes() {
-    let temp_dir = temp_dir();
+    let temp_dir = TempDir::create("annotation_stability");
     let python_dir = temp_dir.join("python");
     fs::create_dir_all(&python_dir).unwrap();
     fs::write(
@@ -70,4 +57,8 @@ def transform(value: _opaque) -> _opaque:
     assert_eq!(first.0, second.0);
     assert_eq!(first.1, second.1);
     assert!(!String::from_utf8(first.0).unwrap().contains("object at 0x"));
+
+    let temp_path = temp_dir.path().to_path_buf();
+    drop(temp_dir);
+    assert!(!temp_path.exists(), "owned test scratch directory remained");
 }

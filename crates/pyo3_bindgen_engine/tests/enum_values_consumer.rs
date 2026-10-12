@@ -55,6 +55,15 @@ class Unsigned(_enum.Enum):
             item._value_ = value
             return item
 
+class StaticMissing(_enum.Enum):
+    KNOWN = 1
+    @staticmethod
+    def _missing_(value):
+        return None
+
+class Closed(_enum.Enum):
+    ONLY = 0
+
 if hasattr(_enum, "StrEnum"):
     class Label(_enum.StrEnum):
         START = "start"
@@ -79,6 +88,7 @@ from enum_values_owner import Mode as PublicMode
 from enum_values_owner import StrictMode as PublicStrictMode
 from enum_values_owner import Signed as PublicSigned
 from enum_values_owner import Unsigned as PublicUnsigned
+from enum_values_owner import StaticMissing as PublicStaticMissing
 from enum_values_owner import Label as PublicLabel
 
 def roundtrip_mode(value: PublicMode) -> PublicMode:
@@ -175,6 +185,20 @@ fn clear_python_modules(names: &[&str]) {
         Ok(())
     })
     .expect("clear cached Python fixture modules before source registration");
+}
+
+#[test]
+fn static_missing_override_generates_open_integer_wrapper() {
+    let generated = Codegen::new(config())
+        .with_generation_options(GenerationOptions::new().with_open_enum_values(true))
+        .module_from_str(
+            "import enum\nclass E(enum.Enum):\n    ONE = 1\n    @staticmethod\n    def _missing_(value):\n        return None\n",
+            "static_missing_enum",
+        )
+        .expect("register static _missing_ enum")
+        .generate_artifact_with_report()
+        .expect("generate static _missing_ enum");
+    assert!(generated.artifact.contents().contains("pub struct E"));
 }
 
 fn generated_dependency_modes() -> (String, String, Vec<(String, String)>) {
@@ -438,12 +462,15 @@ fn rich_enum_consumers_compile_and_execute_in_both_editions() {
         assert!(source.contains("pub struct Mode"), "{source}");
         assert!(source.contains("pub struct Signed"), "{source}");
         assert!(source.contains("pub struct Unsigned"), "{source}");
+        assert!(source.contains("pub struct StaticMissing"), "{source}");
+        assert!(source.contains("pub enum Closed"), "{source}");
         assert!(source.contains("HashSet<"), "{source}");
     }
     for expected in [
         ("enum_values_owner.Mode", "flag_bits"),
         ("enum_values_owner.Signed", "open_integer"),
         ("enum_values_owner.Unsigned", "open_integer"),
+        ("enum_values_owner.StaticMissing", "open_integer"),
     ] {
         assert!(
             dependency_records
@@ -502,7 +529,7 @@ fn main() -> PyResult<()> {
 }
 
 fn exercise(py: Python<'_>, _which: &str) -> PyResult<()> {
-    use arbitrary_outer::live::enum_values_owner::{Mode, Signed, StrictMode, Unsigned};
+    use arbitrary_outer::live::enum_values_owner::{Mode, Signed, StaticMissing, StrictMode, Unsigned};
     use arbitrary_outer::live::enum_values_runtime::ChildMethods as _;
     use std::collections::{HashMap, HashSet};
 
@@ -528,6 +555,9 @@ fn exercise(py: Python<'_>, _which: &str) -> PyResult<()> {
     assert_eq!(unsigned.value(), u64::MAX);
     assert_eq!(Unsigned::from_py(&unsigned.into_py(py)?)?.value(), u64::MAX);
     assert_eq!(arbitrary_outer::live::enum_values_runtime::roundtrip_unsigned(py, &unsigned)?.value(), u64::MAX);
+    let static_missing = StaticMissing::from_value(2);
+    let error = static_missing.into_py(py).expect_err("static _missing_ returns None");
+    assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
     let values = HashSet::from([Mode::Read, Mode::Write]);
     let echoed = arbitrary_outer::live::enum_values_runtime::echo_set(py, &values)?;
     assert_eq!(echoed, values);

@@ -92,6 +92,7 @@ cd -- "${REPOSITORY_ROOT}"
 LOG="$(mktemp)"
 readonly LOG
 trap 'rm -f -- "${LOG}"' EXIT
+HEAVY_SKIPPED=0
 
 # `--test-threads=1` is mandatory: the batches share one cargo target directory.
 # `--nocapture` is mandatory too: libtest swallows the `SKIPPED heavy target ...` notices of
@@ -99,10 +100,34 @@ trap 'rm -f -- "${LOG}"' EXIT
 "${CARGO_BIN}" test -p pyo3_bindgen_engine --test compile_sweep --locked \
     -- --ignored --test-threads=1 --nocapture "${SELECT[@]+"${SELECT[@]}"}" 2>&1 | tee -- "${LOG}"
 
-# libtest exits 0 when a filter matches nothing, so a green exit code alone does not prove
-# anything ran. Require at least one executed test.
+# libtest exits 0 when a filter matches nothing, and a generation-only test can pass without
+# compiling a consumer. Require a marker emitted only after a real consumer cargo check.
 if grep -qE '^test result: ok\. 0 passed' -- "${LOG}"; then
     die "tier=${TIER} matched no tests -- the filter has drifted from the test names"
 fi
 
-printf 'compile sweep OK (tier=%s)\n' "${TIER}"
+if [[ "${TIER}" == heavy ]]; then
+    if ! grep -q 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=heavy ' -- "${LOG}"; then
+        if grep -q 'SKIPPED heavy target ' -- "${LOG}" && (( ! REQUIRE_HEAVY )); then
+            printf 'compile sweep skipped (tier=heavy; no importable heavy targets)\n'
+            exit 0
+        fi
+        die "tier=heavy ran without compiling a consumer"
+    fi
+elif ! grep -q 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=stdlib ' -- "${LOG}"; then
+    die "tier=${TIER} ran without compiling a stdlib consumer"
+fi
+
+if [[ "${TIER}" == all ]] && ! grep -q 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=heavy ' -- "${LOG}" && grep -q 'SKIPPED heavy target ' -- "${LOG}"; then
+    HEAVY_SKIPPED=1
+fi
+
+if [[ "${TIER}" == all ]] && (( REQUIRE_HEAVY )) && ! grep -q 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=heavy ' -- "${LOG}"; then
+    die "tier=all required heavy consumers but none compiled"
+fi
+
+if ((HEAVY_SKIPPED)); then
+    printf 'compile sweep OK (tier=all; stdlib consumer compilation proven; heavy targets skipped)\n'
+else
+    printf 'compile sweep OK (tier=%s; consumer compilation proven)\n' "${TIER}"
+fi

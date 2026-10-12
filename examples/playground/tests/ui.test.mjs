@@ -1165,6 +1165,18 @@ describe('playground', () => {
     await download.saveAs(starterZip);
     const starterBytes = readFileSync(starterZip);
 
+    const settlePreviewCapture = async (scheme) => {
+      await page.waitForFunction((expected) =>
+        document.documentElement.dataset.theme === expected
+        && window.matchMedia('(prefers-color-scheme: dark)').matches === (expected === 'dark'), scheme);
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        document.querySelector('#code-wrap').getBoundingClientRect();
+        document.querySelector('#code-text [class^="tok-"]')?.getBoundingClientRect();
+      });
+    };
+
     await page.click('#files [data-path="preview_example.py"]');
 
     const python = page.locator('#code-text');
@@ -1174,11 +1186,14 @@ describe('playground', () => {
     }
     assert.equal(await python.locator('b').count(), 0, 'HTML-like Python text stays text');
     assert.equal(await page.isHidden('#jump'), true, 'Python files do not show the Rust outline');
+    await settlePreviewCapture('light');
     await shot(page, 'python-preview-desktop-light', true);
 
     await page.emulateMedia({ colorScheme: 'dark' });
+    await settlePreviewCapture('dark');
     await shot(page, 'python-preview-desktop-dark', true);
     await page.setViewportSize({ width: 320, height: 844 });
+    await settlePreviewCapture('dark');
     await shot(page, 'python-preview-mobile-320', true);
 
     await page.click('#files [data-path="src/bindings.rs"]');
@@ -1188,6 +1203,7 @@ describe('playground', () => {
     assert.ok(await page.locator('#jump').isVisible(), 'the Rust outline returns for Rust');
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.emulateMedia({ colorScheme: 'light' });
+    await settlePreviewCapture('light');
 
     for (const [path, archivePath, classes] of [
       ['Cargo.toml', 'preview_example_bindings/Cargo.toml', ['table', 'key', 'string']],
@@ -1207,25 +1223,50 @@ describe('playground', () => {
       if (path === 'README.md') {
         assert.match(original, /\[[^\]]+\]\([^)]+\)/, 'the README fixture contains a Markdown link');
         assert.ok(await preview.locator('.tok-link').count() > 0, 'Markdown link syntax is highlighted');
+        await settlePreviewCapture('light');
         await shot(page, 'markdown-preview-desktop-light', true);
         await page.emulateMedia({ colorScheme: 'dark' });
+        await settlePreviewCapture('dark');
         await shot(page, 'markdown-preview-desktop-dark', true);
         await page.setViewportSize({ width: 320, height: 844 });
         await page.locator('#code-wrap').evaluate((element) => { element.scrollLeft = 0; });
+        await settlePreviewCapture('dark');
         assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'README.md');
         assert.equal(await preview.textContent(), original, 'the responsive Markdown preview preserves exact text');
+        const firstToken = await preview.evaluate((element) => {
+          const token = element.querySelector('.tok-heading');
+          const range = document.createRange();
+          range.selectNodeContents(token);
+          const text = range.getBoundingClientRect();
+          const pane = document.querySelector('#code-wrap').getBoundingClientRect();
+          return {
+            text: token.textContent.trim(),
+            horizontal: text.right > pane.left && text.left < pane.right,
+            vertical: text.bottom > pane.top && text.top < pane.bottom,
+            textRect: { left: text.left, right: text.right, top: text.top, bottom: text.bottom },
+            paneRect: { left: pane.left, right: pane.right, top: pane.top, bottom: pane.bottom },
+          };
+        });
+        assert.equal(firstToken.text, '# preview_example_bindings');
+        assert.ok(firstToken.horizontal, `Markdown heading intersects the 320px preview horizontally: ${JSON.stringify(firstToken)}`);
+        assert.ok(firstToken.vertical, `Markdown heading intersects the preview vertically: ${JSON.stringify(firstToken)}`);
         await shot(page, 'markdown-preview-mobile-320', true);
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.emulateMedia({ colorScheme: 'light' });
+        await settlePreviewCapture('light');
       } else {
+        await settlePreviewCapture('light');
         await shot(page, 'toml-preview-desktop-light', true);
         await page.emulateMedia({ colorScheme: 'dark' });
+        await settlePreviewCapture('dark');
         await shot(page, 'toml-preview-desktop-dark', true);
         await page.setViewportSize({ width: 320, height: 844 });
         await page.locator('#code-wrap').evaluate((element) => { element.scrollLeft = 0; });
+        await settlePreviewCapture('dark');
         await shot(page, 'toml-preview-mobile-320', true);
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.emulateMedia({ colorScheme: 'light' });
+        await settlePreviewCapture('light');
       }
     }
 

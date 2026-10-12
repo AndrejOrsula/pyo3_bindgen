@@ -163,6 +163,14 @@ fn async_task_adapters_are_opt_in_and_keep_raw_handle_surface() {
     assert_eq!(disabled.artifact.bytes(), baseline.artifact.bytes());
     assert_eq!(disabled.report.operation_id, baseline.report.operation_id);
     assert!(
+        !disabled
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "async_metadata_unconsumed"),
+        "valid recognized metadata remains silent when adapters are disabled"
+    );
+    assert!(
         disabled
             .artifact
             .contents()

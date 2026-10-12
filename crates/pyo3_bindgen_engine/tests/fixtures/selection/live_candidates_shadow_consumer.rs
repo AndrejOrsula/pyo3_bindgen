@@ -42,6 +42,12 @@ fn main() -> PyResult<()> {
                 assert!(inherited.bind(py).is(a_item.bind(py)));
             }
 
+            #[cfg(not(feature = "deduplicated"))]
+            {
+                let shadow: live_candidates_pkg::b::Item = child.foo(py, &b_item)?;
+                assert!(shadow.bind(py).is(b_item.bind(py)));
+            }
+
             let bar: live_candidates_pkg::b::Item = child.bar(py, &b_item)?;
             assert!(bar.bind(py).is(b_item.bind(py)));
         }
@@ -53,6 +59,12 @@ fn main() -> PyResult<()> {
                 let inherited =
                     live_candidates_pkg::a::AMethods::foo(&child, py, a_object.clone())?;
                 assert!(inherited.is(&a_object));
+            }
+
+            #[cfg(not(feature = "deduplicated"))]
+            {
+                let shadow = child.foo(py, b_object.clone())?;
+                assert!(shadow.is(&b_object));
             }
 
             let bar = child.bar(py, b_object.clone())?;
@@ -70,7 +82,11 @@ fn main() -> PyResult<()> {
                 && event.2 == "live_candidates_pkg.a"
         }));
         #[cfg(not(feature = "deduplicated"))]
-        assert!(!events.iter().any(|event| event.0 == "B.foo"));
+        assert!(events.iter().any(|event| {
+            event.0 == "B.foo"
+                && event.1 == "live_candidates_pkg.b"
+                && event.2 == "live_candidates_pkg.b"
+        }));
         assert!(events.iter().any(|event| {
             event.0 == "B.bar"
                 && event.1 == "live_candidates_pkg.b"

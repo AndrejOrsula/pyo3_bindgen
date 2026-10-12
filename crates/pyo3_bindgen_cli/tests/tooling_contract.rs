@@ -779,9 +779,9 @@ mod unix {
             "#!/bin/sh\nprintf '%s\\n' 'test result: ok. 0 passed; 0 failed; 0 ignored'\n",
         );
         let no_match = Command::new("bash")
-            .arg(script)
+            .arg(&script)
             .args(["--tier", "heavy"])
-            .env("CARGO_BIN", fake_cargo)
+            .env("CARGO_BIN", &fake_cargo)
             .env(
                 "PYO3_BINDGEN_SWEEP_TARGET_DIR",
                 temp.path().join("no-match"),
@@ -793,6 +793,134 @@ mod unix {
             String::from_utf8_lossy(&no_match.stderr).contains("matched no tests"),
             "zero-match sweep must fail closed: {}",
             String::from_utf8_lossy(&no_match.stderr)
+        );
+    }
+
+    #[test]
+    fn compile_sweep_requires_consumer_compile_evidence() {
+        let temp = TempDir::create("tooling");
+        let root = workspace_root();
+        let script = root.join("scripts/compile-sweep.sh");
+        let fake_cargo = temp.path().join("cargo-proof");
+
+        executable(
+            &fake_cargo,
+            "#!/bin/sh\nprintf '%s\\n' 'test sweep_generation_is_byte_deterministic ... ok' 'test result: ok. 1 passed; 0 failed; 0 ignored'\n",
+        );
+        let no_compile = Command::new("bash")
+            .arg(&script)
+            .args(["--tier", "stdlib"])
+            .env("CARGO_BIN", &fake_cargo)
+            .env(
+                "PYO3_BINDGEN_SWEEP_TARGET_DIR",
+                temp.path().join("no-compile"),
+            )
+            .output()
+            .expect("no-compile probe should run");
+        assert!(!no_compile.status.success());
+        assert!(
+            String::from_utf8_lossy(&no_compile.stderr)
+                .contains("ran without compiling a stdlib consumer"),
+            "generation-only run must fail closed: {}",
+            String::from_utf8_lossy(&no_compile.stderr)
+        );
+
+        executable(
+            &fake_cargo,
+            "#!/bin/sh\nprintf '%s\\n' 'test stdlib_flat_targets_generate_and_compile ... ok' 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=stdlib batch=stdlib_flat' 'test result: ok. 1 passed; 0 failed; 0 ignored'\n",
+        );
+        let compiled = Command::new("bash")
+            .arg(&script)
+            .args(["--tier", "stdlib"])
+            .env("CARGO_BIN", &fake_cargo)
+            .env(
+                "PYO3_BINDGEN_SWEEP_TARGET_DIR",
+                temp.path().join("compiled"),
+            )
+            .output()
+            .expect("compile-proof probe should run");
+        assert!(
+            compiled.status.success(),
+            "explicit consumer compile evidence should pass\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&compiled.stdout),
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        assert!(String::from_utf8_lossy(&compiled.stdout).contains("consumer compilation proven"));
+
+        executable(
+            &fake_cargo,
+            "#!/bin/sh\nprintf '%s\\n' 'test heavy_traversed_targets_generate_and_compile ... ok' 'SKIPPED heavy target `numpy` (not importable)' 'test result: ok. 1 passed; 0 failed; 0 ignored'\n",
+        );
+        let skipped = Command::new("bash")
+            .arg(&script)
+            .args(["--tier", "heavy"])
+            .env("CARGO_BIN", &fake_cargo)
+            .env("PYO3_BINDGEN_SWEEP_TARGET_DIR", temp.path().join("skipped"))
+            .output()
+            .expect("permissive heavy skip probe should run");
+        assert!(
+            skipped.status.success(),
+            "permissive all-skipped heavy tier should remain available\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&skipped.stdout),
+            String::from_utf8_lossy(&skipped.stderr)
+        );
+        assert!(String::from_utf8_lossy(&skipped.stdout).contains("heavy targets)"));
+
+        let required = Command::new("bash")
+            .arg(&script)
+            .args(["--tier", "heavy", "--require-heavy"])
+            .env("CARGO_BIN", &fake_cargo)
+            .env(
+                "PYO3_BINDGEN_SWEEP_TARGET_DIR",
+                temp.path().join("required"),
+            )
+            .output()
+            .expect("required heavy compile probe should run");
+        assert!(!required.status.success());
+        assert!(
+            String::from_utf8_lossy(&required.stderr).contains("ran without compiling a consumer"),
+            "required heavy run must reject skipped-only evidence: {}",
+            String::from_utf8_lossy(&required.stderr)
+        );
+
+        executable(
+            &fake_cargo,
+            "#!/bin/sh\nprintf '%s\\n' 'test stdlib_flat_targets_generate_and_compile ... ok' 'PYO3_BINDGEN_COMPILE_SWEEP_COMPILED tier=stdlib batch=stdlib_flat' 'test heavy_traversed_targets_generate_and_compile ... ok' 'SKIPPED heavy target `numpy` (not importable)' 'test result: ok. 2 passed; 0 failed; 0 ignored'\n",
+        );
+        let all_skipped = Command::new("bash")
+            .arg(&script)
+            .args(["--tier", "all"])
+            .env("CARGO_BIN", &fake_cargo)
+            .env(
+                "PYO3_BINDGEN_SWEEP_TARGET_DIR",
+                temp.path().join("all-skipped"),
+            )
+            .output()
+            .expect("permissive all-tier heavy skip probe should run");
+        assert!(
+            all_skipped.status.success(),
+            "all tier should preserve permissive heavy skips\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&all_skipped.stdout),
+            String::from_utf8_lossy(&all_skipped.stderr)
+        );
+        assert!(String::from_utf8_lossy(&all_skipped.stdout).contains("heavy targets skipped"));
+
+        let all_required = Command::new("bash")
+            .arg(script)
+            .args(["--tier", "all", "--require-heavy"])
+            .env("CARGO_BIN", fake_cargo)
+            .env(
+                "PYO3_BINDGEN_SWEEP_TARGET_DIR",
+                temp.path().join("all-required"),
+            )
+            .output()
+            .expect("required all-tier heavy compile probe should run");
+        assert!(!all_required.status.success());
+        assert!(
+            String::from_utf8_lossy(&all_required.stderr)
+                .contains("required heavy consumers but none compiled"),
+            "required all tier must reject skipped-only heavy evidence: {}",
+            String::from_utf8_lossy(&all_required.stderr)
         );
     }
 }

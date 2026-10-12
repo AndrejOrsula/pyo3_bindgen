@@ -108,9 +108,7 @@ pub(super) fn lower_all(
             alias_expansion: &mut alias_expansion,
             top_overloads: BTreeMap::new(),
         };
-        if let Some(docstring) = module_docstring(root, context.source) {
-            context.module.docstring = Some(docstring);
-        }
+        context.module.docstring = context.docstring(root);
         context.lower_suite(root, None, &mut exported)?;
         let top_overloads = std::mem::take(&mut context.top_overloads);
         let overloaded_paths = top_overloads.keys().cloned().collect::<BTreeSet<_>>();
@@ -386,8 +384,7 @@ impl ModuleContext<'_> {
                 bases.push(self.resolve_local_name(&spelling, None));
             }
         }
-        let docstring =
-            syntax::field(declaration, "body").and_then(|body| module_docstring(body, self.source));
+        let docstring = syntax::field(declaration, "body").and_then(|body| self.docstring(body));
         let mut class_ir = ClassIr {
             name: path.clone(),
             base_classes: bases,
@@ -779,8 +776,7 @@ impl ModuleContext<'_> {
         }
         let return_type = syntax::field(function, "return_type")
             .map(|ty| {
-                let annotation =
-                    self.resolve_annotation(syntax::decode_annotation(ty, self.source), owner);
+                let annotation = self.resolve_typed_annotation(ty, owner);
                 self.note_typing_loss(ty, &annotation);
                 annotation
             })
@@ -790,8 +786,7 @@ impl ModuleContext<'_> {
             kind,
             params: parameters,
             return_type,
-            docstring: syntax::field(function, "body")
-                .and_then(|body| module_docstring(body, self.source)),
+            docstring: syntax::field(function, "body").and_then(|body| self.docstring(body)),
         })
     }
 
@@ -828,10 +823,7 @@ impl ModuleContext<'_> {
                     (
                         syntax::text(name, self.source).to_owned(),
                         {
-                            let annotation = self.resolve_annotation(
-                                syntax::decode_annotation(ty, self.source),
-                                None,
-                            );
+                            let annotation = self.resolve_typed_annotation(ty, None);
                             self.note_typing_loss(ty, &annotation);
                             annotation
                         },
@@ -852,10 +844,7 @@ impl ModuleContext<'_> {
                     (
                         name,
                         {
-                            let annotation = self.resolve_annotation(
-                                syntax::decode_annotation(ty, self.source),
-                                None,
-                            );
+                            let annotation = self.resolve_typed_annotation(ty, None);
                             self.note_typing_loss(ty, &annotation);
                             annotation
                         },
@@ -955,8 +944,7 @@ impl ModuleContext<'_> {
         let name = syntax::text(name, self.source).to_owned();
         let ty = syntax::field(function, "return_type")
             .map(|node| {
-                let annotation = self
-                    .resolve_annotation(syntax::decode_annotation(node, self.source), Some(owner));
+                let annotation = self.resolve_typed_annotation(node, Some(owner));
                 self.note_typing_loss(node, &annotation);
                 annotation
             })
@@ -966,8 +954,7 @@ impl ModuleContext<'_> {
             py_type: ty,
             setter_type: None,
             readonly,
-            docstring: syntax::field(function, "body")
-                .and_then(|body| module_docstring(body, self.source)),
+            docstring: syntax::field(function, "body").and_then(|body| self.docstring(body)),
             setter_docstring: None,
         })
     }
@@ -1002,15 +989,14 @@ impl ModuleContext<'_> {
             .nth(1)?;
         let ty = syntax::field(value, "type")
             .map(|node| {
-                let annotation = self
-                    .resolve_annotation(syntax::decode_annotation(node, self.source), Some(owner));
+                let annotation = self.resolve_typed_annotation(node, Some(owner));
                 self.note_typing_loss(node, &annotation);
                 annotation
             })
             .unwrap_or_default();
         Some((
             ty,
-            syntax::field(function, "body").and_then(|body| module_docstring(body, self.source)),
+            syntax::field(function, "body").and_then(|body| self.docstring(body)),
         ))
     }
 
@@ -1022,8 +1008,7 @@ impl ModuleContext<'_> {
         let left = syntax::field(assignment, "left")?;
         let name = syntax::text(left, self.source).to_owned();
         let annotation = syntax::field(assignment, "type")?;
-        let py_type =
-            self.resolve_annotation(syntax::decode_annotation(annotation, self.source), None);
+        let py_type = self.resolve_typed_annotation(annotation, None);
         self.note_typing_loss(annotation, &py_type);
         Some(PropertyIr {
             name,
@@ -1076,8 +1061,7 @@ impl ModuleContext<'_> {
         }
         if owner.is_none() {
             if let Some(ty) = syntax::field(assignment, "type") {
-                let py_type =
-                    self.resolve_annotation(syntax::decode_annotation(ty, self.source), None);
+                let py_type = self.resolve_typed_annotation(ty, None);
                 self.note_typing_loss(ty, &py_type);
                 self.module.properties.push(PropertyIr {
                     name: name.to_owned(),
@@ -1254,6 +1238,21 @@ impl ModuleContext<'_> {
         resolved
     }
 
+    fn resolve_typed_annotation(&mut self, node: Node<'_>, owner: Option<&str>) -> String {
+        let spelling = match syntax::decode_annotation_checked(node, self.source) {
+            Some(spelling) => spelling,
+            None => {
+                self.unsupported(
+                    node,
+                    "unsupported_annotation_string",
+                    "quoted annotation uses an unsupported string prefix or escape",
+                );
+                syntax::text(node, self.source).trim().to_owned()
+            }
+        };
+        self.resolve_annotation(spelling, owner)
+    }
+
     fn note_typing_loss(&mut self, node: Node<'_>, annotation: &str) {
         let head = annotation
             .split_once('[')
@@ -1286,6 +1285,20 @@ impl ModuleContext<'_> {
             Some(line),
             Some(column),
         ));
+    }
+
+    fn docstring(&mut self, node: Node<'_>) -> Option<String> {
+        match module_docstring(node, self.source) {
+            Ok(docstring) => docstring,
+            Err(node) => {
+                self.unsupported(
+                    node,
+                    "unsupported_string_literal",
+                    "docstring uses an unsupported string form or escape",
+                );
+                None
+            }
+        }
     }
 }
 
@@ -1366,21 +1379,30 @@ impl DecoratorSet {
     }
 }
 
-fn module_docstring(node: Node<'_>, source: &str) -> Option<String> {
+fn module_docstring<'tree>(node: Node<'tree>, source: &str) -> Result<Option<String>, Node<'tree>> {
     let body = if node.kind() == "module" || node.kind() == "block" {
         node
     } else {
-        syntax::field(node, "body")?
+        let Some(body) = syntax::field(node, "body") else {
+            return Ok(None);
+        };
+        body
     };
-    let first = syntax::named_children(body).into_iter().next()?;
+    let Some(first) = syntax::named_children(body).into_iter().next() else {
+        return Ok(None);
+    };
     if first.kind() != "expression_statement" {
-        return None;
+        return Ok(None);
     }
-    let expression = syntax::named_children(first).into_iter().next()?;
+    let Some(expression) = syntax::named_children(first).into_iter().next() else {
+        return Ok(None);
+    };
     if !matches!(expression.kind(), "string" | "concatenated_string") {
-        return None;
+        return Ok(None);
     }
-    Some(syntax::decode_annotation(expression, source))
+    syntax::decode_annotation_checked(expression, source)
+        .map(Some)
+        .ok_or(expression)
 }
 
 fn literal_string_sequence(node: Option<Node<'_>>, source: &str) -> Option<Vec<String>> {
@@ -1389,15 +1411,15 @@ fn literal_string_sequence(node: Option<Node<'_>>, source: &str) -> Option<Vec<S
         return None;
     }
     let mut result = Vec::new();
+    let mut distinct = BTreeSet::new();
     for child in syntax::named_children(node) {
         if child.kind() != "string" {
             return None;
         }
-        result.push(syntax::decode_annotation(child, source));
-    }
-    let distinct = result.iter().collect::<BTreeSet<_>>();
-    if distinct.len() != result.len() {
-        return None;
+        let name = syntax::decode_annotation_checked(child, source)?;
+        if distinct.insert(name.clone()) {
+            result.push(name);
+        }
     }
     Some(result)
 }
@@ -1412,6 +1434,12 @@ fn collect_module_aliases(
 ) {
     let mut pending = syntax::named_children(root);
     while let Some(node) = pending.pop() {
+        if matches!(
+            node.kind(),
+            "class_definition" | "function_definition" | "decorated_definition"
+        ) {
+            continue;
+        }
         if node.kind() == "if_statement" {
             if let Some(body) = selected_branch(node, source, profile) {
                 pending.extend(syntax::named_children(body).into_iter().rev());
@@ -1670,6 +1698,9 @@ fn collect_imports(
 ) {
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
+        if matches!(node.kind(), "class_definition" | "decorated_definition") {
+            continue;
+        }
         if node.kind() == "if_statement" {
             if let Some(body) = selected_branch(node, source, context.profile) {
                 pending.push(body);

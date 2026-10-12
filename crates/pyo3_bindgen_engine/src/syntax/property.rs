@@ -152,6 +152,7 @@ impl Property {
         &self,
         bound_member: &Path,
         facts: &AnnotationFacts,
+        class_modules: &std::collections::BTreeMap<Path, Option<Path>>,
     ) -> std::result::Result<Option<Path>, &'static str> {
         const UNPROVEN_SCOPE: &str = "property annotation scope is unproven";
         const DISTINCT_SCOPES: &str = "property accessors require distinct annotation scopes";
@@ -169,7 +170,7 @@ impl Property {
             ) {
                 return None;
             }
-            class_declaration_scope(bound_member, &self.name, observations, facts)
+            class_declaration_scope(bound_member, &self.name, observations, facts, class_modules)
         });
 
         let origin = |accessor: Accessor| {
@@ -1408,6 +1409,7 @@ fn class_declaration_scope(
     property_name: &Path,
     observations: &PropertyObservations,
     facts: &AnnotationFacts,
+    class_modules: &std::collections::BTreeMap<Path, Option<Path>>,
 ) -> Option<Path> {
     let source_member = Path::from_py(&observations.source_member);
     [bound_member, property_name, &source_member]
@@ -1415,10 +1417,8 @@ fn class_declaration_scope(
         .filter_map(|path| facts.get_class_field(&path.to_py()))
         .find(|field| field.is_instance_field)
         .and_then(|field| {
-            Path::from_py(&field.source_member)
-                .parent()
-                .and_then(|owner| owner.parent())
-                .filter(|scope| !scope.is_empty())
+            let owner = Path::from_py(&field.source_member).parent()?;
+            class_modules.get(&owner).and_then(Clone::clone)
         })
 }
 
@@ -1646,6 +1646,12 @@ mod selection_annotation_scope_tests {
     use super::*;
     use crate::annotation::{AnnotationForm, AnnotationOutcome, ClassFieldObservation, ParseFacts};
 
+    fn class_modules() -> std::collections::BTreeMap<Path, Option<Path>> {
+        [(Path::from_py("pkg.a.A"), Some(Path::from_py("pkg.a")))]
+            .into_iter()
+            .collect()
+    }
+
     fn property(getter: Type, setter: Type, has_getter: bool, is_mutable: bool) -> Property {
         Property {
             name: Path::from_py("pkg.B.value"),
@@ -1703,7 +1709,11 @@ mod selection_annotation_scope_tests {
         );
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Ok(None)
         );
     }
@@ -1726,7 +1736,11 @@ mod selection_annotation_scope_tests {
         );
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Err("property annotation scope is unproven")
         );
     }
@@ -1750,8 +1764,40 @@ mod selection_annotation_scope_tests {
         declared_field(&mut facts);
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Ok(Some(Path::from_py("pkg.a")))
+        );
+    }
+
+    #[test]
+    fn annotated_field_without_acquired_owner_module_is_rejected() {
+        let property = property(
+            Type::Other("Item".to_owned()),
+            Type::Other("Item".to_owned()),
+            true,
+            true,
+        );
+        let mut facts = AnnotationFacts::default();
+        facts.insert_property(
+            "pkg.B.value".to_owned(),
+            observations(
+                PropertyTypeOrigin::ClassDeclaration,
+                PropertyTypeOrigin::ClassDeclaration,
+            ),
+        );
+        declared_field(&mut facts);
+
+        assert_eq!(
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &std::collections::BTreeMap::new(),
+            ),
+            Err("property annotation scope is unproven")
         );
     }
 
@@ -1774,7 +1820,11 @@ mod selection_annotation_scope_tests {
         declared_field(&mut facts);
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Ok(Some(Path::from_py("pkg.a")))
         );
     }
@@ -1792,7 +1842,11 @@ mod selection_annotation_scope_tests {
         );
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Ok(None)
         );
     }
@@ -1815,7 +1869,11 @@ mod selection_annotation_scope_tests {
         );
 
         assert_eq!(
-            property.selection_annotation_scope(&Path::from_py("pkg.B.value"), &facts),
+            property.selection_annotation_scope(
+                &Path::from_py("pkg.B.value"),
+                &facts,
+                &class_modules(),
+            ),
             Ok(None)
         );
     }

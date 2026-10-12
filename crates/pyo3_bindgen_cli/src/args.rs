@@ -146,6 +146,7 @@ impl AnalysisArgs {
 
     pub(crate) fn policy(
         &self,
+        literal_unions: bool,
     ) -> Result<Option<pyo3_bindgen::analysis::PrecisionPolicy>, crate::CliOperationFailure> {
         use crate::{CliOperationCode, CliOperationFailure};
         use pyo3_bindgen::analysis::{PrecisionPolicy, Reason};
@@ -167,6 +168,18 @@ impl AnalysisArgs {
                     .chain([Reason::ExplicitAny])
                     .find(|reason| reason.code() == code)
                     .ok_or_else(|| invalid(format!("invalid precision reason: {code:?}")))?;
+                if !literal_unions
+                    && matches!(
+                        reason,
+                        Reason::LiteralUnionAmbiguous
+                            | Reason::LiteralUnionLimit
+                            | Reason::LiteralUnionUnsupported
+                    )
+                {
+                    return Err(invalid(format!(
+                        "precision reason {code:?} requires --literal-unions"
+                    )));
+                }
                 reasons.push(reason);
             }
             policy = policy

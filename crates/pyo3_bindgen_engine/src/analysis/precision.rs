@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub struct PrecisionPolicy {
     maximum: usize,
     reasons: Vec<Reason>,
+    default_reasons: bool,
     symbols: Vec<String>,
 }
 
@@ -19,6 +20,15 @@ impl PrecisionPolicy {
     /// Allow at most this many positions bearing any selected reason.
     /// Initially select every fallback reason, excluding intentional `Any`.
     pub fn new(maximum: usize) -> Self {
+        Self {
+            maximum,
+            reasons: Self::default_reasons(),
+            default_reasons: true,
+            symbols: Vec::new(),
+        }
+    }
+
+    fn default_reasons() -> Vec<Reason> {
         let mut reasons = vec![
             Reason::MissingAnnotation,
             Reason::UnreadableAnnotation,
@@ -45,13 +55,12 @@ impl PrecisionPolicy {
             Reason::LocalArgumentsErased,
             Reason::CallableSignatureErased,
             Reason::IpAddressWidened,
+            Reason::LiteralUnionAmbiguous,
+            Reason::LiteralUnionLimit,
+            Reason::LiteralUnionUnsupported,
         ];
         reasons.sort_by_key(|reason| reason.code());
-        Self {
-            maximum,
-            reasons,
-            symbols: Vec::new(),
-        }
+        reasons
     }
 
     /// Replace the nonempty reason set. Intentional `Any` may be selected explicitly;
@@ -73,6 +82,37 @@ impl PrecisionPolicy {
         reasons.sort_by_key(|reason| reason.code());
         reasons.dedup();
         self.reasons = reasons;
+        self.default_reasons = false;
+        Ok(self)
+    }
+
+    pub(crate) fn resolve_for_options(
+        mut self,
+        options: &crate::GenerationOptions,
+    ) -> std::result::Result<Self, PrecisionConfigError> {
+        let literal_union_reasons = [
+            Reason::LiteralUnionAmbiguous,
+            Reason::LiteralUnionLimit,
+            Reason::LiteralUnionUnsupported,
+        ];
+        if self.default_reasons {
+            self.reasons = Self::default_reasons();
+            if !options.literal_unions() {
+                self.reasons
+                    .retain(|reason| !literal_union_reasons.contains(reason));
+            }
+        } else if !options.literal_unions() {
+            if let Some(reason) = self
+                .reasons
+                .iter()
+                .find(|reason| literal_union_reasons.contains(reason))
+            {
+                return Err(PrecisionConfigError::new(format!(
+                    "{} precision reason requires literal-union mappings to be enabled",
+                    reason.code()
+                )));
+            }
+        }
         Ok(self)
     }
 
@@ -265,6 +305,7 @@ impl PrecisionArtifact {
 #[non_exhaustive]
 pub enum PrecisionFailureKind {
     Generation,
+    InvalidPolicy,
     EmptySelection,
     LimitExceeded,
 }
@@ -274,6 +315,7 @@ impl PrecisionFailureKind {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Generation => "generation_failed",
+            Self::InvalidPolicy => "invalid_precision_policy",
             Self::EmptySelection => "precision_empty_selection",
             Self::LimitExceeded => "precision_limit_exceeded",
         }
@@ -289,7 +331,14 @@ pub struct PrecisionFailure {
 #[derive(Debug)]
 enum FailureData {
     Generation(GeneratedArtifactFailure),
+    Configuration(Box<ConfigurationFailure>),
     Policy(Box<PolicyFailure>),
+}
+
+#[derive(Debug)]
+struct ConfigurationFailure {
+    error: PrecisionConfigError,
+    report: GenerationReport,
 }
 
 #[derive(Debug)]
@@ -305,6 +354,14 @@ impl PrecisionFailure {
     pub(crate) const fn generation(failure: GeneratedArtifactFailure) -> Self {
         Self {
             inner: FailureData::Generation(failure),
+        }
+    }
+    pub(crate) fn invalid_policy(error: PrecisionConfigError) -> Self {
+        Self {
+            inner: FailureData::Configuration(Box::new(ConfigurationFailure {
+                error,
+                report: GenerationReport::empty(),
+            })),
         }
     }
     pub(crate) fn policy(
@@ -328,6 +385,7 @@ impl PrecisionFailure {
     pub fn kind(&self) -> PrecisionFailureKind {
         match &self.inner {
             FailureData::Generation(_) => PrecisionFailureKind::Generation,
+            FailureData::Configuration(_) => PrecisionFailureKind::InvalidPolicy,
             FailureData::Policy(value) => value.kind,
         }
     }
@@ -339,6 +397,7 @@ impl PrecisionFailure {
     pub fn report(&self) -> &GenerationReport {
         match &self.inner {
             FailureData::Generation(value) => value.report(),
+            FailureData::Configuration(value) => &value.report,
             FailureData::Policy(value) => &value.report,
         }
     }
@@ -346,13 +405,21 @@ impl PrecisionFailure {
     pub fn generation_error(&self) -> Option<&PyBindgenError> {
         match &self.inner {
             FailureData::Generation(value) => Some(value.error()),
-            FailureData::Policy(_) => None,
+            FailureData::Configuration(_) | FailureData::Policy(_) => None,
+        }
+    }
+    /// Invalid feature-dependent policy configuration, when rejected before generation.
+    pub fn configuration_error(&self) -> Option<&PrecisionConfigError> {
+        match &self.inner {
+            FailureData::Configuration(value) => Some(&value.error),
+            FailureData::Generation(_) | FailureData::Policy(_) => None,
         }
     }
     /// Scoped explanations when generation succeeded but precision was rejected.
     pub fn analysis(&self) -> Option<&GenerationAnalysis> {
         match &self.inner {
             FailureData::Generation(_) => None,
+            FailureData::Configuration(_) => None,
             FailureData::Policy(value) => Some(&value.analysis),
         }
     }
@@ -360,6 +427,7 @@ impl PrecisionFailure {
     pub fn assessment(&self) -> Option<&PrecisionAssessment> {
         match &self.inner {
             FailureData::Generation(_) => None,
+            FailureData::Configuration(_) => None,
             FailureData::Policy(value) => Some(&value.assessment),
         }
     }
@@ -367,6 +435,7 @@ impl PrecisionFailure {
     pub fn unmatched_symbols(&self) -> &[String] {
         match &self.inner {
             FailureData::Generation(_) => &[],
+            FailureData::Configuration(_) => &[],
             FailureData::Policy(value) => &value.unmatched,
         }
     }
@@ -376,6 +445,7 @@ impl std::fmt::Display for PrecisionFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
             FailureData::Generation(value) => value.fmt(formatter),
+            FailureData::Configuration(value) => value.error.fmt(formatter),
             FailureData::Policy(value) if value.kind == PrecisionFailureKind::EmptySelection => {
                 write!(
                     formatter,
@@ -394,8 +464,13 @@ impl std::fmt::Display for PrecisionFailure {
 
 impl std::error::Error for PrecisionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.generation_error()
-            .map(|error| error as &(dyn std::error::Error + 'static))
+        match &self.inner {
+            FailureData::Generation(value) => {
+                Some(value.error() as &(dyn std::error::Error + 'static))
+            }
+            FailureData::Configuration(value) => Some(&value.error),
+            FailureData::Policy(_) => None,
+        }
     }
 }
 

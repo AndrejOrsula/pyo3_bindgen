@@ -417,13 +417,26 @@ fn callable(
             &right,
         )?;
     }
+    let uncertain_parameters = !before["signature_readable"].as_bool().unwrap_or(false)
+        || !after["signature_readable"].as_bool().unwrap_or(false)
+        || has_synthetic_parameters(&before["parameters"])
+        || has_synthetic_parameters(&after["parameters"]);
     parameters(
         name,
         &before["parameters"],
         &after["parameters"],
         false,
+        uncertain_parameters,
         changes,
     )
+}
+
+fn has_synthetic_parameters(parameters: &Value) -> bool {
+    parameters
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|parameter| parameter["kind"] == "synthetic")
 }
 
 fn required(parameter: &Value) -> bool {
@@ -435,6 +448,7 @@ fn parameters(
     before: &Value,
     after: &Value,
     builder: bool,
+    uncertain_python: bool,
     changes: &mut Changes<'_>,
 ) -> Result<(), ComparisonError> {
     let names = |value: &Value| -> Value {
@@ -464,7 +478,11 @@ fn parameters(
                 } else {
                     Impact::None
                 },
-                Impact::Breaking,
+                if uncertain_python {
+                    Impact::Review
+                } else {
+                    Impact::Breaking
+                },
             ),
             &old_names,
             &new_names,
@@ -508,6 +526,8 @@ fn parameters(
                             if builder { impact } else { Impact::None },
                             if *field == "rust_name" {
                                 Impact::None
+                            } else if uncertain_python {
+                                Impact::Review
                             } else {
                                 impact
                             },
@@ -533,7 +553,14 @@ fn parameters(
                         "optional_argument_added"
                     },
                     path(new, "python_name"),
-                    (if builder { impact } else { Impact::None }, impact),
+                    (
+                        if builder { impact } else { Impact::None },
+                        if uncertain_python {
+                            Impact::Review
+                        } else {
+                            impact
+                        },
+                    ),
                     &Value::Null,
                     new,
                 )?;
@@ -552,7 +579,11 @@ fn parameters(
                     } else {
                         Impact::None
                     },
-                    Impact::Breaking,
+                    if uncertain_python {
+                        Impact::Review
+                    } else {
+                        Impact::Breaking
+                    },
                 ),
                 old,
                 &Value::Null,
@@ -574,6 +605,7 @@ fn builder(
         &before["parameters"],
         &after["parameters"],
         true,
+        false,
         changes,
     )?;
     for field in [

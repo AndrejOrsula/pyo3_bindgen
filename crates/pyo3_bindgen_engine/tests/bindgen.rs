@@ -87,6 +87,155 @@ fn live_inferred_method_keeps_non_positional_self_parameters() {
 }
 
 #[test]
+fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
+    let source = indoc::indoc! { r#"
+        def explicit(*, self: int, other: str) -> str:
+            return str(self) + other
+
+        def positional(self: int) -> int:
+            return self
+
+        def variadic_positional(*self: int) -> int:
+            return sum(self)
+
+        def variadic_keyword(**self: int) -> int:
+            return sum(self.values())
+
+        def dynamic_variadic(*self):
+            return self
+
+        class Widget:
+            def method(self, other: str) -> str:
+                return other
+    "# };
+    let generated = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
+        generate_provenance: false,
+        ..Default::default()
+    })
+    .module_from_str(source, "mod_keyword_only_self")
+    .unwrap()
+    .generate_with_report()
+    .unwrap();
+    let generated_code = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+    let explicit = generated_code
+        .split("pub fn explicit")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap_or_else(|| panic!("missing explicit function signature: {generated_code}"));
+    assert!(
+        explicit.contains("p_self: i64") && explicit.contains("p_other: &str"),
+        "the free function must retain both typed keyword-only parameters: {explicit}"
+    );
+    assert!(
+        generated_code.contains("pub fn variadic_positional")
+            && generated_code.contains("pub fn variadic_keyword")
+            && generated_code.contains("pub fn dynamic_variadic")
+            && generated_code.contains("p_self:"),
+        "a free variadic self remains caller-visible: {generated_code}"
+    );
+    assert!(
+        generated_code.contains("fn method<'py>(\n            &self,"),
+        "a real class receiver remains an instance receiver: {generated_code}"
+    );
+    let diagnostics = &generated.report.diagnostics;
+    for function in [
+        "explicit",
+        "variadic_positional",
+        "variadic_keyword",
+        "dynamic_variadic",
+    ] {
+        let expected_path = format!("mod_keyword_only_self.{function}");
+        assert!(
+            !diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "function_self_parameters_replaced"
+                    && diagnostic.path.as_deref() == Some(expected_path.as_str())
+            }),
+            "a free non-positional self must remain explicit: {diagnostics:?}"
+        );
+    }
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "function_self_parameter_renamed"
+                && diagnostic.path.as_deref() == Some("mod_keyword_only_self.positional")
+        }),
+        "the established positional-self rename must remain: {diagnostics:?}"
+    );
+
+    let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
+    let mut working_directory = bounded_consumer::OwnedTempDir::allocate("keyword_only_self")
+        .expect("generated keyword-only self consumer directory must be allocated exclusively");
+    let crate_dir = working_directory.path().to_owned();
+    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_keyword_only_self_consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        format!(
+            r#"{generated_code}
+
+#[cfg(test)]
+mod tests {{
+    use super::mod_keyword_only_self;
+    use pyo3::types::{{PyDict, PyDictMethods, PyTuple}};
+
+    #[test]
+    fn typed_keyword_only_self_calls_python_with_keywords() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            mod_keyword_only_self::pyo3_embed_python_source_code(py)?;
+            assert_eq!(mod_keyword_only_self::explicit(py, 8, "y")?, "8y");
+            let args = PyTuple::new(py, [2, 3])?;
+            assert_eq!(mod_keyword_only_self::variadic_positional(py, &args)?, 5);
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("a", 2)?;
+            assert_eq!(mod_keyword_only_self::variadic_keyword(py, Some(kwargs))?, 2);
+            Ok(())
+        }})
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut command =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+    command
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&crate_dir)
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
+    let output = working_directory
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| {
+            panic!(
+                "bounded generated keyword-only self consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                error.stdout(),
+                error.stderr()
+            )
+        });
+    assert!(
+        output.status.success(),
+        "generated keyword-only self consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        output.stdout,
+        output.stderr
+    );
+}
+
+#[test]
 fn builtin_classmethod_descriptor_keeps_bound_signature() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(

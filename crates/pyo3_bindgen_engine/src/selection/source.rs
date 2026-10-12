@@ -497,9 +497,34 @@ impl SourceInventory {
         let direct_members = direct_class_members_metered(&self.declarations, meter)
             .map_err(SourceProjectionError::Resource)?;
         for (class_path, class) in &model.classes {
-            if states.get(class_path) != Some(&Availability::Enabled)
-                || !class.uses_dedup_model(&import_mode)
-            {
+            if states.get(class_path) != Some(&Availability::Enabled) {
+                continue;
+            }
+            if !class.uses_dedup_model(&import_mode) {
+                let Some(hierarchy) = self
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.facts.hierarchies.get(class_path))
+                    .filter(|hierarchy| hierarchy.complete)
+                else {
+                    continue;
+                };
+                meter
+                    .charge(
+                        1usize
+                            .checked_add(hierarchy.direct_bases.len())
+                            .ok_or_else(|| meter.overflow())
+                            .map_err(SourceProjectionError::Resource)?,
+                    )
+                    .map_err(SourceProjectionError::Resource)?;
+                if let Some(class_declaration) = declarations.get_mut(class_path) {
+                    for base in &hierarchy.direct_bases {
+                        meter.visit().map_err(SourceProjectionError::Resource)?;
+                        if states.get(base) == Some(&Availability::Enabled) {
+                            class_declaration.add_edge(EdgeKind::Ancestor, base.clone());
+                        }
+                    }
+                }
                 continue;
             }
             meter

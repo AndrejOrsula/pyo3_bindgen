@@ -28,7 +28,7 @@ serde_json = "1"
     )
     .unwrap();
     fs::write(consumer.path().join("src/main.rs"), r###"
-use pyo3_bindgen::{Codegen, SchemaIr, analysis::{AnalyzedArtifact, AnalysisOutputOptions, PositionKind, PrecisionPolicy, Reason}};
+use pyo3_bindgen::{Codegen, SchemaIr, analysis::{AnalyzedArtifact, AnalysisOutputOptions, PositionKind, PrecisionPolicy, Reason}, selection::{SelectionOptions, SelectionOutputOptions}};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema: SchemaIr = serde_json::from_str(r##"{"modules":[{"name":"consumer","is_package":false,
         "functions":[{"name":"consumer.identity","kind":"Function","return_type":"Any"}]
@@ -76,6 +76,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(position.identity().kind(), &PositionKind::Return);
     assert_eq!(position.mappings()[0].components()[0].owned_reasons(), &[Reason::ExplicitAny]);
     assert!(!position.has_fallback());
+
+    let selected_schema: SchemaIr = serde_json::from_str(r##"{"modules":[{"name":"selected_consumer","is_package":false,
+        "functions":[{"name":"selected_consumer.keep","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":""}],"return_type":"int"}]
+    }]}"##)?;
+    let selected = Codegen::default()
+        .with_selection(SelectionOptions::new(["selected_consumer.keep"]))?
+        .modules_from_ir(selected_schema)?
+        .generate_artifact_with_selection_output(
+            SelectionOutputOptions::default()
+                .with_analysis(AnalysisOutputOptions::default())
+                .with_precision(PrecisionPolicy::new(1)),
+        )?;
+    let selected_analysis: serde_json::Value = serde_json::from_slice(
+        selected.analysis_artifact().expect("analysis requested").bytes(),
+    )?;
+    assert_eq!(selected_analysis["precision"]["matching_positions"], 1);
+    for reason in [
+        "literal_union_ambiguous",
+        "literal_union_limit",
+        "literal_union_unsupported",
+    ] {
+        assert!(
+            !selected_analysis["precision"]["policy"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == reason)
+        );
+    }
     let (generated, analysis) = output.into_parts();
     assert_eq!(generated.report.operation_id.as_deref(), Some(analysis.operation_id()));
     println!("analysis-consumer-ok");

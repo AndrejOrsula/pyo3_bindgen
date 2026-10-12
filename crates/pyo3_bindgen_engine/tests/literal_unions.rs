@@ -89,6 +89,44 @@ fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
 }
 
 #[test]
+fn zero_only_decimal_literals_lower_at_the_external_ir_codegen_seam() {
+    let schema = serde_json::from_str::<SchemaIr>(
+        r#"{"modules":[{"name":"zero_literals","is_package":false,"functions":[
+          {"name":"zero_literals.separated","kind":"Function","params":[],"return_type":"Literal[0_0]"},
+          {"name":"zero_literals.leading_zero","kind":"Function","params":[],"return_type":"Literal[00]"},
+          {"name":"zero_literals.negative","kind":"Function","params":[],"return_type":"Literal[-0_0]"},
+          {"name":"zero_literals.positive","kind":"Function","params":[],"return_type":"Literal[+0_0]"},
+          {"name":"zero_literals.nonzero_leading","kind":"Function","params":[],"return_type":"Literal[01]"}
+        ]}]}"#,
+    )
+    .unwrap();
+    let generated = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_analysis_output(
+            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+        )
+        .unwrap();
+    let rust = generated.analyzed().generated().artifact.contents();
+    assert_eq!(
+        rust.matches("pub enum Pyo3BindgenLiteralUnion").count(),
+        1,
+        "{rust}"
+    );
+    assert!(
+        rust.contains("-> ::pyo3::PyResult<Pyo3BindgenLiteralUnion>"),
+        "{rust}"
+    );
+    for name in ["separated", "leading_zero", "negative", "positive"] {
+        assert!(rust.contains(&format!("pub fn {name}<'py>(")), "{rust}");
+    }
+
+    let wire: Value = serde_json::from_slice(generated.sidecar().bytes()).unwrap();
+    assert_literal_unsupported_at(&wire, "zero_literals.nonzero_leading", "return", None);
+}
+
+#[test]
 fn late_disable_discards_literal_observation_and_restores_default_identity() {
     let source = "from typing import Literal\ndef echo(value: Literal['ready', 1, True]) -> Literal['ready', 1, True]: return value\n";
     let baseline = Codegen::default()

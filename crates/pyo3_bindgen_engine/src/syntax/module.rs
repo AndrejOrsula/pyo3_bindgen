@@ -1263,14 +1263,29 @@ impl Module {
 
         // Extract the list of all submodules for packages
         let mut discovery_facts = facts.new_scope();
-        let mut submodules_to_process = if is_package {
-            Self::extract_submodules_observed(
-                cfg,
-                module,
-                &name,
-                &mut diagnostics.borrow_mut(),
-                Some(&mut discovery_facts),
-            )?
+        let should_discover_submodules = cfg.traverse_submodules || facts.selection().is_some();
+        let mut submodules_to_process = if is_package && should_discover_submodules {
+            let discovery = {
+                let mut diagnostics = diagnostics.borrow_mut();
+                Self::extract_submodules_observed(
+                    cfg,
+                    module,
+                    &name,
+                    &mut diagnostics,
+                    Some(&mut discovery_facts),
+                )
+            };
+            match discovery {
+                Ok(submodules) => submodules,
+                Err(error) => {
+                    diagnostics.borrow_mut().push(DomainDiagnostic::warning(
+                        "discovery_submodule_failed",
+                        name.to_py(),
+                        format!("Could not enumerate submodules for '{name}': {error}"),
+                    ));
+                    HashSet::default()
+                }
+            }
         } else {
             HashSet::default()
         };

@@ -463,6 +463,12 @@ Python class permits them. Conversion uses the actual Python class constructor
 and checks its result; unsupported signed flags and conform/eject boundary policies
 keep the existing fallback. Rust bit operations do not include complement.
 
+For these three independent enum policies, replacing generation options after
+live registration with the policy disabled clears a transient late request.
+The final disabled policy needs no enum observations. A final enabled policy
+set after registration still fails the timing check; acquisition is not repeated.
+Nested-class policy retains its separate owner-graph restriction below.
+
 Open integer values use `i64` or `u64`. Open string wrappers own unknown values;
 named constants may retain their static string literals without allocating.
 Rich wrappers expose named value constants and `from_value`/`value` accessors;
@@ -650,15 +656,23 @@ return a private-field `PrecisionArtifact` exposing its `AnalyzedArtifact` and
 `PrecisionAssessment` in memory. Explicitly flat live acquisition still requires
 the `with_analysis` opt-in.
 
-`PrecisionPolicy::new(maximum)` selects every current fallback reason and all
-canonical positions. `with_reasons` replaces that reason set; duplicates and
-order are immaterial. An empty set or a structural/direct `mapped`,
-`constructor_self` or `setter_unit` reason is invalid. `explicit_any` is excluded
-by default but may be selected explicitly. The inclusive maximum counts positions
-bearing any selected reason in an actually emitted direction, once per canonical
-position across nested components and contextual mappings. Zero permits none.
-The assessment also reports total selected positions, fallback positions and
-explicit-Any positions independently; these latter categories may overlap.
+`PrecisionPolicy::new(maximum)` checks all canonical positions for fallback reasons.
+By default it uses the base reason set. Enabling
+`literal_unions` also selects `literal_union_ambiguous`, `literal_union_limit`,
+and `literal_union_unsupported`. Use `with_reasons` to replace the default set.
+Order and duplicates do not matter. Literal-union reasons require `literal_unions`.
+The set must be nonempty and cannot include `mapped`, `constructor_self`, or
+`setter_unit`. Select `explicit_any` explicitly to count it.
+The inclusive maximum counts canonical positions with any selected active reason
+in an emitted direction, once across nested components and contextual mappings.
+Zero permits none. Assessment reports the effective policy and independent counts
+for total selected, fallback, and explicit-Any positions. The latter categories may
+overlap.
+
+The configured default policy and an explicit reason set are distinct values,
+even when their current reason lists match: only the default resolves against
+enabled type families. Operation identity contains the effective reason set, not
+the configured-default marker.
 
 `with_symbols` replaces the canonical source-symbol filter set. Supported patterns
 are an exact dotted member path, `prefix.*` for descendants across one or more dot
@@ -677,14 +691,21 @@ finite explicit export graph; generated Rust is unchanged. This is explanation
 scope, separate from `--root` selection. Filter matching occurs after final
 candidate selection and strict-completeness checks.
 
-Invalid policy construction returns `PrecisionConfigError` with stable code
-`invalid_precision_policy`. Terminal `PrecisionFailure` distinguishes
-`generation_failed`, `precision_empty_selection` and `precision_limit_exceeded`.
+Invalid policy construction or feature-dependent policy resolution returns
+`PrecisionConfigError` with stable code `invalid_precision_policy`. Terminal
+`PrecisionFailure` distinguishes `invalid_precision_policy`, `generation_failed`,
+`precision_empty_selection` and `precision_limit_exceeded`. A configuration
+failure has no assessment or derived operation ID because it is rejected before
+the terminal runs; its ordinary report uses the stable `unavailable` identity.
+The CLI rejects an explicitly disabled literal-union reason before
+source acquisition. A `Codegen` may already own acquired source when its terminal
+resolves the policy; this validation does not reverse earlier acquisition effects.
 An underlying generation error remains available in its typed form. A policy
-failure retains the scoped analysis, assessment and ordinary generation report
-with its operation ID and truthful discovery completeness; it returns no
-publishable artifact. Empty selection takes precedence over the numeric limit.
-Reasons, limits and filters are semantic identity inputs.
+failure after generation retains scoped analysis, assessment and the ordinary
+generation report with its operation ID and truthful discovery completeness; it
+returns no publishable artifact. Empty selection takes precedence over the
+numeric limit. Effective reasons, limits and filters are semantic identity
+inputs; the configured-default marker is not.
 
 ### Analysis sidecar serialization contract
 
@@ -822,10 +843,12 @@ newline in its inclusive cap. Zero rejects every sidecar before publication.
 with or without a sidecar. Reason and symbol flags require that budget. Repeated
 values replace the default reason/filter sets and follow the engine's validated,
 sorted/deduplicated semantics above. Codes are exact, case-sensitive stable
-`Reason::code()` values; structural/direct reasons are rejected. Explicit Any
-remains excluded unless selected. Filters do not change generated Rust. Every
-explicit pattern must match, including when another pattern already covers it.
-No comma splitting or alternative glob syntax is supported.
+`Reason::code()` values; structural/direct reasons are rejected. Selecting a
+`literal_union_*` reason requires `--literal-unions`; otherwise the CLI rejects
+the precision policy before source acquisition. Explicit Any remains excluded
+unless selected. Filters do not change generated Rust. Every explicit pattern
+must match, including when another pattern already covers it. No comma splitting
+or alternative glob syntax is supported.
 
 Malformed values, missing dependencies and mode conflicts are usage errors (exit 2).
 Policy rejections exit 1 before publication: `invalid_precision_policy`,

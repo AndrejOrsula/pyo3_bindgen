@@ -541,18 +541,22 @@ fn parse_python_integer(source: &str) -> Result<i64, FallbackReason> {
     } else {
         digits
     };
+    let normalized_digits = digits.replace('_', "");
     if digits.is_empty()
         || digits.starts_with('_')
         || digits.ends_with('_')
         || digits.contains("__")
-        || (radix == 10 && digits.replace('_', "").len() > 1 && digits.starts_with('0'))
+        || (radix == 10
+            && normalized_digits.len() > 1
+            && normalized_digits.starts_with('0')
+            && !normalized_digits.chars().all(|character| character == '0'))
         || !digits
             .chars()
             .all(|character| character == '_' || character.is_digit(radix))
     {
         return Err(FallbackReason::UnsupportedSyntax);
     }
-    let magnitude = u64::from_str_radix(&digits.replace('_', ""), radix)
+    let magnitude = u64::from_str_radix(&normalized_digits, radix)
         .map_err(|_| FallbackReason::UnsupportedScalar)?;
     if negative {
         if magnitude == (i64::MAX as u64) + 1 {
@@ -892,6 +896,27 @@ mod tests {
             parse_static("Literal[01]"),
             Err(FallbackReason::UnsupportedSyntax)
         );
+    }
+
+    #[test]
+    fn accepts_zero_only_decimal_integer_spellings() {
+        let zero = parse_static("Literal[0]").unwrap();
+        for annotation in [
+            "Literal[0_0]",
+            "Literal[00]",
+            "Literal[-0_0]",
+            "Literal[+0_0]",
+            "Literal[0_0_0]",
+        ] {
+            assert_eq!(parse_static(annotation).unwrap(), zero, "{annotation}");
+        }
+        for annotation in ["Literal[01]", "Literal[0_1]", "Literal[0_0_1]"] {
+            assert_eq!(
+                parse_static(annotation),
+                Err(FallbackReason::UnsupportedSyntax),
+                "{annotation}"
+            );
+        }
     }
 
     #[test]

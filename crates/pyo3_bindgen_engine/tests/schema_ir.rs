@@ -4798,6 +4798,49 @@ fn unknown_method_ir_with_var_keyword_self_keeps_explicit_argument() {
 }
 
 #[test]
+fn free_function_ir_with_keyword_only_self_keeps_typed_parameters() {
+    let mut module = empty_module("pkg", false);
+    module.functions = vec![FunctionIr {
+        name: "pkg.explicit".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![
+            ParameterIr {
+                name: "self".to_owned(),
+                kind: ParameterKindIr::KeywordOnly,
+                annotation: "int".to_owned(),
+                has_default: false,
+            },
+            ParameterIr {
+                name: "other".to_owned(),
+                kind: ParameterKindIr::KeywordOnly,
+                annotation: "str".to_owned(),
+                has_default: false,
+            },
+        ],
+        return_type: "str".to_owned(),
+        docstring: None,
+    }];
+
+    let tokens = Codegen::default()
+        .modules_from_ir(SchemaIr {
+            modules: vec![module],
+        })
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        tokens.contains("p_self") && tokens.contains("p_other") && tokens.contains("i64"),
+        "external IR must keep both typed keyword-only parameters: {tokens}",
+    );
+    assert!(
+        !tokens.contains("p_args") && !tokens.contains("p_kwargs"),
+        "external IR must not replace an explicit free-function signature: {tokens}",
+    );
+}
+
+#[test]
 fn empty_external_ir_parameter_name_is_rejected() {
     let mut module = empty_module("pkg", false);
     module.functions = vec![FunctionIr {

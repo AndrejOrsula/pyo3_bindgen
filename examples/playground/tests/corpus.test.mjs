@@ -140,6 +140,63 @@ describe('normal', () => {
     assert.doesNotMatch(result.code, /\bX\b/);
   });
 
+  it('preserves a later cached module that takes a pasted name', () => {
+    generateSource('VALUE = 1\n', 'pasted_owner');
+    generateSource(
+      'import sys, types\nmodule = types.ModuleType("pasted_owner")\nmodule.review_marker = "separate-owner"\nsys.modules["pasted_owner"] = module\nVALUE = 2\n',
+      'cache_seed',
+    );
+    assert.match(
+      errorOf(() => generateSource('VALUE = 3\n', 'pasted_owner')),
+      /^ValueError: pasted_owner is already a Python module here/,
+    );
+    assert.equal(
+      pyodide.runPython("sys.modules['pasted_owner'].review_marker"),
+      'separate-owner',
+    );
+
+    pyodide.runPython("sys.modules.pop('pasted_owner')");
+    const recovered = generateSource('VALUE = 4\n', 'pasted_owner');
+    assert.match(recovered.code, /pub mod pasted_owner/);
+
+    generateSource('VALUE = 5\n', 'late_importable');
+    pyodide.FS.writeFile('/fixtures/late_importable.py', 'VALUE = 99\n');
+    try {
+      assert.match(
+        errorOf(() => generateSource('VALUE = 6\n', 'late_importable')),
+        /^ValueError: late_importable is already a Python module here/,
+      );
+      assert.equal(pyodide.runPython("sys.modules['late_importable'].VALUE"), 5);
+    } finally {
+      pyodide.FS.unlink('/fixtures/late_importable.py');
+      pyodide.runPython('import importlib; importlib.invalidate_caches()');
+    }
+    const lateRecovery = generateSource('VALUE: int = 6\n', 'late_importable');
+    assert.match(lateRecovery.code, /pub mod late_importable/);
+  });
+
+  it('rejects None cache sentinels and permits retry after a failed paste', () => {
+    const blockedName = 'none_cache_collision';
+    pyodide.runPython(`sys.modules['${blockedName}'] = None`);
+    try {
+      assert.match(
+        errorOf(() => generateSource('VALUE = 1\n', blockedName)),
+        /^ValueError: none_cache_collision is already a Python module here/,
+      );
+      assert.equal(pyodide.runPython(`'${blockedName}' in sys.modules and sys.modules['${blockedName}'] is None`), true);
+    } finally {
+      pyodide.runPython(`sys.modules.pop('${blockedName}', None)`);
+    }
+
+    const failedName = 'failed_paste_retry';
+    assert.match(
+      errorOf(() => generateSource("raise ValueError('first attempt')\n", failedName)),
+      /^RuntimeError: ValueError: first attempt$/,
+    );
+    const recovered = generateSource('VALUE: int = 2\n', failedName);
+    assert.match(recovered.code, /pub mod failed_paste_retry/);
+  });
+
   it('generates a standard-library module', () => {
     const result = generateModules(['math']);
     assert.match(result.code, /pub fn sqrt<'py>/);
@@ -482,6 +539,32 @@ describe('incomplete and over limit', () => {
       errorOf(() => generateModules(['json'], { max_output_bytes: 1000 })),
       /^RuntimeError: resource limit exceeded for output_bytes during emission: observed \d+, limit 1000$/,
     );
+  });
+
+  it('executes pasted source once when oversized analysis is omitted', () => {
+    const probe = '_pyo3_bindgen_playground_analysis_probe';
+    const functions = Array.from(
+      { length: 6000 },
+      (_, index) => `def f${index}(value: int) -> int: return value`,
+    ).join('\n');
+    const source = `import sys, types\nprobe = sys.modules.setdefault('${probe}', types.SimpleNamespace(runs=0))\nprobe.runs += 1\n${functions}\n`;
+
+    const analyzedFallback = generateSource(source, 'analysis_overflow_probe', {
+      analysis: true,
+      generate_docs: false,
+    });
+    assert.equal(analyzedFallback.analysis, undefined);
+    assert.ok(analyzedFallback.code.length > 0);
+    assert.equal(pyodide.runPython(`sys.modules['${probe}'].runs`), 1);
+
+    pyodide.runPython(`sys.modules['${probe}'].runs = 0`);
+    const ordinary = generateSource(source, 'analysis_overflow_probe', {
+      generate_docs: false,
+    });
+    assert.equal(pyodide.runPython(`sys.modules['${probe}'].runs`), 1);
+    assert.equal(analyzedFallback.code, ordinary.code);
+    assert.deepEqual(analyzedFallback.report, ordinary.report);
+    pyodide.runPython(`sys.modules.pop('${probe}')`);
   });
 
   it('rejects a limit above the playground policy', () => {

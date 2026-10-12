@@ -439,7 +439,7 @@ fn run_inner(
             .into(),
         );
     }
-    let policy = match analysis.policy() {
+    let policy = match analysis.policy(options.literal_unions()) {
         Ok(policy) => policy,
         Err(failure) => {
             return reject(
