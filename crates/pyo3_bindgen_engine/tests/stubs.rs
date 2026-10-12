@@ -1297,6 +1297,71 @@ fn symlink_roots_and_stub_files_are_rejected() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn relative_import_probe_propagates_source_errors_but_allows_missing_symbols() {
+    use std::os::unix::fs::symlink;
+
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_relative_import_probe").unwrap();
+    let root = temp.path();
+    let package = root.join("pkg");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("__init__.pyi"), "from . import child\n").unwrap();
+    let produce = |allow_partial| {
+        produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(root)
+                .with_module_name("pkg")
+                .allow_partial(allow_partial),
+        )
+    };
+
+    let outside_file = root.join("outside.pyi");
+    fs::write(&outside_file, "def value() -> int: ...\n").unwrap();
+    symlink(&outside_file, package.join("child.pyi")).unwrap();
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce(allow_partial),
+            Err(StubFailure::Symlink(_))
+        ));
+    }
+    fs::remove_file(package.join("child.pyi")).unwrap();
+
+    let outside_dir = root.join("outside_dir");
+    fs::create_dir(&outside_dir).unwrap();
+    fs::write(
+        outside_dir.join("__init__.pyi"),
+        "def value() -> int: ...\n",
+    )
+    .unwrap();
+    symlink(&outside_dir, package.join("child")).unwrap();
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce(allow_partial),
+            Err(StubFailure::Symlink(_))
+        ));
+    }
+    fs::remove_file(package.join("child")).unwrap();
+
+    fs::create_dir(package.join("child")).unwrap();
+    fs::write(package.join("child/__init__.pyi"), "...").unwrap();
+    fs::write(package.join("child.pyi"), "...").unwrap();
+    for allow_partial in [false, true] {
+        assert!(matches!(
+            produce(allow_partial),
+            Err(StubFailure::DuplicateModule(_))
+        ));
+    }
+    fs::remove_dir_all(package.join("child")).unwrap();
+    fs::remove_file(package.join("child.pyi")).unwrap();
+
+    for allow_partial in [false, true] {
+        let missing = produce(allow_partial).unwrap();
+        assert!(missing.complete());
+        assert_eq!(module(missing.schema(), "pkg").name, "pkg");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn unix_root_handle_remains_pinned_when_the_path_is_swapped_for_a_symlink() {

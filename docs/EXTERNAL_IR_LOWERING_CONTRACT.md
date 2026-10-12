@@ -128,6 +128,9 @@ The process `capture` command accepts independent `--typed-numpy`,
 flags. They enable the same
 bounded retained facts before imports; capture still emits portable source
 metadata, not Rust bindings. Replay selects its generation options separately.
+Typed NumPy normalization requires the generator's `numpy` Cargo feature in
+capture too. Without it, unsupported NumPy annotations retain the existing
+dynamic fallback and explicit representation loss.
 With all flags omitted, capture retains its existing default bytes and policy.
 For callables on interpreters without `typing.get_overloads`, capture retains
 the existing `overloads_unavailable` completeness loss. Opted-in groups supplied

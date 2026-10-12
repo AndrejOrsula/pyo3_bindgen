@@ -137,7 +137,7 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
             is_package,
             &options.profile,
             &roots,
-        ) {
+        )? {
             if !modules.contains(&import) && !acquired.contains_key(&import) {
                 pending.push_back((import, Some(relative_path.clone())));
             }
@@ -407,7 +407,7 @@ fn local_imports(
     package: bool,
     profile: &super::StubTargetProfile,
     roots: &[StubRoot],
-) -> Vec<String> {
+) -> Result<Vec<String>, StubFailure> {
     let mut imports = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
@@ -450,7 +450,7 @@ fn local_imports(
                         };
                         if !name.is_empty() && name != "*" {
                             let candidate = format!("{base}.{name}");
-                            if find_module(roots, &candidate).ok().flatten().is_some() {
+                            if find_module(roots, &candidate)?.is_some() {
                                 imports.insert(candidate);
                             }
                         }
@@ -487,11 +487,11 @@ fn local_imports(
             }
         }
     }
-    imports
+    Ok(imports
         .into_iter()
         .filter(|name| valid_module_name(name))
         .filter_map(|name| if name == module { None } else { Some(name) })
-        .collect()
+        .collect())
 }
 
 fn is_external_stdlib(name: &str) -> bool {

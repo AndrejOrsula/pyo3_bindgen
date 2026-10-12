@@ -93,7 +93,9 @@ pub use publication::{
 ///
 /// These items are deliberately absent from a default build: exporting them would let any
 /// downstream caller fail a real publication. The CLI enables `internal-test-hooks` as a
-/// dev-dependency feature, so they exist only while this workspace's tests are built.
+/// dev-dependency feature, keeping them out of its normal binary. Explicitly enabling that
+/// feature (including through `--all-features`) also exposes them in a downstream build;
+/// this is unsupported for consumers.
 #[cfg(feature = "internal-test-hooks")]
 #[doc(hidden)]
 pub use publication::{

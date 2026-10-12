@@ -20,7 +20,7 @@ release checks stay unchanged.
 | [`src/lib.rs`](src/lib.rs) | A PyO3 extension module, `pyo3_bindgen_playground`, that calls `pyo3_bindgen::Codegen` in the running interpreter and returns the bindings, the generation report as JSON, and on request the type-mapping analysis as JSON. It reports the generator's defaults for the options that the page offers, and applies the playground's limits: 16 MiB of output, 8 MiB of analysis (beyond which the page shows the bindings without it), and 60 s of wall time. |
 | [`site/playground.py`](site/playground.py) | Python glue: validates module and skipped names, keeps pasted code from taking the name of a module Python can already import, installs packages with `micropip`, imports pasted code as a module, describes the public Python items of the generated modules with `inspect` (signatures, docstring summaries, enum members, and annotations as written when Python cannot evaluate them), and assembles the starter crate, with a README that says how to regenerate the bindings with the chosen options, and its deterministic ZIP archive. |
 | [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. Cancelling terminates the worker and starts a new one; Python cannot be interrupted otherwise without cross-origin isolation, which a static host cannot provide. |
-| [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust and Python. All submitted, generated, and docstring text is rendered as text, never as HTML. |
+| [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source. All submitted, generated, and docstring text is rendered as text, never as HTML. |
 | [`site/theme.js`](site/theme.js) | Picks the light or dark theme before the page paints: the theme of a same-origin embedding page when it sets `data-theme`, otherwise the system's. |
 | [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, and Python experiments. Each experiment extends its unchanged fixture and generates a new API through the same worker as visitor edits. |
 | [`site/examples/`](site/examples) | The live examples: `greeting` (shown on first load, functions and optional arguments), `shapes` (inheritance), `palette` (enums), `inventory` (dataclasses and containers), and `orbit` (properties and constants). |
@@ -39,8 +39,10 @@ editor; selecting a row opens its line in `bindings.rs`, with a way back. The
 other views show the starter crate's files, a **Type map** of how each Python
 type became a Rust type (with the reason wherever the generator fell back to a
 more general type), and a **Report** of what was generated and any warnings.
-The crate preview colours `.py` and `.rs` files with Python and Rust syntax;
-files over 400,000 characters and other file types stay plain text.
+The crate preview colours `.py`, `.rs`, `.toml`, and `.md` files with Python,
+Rust, TOML, and Markdown syntax. Markdown stays source text, including HTML and
+link destinations; the preview does not render a document or activate its links.
+Files over 400,000 characters and other file types stay plain text.
 
 The page keeps its input in the URL fragment, so a link reproduces a result:
 unmodified examples by name, pasted code compressed, and options that differ
@@ -79,7 +81,9 @@ before downloading.
   has a flag, and with a `build.rs` in every case. When the site was built from
   an unmodified commit that a branch of the public repository contains, it also
   gives that commit as a Git dependency, for a generator version that is not on
-  crates.io yet; otherwise it notes that these steps wait for the release.
+  crates.io yet. Without a public revision, it explains that those steps need
+  the matching release and offers regeneration in the browser meanwhile. The
+  included bindings build without installing the generator.
 - `<module>.py` for pasted code, which `main.rs` embeds with
   `pyo3_embed_python_source_code`.
 

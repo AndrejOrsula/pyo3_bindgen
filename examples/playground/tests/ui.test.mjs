@@ -1145,7 +1145,7 @@ describe('playground', () => {
     await context.close();
   });
 
-  it('highlights the generated Python file as Python and clears preview state between files', async () => {
+  it('highlights Python, Rust, TOML, and Markdown previews and clears preview state between files', async () => {
     const source = '# literal <b>comment</b>\ndef summarize(value: int) -> str:\n    """Return <b>literal</b> safely."""\n    if value < 3:\n        return str(value + 42)\n    return "done"\n';
     const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
     await waitForOutput(page);
@@ -1155,6 +1155,16 @@ describe('playground', () => {
     await page.click('#generate');
     await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod preview_example'));
     const expectedRust = await page.locator('#code-text').textContent();
+
+    // Compare the preview to the actual generated starter files so syntax spans
+    // cannot hide a text change or turn Markdown into active browser content.
+    const downloadStarted = page.waitForEvent('download');
+    await page.click('#download');
+    const download = await downloadStarted;
+    const starterZip = join(scratch, download.suggestedFilename());
+    await download.saveAs(starterZip);
+    const starterBytes = readFileSync(starterZip);
+
     await page.click('#files [data-path="preview_example.py"]');
 
     const python = page.locator('#code-text');
@@ -1176,13 +1186,47 @@ describe('playground', () => {
     assert.equal(await rust.textContent(), expectedRust, 'the Rust preview is unchanged after switching from Python');
     assert.ok(await rust.locator('.tok-keyword').count() > 0, 'Rust remains highlighted after Python');
     assert.ok(await page.locator('#jump').isVisible(), 'the Rust outline returns for Rust');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ colorScheme: 'light' });
 
-    for (const path of ['Cargo.toml', 'README.md']) {
+    for (const [path, archivePath, classes] of [
+      ['Cargo.toml', 'preview_example_bindings/Cargo.toml', ['table', 'key', 'string']],
+      ['README.md', 'preview_example_bindings/README.md', ['heading', 'link']],
+    ]) {
       await page.click(`#files [data-path="${path}"]`);
-      const plain = page.locator('#code-text');
-      assert.ok((await plain.textContent()).length > 0, `${path} is shown`);
-      assert.equal(await plain.locator('[class^="tok-"]').count(), 0, `${path} has no syntax spans`);
+      const preview = page.locator('#code-text');
+      const original = zipFile(starterBytes, archivePath);
+      assert.ok(original.length > 0, `${path} is present in the downloaded starter`);
+      assert.equal(await preview.textContent(), original, `${path} preview preserves the generated file exactly`);
+      for (const kind of classes) {
+        assert.ok(await preview.locator(`.tok-${kind}`).count() > 0, `${path} has semantic ${kind} tokens`);
+      }
+      assert.equal(await preview.locator('a, script, iframe, object, embed, svg').count(), 0,
+        `${path} syntax highlighting creates no active HTML elements`);
       assert.equal(await page.isHidden('#jump'), true, `${path} has no Rust outline`);
+      if (path === 'README.md') {
+        assert.match(original, /\[[^\]]+\]\([^)]+\)/, 'the README fixture contains a Markdown link');
+        assert.ok(await preview.locator('.tok-link').count() > 0, 'Markdown link syntax is highlighted');
+        await shot(page, 'markdown-preview-desktop-light', true);
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await shot(page, 'markdown-preview-desktop-dark', true);
+        await page.setViewportSize({ width: 320, height: 844 });
+        await page.locator('#code-wrap').evaluate((element) => { element.scrollLeft = 0; });
+        assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'README.md');
+        assert.equal(await preview.textContent(), original, 'the responsive Markdown preview preserves exact text');
+        await shot(page, 'markdown-preview-mobile-320', true);
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.emulateMedia({ colorScheme: 'light' });
+      } else {
+        await shot(page, 'toml-preview-desktop-light', true);
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await shot(page, 'toml-preview-desktop-dark', true);
+        await page.setViewportSize({ width: 320, height: 844 });
+        await page.locator('#code-wrap').evaluate((element) => { element.scrollLeft = 0; });
+        await shot(page, 'toml-preview-mobile-320', true);
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.emulateMedia({ colorScheme: 'light' });
+      }
     }
 
     const oversizedPython = `#${'x'.repeat(400_001)}\n`;
@@ -1197,6 +1241,74 @@ describe('playground', () => {
     assert.equal(oversizedText, oversizedPython, 'large Python files are shown without changing their text');
     assert.equal(await oversizedPreview.locator('[class^="tok-"]').count(), 0, 'large Python files skip syntax spans');
     assert.equal(await page.textContent('#gutter'), '1', 'the large Python file keeps its line number');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('preserves TOML and Markdown grammar text safely, including malformed large Markdown', { timeout: 30_000 }, async () => {
+    const validEscapedMultiline = '"""first line α\r\nescaped delimiter: \\\""" remains text\r\nending line"""';
+    const toml = `# café 🧪\r\n[package]\r\n"Ünicode name" = { nested.key = "quote: \\\" / café", enabled = true, count = -1_024 } # inline comment\r\ndescription = ${validEscapedMultiline}\r\n`;
+    const markdown = '# Café 🧪\r\n- *italic* and **bold** with `inline()`\r\n1. [unsafe <b>label</b>](javascript:alert)\r\n~~~html\r\n<b onclick="alert(1)">literal & text</b>\r\n~~~\r\n<script>alert("still text")</script>\r\n';
+    const malformed = '['.repeat(399_999);
+    const malformedToml = `script = """${'\\'.repeat(4_096)}x`;
+    const { context, page, problems } = await openPlayground();
+
+    const result = await page.evaluate(async ({ tomlSource, markdownSource, malformedSource, malformedTomlSource }) => {
+      const { highlightToml, highlightMarkdown } = await import('./highlight.js');
+      const render = (source, fragment) => {
+        const container = document.createElement('div');
+        container.append(fragment);
+        const tokenCounts = {};
+        const tokens = [...container.querySelectorAll('[class^="tok-"]')].map((token) => ({ className: token.className, text: token.textContent }));
+        for (const token of tokens) {
+          tokenCounts[token.className] = (tokenCounts[token.className] ?? 0) + 1;
+        }
+        return {
+          text: container.textContent,
+          tokenCounts,
+          tokens,
+          activeNodes: container.querySelectorAll('a, script, iframe, object, embed, svg, b').length,
+        };
+      };
+      const toml = render(tomlSource, highlightToml(tomlSource));
+      const markdown = render(markdownSource, highlightMarkdown(markdownSource));
+      const started = performance.now();
+      const malformedResult = render(malformedSource, highlightMarkdown(malformedSource));
+      const malformedTomlStarted = performance.now();
+      const malformedTomlResult = render(malformedTomlSource, highlightToml(malformedTomlSource));
+      return {
+        toml,
+        markdown,
+        malformed: malformedResult,
+        malformedMs: performance.now() - started,
+        malformedToml: malformedTomlResult,
+        malformedTomlMs: performance.now() - malformedTomlStarted,
+      };
+    }, { tomlSource: toml, markdownSource: markdown, malformedSource: malformed, malformedTomlSource: malformedToml });
+
+    assert.equal(result.toml.text, toml, 'TOML preserves CRLF and Unicode source exactly');
+    for (const token of ['tok-table', 'tok-key', 'tok-string', 'tok-boolean', 'tok-number', 'tok-comment']) {
+      assert.ok(result.toml.tokenCounts[token] > 0, `TOML marks ${token} semantics`);
+    }
+    assert.ok(result.toml.tokens.some(({ className, text }) => className === 'tok-string' && text === validEscapedMultiline),
+      'an escaped triple quote remains inside one complete TOML multiline-string token');
+    assert.equal(result.toml.activeNodes, 0, 'TOML text creates no active HTML nodes');
+
+    assert.equal(result.markdown.text, markdown, 'Markdown preserves CRLF, Unicode, HTML, and link destinations exactly');
+    for (const token of ['tok-heading', 'tok-list', 'tok-emphasis', 'tok-strong', 'tok-inline', 'tok-link', 'tok-fenced']) {
+      assert.ok(result.markdown.tokenCounts[token] > 0, `Markdown marks ${token} semantics`);
+    }
+    assert.equal(result.markdown.activeNodes, 0, 'Markdown links and HTML-like source create no active nodes');
+
+    assert.equal(result.malformed.text, malformed, 'unmatched Markdown brackets remain exact text');
+    assert.deepEqual(result.malformed.tokenCounts, {}, 'unmatched brackets do not produce tokens');
+    assert.ok(result.malformedMs < 5_000, `399999 unmatched brackets finish promptly (${result.malformedMs.toFixed(1)}ms)`);
+    assert.equal(result.malformed.activeNodes, 0);
+
+    assert.equal(result.malformedToml.text, malformedToml, 'unterminated multiline TOML string preserves backslashes exactly');
+    assert.ok(result.malformedTomlMs < 5_000,
+      `4096 escaped TOML characters without a closing delimiter finish promptly (${result.malformedTomlMs.toFixed(1)}ms)`);
+    assert.equal(result.malformedToml.activeNodes, 0);
     assert.deepEqual(problems, []);
     await context.close();
   });

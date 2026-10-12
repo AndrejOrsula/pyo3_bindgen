@@ -653,3 +653,34 @@ fn duplicate_envelope_and_manifest_keys_cannot_assert_producer_metadata() {
     assert!(has_diagnostic(&report, "capture_manifest_invalid"));
     assert!(!has_diagnostic(&report, "capture_manifest"));
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_import_source_errors_fail_even_in_partial_mode_without_replacing_output() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::create("stub_relative_import_error");
+    let package = directory.join("sample");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("__init__.pyi"), "from . import child\n").unwrap();
+    let outside = directory.join("outside.pyi");
+    fs::write(&outside, "def value() -> int: ...\n").unwrap();
+    symlink(&outside, package.join("child.pyi")).unwrap();
+
+    let output = directory.join("stub.json");
+    fs::write(&output, b"existing output bytes").unwrap();
+    let mut args = producer_args(&directory);
+    args.extend([
+        "--allow-partial".to_owned(),
+        "--output".to_owned(),
+        output.display().to_string(),
+    ]);
+    let result = command(&directory)
+        .args(args)
+        .assert()
+        .code(1)
+        .stdout(predicates::str::is_empty());
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("ERROR[stub_production_failed]"), "{stderr}");
+    assert_eq!(fs::read(&output).unwrap(), b"existing output bytes");
+}

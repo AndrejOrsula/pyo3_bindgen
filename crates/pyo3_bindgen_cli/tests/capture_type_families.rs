@@ -69,15 +69,37 @@ fn child_runtime(directory: &TempDir) -> Value {
 }
 
 fn capture_bytes(directory: &TempDir, args: &[&str]) -> Vec<u8> {
+    capture_bytes_with_expected_annotation_loss(directory, args, None)
+}
+
+fn capture_bytes_with_expected_annotation_loss(
+    directory: &TempDir,
+    args: &[&str],
+    expected_annotation_loss: Option<(&str, usize)>,
+) -> Vec<u8> {
     let strict = command(directory).args(args).output().unwrap();
     let runtime = child_runtime(directory);
     if strict.status.success() {
+        assert!(
+            expected_annotation_loss.is_none(),
+            "capture unexpectedly succeeded despite expected annotation loss"
+        );
         return strict.stdout;
     }
 
+    assert_eq!(
+        strict.stdout.as_slice(),
+        b"",
+        "incomplete strict capture wrote stdout"
+    );
     let stderr = String::from_utf8_lossy(&strict.stderr);
     assert!(stderr.contains("capture_incomplete"), "{stderr}");
-    assert_eq!(runtime["typing_provider"], false, "{runtime}");
+    if expected_annotation_loss.is_none() {
+        assert_eq!(
+            runtime["typing_provider"], false,
+            "strict capture failed without the expected overload capability: {runtime}"
+        );
+    }
 
     let partial = command(directory)
         .args(args)
@@ -92,12 +114,37 @@ fn capture_bytes(directory: &TempDir, args: &[&str]) -> Vec<u8> {
         captured["extensions"]["pyo3_bindgen.capture"]["assessment"]["representation"]["losses"]
             .as_array()
             .unwrap();
-    assert!(
-        losses
-            .iter()
-            .any(|loss| loss["reason"] == "overloads_unavailable"),
-        "strict capture failed without the expected stdlib overload loss: {captured}"
+    let has_overloads_loss = losses
+        .iter()
+        .any(|loss| loss["reason"] == "overloads_unavailable");
+    assert_eq!(
+        has_overloads_loss,
+        runtime["typing_provider"] == false,
+        "overload loss did not match runtime provider availability: {captured}"
     );
+    if let Some((symbol, position)) = expected_annotation_loss {
+        let matching_annotation_losses = losses
+            .iter()
+            .filter(|loss| {
+                loss["position"]["kind"] == "parameter"
+                    && loss["position"]["value"] == position
+                    && loss["reason"] == "annotation_not_representable"
+                    && loss["symbol"] == symbol
+            })
+            .count();
+        assert_eq!(
+            matching_annotation_losses, 1,
+            "expected exactly one unsupported annotation loss: {captured}"
+        );
+        assert_eq!(
+            losses.len(),
+            1 + usize::from(has_overloads_loss),
+            "{captured}"
+        );
+    } else {
+        assert_eq!(losses.len(), 1, "{captured}");
+        assert_eq!(losses[0]["reason"], "overloads_unavailable", "{captured}");
+    }
     partial
 }
 
@@ -149,10 +196,12 @@ fn typed_numpy_flag_is_accepted_independently() {
         "def identity(value: 'numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]'):\n    return value\n",
     )
     .unwrap();
-    let output = capture_bytes(
-        &directory,
-        &["-m", "sample", "--no-traverse-submodules", "--typed-numpy"],
-    );
+    let args = ["-m", "sample", "--no-traverse-submodules", "--typed-numpy"];
+    let output = if cfg!(feature = "numpy") {
+        capture_bytes(&directory, &args)
+    } else {
+        capture_bytes_with_expected_annotation_loss(&directory, &args, Some(("sample.identity", 0)))
+    };
     let captured = envelope(&output);
     let annotation = &captured["schema"]["modules"][0]["functions"][0]["params"][0]["annotation"];
     if cfg!(feature = "numpy") {

@@ -1356,7 +1356,18 @@ impl Module {
             .try_for_each(|entry| {
                 let (attr, attr_name, attr_module, attr_type) = entry?;
                 let attr_name_full = name.join(&attr_name.clone().into());
-                if !cfg.is_module_allowed(&attr_module) {
+                // Current `typing_extensions.Self` re-exports the canonical `typing.Self`,
+                // whose defining module is therefore `typing`. Admit only that exact
+                // singleton before applying the ordinary defining-module filter.
+                let is_canonical_typing_self = attr_module.len() == 1
+                    && attr_module[0].as_py() == "typing"
+                    && crate::runtime_sentinels::optional_attr(
+                        py,
+                        crate::runtime_sentinels::StdlibModule::Typing,
+                        "Self",
+                    )?
+                    .is_some_and(|typing_self| attr.is(&typing_self));
+                if !cfg.is_module_allowed(&attr_module) && !is_canonical_typing_self {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),

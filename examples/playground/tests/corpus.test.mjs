@@ -331,7 +331,18 @@ describe('options', () => {
     }
     const unpinned = generateModules(['math']).files['README.md'];
     assert.doesNotMatch(unpinned, /rev = /);
-    assert.match(unpinned, /If version \d+\.\d+\.\d+ is not on crates\.io yet, these steps wait for its release; `src\/bindings\.rs` works without them\./);
+    assert.match(
+      unpinned,
+      /Use these regeneration steps when version \d+\.\d+\.\d+ is available on crates\.io\./,
+    );
+    assert.match(
+      unpinned,
+      /If it is not available yet, regenerate in the browser and download a fresh starter\./,
+    );
+    assert.match(
+      unpinned,
+      /The included `src\/bindings\.rs` builds without installing the generator\./,
+    );
     playground.configure('not a commit');
     assert.doesNotMatch(generateModules(['math']).files['README.md'], /rev = /);
   });

@@ -185,8 +185,10 @@ wall/RSS budget also apply.
 its optional `with_analysis(path)` requests both sidecars. `SemanticSession` accepts
 only the checked bundle with matching requested analysis presence. The engine
 snapshots IR, Rust, report, analysis and semantic paths together, rejects every
-pairwise alias and symlink, locks the complete set in order and revalidates it before
-each operation. Delivery proceeds through Rust, semantic manifest, optional analysis,
+pairwise alias and final symlink write destination, locks the complete set in order
+and revalidates it before each operation. IR input symlinks retain the ordinary
+input policy: their canonical target and file identity are pinned and revalidated,
+including the identity of the opened file. Delivery proceeds through Rust, semantic manifest, optional analysis,
 then report; a failure stops subsequent generated-artifact writes. Recovery reports
 retain complete-set safety checks. There is no multi-file rollback.
 

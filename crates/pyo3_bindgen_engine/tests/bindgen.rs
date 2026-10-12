@@ -460,8 +460,7 @@ fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
 
 #[test]
 fn typing_extensions_metadata_is_an_alias_not_a_mutable_property() {
-    let generated = generate_bindings(
-        indoc::indoc! { r#"
+    let source = indoc::indoc! { r#"
             try:
                 from typing_extensions import Self as BackportSelf
             except ImportError:
@@ -478,9 +477,13 @@ fn typing_extensions_metadata_is_an_alias_not_a_mutable_property() {
                     pass
                 _AliasMetadata.__module__ = "typing_extensions"
                 BackportAlias = _AliasMetadata()
-        "# },
-        "mod_typing_extensions_metadata",
-    );
+            class _SpoofedSelf:
+                pass
+            _SpoofedSelf.__module__ = "typing"
+            _SpoofedSelf.__name__ = "Self"
+            BackportSpoof = _SpoofedSelf()
+        "# };
+    let generated = generate_bindings(source, "mod_typing_extensions_metadata");
 
     assert!(
         generated.contains("pub type BackportSelf = ::pyo3::types::PyAny;")
@@ -490,6 +493,21 @@ fn typing_extensions_metadata_is_an_alias_not_a_mutable_property() {
     assert!(
         !generated.contains("pub fn Backport") && !generated.contains("set_Backport"),
         "typing_extensions metadata must not expose mutable property accessors: {generated}"
+    );
+    assert!(
+        !generated.contains("pub type BackportSpoof =")
+            && !generated.contains("pub fn BackportSpoof")
+            && !generated.contains("set_BackportSpoof"),
+        "writable `__module__`/`__name__` metadata must not impersonate canonical `typing.Self`: {generated}"
+    );
+
+    let mut cfg = pyo3_bindgen_engine::Config::default();
+    cfg.blocklist_names.push("BackportSelf".to_owned());
+    let blocked = generate_bindings_with_config(source, "mod_typing_extensions_blocklisted", cfg);
+    assert!(
+        !blocked.contains("pub type BackportSelf =")
+            && blocked.contains("pub type BackportAlias = ::pyo3::types::PyAny;"),
+        "canonical `typing.Self` must still honor the name blocklist: {blocked}"
     );
 }
 
