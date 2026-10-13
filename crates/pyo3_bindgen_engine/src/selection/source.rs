@@ -325,16 +325,6 @@ impl SourceInventory {
         self.project_metered(modules, cfg, &mut meter)
     }
 
-    #[allow(dead_code)]
-    #[cfg(test)]
-    pub(super) fn project_plan<'a>(
-        &self,
-        plan: &'a crate::normalized::NormalizedPlan<'_>,
-    ) -> Result<SourceProjection<'a>, SourceProjectionError> {
-        let mut meter = SelectionMeter::unbounded();
-        self.project_plan_metered(plan, &mut meter)
-    }
-
     #[cfg(test)]
     pub(super) fn project_metered<'a>(
         &self,
@@ -1588,24 +1578,6 @@ impl Capture {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn finish(mut self) -> SourceInventory {
-        let aliases = std::mem::take(&mut self.aliases);
-        for alias in &aliases {
-            self.insert_alias(
-                &alias.target,
-                &alias.origin,
-                alias.canonical_origin.clone(),
-                &alias.owner,
-            );
-        }
-        SourceInventory {
-            declarations: self.declarations,
-            aliases,
-            live: None,
-        }
-    }
-
     fn insert(&mut self, declaration: Declaration) {
         if let Entry::Vacant(entry) = self.declarations.entry(declaration.path.clone()) {
             entry.insert(declaration);
@@ -1641,107 +1613,6 @@ impl Capture {
         declaration.add_edge(EdgeKind::Owner, owner.clone());
         self.insert(declaration);
         self.scope_member(owner, target);
-    }
-
-    #[allow(dead_code)]
-    fn ensure_module(&mut self, path: &Path) {
-        for length in 1..=path.len() {
-            let prefix = Path::from(&path[..length]);
-            if !self.declarations.contains_key(&prefix) {
-                let owner = prefix.parent();
-                let mut declaration = Declaration::new(
-                    prefix.clone(),
-                    DeclarationKind::Module,
-                    owner.clone(),
-                    prefix.clone(),
-                );
-                if let Some(owner) = owner {
-                    declaration.add_edge(EdgeKind::Owner, owner.clone());
-                }
-                self.insert(declaration);
-            }
-            if let Some(owner) = prefix.parent() {
-                if let Some(declaration) = self.declarations.get_mut(&prefix) {
-                    declaration.add_edge(EdgeKind::Owner, owner.clone());
-                }
-                if let Some(parent) = self.declarations.get_mut(&owner) {
-                    parent.add_edge(EdgeKind::ScopeMember, prefix.clone());
-                }
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    fn module(&mut self, module: &ModuleIr) {
-        let module_path = Path::from_py(&module.name);
-        self.ensure_module(&module_path);
-        for class in &module.classes {
-            self.class(module_path.clone(), class);
-        }
-        for py_enum in &module.enums {
-            let path = Path::from_py(&py_enum.name);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::Enum,
-                Some(module_path.clone()),
-                module_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, module_path.clone());
-            self.insert(declaration);
-            self.scope_member(&module_path, &path);
-        }
-        for function in &module.functions {
-            let path = Path::from_py(&function.name);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::Function(function_kind(&function.kind)),
-                Some(module_path.clone()),
-                module_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, module_path.clone());
-            self.insert(declaration);
-            self.scope_member(&module_path, &path);
-        }
-        for property in &module.properties {
-            let path = Path::from_py(&property.name);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::Property,
-                Some(module_path.clone()),
-                module_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, module_path.clone());
-            self.insert(declaration);
-            self.scope_member(&module_path, &path);
-        }
-        for type_var in &module.type_vars {
-            let path = Path::from_py(type_var);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::TypeVariable,
-                Some(module_path.clone()),
-                module_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, module_path.clone());
-            self.insert(declaration);
-            self.scope_member(&module_path, &path);
-        }
-        for import in &module.imports {
-            if import.origin == import.target {
-                continue;
-            }
-            self.aliases.push(AliasSpec {
-                origin: Path::from_py(&import.origin),
-                target: Path::from_py(&import.target),
-                owner: module_path.clone(),
-                canonical_origin: None,
-            });
-        }
-        for submodule in &module.submodules {
-            self.module(submodule);
-            let child = Path::from_py(&submodule.name);
-            self.scope_member(&module_path, &child);
-        }
     }
 
     fn module_metered(
@@ -1936,47 +1807,6 @@ impl Capture {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn class(&mut self, module_path: Path, class: &ClassIr) {
-        let class_path = Path::from_py(&class.name);
-        let mut declaration = Declaration::new(
-            class_path.clone(),
-            DeclarationKind::Class,
-            Some(module_path.clone()),
-            module_path.clone(),
-        );
-        declaration.add_edge(EdgeKind::Owner, module_path.clone());
-        for base in &class.base_classes {
-            declaration.add_edge(EdgeKind::Ancestor, Path::from_py(base));
-        }
-        self.insert(declaration);
-        self.scope_member(&module_path, &class_path);
-        for method in &class.methods {
-            let path = qualify_member(&class_path, &method.name);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::Method(function_kind(&method.kind)),
-                Some(class_path.clone()),
-                class_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, class_path.clone());
-            self.insert(declaration);
-            self.scope_member(&class_path, &path);
-        }
-        for property in &class.properties {
-            let path = qualify_member(&class_path, &property.name);
-            let mut declaration = Declaration::new(
-                path.clone(),
-                DeclarationKind::Property,
-                Some(class_path.clone()),
-                class_path.clone(),
-            );
-            declaration.add_edge(EdgeKind::Owner, class_path.clone());
-            self.insert(declaration);
-            self.scope_member(&class_path, &path);
-        }
-    }
-
     fn scope_member(&mut self, scope: &Path, member: &Path) {
         if let Some(declaration) = self.declarations.get_mut(scope) {
             declaration.add_edge(EdgeKind::ScopeMember, member.clone());
@@ -2151,13 +1981,6 @@ struct ModelIndex<'a> {
 }
 
 impl<'a> ModelIndex<'a> {
-    #[allow(dead_code)]
-    fn new(modules: &'a [Module]) -> Self {
-        let mut index = Self::default();
-        index.modules_recursive(modules);
-        index
-    }
-
     fn new_metered(
         modules: &'a [Module],
         meter: &mut SelectionMeter<'_>,
@@ -2168,40 +1991,6 @@ impl<'a> ModelIndex<'a> {
         let mut index = Self::default();
         index.modules_recursive_metered(modules, meter)?;
         Ok(index)
-    }
-
-    #[allow(dead_code)]
-    fn modules_recursive(&mut self, modules: &'a [Module]) {
-        for module in modules {
-            self.modules.insert(module.name.clone());
-            self.enums
-                .extend(module.enums.iter().map(|py_enum| py_enum.name.clone()));
-            self.classes.extend(
-                module
-                    .classes
-                    .iter()
-                    .map(|class| (class.name.clone(), class)),
-            );
-            self.functions.extend(
-                module
-                    .functions
-                    .iter()
-                    .map(|function| function.name.clone()),
-            );
-            self.properties.extend(
-                module
-                    .properties
-                    .iter()
-                    .map(|property| property.name.clone()),
-            );
-            self.type_vars.extend(
-                module
-                    .type_vars
-                    .iter()
-                    .map(|type_var| type_var.name.clone()),
-            );
-            self.modules_recursive(&module.submodules);
-        }
     }
 
     fn modules_recursive_metered(

@@ -54,6 +54,27 @@ pub(super) fn lower_all(
             diagnostics,
             &file.relative_path,
         );
+        let module_collisions =
+            collect_module_definition_collisions(root, &file.parsed.source, profile);
+        for (name, (node, overload_noncallable)) in &module_collisions {
+            let (line, column) = syntax::location(*node);
+            diagnostics.push(StubDiagnostic::new(
+                "ambiguous_definition",
+                format!("module name '{name}' has multiple canonical definitions; all competing definitions were omitted"),
+                Some(file.relative_path.clone()),
+                Some(line),
+                Some(column),
+            ));
+            if *overload_noncallable {
+                diagnostics.push(StubDiagnostic::new(
+                    "overload_noncallable_collision",
+                    format!("overload group '{}.{}' conflicts with a non-callable declaration or has no compatible callable owner; the group was omitted", file.module, name),
+                    Some(file.relative_path.clone()),
+                    Some(line),
+                    Some(column),
+                ));
+            }
+        }
         shadowed_bindings.extend(collect_module_import_bindings(
             root,
             &file.parsed.source,
@@ -117,6 +138,27 @@ pub(super) fn lower_all(
             .module
             .functions
             .retain(|function| !overloaded_paths.contains(&function.name));
+        if !module_collisions.is_empty() {
+            let collision_paths = module_collisions
+                .keys()
+                .map(|name| format!("{}.{}", file.module, name))
+                .collect::<BTreeSet<_>>();
+            context
+                .module
+                .functions
+                .retain(|item| !collision_paths.contains(&item.name));
+            context
+                .module
+                .classes
+                .retain(|item| !collision_paths.contains(&item.name));
+            context
+                .module
+                .properties
+                .retain(|item| !collision_paths.contains(&item.name));
+            context
+                .overloads
+                .retain(|item| !collision_paths.contains(item.path()));
+        }
         context.module.imports = context
             .imports
             .iter()
@@ -181,7 +223,7 @@ fn retain_schema_valid_overloads(
             );
         }
         for property in &module.properties {
-            noncallables.insert(format!("{}.{}", module.name, property.name));
+            noncallables.insert(property.name.clone());
         }
         noncallables.extend(module.enums.iter().map(|item| item.name.clone()));
         noncallables.extend(module.imports.iter().map(|item| item.target.clone()));
@@ -548,10 +590,6 @@ impl ModuleContext<'_> {
                         );
                     }
                     "if_statement" => {
-                        let before_methods = methods.len();
-                        let before_properties = properties.len();
-                        let before_overloads = overload_groups.len();
-                        let _ = (before_methods, before_properties, before_overloads);
                         self.unsupported(
                             item,
                             "conditional_class_member",
@@ -1089,7 +1127,7 @@ impl ModuleContext<'_> {
                 let py_type = self.resolve_typed_annotation(ty, None);
                 self.note_typing_loss(ty, &py_type);
                 self.module.properties.push(PropertyIr {
-                    name: name.to_owned(),
+                    name: format!("{}.{}", self.module_name, name),
                     py_type,
                     setter_type: None,
                     readonly: true,
@@ -1594,6 +1632,105 @@ fn collect_module_bindings<'tree>(
         }
     }
     bindings.into_iter().collect()
+}
+
+fn collect_module_definition_collisions<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    profile: &StubTargetProfile,
+) -> BTreeMap<String, (Node<'tree>, bool)> {
+    let mut definitions = BTreeMap::<String, (usize, usize, bool, Node<'tree>)>::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "if_statement" => {
+                if let Some(body) = selected_branch(node, source, profile) {
+                    pending.push(body);
+                }
+            }
+            "module" | "block" => {
+                pending.extend(syntax::named_children(node).into_iter().rev());
+            }
+            "class_definition" | "function_definition" | "decorated_definition" => {
+                let Some(declaration) = syntax::declaration(node) else {
+                    continue;
+                };
+                let Some(name) = syntax::field(declaration, "name") else {
+                    continue;
+                };
+                let name = syntax::text(name, source).to_owned();
+                let is_overload = declaration.kind() == "function_definition"
+                    && syntax::decorators(node).iter().any(|decorator| {
+                        matches!(
+                            syntax::text(*decorator, source)
+                                .trim()
+                                .trim_start_matches('@'),
+                            "overload" | "typing.overload" | "typing_extensions.overload"
+                        )
+                    });
+                let is_property = declaration.kind() == "function_definition"
+                    && syntax::decorators(node).iter().any(|decorator| {
+                        matches!(
+                            syntax::text(*decorator, source)
+                                .trim()
+                                .trim_start_matches('@'),
+                            "property" | "builtins.property"
+                        ) || syntax::text(*decorator, source)
+                            .trim()
+                            .trim_start_matches('@')
+                            .ends_with(".setter")
+                    });
+                if is_property {
+                    continue;
+                }
+                let entry = definitions.entry(name).or_insert((0, 0, false, node));
+                if is_overload {
+                    entry.2 = true;
+                } else if declaration.kind() == "function_definition" {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
+            "expression_statement" => {
+                let Some(assignment) = syntax::named_children(node)
+                    .into_iter()
+                    .find(|child| child.kind() == "assignment")
+                else {
+                    continue;
+                };
+                if syntax::field(assignment, "type").is_some_and(|annotation| {
+                    syntax::text(annotation, source).contains("TypeAlias")
+                }) {
+                    continue;
+                }
+                let Some(name) =
+                    syntax::field(assignment, "left").filter(|left| left.kind() == "identifier")
+                else {
+                    continue;
+                };
+                let name = syntax::text(name, source);
+                if name == "__all__" {
+                    continue;
+                }
+                let entry = definitions
+                    .entry(name.to_owned())
+                    .or_insert((0, 0, false, node));
+                entry.1 += 1;
+            }
+            _ => {}
+        }
+    }
+    definitions
+        .into_iter()
+        .filter_map(|(name, (functions, other_definitions, overloaded, node))| {
+            let duplicate_functions = functions > 1;
+            let conflicting_non_function =
+                other_definitions > 0 && (functions > 0 || other_definitions > 1);
+            (duplicate_functions || conflicting_non_function)
+                .then_some((name, (node, overloaded && other_definitions > 0)))
+        })
+        .collect()
 }
 
 fn insert_type_alias(

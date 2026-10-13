@@ -74,6 +74,7 @@ impl<'a> SelectionMeter<'a> {
     }
 
     /// Construct the compatibility meter used by the historical pure test helpers.
+    #[cfg(test)]
     pub(crate) fn unbounded() -> Self {
         Self {
             tracker: None,

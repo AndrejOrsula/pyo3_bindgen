@@ -49,15 +49,25 @@ conditions produce diagnostics; neither branch is guessed or executed.
 String literals in supported guards use the same checked Python string decoding
 as retained annotation strings. Unsupported literal forms produce a diagnostic;
 raw escape spelling must not silently select a different branch.
-Conflicting class declarations across method and property/attribute categories
-must be diagnosed. Partial production must still return a valid IR graph with
-no duplicate definition path; it must not invent dispatch for an ambiguous name.
+Module attributes use owner-qualified IR paths. Conflicting module definitions,
+and conflicting class declarations across method and property/attribute categories,
+must be diagnosed before completeness is decided. Partial production omits
+ambiguous definitions and must still return a valid IR graph with no duplicate
+definition path; it must not invent dispatch for an ambiguous name.
+An unannotated assignment to a simple module name participates in this ambiguity
+check even though it cannot itself produce a typed declaration. Standalone
+unsupported assignments remain diagnosed; supported aliases and `__all__` retain
+their specialized handling.
 Annotations may use the existing IR grammar. Unsupported typing, decorators,
 dynamic exports, nested classes, and syntax outside this subset remain visible
 as stable diagnostics rather than silently pretending full representation.
 
 Overloaded declarations retain their separate correlated signatures in producer metadata, including a shared explicit callable kind. A representable
 group is complete producer metadata; its callable remains absent from ordinary IR.
+Producer finalization enforces the same path, signature, parameter, annotation,
+and aggregate limits as the overload reader. An invalid or over-limit group is
+diagnosed and omitted; it cannot be serialized as complete metadata that replay
+rejects. Retention and diagnostics remain deterministic across input order.
 Consumers must explicitly enable overload lowering, or report the unconsumed
 signatures as generation loss. Contradictory callable kinds are diagnosed rather
 than guessed. Strict production (the default) refuses incomplete output; explicit

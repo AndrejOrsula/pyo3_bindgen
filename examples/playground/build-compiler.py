@@ -1147,7 +1147,6 @@ def build(args: argparse.Namespace) -> None:
             },
             "input_hashes": {key: sha256(path) for key, path in acquired.items()},
         }
-        (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         make_notices(output, pins)
 
         expanded = []

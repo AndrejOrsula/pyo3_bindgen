@@ -11,6 +11,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -98,8 +99,17 @@ before(async () => {
   const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
   pyodide = await loadPyodide();
   assert.equal(pyodide.version, config.pyodide, 'the npm Pyodide must match the site');
-  const wheel = config.wheel.split('/').pop();
-  pyodide.FS.writeFile(`/tmp/${wheel}`, readFileSync(join(site, config.wheel)));
+  const wheelParts = config.wheel.split('/');
+  assert.equal(wheelParts.length, 3, 'the wheel path includes its content digest');
+  assert.equal(wheelParts[0], 'wheels');
+  const wheel = wheelParts[2];
+  const wheelBytes = readFileSync(join(site, config.wheel));
+  assert.equal(
+    wheelParts[1],
+    createHash('sha256').update(wheelBytes).digest('hex'),
+    'the manifest wheel directory names its exact wheel bytes',
+  );
+  pyodide.FS.writeFile(`/tmp/${wheel}`, wheelBytes);
   await pyodide.loadPackage('micropip', { messageCallback: () => {} });
   await pyodide.pyimport('micropip').install(`emfs:/tmp/${wheel}`);
   pyodide.FS.mkdirTree('/playground');
@@ -198,6 +208,68 @@ describe('normal', () => {
     );
     const recovered = generateSource('VALUE: int = 2\n', failedName);
     assert.match(recovered.code, /pub mod failed_paste_retry/);
+  });
+
+  it('preserves errors reading a live class member __module__', async (t) => {
+    const cases = [
+      ['RuntimeError', "raise RuntimeError('blocked nested class module')"],
+      ['AttributeError', "raise AttributeError('blocked nested class module')"],
+    ];
+    for (const [kind, failure] of cases) {
+      const source = `class _ModuleErrorMeta(type):
+    def __getattribute__(cls, name):
+        if name == '__module__' and type.__getattribute__(cls, '__qualname__') == 'Outer.Inner':
+            ${failure}
+        return type.__getattribute__(cls, name)
+
+class Outer:
+    class Inner(metaclass=_ModuleErrorMeta):
+        pass
+`;
+      await t.test(`${kind} from Outer.Inner.__module__`, () => {
+        assert.equal(
+          errorOf(() => generateSource(source, `class_member_${kind.toLowerCase()}_module_error`)),
+          `RuntimeError: ${kind}: blocked nested class module`,
+        );
+      });
+    }
+  });
+
+  it('rejects present non-string live class __module__ metadata', async (t) => {
+    const cases = [
+      ['None', 'Target.__module__ = None'],
+      [
+        'an object whose __str__ names an importable module',
+        [
+          'class _SpoofedModule:',
+          '    def __str__(self):',
+          "        return 'json'",
+          'Target.__module__ = _SpoofedModule()',
+        ].join('\n'),
+      ],
+    ];
+    for (const [name, metadata] of cases) {
+      await t.test(name, () => {
+        const source = ['class Target:', '    pass', metadata, ''].join('\n');
+        // Present but non-string defining-module metadata is a generation error;
+        // its string representation must not invent an importable origin.
+        assert.match(
+          errorOf(() => generateSource(source, 'invalid_class_module_metadata')),
+          /TypeError/,
+        );
+      });
+    }
+  });
+
+  it('generates a Python function when __module__ is None', () => {
+    const source = [
+      'def callback(value: int) -> int:',
+      '    return value',
+      'callback.__module__ = None',
+      '',
+    ].join('\n');
+    const result = generateSource(source, 'callable_none_module');
+    assert.match(result.code, /pub fn callback</);
   });
 
   it('generates a standard-library module', () => {

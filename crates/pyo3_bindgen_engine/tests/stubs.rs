@@ -454,6 +454,242 @@ class Supported:
 }
 
 #[test]
+fn module_definition_collisions_are_omitted_in_either_order() {
+    let declarations = [
+        (
+            "class_before_function",
+            "class Shared: ...\ndef Shared(value: int) -> int: ...\n",
+            false,
+        ),
+        (
+            "function_before_class",
+            "def Shared(value: int) -> int: ...\nclass Shared: ...\n",
+            false,
+        ),
+        (
+            "overload_before_property",
+            "from typing import overload\n@overload\ndef Shared(value: int) -> int: ...\n@overload\ndef Shared(value: str) -> str: ...\nShared: int\n",
+            true,
+        ),
+        (
+            "property_before_overload",
+            "from typing import overload\nShared: int\n@overload\ndef Shared(value: int) -> int: ...\n@overload\ndef Shared(value: str) -> str: ...\n",
+            true,
+        ),
+    ];
+
+    let module_name = "canonical_collisions";
+    let temp =
+        bounded_consumer::OwnedTempDir::allocate("stub_module_definition_collision").unwrap();
+    let source_path = temp.path().join(format!("{module_name}.pyi"));
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name(module_name);
+    let mut baseline_schemas = [None, None];
+    for (case, source, overload_noncallable) in declarations {
+        fs::write(&source_path, source).unwrap();
+        assert!(matches!(
+            produce_stubs(options.clone()),
+            Err(StubFailure::Incomplete(_))
+        ));
+
+        let partial = produce_stubs(options.clone().allow_partial(true)).unwrap();
+        assert!(!partial.complete());
+        let expected_diagnostic = if overload_noncallable {
+            "overload_noncallable_collision"
+        } else {
+            "ambiguous_definition"
+        };
+        assert!(
+            partial.diagnostics().iter().any(|item| {
+                item.code() == expected_diagnostic
+                    && (overload_noncallable
+                        || (item.message().contains("Shared")
+                            && item
+                                .message()
+                                .contains("all competing definitions were omitted")))
+            }),
+            "diagnostics for {case}: {:?}",
+            partial.diagnostics()
+        );
+        let lowered = module(partial.schema(), module_name);
+        assert!(lowered.classes.is_empty(), "{case}");
+        assert!(lowered.functions.is_empty(), "{case}");
+        if overload_noncallable {
+            assert_eq!(lowered.properties.len(), 1, "{case}");
+            assert_eq!(lowered.properties[0].name, "canonical_collisions.Shared");
+        } else {
+            assert!(lowered.properties.is_empty(), "{case}");
+        }
+        assert!(partial.overloads().is_empty(), "{case}");
+        let schema = serde_json::to_value(partial.schema()).unwrap();
+        let baseline = &mut baseline_schemas[usize::from(overload_noncallable)];
+        if let Some(baseline) = baseline {
+            assert_eq!(&schema, baseline, "partial schema for {case}");
+        } else {
+            *baseline = Some(schema);
+        }
+        Codegen::default()
+            .modules_from_ir(partial.schema().clone())
+            .unwrap()
+            .generate_artifact_with_report()
+            .unwrap();
+    }
+}
+
+#[test]
+fn unannotated_module_assignments_conflict_with_every_typed_definition() {
+    let declarations = [
+        (
+            "function_then_assignment",
+            "def Shared() -> int: ...\nShared = 1\n",
+        ),
+        (
+            "assignment_then_function",
+            "Shared = 1\ndef Shared() -> int: ...\n",
+        ),
+        ("class_then_assignment", "class Shared: ...\nShared = 1\n"),
+        ("assignment_then_class", "Shared = 1\nclass Shared: ...\n"),
+        ("property_then_assignment", "Shared: int\nShared = 1\n"),
+        ("assignment_then_property", "Shared = 1\nShared: int\n"),
+    ];
+
+    let module_name = "unannotated_collisions";
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_unannotated_collision").unwrap();
+    let source_path = temp.path().join(format!("{module_name}.pyi"));
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name(module_name);
+    for (case, source) in declarations {
+        fs::write(&source_path, source).unwrap();
+        assert!(matches!(
+            produce_stubs(options.clone()),
+            Err(StubFailure::Incomplete(_))
+        ));
+
+        let partial = produce_stubs(options.clone().allow_partial(true)).unwrap();
+        assert!(!partial.complete(), "{case}");
+        assert!(
+            partial
+                .diagnostics()
+                .iter()
+                .any(|item| item.code() == "ambiguous_definition"),
+            "{case}: {:?}",
+            partial.diagnostics()
+        );
+        let lowered = module(partial.schema(), module_name);
+        assert!(lowered.functions.is_empty(), "{case}");
+        assert!(lowered.classes.is_empty(), "{case}");
+        assert!(lowered.properties.is_empty(), "{case}");
+        assert!(partial.overloads().is_empty(), "{case}");
+
+        let replay: SchemaIr =
+            serde_json::from_str(&serde_json::to_string(partial.schema()).unwrap()).unwrap();
+        Codegen::default()
+            .modules_from_ir(replay)
+            .unwrap()
+            .generate_artifact_with_report()
+            .unwrap();
+    }
+
+    fs::write(&source_path, "value = 1\n").unwrap();
+    let standalone = produce_stubs(options.allow_partial(true)).unwrap();
+    assert!(!standalone.complete());
+    assert!(
+        standalone
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "unsupported_assignment")
+    );
+    assert!(
+        !standalone
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "ambiguous_definition")
+    );
+}
+
+#[test]
+fn module_overload_implementations_remain_valid_in_both_orders() {
+    let declarations = [
+        (
+            "implementation_after_signatures",
+            "from typing import overload\n@overload\ndef choose(value: int) -> int: ...\n@overload\ndef choose(value: str) -> str: ...\ndef choose(value): ...\n",
+        ),
+        (
+            "implementation_before_signatures",
+            "from typing import overload\ndef choose(value): ...\n@overload\ndef choose(value: int) -> int: ...\n@overload\ndef choose(value: str) -> str: ...\n",
+        ),
+    ];
+
+    let module_name = "overload_implementations";
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_overload_implementation").unwrap();
+    let source_path = temp.path().join(format!("{module_name}.pyi"));
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name(module_name);
+    for (case, source) in declarations {
+        fs::write(&source_path, source).unwrap();
+        let output = produce_stubs(options.clone()).unwrap();
+        assert!(output.complete(), "{case}: {:?}", output.diagnostics());
+        assert_eq!(output.overloads().len(), 1, "{case}");
+        assert_eq!(
+            output.overloads()[0].path(),
+            "overload_implementations.choose"
+        );
+        assert_eq!(output.overloads()[0].signatures().len(), 2, "{case}");
+        assert!(
+            module(output.schema(), module_name)
+                .functions
+                .iter()
+                .all(|function| function.name != "overload_implementations.choose")
+        );
+        assert!(
+            !output
+                .diagnostics()
+                .iter()
+                .any(|item| item.code() == "ambiguous_definition")
+        );
+        Codegen::default()
+            .modules_from_ir(output.schema().clone())
+            .unwrap()
+            .generate_artifact_with_report()
+            .unwrap();
+    }
+}
+
+#[test]
+fn standalone_module_and_class_properties_keep_owner_qualified_ir_paths() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_property_paths").unwrap();
+    fs::write(
+        temp.path().join("property_paths.pyi"),
+        "from typing import TypeAlias\nUserId: TypeAlias = int\nvalue: UserId\ndef accepts(value: UserId) -> UserId: ...\nclass Item:\n    value: str\n",
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("property_paths"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let lowered = module(output.schema(), "property_paths");
+    assert_eq!(lowered.properties.len(), 1);
+    assert_eq!(lowered.properties[0].name, "property_paths.value");
+    assert_eq!(lowered.properties[0].py_type, "int");
+    assert_eq!(lowered.functions[0].params[0].annotation, "int");
+    assert!(lowered.imports.is_empty());
+    assert_eq!(lowered.classes.len(), 1);
+    assert_eq!(lowered.classes[0].properties.len(), 1);
+    assert_eq!(lowered.classes[0].properties[0].name, "value");
+    Codegen::default()
+        .modules_from_ir(output.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+}
+
+#[test]
 fn conditional_imports_acquire_only_the_selected_platform_branch() {
     for (platform, expected_path, excluded_path, selected_module) in [
         (
@@ -696,7 +932,7 @@ fn overload_groups_colliding_with_noncallables_are_omitted_from_metadata() {
         schema_module
             .properties
             .iter()
-            .any(|property| property.name == "attribute")
+            .any(|property| property.name == "collisions.attribute")
     );
     let class = schema_module
         .classes
@@ -1319,16 +1555,10 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
         duplicate
             .diagnostics()
             .iter()
-            .any(|item| { item.code() == "duplicate_declaration" })
+            .any(|item| item.code() == "ambiguous_definition")
     );
     let classes = &module(duplicate.schema(), "duplicate_class").classes;
-    assert_eq!(classes.len(), 1);
-    assert!(
-        classes[0]
-            .methods
-            .iter()
-            .any(|method| method.name == "duplicate_class.C.second")
-    );
+    assert!(classes.is_empty());
 
     fs::write(
         root.join("duplicate_function.pyi"),
@@ -1354,9 +1584,16 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
         item.code() == "duplicate_declaration"
             && item.message().contains("duplicate function declaration")
     }));
-    assert_eq!(
-        module(duplicate_function.schema(), "duplicate_function").functions[0].return_type,
-        "str"
+    assert!(
+        duplicate_function
+            .diagnostics()
+            .iter()
+            .any(|item| item.code() == "ambiguous_definition")
+    );
+    assert!(
+        module(duplicate_function.schema(), "duplicate_function")
+            .functions
+            .is_empty()
     );
 }
 

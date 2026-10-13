@@ -94,9 +94,10 @@ Macros always generate the full surface.
 Roots are exact qualified Python lookup names. Duplicates and permutations have
 the same canonical selection identity. An explicitly empty set is an error;
 absence of selection options keeps full generation. Supported roots are modules,
-classes, functions, methods, properties, resolvable in-tree aliases, type variables
-and enums. A module/class requests its available surface under configuration;
-properties and enums are atomic. Constructors/callable objects use `__init__` and
+classes, functions, methods, properties, resolvable in-tree aliases and enums.
+Type variables are not valid roots, but can be retained through aliases or modules.
+A module/class requests its available surface under configuration; properties and
+enums are atomic. Constructors/callable objects use `__init__` and
 `__call__`. Wildcards, Rust `new`/`call`, builder helpers and individual enum members
 are not independent roots. Missing, disabled, unsupported and unacquired roots or
 required dependencies fail; missing refers to the acquired inventory.

@@ -181,7 +181,7 @@ test('exact complete crate maps reuse one successful result independent of key o
   });
 
   assert.ok(resultOf(first));
-  assert.equal(resultOf(reordered)?.cached, true);
+  assert.ok(resultOf(reordered));
   assert.deepEqual(harness.counts, { setup: 1, compile: 1, link: 1 });
   assert.ok(reordered.some((message) => message.type === 'progress' && message.phase === 'cached'
     && message.text === 'Reusing the compiled Rust program…'));
@@ -243,12 +243,14 @@ test('transferred result ownership cannot detach or mutate the cached module', a
   const originalBytes = new Uint8Array(first.wasm).slice();
   new Uint8Array(first.wasm).fill(255);
 
-  const reused = resultOf(await harness.run(2, crate));
+  const reusedMessages = await harness.run(2, crate);
+  const reused = resultOf(reusedMessages);
   assert.ok(reused);
   assert.equal(reused.moduleName, originalName);
-  assert.equal(reused.cached, true);
   assert.deepEqual(new Uint8Array(reused.wasm), originalBytes);
   assert.notEqual(reused.wasm, first.wasm);
+  assert.ok(reusedMessages.some((message) => message.type === 'progress' && message.phase === 'cached'));
+  assert.deepEqual(harness.counts, { setup: 1, compile: 1, link: 1 });
 });
 
 test('oversized linked modules evict the previous entry and are not retained', async () => {
@@ -258,7 +260,9 @@ test('oversized linked modules evict the previous entry and are not retained', a
   const changedCrate = { ...crate, 'src/main.rs': 'fn main() { 2; }\n' };
   await harness.run(2, changedCrate);
   const exactFit = await harness.run(3, changedCrate);
-  assert.equal(resultOf(exactFit)?.cached, true);
+  assert.ok(resultOf(exactFit));
+  assert.ok(exactFit.some((message) => message.type === 'progress' && message.phase === 'cached'));
+  assert.deepEqual(harness.counts, { setup: 2, compile: 2, link: 2 });
 
   harness.setOutputBytes(new Uint8Array(16 * 1024 * 1024 + 1));
   const oversizedCrate = { ...crate, 'src/main.rs': 'fn main() { 3; }\n' };
@@ -266,7 +270,8 @@ test('oversized linked modules evict the previous entry and are not retained', a
   const second = await harness.run(5, oversizedCrate);
 
   assert.ok(resultOf(oversized));
-  assert.equal(resultOf(second)?.cached, undefined);
+  assert.ok(resultOf(second));
+  assert.equal(second.some((message) => message.type === 'progress' && message.phase === 'cached'), false);
   assert.deepEqual(harness.counts, { setup: 4, compile: 4, link: 4 });
 });
 

@@ -7,7 +7,9 @@ The service generates Rust bindings from external-IR JSON in one isolated worker
 Use a non-root Linux account with Rust 1.85 or newer and a shared CPython
 development library supported by the pinned PyO3 version. Building the service
 uses Python's build configuration and linker library; generation requests do
-not start Python. The host must provide systemd user services with delegated
+not start Python. The worker seccomp filter is implemented for Linux
+`x86_64` and `aarch64`; other architectures fail closed when the worker cannot
+install the filter. The host must provide systemd user services with delegated
 cgroup v2 controls, plus the executables at `/usr/bin/systemd-run`,
 `/usr/bin/systemctl`, `/usr/bin/bwrap`,
 `/usr/bin/unshare`, `/usr/bin/mount`, `/usr/sbin/chroot`, `/usr/sbin/capsh`, and

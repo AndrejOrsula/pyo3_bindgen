@@ -18,6 +18,34 @@ pub(crate) enum AttributeVariant {
 }
 
 impl AttributeVariant {
+    /// Whether a callable may use `None` to report an unavailable defining-module
+    /// origin. Callable instances are excluded: only Python functions/methods and
+    /// built-in callables have that metadata contract.
+    pub(crate) fn allows_unavailable_module_origin(
+        py: Python<'_>,
+        attr: &Bound<'_, PyAny>,
+        attr_type: &Bound<'_, pyo3::types::PyType>,
+    ) -> Result<bool> {
+        if attr_type
+            .is_subclass_of::<pyo3::types::PyType>()
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        if attr.is_instance_of::<pyo3::types::PyFunction>()
+            || attr_type
+                .is_subclass_of::<pyo3::types::PyCFunction>()
+                .unwrap_or(false)
+            || is_builtin_method_descriptor(py, attr)?
+        {
+            return Ok(true);
+        }
+        if !attr.is_callable() {
+            return Ok(false);
+        }
+        is_method(py, attr)
+    }
+
     pub(crate) fn determine(
         py: pyo3::prelude::Python,
         attr: &pyo3::Bound<pyo3::prelude::PyAny>,

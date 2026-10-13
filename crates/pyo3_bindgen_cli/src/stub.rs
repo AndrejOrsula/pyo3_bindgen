@@ -1,10 +1,11 @@
 //! Process controls and exact text delivery for static-stub IR production.
 
+use crate::outcome::ProducerRun;
 use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen::{
     ArtifactStatus, StubFailure, StubLimits, StubOptions, StubTargetProfile, TextArtifact,
     produce_stubs,
-    publication::{ExitClass, OperationCode, OperationFailure, Outcome, Request, Session},
+    publication::{ExitClass, OperationCode, OperationFailure, Request},
 };
 use std::collections::BTreeSet;
 use std::{ffi::OsString, io::Write, path::PathBuf};
@@ -143,64 +144,12 @@ impl StubArgs {
     }
 }
 
-enum StubRun {
-    Delivery(Outcome),
-    BeforeDelivery { code: &'static str, message: String },
-}
-
-impl From<Outcome> for StubRun {
-    fn from(delivery: Outcome) -> Self {
-        Self::Delivery(delivery)
-    }
-}
-
-impl StubRun {
-    fn failure(session: Session, code: &'static str, message: String) -> Self {
-        drop(session);
-        Self::BeforeDelivery { code, message }
-    }
-
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map_or("ok", |failure| failure.primary.code.as_str()),
-            Self::BeforeDelivery { code, .. } => code,
-        }
-    }
-
-    fn exit_class(&self) -> ExitClass {
-        match self {
-            Self::Delivery(outcome) => outcome.exit_class(),
-            Self::BeforeDelivery { .. } => ExitClass::Failure,
-        }
-    }
-
-    fn message(&self) -> Option<&str> {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map(|failure| failure.primary.message.as_str()),
-            Self::BeforeDelivery { message, .. } => Some(message),
-        }
-    }
-
-    fn related(&self) -> &[OperationFailure] {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map_or(&[], |failure| failure.related.as_slice()),
-            Self::BeforeDelivery { .. } => &[],
-        }
-    }
-}
-
 fn run_inner<W: Write>(
     args: &StubArgs,
     options: StubOptions,
     writer: &mut W,
     span: &tracing::Span,
-) -> StubRun {
+) -> ProducerRun {
     let mut session = match Request::new(None, args.output.clone(), None, args.check)
         .with_write_if_changed(args.write_if_changed)
         .start()
@@ -216,7 +165,7 @@ fn run_inner<W: Write>(
             } else {
                 "stub_production_failed"
             };
-            return StubRun::failure(session, code, error.to_string());
+            return ProducerRun::failure(session, code, error.to_string());
         }
     };
     span.record("source_files", output.sources().len());
@@ -225,7 +174,7 @@ fn run_inner<W: Write>(
     let mut json = match output.to_json() {
         Ok(json) => json,
         Err(error) => {
-            return StubRun::failure(session, "stub_serialization_failed", error.to_string());
+            return ProducerRun::failure(session, "stub_serialization_failed", error.to_string());
         }
     };
     json.push('\n');

@@ -5,14 +5,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
     slice,
 };
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 
 use crate::{PyBindgenError, PyBindgenResult, SchemaIr};
 
@@ -374,16 +372,12 @@ fn overload_groups_agree(
 
 fn schema_association(schema: &SchemaIr) -> PyBindgenResult<SchemaAssociation> {
     check_schema_graph(schema)?;
-    let mut sink = SchemaIdentitySink {
-        hash: Sha256::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut sink, schema)
-        .map_err(|error| input_error(format!("cannot serialize associated SchemaIr: {error}")))?;
-    Ok(SchemaAssociation {
-        bytes: sink.bytes,
-        sha256: format!("{:x}", sink.hash.finalize()),
-    })
+    let (bytes, sha256) =
+        crate::schema_identity::serialized_schema_identity(schema, "SchemaIr byte count overflow")
+            .map_err(|error| {
+                input_error(format!("cannot serialize associated SchemaIr: {error}"))
+            })?;
+    Ok(SchemaAssociation { bytes, sha256 })
 }
 
 fn check_schema_graph(schema: &SchemaIr) -> PyBindgenResult<()> {
@@ -412,28 +406,6 @@ fn check_schema_graph(schema: &SchemaIr) -> PyBindgenResult<()> {
         }
     }
     Ok(())
-}
-
-struct SchemaIdentitySink {
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl Write for SchemaIdentitySink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = u64::try_from(bytes.len())
-            .map_err(|_| io::Error::other("SchemaIr byte count overflow"))?;
-        self.bytes = self
-            .bytes
-            .checked_add(count)
-            .ok_or_else(|| io::Error::other("SchemaIr byte count overflow"))?;
-        self.hash.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn input_error(message: impl Into<String>) -> PyBindgenError {

@@ -412,7 +412,7 @@ fn optional_module_snapshot(
     }
 }
 
-fn is_exact_missing_module(py: Python<'_>, error: &PyErr, module_name: &str) -> bool {
+pub(crate) fn is_exact_missing_module(py: Python<'_>, error: &PyErr, module_name: &str) -> bool {
     error.is_instance_of::<PyModuleNotFoundError>(py)
         && error
             .value(py)

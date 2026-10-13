@@ -5,7 +5,6 @@ use serde::{
     Serialize,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -335,30 +334,8 @@ fn parent_path(path: &str) -> Option<&str> {
 }
 
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), AsyncMetadataError> {
-    let mut sink = SchemaHash::default();
-    serde_json::to_writer(&mut sink, schema).map_err(|_| AsyncMetadataError::InvalidSchema)?;
-    Ok((sink.bytes, format!("{:x}", sink.hash.finalize())))
-}
-
-#[derive(Default)]
-struct SchemaHash {
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl std::io::Write for SchemaHash {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(bytes.len()).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("schema length overflow"))?;
-        self.hash.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+        .map_err(|_| AsyncMetadataError::InvalidSchema)
 }
 
 fn valid_sha256(value: &str) -> bool {

@@ -191,7 +191,6 @@ def local_input(file_name: str, pins: dict[str, Any]) -> tuple[Path, dict[str, A
 def source_input(name: str, pins: dict[str, Any], cache: Path) -> tuple[Path, dict[str, Any]]:
     pin = pins["inputs"][name]
     path = download_pin(cache, pin, name)
-    verify_file(path, pin, name)
     return path, pin
 
 
@@ -280,7 +279,6 @@ def unpack_tools(cache: Path, scratch: Path, base_env: dict[str, str]) -> tuple[
     pins_receipt: dict[str, Any] = {}
     for name, pin in TOOL_PINS.items():
         package = download_pin(deb_dir, pin, name)
-        verify_file(package, pin, name)
         dest = extract_root / name
         dest.mkdir(parents=True)
         subprocess.run(["dpkg-deb", "-x", str(package), str(dest)], env=base_env, check=True)

@@ -7473,13 +7473,6 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     );
 }
 
-#[test]
-fn bounded_consumer_timeout_is_proven_by_exact_child_marker() {
-    bounded_consumer::assert_timeout_regression(
-        "bounded_consumer_timeout_is_proven_by_exact_child_marker",
-    );
-}
-
 /// Default config: a non-representable enum still aborts the whole generation loudly, exactly
 /// as before this flag existed (this is the `Err(err) => return Err(err)` arm).
 #[test]

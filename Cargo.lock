@@ -1109,7 +1109,6 @@ dependencies = [
  "sha2",
  "tracing",
  "tracing-subscriber",
- "unicode-normalization",
  "windows-sys",
 ]
 

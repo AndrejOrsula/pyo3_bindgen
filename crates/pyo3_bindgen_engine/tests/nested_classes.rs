@@ -98,6 +98,100 @@ fn live_selection_accepts_nested_class_declaration_property() {
 }
 
 #[test]
+fn live_nested_class_module_metadata_errors_are_not_swallowed() {
+    let config = Config::builder()
+        .traverse_submodules(false)
+        .generate_provenance(false)
+        .build();
+    let cases = [
+        (
+            "Inner",
+            "__module__",
+            "RuntimeError",
+            "nested module metadata denied",
+            "class Outer:\n    class Inner(metaclass=RejectMeta):\n        pass\n",
+            "nested metadata",
+            false,
+        ),
+        (
+            "Inner",
+            "__module__",
+            "AttributeError",
+            "nested module attribute denied",
+            "class Outer:\n    class Inner(metaclass=RejectMeta):\n        pass\n",
+            "nested metadata",
+            false,
+        ),
+        (
+            "Inner",
+            "__qualname__",
+            "RuntimeError",
+            "nested qualname metadata denied",
+            "class Outer:\n    class Inner(metaclass=RejectMeta):\n        pass\n",
+            "nested metadata",
+            false,
+        ),
+        (
+            "Top",
+            "__qualname__",
+            "RuntimeError",
+            "top-level qualname metadata denied",
+            "class Top(metaclass=RejectMeta):\n    pass\n",
+            "top-level metadata",
+            false,
+        ),
+        (
+            "Outer",
+            "__module__",
+            "RuntimeError",
+            "owner module metadata denied",
+            "class Root:\n    class Outer(metaclass=RejectMeta):\n        class Inner:\n            pass\n",
+            "owner metadata",
+            false,
+        ),
+        (
+            "Outer",
+            "__dict__",
+            "RuntimeError",
+            "owner dictionary metadata denied",
+            "class Base:\n    class Inner:\n        pass\nclass Root:\n    class Outer(Base, metaclass=RejectMeta):\n        pass\n",
+            "owner dictionary",
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (
+        case_index,
+        (target_class, attribute, exception, message, declarations, class_name, inherited),
+    ) in cases.into_iter().enumerate()
+    {
+        let source = format!(
+            "class RejectMeta(type):\n    def __getattribute__(cls, name):\n        if type.__getattribute__(cls, '__name__') == {target_class:?} and name == {attribute:?}:\n            raise {exception}({message:?})\n        return super().__getattribute__(name)\n\n{declarations}"
+        );
+        let module_name = format!("nested_metadata_error_{case_index}");
+        let result = Codegen::new(config.clone())
+            .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+            .module_from_str(&source, &module_name)
+            .map_or_else(Err, |codegen| codegen.generate_with_report());
+
+        match result {
+            Err(error) if error.to_string().contains(message) => {}
+            Err(error) => failures.push(format!(
+                "{class_name}: {attribute} {exception}: wrong error preserved: {error}"
+            )),
+            Ok(generated) => failures.push(format!(
+                "{class_name}: {attribute} {exception}: swallowed as success; inherited={inherited}; diagnostics={:?}",
+                generated.report.diagnostics,
+            )),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "nested metadata errors were swallowed: {failures:#?}"
+    );
+}
+
+#[test]
 fn nested_owner_namespaces_are_bounded_before_ir_lowering_and_live_normalization() {
     let config = Config::builder()
         .traverse_submodules(false)

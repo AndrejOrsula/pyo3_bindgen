@@ -121,6 +121,18 @@ class BuildOutputGuardTests(unittest.TestCase):
             f"{digest}  manifest.json\n", encoding="ascii"
         )
 
+    def address_wheel(self, output: pathlib.Path) -> tuple[pathlib.Path, str]:
+        config_path = output / "playground.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        wheel_path = output / config["wheel"]
+        digest = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
+        addressed_path = output / "wheels" / digest / wheel_path.name
+        addressed_path.parent.mkdir()
+        wheel_path.replace(addressed_path)
+        config["wheel"] = f"wheels/{digest}/{wheel_path.name}"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        return addressed_path, digest
+
     def validate(self, output: pathlib.Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(VALIDATOR), str(output)],
@@ -156,6 +168,32 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.change_pyodide_version(output, "313.1.0")
         result = self.validate(output)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_content_addressed_wheel_is_valid(self) -> None:
+        output = self.temp / "addressed-site"
+        self.make_generated_site(output)
+        wheel_path, _ = self.address_wheel(output)
+        result = self.validate(output)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(wheel_path.is_file())
+
+    def test_content_addressed_wheel_hash_mismatch_is_preserved(self) -> None:
+        output = self.temp / "addressed-site-with-mismatched-wheel"
+        self.make_generated_site(output)
+        wheel_path, _ = self.address_wheel(output)
+        wheel_path.write_bytes(b"changed after addressing\n")
+        before = wheel_path.read_bytes()
+        self.assert_rejected_before_build(output)
+        self.assertEqual(wheel_path.read_bytes(), before)
+
+    def test_content_addressed_wheel_rejects_unrecognized_sibling(self) -> None:
+        output = self.temp / "addressed-site-with-user-wheel"
+        self.make_generated_site(output)
+        wheel_path, _ = self.address_wheel(output)
+        sentinel = wheel_path.parent / "user-file.whl"
+        sentinel.write_bytes(b"keep this file\n")
+        self.assert_rejected_before_build(output)
+        self.assertEqual(sentinel.read_bytes(), b"keep this file\n")
 
     def test_malformed_metadata_is_preserved_by_builder_guard(self) -> None:
         output = self.temp / "malformed-site"

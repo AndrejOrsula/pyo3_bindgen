@@ -1350,6 +1350,9 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
 
                     class Value(Enum):
                         MARKER = Marker()
+
+                    # Retain the value's type without exporting malformed class metadata.
+                    del Marker
                 "# },
                 "mod_bindgen_enum_repr_missing_module",
             )

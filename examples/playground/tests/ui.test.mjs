@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
@@ -1070,6 +1070,70 @@ describe('playground', () => {
     assert.equal(await page.inputValue('#source'), source);
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false, 'the share link preserves changed options with custom source');
     assert.match(await page.textContent('#code-text'), /Returns 1 Å\./);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('bounds shared source in compressed and legacy links', async () => {
+    const rawLink = (source) => `#name=legacy&code=${Buffer.from(source, 'utf8').toString('base64url')}`;
+    const compressedLink = (bytes) => `#name=bounded&z=${deflateRawSync(bytes).toString('base64url')}`;
+    const exactSizeLinesSource = `#${'a'.repeat(1_048_576 - 10_000)}${'\n'.repeat(9_999)}`;
+    assert.equal(Buffer.byteLength(exactSizeLinesSource), 1_048_576);
+    assert.equal(exactSizeLinesSource.split('\n').length, 10_000);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let randomState = 0x12345678;
+    const noisy = [];
+    for (let index = 0; index < 18_000; index += 1) {
+      randomState ^= randomState << 13;
+      randomState ^= randomState >>> 17;
+      randomState ^= randomState << 5;
+      noisy.push(alphabet[randomState & 63]);
+    }
+    const exactEncodedSource = Array.from({ length: 51 }, (_, offset) => `#${noisy.slice(0, 15_900 + offset).join('')}`)
+      .find((source) => deflateRawSync(source).toString('base64url').length === 16_000);
+    assert.ok(exactEncodedSource, 'fixture compresses to exactly 16,000 encoded characters');
+    const { context, page, problems } = await openPlayground({
+      hash: rawLink('"""Ångström → ∞."""\ndef legacy() -> str:\n    return "λ"\n'),
+    });
+    await waitForOutput(page);
+    assert.match(await page.inputValue('#source'), /Ångström → ∞/);
+    assert.match(await page.inputValue('#source'), /return "λ"/);
+
+    for (const source of [exactSizeLinesSource, exactEncodedSource]) {
+      await page.goto('about:blank');
+      await page.goto(`${origin}${ROUTE}${compressedLink(Buffer.from(source, 'utf8'))}`);
+      await waitForOutput(page);
+      assert.equal(await page.inputValue('#source'), source, 'inclusive source limits accept exact-boundary input');
+      const shared = await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('z'));
+      assert.ok(shared, 'the accepted source is included in the generated link');
+      assert.ok(shared.length <= 16_000, 'outbound compression stays within the encoded limit');
+      assert.equal(inflateRawSync(Buffer.from(shared, 'base64url')).toString('utf8'), source, 'outbound link restores the exact source');
+      if (source === exactEncodedSource) assert.equal(shared.length, 16_000, 'the encoded-character limit is inclusive');
+    }
+
+    const oversizedDecoded = compressedLink(Buffer.alloc(1_048_577, 0x61));
+    const tooManyLines = compressedLink(Buffer.from('x\n'.repeat(10_000)));
+    const invalidUtf8 = compressedLink(Buffer.from([0xff]));
+    const invalidLegacyUtf8 = `#name=legacy&code=${Buffer.from([0xff]).toString('base64url')}`;
+    const tooManyLegacyLines = `#name=legacy&code=${Buffer.from('\n'.repeat(10_000)).toString('base64url')}`;
+    const truncated = `#name=broken&z=${Buffer.from([0x4b]).toString('base64url')}`;
+    for (const [index, hash] of [
+      `#name=large&z=${'A'.repeat(16_001)}`,
+      `#name=large&code=${'A'.repeat(16_001)}`,
+      oversizedDecoded,
+      tooManyLines,
+      tooManyLegacyLines,
+      invalidUtf8,
+      invalidLegacyUtf8,
+      truncated,
+    ].entries()) {
+      await page.goto('about:blank');
+      await page.goto(`${origin}${ROUTE}${hash}`);
+      await waitForOutput(page);
+      assert.match(await page.inputValue('#source'), /def greet\(/, 'invalid shared source falls back to the default example');
+      if (index === 1) await page.setViewportSize({ width: 390, height: 844 });
+      if (index < 2) await shot(page, `share-oversized-encoded-${index === 0 ? 'desktop' : 'mobile'}`);
+    }
     assert.deepEqual(problems, []);
     await context.close();
   });

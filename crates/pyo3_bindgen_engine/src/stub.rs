@@ -554,6 +554,13 @@ impl StubOutput {
 
     /// Serialize the external IR envelope with its associated static-producer extension.
     pub fn to_json(&self) -> Result<String, StubFailure> {
+        if crate::stub_manifest::check_module_depth(&self.schema).is_err()
+            || !self.wire_metadata_valid()
+        {
+            return Err(StubFailure::Limit(
+                "static stub metadata exceeds the replay format limits".to_owned(),
+            ));
+        }
         let schema_bytes = serde_json::to_vec(&self.schema)
             .map_err(|error| StubFailure::Serialization(error.to_string()))?;
         let identity = SchemaIdentity {
@@ -580,8 +587,49 @@ impl StubOutput {
                 },
             },
         };
+        if serialized_size(&document.extensions.stub)? > crate::stub_manifest::MAX_BYTES {
+            return Err(StubFailure::Limit(
+                "static stub manifest exceeds its replay byte limit".to_owned(),
+            ));
+        }
         serde_json::to_string(&document)
             .map_err(|error| StubFailure::Serialization(error.to_string()))
+    }
+
+    fn wire_metadata_valid(&self) -> bool {
+        let sources_valid = self.sources.len() <= crate::stub_manifest::MAX_SOURCES
+            && self.sources.iter().all(|source| {
+                u64::try_from(source.bytes).is_ok_and(|bytes| {
+                    crate::stub_manifest::valid_stub_source(&source.path, &source.sha256, bytes)
+                })
+            })
+            && self
+                .sources
+                .iter()
+                .try_fold(0_u64, |sum, source| {
+                    sum.checked_add(u64::try_from(source.bytes).ok()?)
+                })
+                .is_some_and(|bytes| bytes <= crate::stub_manifest::MAX_TOTAL_SOURCE_BYTES);
+        let diagnostics_valid = self.diagnostics.len() <= crate::stub_manifest::MAX_DIAGNOSTICS
+            && self.diagnostics.iter().all(|diagnostic| {
+                crate::stub_manifest::valid_stub_diagnostic(
+                    &diagnostic.code,
+                    &diagnostic.message,
+                    diagnostic.path.as_deref(),
+                    diagnostic.line.map(|line| line as u64),
+                    diagnostic.column.map(|column| column as u64),
+                )
+            })
+            && self
+                .diagnostics
+                .iter()
+                .try_fold(0_usize, |sum, diagnostic| {
+                    sum.checked_add(diagnostic.code.len())?
+                        .checked_add(diagnostic.message.len())?
+                        .checked_add(diagnostic.path.as_ref().map_or(0, String::len))
+                })
+                .is_some_and(|bytes| bytes <= crate::stub_manifest::MAX_DIAGNOSTIC_TEXT_BYTES);
+        sources_valid && diagnostics_valid
     }
 }
 
@@ -606,6 +654,29 @@ struct StubManifest<'a> {
     complete: bool,
     diagnostics: &'a [StubDiagnostic],
     overloads: &'a [StubOverload],
+}
+
+pub(super) fn serialized_size<T: Serialize>(value: &T) -> Result<usize, StubFailure> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|error| StubFailure::Serialization(error.to_string()))?;
+    Ok(counter.0)
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("serialized byte count overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Acquire explicit `.pyi` modules, lower supported declarations, and retain diagnostics.

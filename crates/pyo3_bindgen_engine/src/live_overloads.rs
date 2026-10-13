@@ -3,8 +3,8 @@
 //! This module only discovers callable objects. Parsing their signatures belongs to the
 //! live generation caller, which already owns the Python session and source identity.
 
+use crate::runtime_sentinels::is_exact_missing_module;
 use pyo3::{
-    exceptions::PyModuleNotFoundError,
     prelude::*,
     types::{PyAnyMethods, PyList, PyListMethods, PyType},
 };
@@ -124,7 +124,7 @@ fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
 
     let extensions = match py.import("typing_extensions") {
         Ok(module) => module,
-        Err(error) if error.is_instance_of::<PyModuleNotFoundError>(py) => {
+        Err(error) if is_exact_missing_module(py, &error, "typing_extensions") => {
             return ApiLookup::Unavailable;
         }
         Err(_) => return ApiLookup::Unreadable,
@@ -143,6 +143,7 @@ fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
 mod tests {
     use super::*;
     use pyo3::{
+        exceptions::PyModuleNotFoundError,
         ffi::c_str,
         types::{PyDict, PyDictMethods, PyModule, PyModuleMethods},
     };
@@ -354,6 +355,59 @@ mod tests {
                 inspect_with_api(&function, &api_error),
                 LiveOverloads::Unreadable
             ));
+        });
+    }
+
+    #[test]
+    fn optional_typing_extensions_suppresses_only_exact_absence() {
+        Python::attach(|py| {
+            let exact = PyModuleNotFoundError::new_err("typing_extensions is absent");
+            exact
+                .value(py)
+                .setattr("name", "typing_extensions")
+                .expect("set missing module name");
+            assert!(is_exact_missing_module(py, &exact, "typing_extensions"));
+
+            let dependency = PyModuleNotFoundError::new_err("nested dependency is absent");
+            dependency
+                .value(py)
+                .setattr("name", "missing_dependency")
+                .expect("set nested missing module name");
+            assert!(
+                !is_exact_missing_module(py, &dependency, "typing_extensions"),
+                "a missing nested dependency must remain unreadable",
+            );
+
+            let malformed = PyModuleNotFoundError::new_err("missing module name");
+            malformed
+                .value(py)
+                .setattr("name", py.None())
+                .expect("set malformed missing module name");
+            assert!(
+                !is_exact_missing_module(py, &malformed, "typing_extensions"),
+                "a non-string module name must remain unreadable",
+            );
+
+            let fixture = module(
+                py,
+                "class BrokenMissingModule(ModuleNotFoundError):\n    @property\n    def name(self):\n        raise RuntimeError('module name lookup failed')\ndef raise_broken_missing_module():\n    raise BrokenMissingModule('broken missing module')\n",
+                "live_overloads_broken_missing_module",
+            );
+            let name_raising = fixture
+                .getattr("raise_broken_missing_module")
+                .expect("name-raising exception factory")
+                .call0()
+                .expect_err("factory raises a name-raising missing-module error");
+            assert!(
+                !is_exact_missing_module(py, &name_raising, "typing_extensions"),
+                "a failing module name lookup must remain unreadable",
+            );
+
+            let runtime = pyo3::exceptions::PyRuntimeError::new_err("broken import hook");
+            assert!(
+                !is_exact_missing_module(py, &runtime, "typing_extensions"),
+                "unexpected import failures must remain unreadable",
+            );
         });
     }
 }

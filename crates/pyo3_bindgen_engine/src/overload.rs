@@ -9,20 +9,19 @@ use std::{
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::schema::{
     ClassIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
 };
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_GROUPS: usize = 1_024;
-const MAX_SIGNATURES_PER_GROUP: usize = 64;
-const MAX_SIGNATURES_TOTAL: usize = 4_096;
+const MAX_BYTES: usize = crate::stub_manifest::MAX_BYTES;
+pub(crate) const MAX_GROUPS: usize = 1_024;
+pub(crate) const MAX_SIGNATURES_PER_GROUP: usize = 64;
+pub(crate) const MAX_SIGNATURES_TOTAL: usize = 4_096;
 const MAX_PARAMETERS: usize = 256;
 const MAX_NAME_BYTES: usize = 256;
-const MAX_PATH_BYTES: usize = 4_096;
+pub(crate) const MAX_PATH_BYTES: usize = 4_096;
 const MAX_ANNOTATION_BYTES: usize = 4_096;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_MODULE_DEPTH: usize = 256;
@@ -378,6 +377,49 @@ impl OverloadMetadata {
         let json = serde_json::to_string(groups)
             .map_err(|error| OverloadError::Json(error.to_string()))?;
         Self::parse_json_array(&json)?.validate_against(schema)
+    }
+
+    #[cfg(feature = "stubs")]
+    pub(crate) fn validate_stub_group(
+        group: &crate::stub::StubOverload,
+    ) -> Result<(), OverloadError> {
+        if group.path().is_empty()
+            || group.path().len() > MAX_PATH_BYTES
+            || !valid_path(group.path())
+        {
+            return Err(OverloadError::Limit("callable path bytes"));
+        }
+        if !(2..=MAX_SIGNATURES_PER_GROUP).contains(&group.signatures().len()) {
+            return Err(OverloadError::Limit("signatures per group"));
+        }
+        for (index, signature) in group.signatures().iter().enumerate() {
+            if signature.parameters().len() > MAX_PARAMETERS {
+                return Err(OverloadError::Limit("parameters per signature"));
+            }
+            validate_parameter_values(
+                group.path(),
+                index,
+                signature.return_type().len(),
+                signature.parameters().len(),
+                signature.parameters().iter().map(|parameter| {
+                    let kind = match parameter.kind() {
+                        "positional_only" => WireParameterKind::PositionalOnly,
+                        "positional_or_keyword" => WireParameterKind::PositionalOrKeyword,
+                        "var_positional" => WireParameterKind::VarPositional,
+                        "keyword_only" => WireParameterKind::KeywordOnly,
+                        "var_keyword" => WireParameterKind::VarKeyword,
+                        _ => unreachable!("stub lowering emits a known parameter kind"),
+                    };
+                    (
+                        parameter.name(),
+                        kind,
+                        parameter.annotation(),
+                        parameter.has_default(),
+                    )
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     /// Decode the overload array used by stub manifests.
@@ -802,31 +844,10 @@ fn schema_identity_matches(
     schema: &SchemaIr,
     identity: &AssociatedSchemaIdentity,
 ) -> Result<bool, OverloadError> {
-    let mut sink = SchemaHash::default();
-    serde_json::to_writer(&mut sink, schema)
-        .map_err(|error| OverloadError::Schema(error.to_string()))?;
-    Ok(identity.bytes == sink.bytes && identity.sha256 == format!("{:x}", sink.hash.finalize()))
-}
-
-#[derive(Default)]
-struct SchemaHash {
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl std::io::Write for SchemaHash {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(bytes.len()).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("schema length overflow"))?;
-        self.hash.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let (bytes, sha256) =
+        crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+            .map_err(|error| OverloadError::Schema(error.to_string()))?;
+    Ok(identity.bytes == bytes && identity.sha256 == sha256)
 }
 
 #[cfg(test)]
@@ -841,28 +862,54 @@ fn validate_signature(
     index: usize,
     signature: &WireSignature,
 ) -> Result<(), OverloadError> {
-    if signature.return_type.len() > MAX_ANNOTATION_BYTES {
+    validate_parameter_values(
+        path,
+        index,
+        signature.return_type.len(),
+        signature.parameters.len(),
+        signature.parameters.iter().map(|parameter| {
+            (
+                parameter.name.as_str(),
+                parameter.kind,
+                parameter.annotation.as_str(),
+                parameter.has_default,
+            )
+        }),
+    )
+}
+
+fn validate_parameter_values<'a>(
+    path: &str,
+    index: usize,
+    return_type_bytes: usize,
+    parameter_count: usize,
+    parameters: impl Iterator<Item = (&'a str, WireParameterKind, &'a str, bool)>,
+) -> Result<(), OverloadError> {
+    if return_type_bytes > MAX_ANNOTATION_BYTES {
         return Err(OverloadError::Limit("return annotation bytes"));
+    }
+    if parameter_count > MAX_PARAMETERS {
+        return Err(OverloadError::Limit("parameters per signature"));
     }
     let mut names = rustc_hash::FxHashSet::default();
     let mut rust_names = rustc_hash::FxHashSet::default();
     let mut rank = 0;
     let mut variadic_positional = false;
     let mut variadic_keyword = false;
-    for parameter in &signature.parameters {
-        if parameter.name.is_empty() || parameter.name.len() > MAX_NAME_BYTES {
+    for (name, kind, annotation, has_default) in parameters {
+        if name.is_empty() || name.len() > MAX_NAME_BYTES {
             return Err(OverloadError::Limit("parameter name bytes"));
         }
-        if parameter.annotation.len() > MAX_ANNOTATION_BYTES {
+        if annotation.len() > MAX_ANNOTATION_BYTES {
             return Err(OverloadError::Limit("parameter annotation bytes"));
         }
-        if !names.insert(&parameter.name) {
+        if !names.insert(name) {
             return Err(OverloadError::InvalidGroup(
                 index,
                 format!("{path} has duplicate parameter names"),
             ));
         }
-        let generated_name = crate::syntax::Ident::from_py(&format!("p_{}", parameter.name));
+        let generated_name = crate::syntax::Ident::from_py(&format!("p_{name}"));
         let generated_ident: syn::Ident = (&generated_name).try_into().map_err(|_| {
             OverloadError::InvalidGroup(
                 index,
@@ -877,7 +924,7 @@ fn validate_signature(
                 format!("{path} has colliding Rust parameter name '{canonical_name}'"),
             ));
         }
-        let current = match parameter.kind {
+        let current = match kind {
             WireParameterKind::PositionalOnly => 0,
             WireParameterKind::PositionalOrKeyword => 1,
             WireParameterKind::VarPositional => 2,
@@ -891,7 +938,7 @@ fn validate_signature(
             ));
         }
         rank = current;
-        match parameter.kind {
+        match kind {
             WireParameterKind::VarPositional
                 if std::mem::replace(&mut variadic_positional, true) =>
             {
@@ -906,9 +953,7 @@ fn validate_signature(
                     format!("{path} has multiple **kwargs"),
                 ));
             }
-            WireParameterKind::VarPositional | WireParameterKind::VarKeyword
-                if parameter.has_default =>
-            {
+            WireParameterKind::VarPositional | WireParameterKind::VarKeyword if has_default => {
                 return Err(OverloadError::InvalidGroup(
                     index,
                     format!("{path} variadic has a default"),
@@ -1108,6 +1153,7 @@ fn validate_module_depth(schema: &SchemaIr) -> Result<(), OverloadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn schema() -> SchemaIr {
         serde_json::from_value(serde_json::json!({

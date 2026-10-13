@@ -885,23 +885,21 @@ impl Function {
             }
         }
         if inspect_overloads {
-            let capture_overloads = observed_overloads.as_ref().map(|observed| {
-                if capture_has_stdlib_overload_api == Some(false) {
-                    return crate::annotation::OverloadObservation::Unavailable;
+            let capture_overloads = observed_overloads.as_ref().map(|observed| match observed {
+                crate::live_overloads::LiveOverloads::Unreadable => {
+                    crate::annotation::OverloadObservation::Unreadable
                 }
-                match observed {
-                    crate::live_overloads::LiveOverloads::Unavailable => {
-                        crate::annotation::OverloadObservation::Unavailable
-                    }
-                    crate::live_overloads::LiveOverloads::Empty => {
-                        crate::annotation::OverloadObservation::Empty
-                    }
-                    crate::live_overloads::LiveOverloads::Unreadable => {
-                        crate::annotation::OverloadObservation::Unreadable
-                    }
-                    crate::live_overloads::LiveOverloads::Present(_) => {
-                        crate::annotation::OverloadObservation::Present
-                    }
+                _ if capture_has_stdlib_overload_api == Some(false) => {
+                    crate::annotation::OverloadObservation::Unavailable
+                }
+                crate::live_overloads::LiveOverloads::Unavailable => {
+                    crate::annotation::OverloadObservation::Unavailable
+                }
+                crate::live_overloads::LiveOverloads::Empty => {
+                    crate::annotation::OverloadObservation::Empty
+                }
+                crate::live_overloads::LiveOverloads::Present(_) => {
+                    crate::annotation::OverloadObservation::Present
                 }
             });
             crate::live_operation::observe_capture_callable_with_overloads(
@@ -3209,9 +3207,6 @@ impl Function {
         };
         impl_fn.extend(fn_contract.clone());
 
-        // If the function is a method with `self` as a parameter, extract the Python marker from `self`
-        let maybe_extract_py = TokenStream::new();
-
         // Function body (function dispatcher)
         let function_dispatcher = match &self.typ {
             FunctionType::Function | FunctionType::Closure => {
@@ -3472,7 +3467,6 @@ impl Function {
         // Function body
         impl_fn.extend(quote::quote! {
             {
-                #maybe_extract_py
                 #(#param_preprocessing)*
                 #return_conversion
             }

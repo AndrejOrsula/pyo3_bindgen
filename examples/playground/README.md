@@ -49,8 +49,13 @@ Files over 400,000 characters and other file types stay plain text.
 
 The page keeps its input in the URL fragment, so a link reproduces a result:
 unmodified examples by name, pasted code compressed, and options that differ
-from the defaults. Code that compresses to more than 16,000 characters is left
-out of the link, and the page says so. The fragment is never sent to the server.
+from the defaults. Shared source is limited to 16,000 encoded characters,
+1 MiB of decoded UTF-8, and 10,000 lines; each limit is inclusive. Source above
+any limit is left out of the link, and the page says so. Incoming compressed and
+legacy links use the same limits, with decompression stopped before retaining
+excess bytes. Invalid or oversized links show the default example. These limits
+apply to links; local paste and editing keep their existing behavior. The fragment
+is never sent to the server.
 
 What the browser cannot do, and how the page reports it:
 
@@ -218,7 +223,8 @@ The site builder may replace an empty output directory or a validated earlier
 playground build containing only recognized generated entries. It refuses
 unrelated files, malformed build metadata, and symlinked output entries before
 starting the build. A few familiar filenames do not establish ownership of an
-existing directory.
+existing directory. Recognized generated files are disposable and may be
+replaced; keep user edits in source files.
 
 The browser compiler is assembled from hash-pinned Rust 1.93.0, standard
 library, PyO3 0.29.2, v86, WASI shim, linker, and VM inputs. Its source pins

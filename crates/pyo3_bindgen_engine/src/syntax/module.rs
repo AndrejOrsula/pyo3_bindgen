@@ -84,13 +84,16 @@ struct PreludeExtraction<'py> {
     failed_names: HashSet<Ident>,
 }
 
-/// Read an object's defining module without turning a failing class/function
-/// metadata lookup into an invented empty origin. Ordinary values may lack
-/// `__module__`; preserve their existing empty-origin behavior on AttributeError.
-fn live_attribute_module_path(
+/// Read an object's defining module without stringifying malformed metadata or
+/// turning a failing callable metadata lookup into an invented empty origin.
+/// Ordinary values may lack `__module__`; preserve their existing empty-origin
+/// behavior on AttributeError. Callable `None` means that the owner path is the
+/// only available lookup address.
+pub(super) fn live_attribute_module_path(
     py: Python<'_>,
     attr: &Bound<'_, pyo3::types::PyAny>,
     attr_type: &Bound<'_, pyo3::types::PyType>,
+    owner_name: &Path,
 ) -> Result<Path> {
     let requires_module = attr_type
         .is_subclass_of::<pyo3::types::PyType>()
@@ -98,7 +101,24 @@ fn live_attribute_module_path(
         || attr.is_instance_of::<pyo3::types::PyFunction>()
         || attr.is_instance_of::<pyo3::types::PyCFunction>();
     let module = match attr.getattr(pyo3::intern!(py, "__module__")) {
-        Ok(module) => module.to_string(),
+        Ok(module) if module.is_none() => {
+            if AttributeVariant::allows_unavailable_module_origin(py, attr, attr_type)? {
+                return Ok(owner_name.clone());
+            }
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "defining-module metadata '__module__' must be a string",
+            )
+            .into());
+        }
+        Ok(module) if module.is_instance_of::<pyo3::types::PyString>() => {
+            module.extract::<String>()?
+        }
+        Ok(_) => {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "defining-module metadata '__module__' must be a string",
+            )
+            .into());
+        }
         Err(error)
             if !requires_module
                 && error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
@@ -1381,7 +1401,7 @@ impl Module {
                     }
                 };
                 let attr_type = attr.get_type();
-                let attr_module = match live_attribute_module_path(py, &attr, &attr_type) {
+                let attr_module = match live_attribute_module_path(py, &attr, &attr_type, &name) {
                     Ok(path) => path,
                     Err(error) => return Some(Err(error)),
                 };
@@ -1504,9 +1524,8 @@ impl Module {
                             });
                         if facts.nested_classes_enabled() {
                             let qualname = class_type
-                                .getattr(pyo3::intern!(py, "__qualname__"))
-                                .map(|value| value.to_string())
-                                .unwrap_or_default();
+                                .getattr(pyo3::intern!(py, "__qualname__"))?
+                                .to_string();
                             if qualname.contains("<locals>") {
                                 if let Some(selection) = facts.selection_mut() {
                                     selection.record_blocked(
@@ -4360,8 +4379,12 @@ impl Module {
                     .get(&attr_name)
                     .expect("resolved names and attributes are populated together");
                 if let Some(root_module) = module_name.root() {
-                    let attr_module =
-                        live_attribute_module_path(module.py(), attr, &attr.get_type())?;
+                    let attr_module = live_attribute_module_path(
+                        module.py(),
+                        attr,
+                        &attr.get_type(),
+                        module_name,
+                    )?;
                     if attr_module.starts_with(&root_module) {
                         retained.push(attr_name);
                     }

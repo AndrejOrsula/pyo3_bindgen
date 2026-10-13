@@ -692,10 +692,7 @@ impl Projector<'_> {
                 crate::annotation::AsyncRole::Callable => MetadataRole::Callable,
                 crate::annotation::AsyncRole::Getter => MetadataRole::Getter,
             };
-            let metadata_position = match metadata_role {
-                MetadataRole::Callable => Position::Return,
-                MetadataRole::Getter => Position::Getter,
-            };
+            let metadata_position = async_position(*source_role);
             let metadata_site = (fact.source_path.clone(), metadata_role);
             if !self.async_metadata_sites.contains(&metadata_site) {
                 self.reserve_metadata(1)?;

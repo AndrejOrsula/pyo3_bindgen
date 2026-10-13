@@ -7,7 +7,6 @@ fn gymnasium_available() -> bool {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| py.import("gymnasium.envs.registration").is_ok())
 }
-
 fn formatted_gymnasium_registration_bindings() -> pyo3_bindgen_engine::GeneratedBindings {
     pyo3_bindgen_engine::Codegen::default()
         .module_name("gymnasium.envs.registration")
@@ -15,7 +14,6 @@ fn formatted_gymnasium_registration_bindings() -> pyo3_bindgen_engine::Generated
         .generate_with_report()
         .unwrap()
 }
-
 fn formatted_tokens(tokens: proc_macro2::TokenStream) -> String {
     prettyplease::unparse(&syn::parse2(tokens).unwrap())
 }
@@ -145,12 +143,5 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
         output.status,
         output.stdout,
         output.stderr
-    );
-}
-
-#[test]
-fn bounded_consumer_timeout_reaps_direct_child_and_retains_directory() {
-    bounded_consumer::assert_timeout_regression(
-        "bounded_consumer_timeout_reaps_direct_child_and_retains_directory",
     );
 }

@@ -805,7 +805,7 @@ with a reproducible Python source or schema fixture.
 
 ## License
 
-This project is dual-licensed to be compatible with the Rust project, under either the [MIT](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/LICENSE-MIT) or [Apache 2.0](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/LICENSE-APACHE) licenses.
+This project is dual-licensed to be compatible with the Rust project, under either the [MIT](https://opensource.org/license/mit/) or [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) licenses.
 
 ## Contributing
 

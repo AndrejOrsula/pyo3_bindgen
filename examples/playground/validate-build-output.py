@@ -273,10 +273,21 @@ def validate(root: Path) -> bool:
         "compiler byte total is invalid",
     )
     wheel = config["wheel"]
+    legacy_wheel = (
+        re.fullmatch(r"wheels/(pyo3_bindgen_playground-[A-Za-z0-9._+-]+\.whl)", wheel)
+        if isinstance(wheel, str)
+        else None
+    )
+    addressed_wheel = (
+        re.fullmatch(
+            r"wheels/([0-9a-f]{64})/(pyo3_bindgen_playground-[A-Za-z0-9._+-]+\.whl)",
+            wheel,
+        )
+        if isinstance(wheel, str)
+        else None
+    )
     require(
-        isinstance(wheel, str)
-        and re.fullmatch(r"wheels/pyo3_bindgen_playground-[A-Za-z0-9._+-]+\.whl", wheel)
-        is not None,
+        legacy_wheel is not None or addressed_wheel is not None,
         "wheel path is invalid",
     )
 
@@ -293,14 +304,40 @@ def validate(root: Path) -> bool:
         "page examples contain non-regular or empty files",
     )
     wheels = root / "wheels"
+    require(regular_dir(wheels), "wheels must be a real directory")
+    if legacy_wheel is not None:
+        wheel_name = legacy_wheel.group(1)
+        require(
+            entries(wheels) == {wheel_name},
+            "wheel output does not match playground.json",
+        )
+        wheel_path = wheels / wheel_name
+    else:
+        assert addressed_wheel is not None
+        wheel_digest, wheel_name = addressed_wheel.groups()
+        require(
+            entries(wheels) == {wheel_digest},
+            "wheel output does not match playground.json",
+        )
+        wheel_dir = wheels / wheel_digest
+        require(
+            regular_dir(wheel_dir) and entries(wheel_dir) == {wheel_name},
+            "addressed wheel directory does not match playground.json",
+        )
+        wheel_path = wheel_dir / wheel_name
     require(
-        regular_dir(wheels) and entries(wheels) == {Path(wheel).name},
-        "wheel output does not match playground.json",
-    )
-    require(
-        regular_file(root / wheel) and (root / wheel).stat().st_size > 0,
+        regular_file(wheel_path) and wheel_path.stat().st_size > 0,
         "playground wheel is not a nonempty regular file",
     )
+    if addressed_wheel is not None:
+        hasher = hashlib.sha256()
+        with wheel_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        require(
+            hasher.hexdigest() == addressed_wheel.group(1),
+            "addressed wheel directory does not match wheel bytes",
+        )
 
     validate_curated(root)
     validate_compiler(root, config["compiler_download_bytes"], pyodide)

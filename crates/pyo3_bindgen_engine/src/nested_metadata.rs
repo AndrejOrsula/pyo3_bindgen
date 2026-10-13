@@ -9,7 +9,6 @@ use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Number;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -622,30 +621,10 @@ fn schema_identity_matches(
     {
         return Ok(false);
     }
-    let mut sink = SchemaHash::default();
-    serde_json::to_writer(&mut sink, schema).map_err(|_| NestedMetadataError::InvalidSchema)?;
-    Ok(identity.bytes == sink.bytes && identity.sha256 == format!("{:x}", sink.hash.finalize()))
-}
-
-#[derive(Default)]
-struct SchemaHash {
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl std::io::Write for SchemaHash {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(bytes.len()).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("schema length overflow"))?;
-        self.hash.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let (bytes, sha256) =
+        crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+            .map_err(|_| NestedMetadataError::InvalidSchema)?;
+    Ok(identity.bytes == bytes && identity.sha256 == sha256)
 }
 
 fn validate_path(path: &str) -> Result<(), NestedMetadataError> {
@@ -801,6 +780,7 @@ mod tests {
         EnumIr, EnumKindIr, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr, ModuleIr,
         ParameterIr, ParameterKindIr,
     };
+    use sha2::{Digest, Sha256};
 
     fn fixture() -> SchemaIr {
         SchemaIr {
@@ -879,12 +859,11 @@ mod tests {
     }
 
     fn extension(schema: &SchemaIr) -> Vec<u8> {
-        let mut sink = SchemaHash::default();
-        serde_json::to_writer(&mut sink, schema).unwrap();
-        let sha256 = format!("{:x}", sink.hash.finalize());
+        let bytes = serde_json::to_vec(schema).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
         let owners = derive_owner_map(schema).unwrap().owners;
         serde_json::to_vec(&serde_json::json!({
-            "schema_identity": {"algorithm": SCHEMA_HASH_ALGORITHM, "sha256": sha256, "bytes": sink.bytes},
+            "schema_identity": {"algorithm": SCHEMA_HASH_ALGORITHM, "sha256": sha256, "bytes": bytes.len()},
             "owners": owners.into_iter().map(|(class_path, owner_class_path)| serde_json::json!({"class_path":class_path,"owner_class_path":owner_class_path})).collect::<Vec<_>>(),
         })).unwrap()
     }

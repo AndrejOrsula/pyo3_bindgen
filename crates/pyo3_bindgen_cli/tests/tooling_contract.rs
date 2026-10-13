@@ -416,9 +416,7 @@ fn all_linux_ci_jobs_use_supported_hosted_runners() {
     let rust_jobs = [
         "rustfmt",
         "cargo",
-        "platform-runtime",
         "compile-sweep",
-        "native-platforms",
         "windows-msrv-cross-check",
         "windows-msvc-cross-check",
         "apple-cross-check",
@@ -576,6 +574,68 @@ fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
 }
 
 #[test]
+fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
+        .expect("Rust workflow should exist");
+    let rustfmt = workflow_job(&workflow, "rustfmt");
+    let setup_rust = rustfmt
+        .find("uses: ./.github/actions/setup-rust")
+        .expect("rustfmt should set up Rust before dependency auditing");
+    let install_audit = rustfmt
+        .find("uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf")
+        .expect("rustfmt should install cargo-machete through the pinned installer");
+    let audit = rustfmt
+        .find("run: cargo machete --skip-target-dir . examples/playground examples/playground/compiler examples/ir_service")
+        .expect("rustfmt should audit each workspace explicitly");
+    let format = rustfmt
+        .find("run: cargo fmt --all --check --verbose")
+        .expect("rustfmt should retain its format check");
+
+    assert!(
+        setup_rust < install_audit && install_audit < audit && audit < format,
+        "pinned dependency audit must follow Rust setup and precede formatting and dependent build jobs"
+    );
+    assert!(
+        rustfmt.contains("tool: cargo-machete@0.9.2")
+            && rustfmt.matches("cargo machete ").count() == 1
+            && !rustfmt.contains("--fix")
+            && !rustfmt.contains("--with-metadata")
+            && !rustfmt.contains("continue-on-error")
+            && workflow.matches("cargo machete ").count() == 1,
+        "dependency audit must be pinned, read-only, and run once across the root and three standalone workspaces"
+    );
+}
+
+#[test]
+fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/ir-service.yml"))
+        .expect("IR service workflow should exist");
+    let portable = workflow_job(&workflow, "portable");
+    let setup_node = portable
+        .find("uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020")
+        .expect("portable lane should set up the pinned Node action");
+    let syntax_check = portable
+        .find("run: node --check examples/ir_service/site/app.js")
+        .expect("portable lane should parse the IR service browser script");
+    let backend_test = portable
+        .find("run: cargo test --locked --manifest-path examples/ir_service/Cargo.toml --lib --test worker_protocol")
+        .expect("portable protocol tests should remain in the CI lane");
+
+    assert!(
+        workflow.contains("NODE_VERSION: \"24\"")
+            && portable.contains("node-version: ${{ env.NODE_VERSION }}")
+            && portable.contains("Check client JavaScript syntax (syntax-only)")
+            && setup_node < syntax_check
+            && syntax_check < backend_test
+            && !portable.contains("continue-on-error")
+            && !portable.contains("npm run"),
+        "IR service CI should pin Node 24 and limit this UI gate to syntax while preserving protocol tests"
+    );
+}
+
+#[test]
 fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
     let root = workspace_root();
     let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
@@ -591,19 +651,28 @@ fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
 }
 
 #[test]
-fn pypy_ci_uses_only_the_supported_external_ir_lane() {
+fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
     let root = workspace_root();
     let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
         .expect("Rust workflow should exist");
-    let platform_runtime = workflow_job(&workflow, "platform-runtime");
     let pypy_external_ir = workflow_job(&workflow, "pypy-external-ir");
 
+    let cargo = workflow_job(&workflow, "cargo");
+    let python_compatibility = workflow_job(&workflow, "python-compatibility");
     assert!(
-        platform_runtime.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}"))
-            && platform_runtime.contains("label: linux-free-threaded")
-            && !platform_runtime.contains("label: windows-cpython")
-            && !platform_runtime.contains("label: macos-cpython"),
-        "platform/runtime should describe the available GitHub-hosted runner runtime lane"
+        !workflow.contains("\n  platform-runtime:")
+            && !workflow.contains("\n  native-platforms:")
+            && cargo.contains("PYO3_BINDGEN_REQUIRE_GYMNASIUM: \"1\"")
+            && cargo.contains("gymnasium==1.3.0")
+            && cargo.contains("python-version: ${{ env.PYTHON_VERSION }}")
+            && cargo.contains("matrix.toolchain == 'stable'")
+            && cargo.contains("cargo test (all features)")
+            && python_compatibility.contains("          - \"3.8\"")
+            && python_compatibility.contains("          - \"3.14\"")
+            && python_compatibility.contains("          - \"3.14t\"")
+            && python_compatibility.contains("python-version: ${{ matrix.python }}")
+            && python_compatibility.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"),
+        "Cargo and Python compatibility matrices must own the Linux CPython 3.10 and CPython/free-threaded runtime lanes"
     );
     for job_name in [
         "windows-msrv-cross-check",
@@ -620,10 +689,6 @@ fn pypy_ci_uses_only_the_supported_external_ir_lane() {
             "{job_name} should retain required compile-only target coverage, not claim native execution"
         );
     }
-    assert!(
-        !platform_runtime.contains("pypy"),
-        "platform/runtime must not claim unsupported full-workspace PyPy coverage"
-    );
     assert!(
         pypy_external_ir.contains("python-version: \"pypy3.11\"")
             && pypy_external_ir.contains("crates/pyo3_bindgen_cli/tests/fixtures/minimal_ir.json")

@@ -2,7 +2,18 @@ use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen_cli::{
     CliArgs, ExitClass, OperationCode, init_observability, run_cli_outcome, run_name_plan_detailed,
 };
+use std::io::Write;
 use std::process::ExitCode;
+
+const NAME_PLAN_HELP: &str = concat!(
+    "Usage: pyo3_bindgen name-plan [--help | -h]\n\n",
+    "Read one JSON request from stdin and write one JSON response to stdout.\n",
+    "The request has a python_names array of strings.\n",
+    "The response has a variants array.\n",
+    "Each variant has python_name and rust_name strings.\n",
+    "Example request: {\"python_names\":[\"Example\"]}\n",
+    "No Python interpreter is started.\n",
+);
 
 fn main() -> ExitCode {
     init_observability();
@@ -40,7 +51,27 @@ fn main() -> ExitCode {
         );
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("name-plan")) {
-        if raw_args.next().is_some() {
+        let args: Vec<_> = raw_args.collect();
+        if args.len() == 1
+            && (args[0].as_os_str() == std::ffi::OsStr::new("--help")
+                || args[0].as_os_str() == std::ffi::OsStr::new("-h"))
+        {
+            let mut stdout = std::io::stdout().lock();
+            return match stdout
+                .write_all(NAME_PLAN_HELP.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                Ok(()) => ExitCode::from(ExitClass::Success.code()),
+                Err(error) => {
+                    eprintln!(
+                        "ERROR[{}]: failed to deliver name-plan help: {error}",
+                        OperationCode::OutputPublicationUncertain.as_str()
+                    );
+                    ExitCode::from(ExitClass::PartialPublication.code())
+                }
+            };
+        }
+        if !args.is_empty() {
             eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
             return ExitCode::from(ExitClass::Usage.code());
         }

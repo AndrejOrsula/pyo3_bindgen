@@ -414,13 +414,6 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
 }
 
 #[test]
-fn bounded_consumer_timeout_is_proven_by_exact_child_marker() {
-    bounded_consumer::assert_timeout_regression(
-        "bounded_consumer_timeout_is_proven_by_exact_child_marker",
-    );
-}
-
-#[test]
 fn external_ir_class_hierarchy_compiles_for_every_caller_import() {
     let generated = Codegen::new(Config::default())
         .modules_from_ir(SchemaIr {

@@ -29,6 +29,7 @@ mod report;
 mod resource;
 mod runtime_sentinels;
 mod schema;
+mod schema_identity;
 mod schema_validation;
 pub mod selection;
 mod source;

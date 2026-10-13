@@ -1496,7 +1496,7 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
     // `cargo package` verifies the CLI from an isolated single-crate workspace.
     // Avoid recursively packaging from that extracted archive; this regression
     // belongs to the source workspace release gate.
-    let Some((root, manifest)) = source_workspace() else {
+    let Some((root, _manifest)) = source_workspace() else {
         return;
     };
 
@@ -1566,13 +1566,11 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
         }
     }
 
-    let version = manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
-        .expect("workspace package version should be present");
-    let release_root = format!("https://github.com/AndrejOrsula/pyo3_bindgen/blob/v{version}/");
-    assert!(readme.contains(&format!("{release_root}LICENSE-MIT")));
-    assert!(readme.contains(&format!("{release_root}LICENSE-APACHE")));
+    // crates.io renders this README outside the packaged archive, so license
+    // links must resolve independently of both archive-relative paths and a
+    // release tag that may not exist yet.
+    assert!(readme.contains("[MIT](https://opensource.org/license/mit/)"));
+    assert!(readme.contains("[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)"));
     assert!(!readme.contains("](LICENSE-MIT)"));
     assert!(!readme.contains("](LICENSE-APACHE)"));
     assert!(!readme.contains("](./crates/pyo3_bindgen_engine/"));

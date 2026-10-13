@@ -549,8 +549,6 @@ impl Codegen {
     }
 
     fn add_live_module(mut self, parsed: Module) -> Result<Self> {
-        let actual_path = parsed.name.clone();
-        self.ensure_live_module_path_available(&actual_path)?;
         self.ensure_live_module_tree_available(&parsed)?;
         tracing::debug!(
             source = "live",

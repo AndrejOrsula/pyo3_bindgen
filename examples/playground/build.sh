@@ -80,6 +80,7 @@ if [[ ! -f "${wheels[0]}" || -n "${wheels[1]:-}" ]]; then
     exit 1
 fi
 wheel="$(basename "${wheels[0]}")"
+wheel_sha256="$("${python}" -c 'import hashlib,sys; f=open(sys.argv[1], "rb"); print(hashlib.file_digest(f, "sha256").hexdigest()); f.close()' "${wheels[0]}")"
 
 revision="$(git -C "${repo}" rev-parse HEAD)"
 # The starter crate may pin the generator to this commit when a branch of the
@@ -107,14 +108,14 @@ if [[ -e "${output}" || -L "${output}" ]]; then
     fi
     rm -rf "${output}"
 fi
-mkdir -p "${output}/wheels" "${output}/examples" "${output}/curated" "${output}/compiler"
+mkdir -p "${output}/wheels/${wheel_sha256}" "${output}/examples" "${output}/curated" "${output}/compiler"
 cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,compiler.js,compiler-worker.js,highlight.js,overview.js,examples.js,playground.py} "${output}/"
 cp "${here}"/site/examples/*.py "${output}/examples/"
 cp "${here}"/site/curated/{index.html,style.css,app.js} "${output}/curated/"
 cp "${work}/curated/examples.json" "${output}/curated/"
 cp -R "${work}/curated/archives" "${output}/curated/"
 cp -R "${work}/compiler/." "${output}/compiler/"
-cp "${wheels[0]}" "${output}/wheels/${wheel}"
+cp "${wheels[0]}" "${output}/wheels/${wheel_sha256}/${wheel}"
 cat >"${output}/playground.json" <<EOF
 {
   "build": "${revision}",
@@ -124,7 +125,7 @@ cat >"${output}/playground.json" <<EOF
   "pyodide_url": "https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/",
   "compiler": "compiler/manifest.json",
   "compiler_download_bytes": ${compiler_download_bytes},
-  "wheel": "wheels/${wheel}"
+  "wheel": "wheels/${wheel_sha256}/${wheel}"
 }
 EOF
-echo "playground built in ${output} (${wheel}, build ${revision})"
+echo "playground built in ${output} (${wheel}, sha256 ${wheel_sha256}, build ${revision})"

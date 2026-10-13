@@ -17,7 +17,7 @@ use std::{
 #[command(
     name = "pyo3_bindgen doctor",
     version,
-    about = "Inspect build and linked Python facts without starting Python"
+    about = "Inspect build and linked Python facts; optionally start trusted Python for inspection"
 )]
 struct DoctorArgs {
     /// Write a JSON diagnostic document.

@@ -1,11 +1,15 @@
 use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
-use pyo3_bindgen_engine::{
-    ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
-};
+use pyo3_bindgen_engine::Codegen;
 use std::time::Duration;
 
 #[path = "../test_support/combined_scale.rs"]
 mod combined_scale;
+#[path = "../test_support/scale_fixtures.rs"]
+mod scale_fixtures;
+
+use scale_fixtures::{
+    adaptive_source, deep_inheritance_schema, dense_import_schema, incremental_codegen, wide_schema,
+};
 
 const COMBINED_BENCH_SCALE: usize = 12;
 
@@ -13,97 +17,6 @@ const COMBINED_BENCH_SCALE: usize = 12;
 fn importable(module: &str) -> bool {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| py.import(module).is_ok())
-}
-
-fn empty_module(name: impl Into<String>) -> ModuleIr {
-    ModuleIr {
-        name: name.into(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
-    }
-}
-
-fn wide_schema(width: usize) -> SchemaIr {
-    let mut module = empty_module("scale_wide");
-    module.functions = (0..width)
-        .map(|index| FunctionIr {
-            name: format!("scale_wide.function_{index}"),
-            kind: FunctionKindIr::Function,
-            params: vec![],
-            return_type: "int".to_owned(),
-            docstring: None,
-        })
-        .collect();
-    SchemaIr {
-        modules: vec![module],
-    }
-}
-
-fn deep_inheritance_schema(depth: usize) -> SchemaIr {
-    let mut module = empty_module("scale_deep");
-    module.classes = (0..depth)
-        .map(|index| ClassIr {
-            name: format!("scale_deep.Class{index}"),
-            base_classes: (index > 0)
-                .then(|| format!("scale_deep.Class{}", index - 1))
-                .into_iter()
-                .collect(),
-            docstring: None,
-            methods: vec![],
-            properties: vec![],
-        })
-        .collect();
-    SchemaIr {
-        modules: vec![module],
-    }
-}
-
-fn dense_import_schema(width: usize) -> SchemaIr {
-    let modules = (0..width)
-        .map(|index| {
-            let mut module = empty_module(format!("scale_imports.module_{index}"));
-            module.imports = (0..width)
-                .filter(|target| *target != index)
-                .map(|target| ImportIr {
-                    origin: format!("scale_imports.module_{target}"),
-                    target: format!("scale_imports.module_{index}.alias_{target}"),
-                })
-                .collect();
-            module
-        })
-        .collect();
-    SchemaIr { modules }
-}
-
-fn incremental_codegen(count: usize) -> Codegen {
-    (0..count).fold(Codegen::default(), |codegen, index| {
-        codegen
-            .modules_from_ir(SchemaIr {
-                modules: vec![empty_module(format!("scale_calls.module_{index}"))],
-            })
-            .unwrap()
-    })
-}
-
-fn adaptive_source(methods: usize) -> String {
-    let methods = (0..methods)
-        .map(|index| {
-            format!(
-                "    def method_{index}(self, value: int, text: str) -> int:\n\
-                 \x20       \"\"\"Substantial inherited method for adaptive sizing.\"\"\"\n\
-                 \x20       return value\n"
-            )
-        })
-        .collect::<String>();
-    format!("class Base:\n{methods}\nclass Derived(Base):\n    pass\n")
 }
 
 fn scale_benchmarks(criterion: &mut Criterion) {

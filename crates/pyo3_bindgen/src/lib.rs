@@ -124,11 +124,12 @@
 //!
 //! ### <a href="#-option-3-cli-tool"><img src="https://www.svgrepo.com/show/353478/bash-icon.svg" width="16" height="16"></a> Option 3: CLI tool
 //!
-//! For a quick start and testing purposes, you can use the `pyo3_bindgen` executable to generate and inspect bindings for the selected Python modules. The executable is available as a standalone package and can be installed via `cargo`.
+//! For a quick start and testing purposes, you can use the `pyo3_bindgen` executable to generate and inspect bindings for the selected Python modules. This checkout targets unreleased version `0.6.0`; install its matching CLI from the repository root:
 //!
 //! ```bash
-//! cargo install --locked pyo3_bindgen_cli
+//! cargo install --locked --path crates/pyo3_bindgen_cli
 //! ```
+//! After `0.6.0` is published, install that registry version with `cargo install --locked --version 0.6.0 pyo3_bindgen_cli`. An unversioned install currently selects the older released API.
 //!
 //! Afterwards, run the `pyo3_bindgen` executable to generate Rust bindings for the selected Python modules. The generated bindings are printed to STDOUT by default, but they can also be written to a file via the `-o` option (see `pyo3_bindgen --help` for more options).
 //!

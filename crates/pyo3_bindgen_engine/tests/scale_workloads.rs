@@ -5,8 +5,7 @@
 
 use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
-    ClassIr, Codegen, FunctionIr, FunctionKindIr, GeneratedArtifact, GenerationReport,
-    GenerationWork, ImportIr, ModuleIr, SchemaIr, stable_hash,
+    Codegen, GeneratedArtifact, GenerationReport, GenerationWork, SchemaIr, stable_hash,
 };
 use std::{
     fmt::{self, Debug, Display},
@@ -20,6 +19,12 @@ mod bounded_consumer;
 
 #[path = "../test_support/combined_scale.rs"]
 mod combined_scale;
+#[path = "../test_support/scale_fixtures.rs"]
+mod scale_fixtures;
+
+use scale_fixtures::{
+    adaptive_source, deep_inheritance_schema, dense_import_schema, incremental_codegen, wide_schema,
+};
 
 const CHILD_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_CASE";
 const CHILD_ROLE_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_ROLE";
@@ -91,9 +96,13 @@ impl ScaleCase {
             Self::Wide => Codegen::default()
                 .modules_from_ir(wide_schema(1_000))
                 .unwrap(),
-            Self::Deep => Codegen::default().modules_from_ir(deep_schema(24)).unwrap(),
-            Self::Dense => Codegen::default().modules_from_ir(dense_schema(6)).unwrap(),
-            Self::Incremental => incremental(1_000),
+            Self::Deep => Codegen::default()
+                .modules_from_ir(deep_inheritance_schema(24))
+                .unwrap(),
+            Self::Dense => Codegen::default()
+                .modules_from_ir(dense_import_schema(6))
+                .unwrap(),
+            Self::Incremental => incremental_codegen(1_000),
             Self::Adaptive => Codegen::default()
                 .module_from_str(&adaptive_source(40), "scale_adaptive")
                 .unwrap(),
@@ -287,75 +296,6 @@ fn parse_scale_evidence(stdout: &str) -> ScaleEvidence {
     }
 }
 
-fn empty_module(name: impl Into<String>) -> ModuleIr {
-    ModuleIr {
-        name: name.into(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
-    }
-}
-
-fn wide_schema(width: usize) -> SchemaIr {
-    let mut module = empty_module("scale_wide");
-    module.functions = (0..width)
-        .map(|index| FunctionIr {
-            name: format!("scale_wide.function_{index}"),
-            kind: FunctionKindIr::Function,
-            params: vec![],
-            return_type: "int".to_owned(),
-            docstring: None,
-        })
-        .collect();
-    SchemaIr {
-        modules: vec![module],
-    }
-}
-
-fn deep_schema(depth: usize) -> SchemaIr {
-    let mut module = empty_module("scale_deep");
-    module.classes = (0..depth)
-        .map(|index| ClassIr {
-            name: format!("scale_deep.Class{index}"),
-            base_classes: (index > 0)
-                .then(|| format!("scale_deep.Class{}", index - 1))
-                .into_iter()
-                .collect(),
-            docstring: None,
-            methods: vec![],
-            properties: vec![],
-        })
-        .collect();
-    SchemaIr {
-        modules: vec![module],
-    }
-}
-
-fn dense_schema(width: usize) -> SchemaIr {
-    SchemaIr {
-        modules: (0..width)
-            .map(|index| {
-                let mut module = empty_module(format!("scale_imports.module_{index}"));
-                module.imports = (0..width)
-                    .filter(|target| *target != index)
-                    .map(|target| ImportIr {
-                        origin: format!("scale_imports.module_{target}"),
-                        target: format!("scale_imports.module_{index}.alias_{target}"),
-                    })
-                    .collect();
-                module
-            })
-            .collect(),
-    }
-}
-
 fn combined_report_projection(report: &GenerationReport) -> serde_json::Value {
     // Artifact generation has no publication path. Keep the deterministic source/generation
     // report fields in the projection while comparing the operation identity separately.
@@ -542,29 +482,6 @@ fn isolated_scale_child_rejects_invalid_invocation_without_work() {
             output.stderr_path.display(),
         );
     }
-}
-
-fn adaptive_source(methods: usize) -> String {
-    let methods = (0..methods)
-        .map(|index| {
-            format!(
-                "    def method_{index}(self, value: int, text: str) -> int:\n\
-                 \x20       \"\"\"Substantial inherited method for adaptive sizing.\"\"\"\n\
-                 \x20       return value\n"
-            )
-        })
-        .collect::<String>();
-    format!("class Base:\n{methods}\nclass Derived(Base):\n    pass\n")
-}
-
-fn incremental(count: usize) -> Codegen {
-    (0..count).fold(Codegen::default(), |codegen, index| {
-        codegen
-            .modules_from_ir(SchemaIr {
-                modules: vec![empty_module(format!("scale_calls.module_{index}"))],
-            })
-            .unwrap()
-    })
 }
 
 #[cfg(unix)]

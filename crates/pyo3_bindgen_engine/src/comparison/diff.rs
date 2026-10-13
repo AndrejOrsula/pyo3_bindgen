@@ -490,6 +490,11 @@ fn parameters(
     }
     let left = index(before, &["python_name"]);
     let right = index(after, &["python_name"]);
+    let old_accepts_arbitrary_keywords = before
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|parameter| parameter["kind"] == "VarKeyword");
     for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
         match (left.get(key), right.get(key)) {
             (Some(old), Some(new)) => {
@@ -505,6 +510,21 @@ fn parameters(
                     ][..]
                 } {
                     let detail = format!("{} {field}", path(old, "python_name"));
+                    let positional_kind_change = if *field == "kind" {
+                        match (path(old, "kind"), path(new, "kind")) {
+                            ("PositionalOnly", "PositionalOrKeyword") => {
+                                Some(if old_accepts_arbitrary_keywords {
+                                    Impact::Breaking
+                                } else {
+                                    Impact::Compatible
+                                })
+                            }
+                            ("PositionalOrKeyword", "PositionalOnly") => Some(Impact::Breaking),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let impact = if (*field == "has_default" && new[*field] == true)
                         || (*field == "required" && new[*field] == false)
                     {
@@ -523,8 +543,18 @@ fn parameters(
                         },
                         &detail,
                         (
-                            if builder { impact } else { Impact::None },
-                            if *field == "rust_name" {
+                            if positional_kind_change.is_some() || !builder {
+                                Impact::None
+                            } else {
+                                impact
+                            },
+                            if let Some(positional_impact) = positional_kind_change {
+                                if uncertain_python {
+                                    Impact::Review
+                                } else {
+                                    positional_impact
+                                }
+                            } else if *field == "rust_name" {
                                 Impact::None
                             } else if uncertain_python {
                                 Impact::Review

@@ -21,6 +21,20 @@ fn name_plan_output_io_failure_is_not_usage_rejection() {
     command.assert().code(3).stderr(predicate::str::contains(
         "ERROR[output_publication_uncertain]",
     ));
+
+    let mut help = std::process::Command::new("sh");
+    help.args([
+        "-c",
+        "exec \"$1\" name-plan --help > /dev/full",
+        "name-plan-help-io",
+        env!("CARGO_BIN_EXE_pyo3_bindgen"),
+    ]);
+    let output = help.output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("ERROR[output_publication_uncertain]: failed to deliver name-plan help:")
+    );
 }
 
 fn request_with_names(count: usize, name: &str) -> Vec<u8> {
@@ -81,6 +95,51 @@ fn assert_empty_variants(request: Vec<u8>) {
         .success()
         .stdout(predicate::eq("{\"variants\":[]}\n"))
         .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn name_plan_help_does_not_read_stdin_or_start_python() {
+    for flag in ["--help", "-h"] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pyo3_bindgen"))
+            .args(["name-plan", flag])
+            .env("PYTHONHOME", "/definitely/missing/python")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held_stdin = child.stdin.take().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let kill = child.kill();
+                let wait = child.wait();
+                drop(held_stdin);
+                panic!("name-plan {flag} waited for stdin (kill: {kill:?}, wait: {wait:?})");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(held_stdin);
+
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "name-plan {flag} failed: {output:?}"
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for expected in [
+            "Usage: pyo3_bindgen name-plan",
+            "python_names",
+            "variants",
+            "No Python interpreter is started.",
+        ] {
+            assert!(stdout.contains(expected), "missing {expected:?} in help");
+        }
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]
@@ -176,14 +235,20 @@ fn name_plan_accepts_empty_and_limit_boundaries() {
 
 #[test]
 fn name_plan_rejects_extra_arguments_without_partial_output() {
-    let mut command = cargo_bin_cmd!("pyo3_bindgen");
-    command
-        .args(["name-plan", "unexpected"])
-        .write_stdin(br#"{"python_names":[]}"#)
-        .assert()
-        .code(2)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::eq(
-            "ERROR[invalid_arguments]: name-plan accepts no command-line arguments\n",
-        ));
+    for args in [
+        &["name-plan", "unexpected"][..],
+        &["name-plan", "--help", "unexpected"][..],
+        &["name-plan", "-h", "unexpected"][..],
+    ] {
+        let mut command = cargo_bin_cmd!("pyo3_bindgen");
+        command
+            .args(args)
+            .write_stdin(br#"{"python_names":[]}"#)
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::eq(
+                "ERROR[invalid_arguments]: name-plan accepts no command-line arguments\n",
+            ));
+    }
 }

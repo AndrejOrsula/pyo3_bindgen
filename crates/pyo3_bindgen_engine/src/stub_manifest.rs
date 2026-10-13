@@ -8,23 +8,22 @@ use crate::SchemaIr;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
 const ALGORITHM: &str = "pyo3_bindgen.schema_ir.serde_json";
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SOURCES: usize = 1_024;
-const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_DIAGNOSTICS: usize = 100_000;
-const MAX_DIAGNOSTIC_TEXT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PATH_BYTES: usize = 4_096;
-const MAX_TEXT_BYTES: usize = 4_096;
+pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SOURCES: usize = 1_024;
+pub(crate) const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_DIAGNOSTICS: usize = 100_000;
+pub(crate) const MAX_DIAGNOSTIC_TEXT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PATH_BYTES: usize = 4_096;
+pub(crate) const MAX_TEXT_BYTES: usize = 4_096;
 const MAX_JSON_DEPTH: usize = 64;
-const MAX_MODULE_DEPTH: usize = 256;
+pub(crate) const MAX_MODULE_DEPTH: usize = 256;
 
 /// Failure to read or associate a static-stub manifest.
 #[doc(hidden)]
@@ -177,7 +176,7 @@ fn validate_overloads(
     Ok(())
 }
 
-fn check_module_depth(schema: &SchemaIr) -> Result<(), StubManifestError> {
+pub(crate) fn check_module_depth(schema: &SchemaIr) -> Result<(), StubManifestError> {
     let mut pending = schema
         .modules
         .iter()
@@ -193,29 +192,8 @@ fn check_module_depth(schema: &SchemaIr) -> Result<(), StubManifestError> {
 }
 
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), StubManifestError> {
-    struct Sink {
-        hash: Sha256,
-        bytes: u64,
-    }
-    impl std::io::Write for Sink {
-        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(u64::try_from(input.len()).map_err(std::io::Error::other)?)
-                .ok_or_else(|| std::io::Error::other("schema byte length overflow"))?;
-            self.hash.update(input);
-            Ok(input.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut sink = Sink {
-        hash: Sha256::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut sink, schema).map_err(|_| StubManifestError::Invalid)?;
-    Ok((sink.bytes, format!("{:x}", sink.hash.finalize())))
+    crate::schema_identity::serialized_schema_identity(schema, "schema byte length overflow")
+        .map_err(|_| StubManifestError::Invalid)
 }
 
 #[derive(Deserialize)]
@@ -359,10 +337,7 @@ struct Source {
 
 impl Source {
     fn valid(&self) -> bool {
-        valid_relative_path(&self.path)
-            && self.path.len() <= MAX_PATH_BYTES
-            && valid_sha256(&self.sha256)
-            && self.bytes.0 <= MAX_SOURCE_BYTES
+        valid_stub_source(&self.path, &self.sha256, self.bytes.0)
     }
 }
 
@@ -380,24 +355,13 @@ struct Diagnostic {
 
 impl Diagnostic {
     fn valid(&self) -> bool {
-        !self.code.is_empty()
-            && self.code.len() <= MAX_TEXT_BYTES
-            && self
-                .code
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_lowercase())
-            && self
-                .code
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-            && self.message.len() <= MAX_TEXT_BYTES
-            && self
-                .path
-                .as_ref()
-                .is_none_or(|path| path.len() <= MAX_PATH_BYTES)
-            && self.line.as_ref().is_none_or(|line| line.0 > 0)
-            && self.column.as_ref().is_none_or(|column| column.0 > 0)
+        valid_stub_diagnostic(
+            &self.code,
+            &self.message,
+            self.path.as_deref(),
+            self.line.as_ref().map(|line| line.0),
+            self.column.as_ref().map(|column| column.0),
+        )
     }
 }
 
@@ -482,6 +446,35 @@ fn json_unsigned_integer(raw: &str) -> Option<u64> {
     }
 }
 
+pub(crate) fn valid_stub_source(path: &str, sha256: &str, bytes: u64) -> bool {
+    valid_relative_path(path)
+        && path.len() <= MAX_PATH_BYTES
+        && valid_sha256(sha256)
+        && bytes <= MAX_SOURCE_BYTES
+}
+
+pub(crate) fn valid_stub_diagnostic(
+    code: &str,
+    message: &str,
+    path: Option<&str>,
+    line: Option<u64>,
+    column: Option<u64>,
+) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_TEXT_BYTES
+        && code
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && message.len() <= MAX_TEXT_BYTES
+        && path.is_none_or(|path| path.len() <= MAX_PATH_BYTES)
+        && line.is_none_or(|line| line > 0)
+        && column.is_none_or(|column| column > 0)
+}
+
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -495,7 +488,7 @@ fn source_bytes(sources: &[Source]) -> Option<u64> {
         .try_fold(0_u64, |sum, source| sum.checked_add(source.bytes.0))
 }
 
-fn valid_relative_path(value: &str) -> bool {
+pub(crate) fn valid_relative_path(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('/')
         && !value.contains('\\')
@@ -603,6 +596,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 mod tests {
     use super::*;
     use crate::{FunctionKindIr, ModuleIr};
+    use sha2::{Digest, Sha256};
 
     fn empty_schema() -> SchemaIr {
         SchemaIr {

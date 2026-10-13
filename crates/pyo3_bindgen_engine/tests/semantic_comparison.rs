@@ -144,6 +144,167 @@ fn default_removal_and_builder_requirements_have_separate_impacts() {
     );
 }
 
+fn positional_parameter_manifest(kind: &str, with_kwargs: bool) -> Value {
+    let mut manifest = fixture();
+    manifest["callables"][0]["parameters"][0]["kind"] = kind.into();
+    if with_kwargs {
+        manifest["callables"][0]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "ordinal": 1,
+                "original_ordinal": 1,
+                "python_name": "kwargs",
+                "rust_name": "kwargs",
+                "kind": "VarKeyword",
+                "has_default": false
+            }));
+    }
+    manifest
+}
+
+fn builder_parameter_manifest(kind: &str, with_kwargs: bool) -> Value {
+    let mut manifest = fixture();
+    manifest["requested"]["call_builders"] = true.into();
+    let mut parameters = vec![json!({
+        "python_name": "value",
+        "kind": kind,
+        "has_default": true,
+        "required": false
+    })];
+    if with_kwargs {
+        parameters.push(json!({
+            "python_name": "kwargs",
+            "kind": "VarKeyword",
+            "has_default": false,
+            "required": false
+        }));
+    }
+    manifest["builders"] = json!([{
+        "rust_type": "api::KeepCall",
+        "path": "api::KeepCall",
+        "visibility": "pub",
+        "entry_functions": ["api::keep_call"],
+        "setters": ["api::KeepCall::value"],
+        "call": "api::KeepCall::call",
+        "exposures": [],
+        "python_path": "api.keep",
+        "source_member": "api.keep",
+        "class": null,
+        "dispatcher": "function",
+        "parameters": parameters
+    }]);
+    manifest
+}
+
+fn parameter_change<'a>(
+    result: &'a comparison::Comparison,
+    category: &str,
+    detail: &str,
+) -> &'a comparison::Change {
+    result
+        .changes()
+        .iter()
+        .find(|change| change.category() == category && change.detail() == detail)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {category} change for {detail}: {:?}",
+                result.changes()
+            )
+        })
+}
+
+#[test]
+fn positional_only_to_keyword_transition_accounts_for_old_var_keyword() {
+    let old = positional_parameter_manifest("PositionalOnly", false);
+    let new = positional_parameter_manifest("PositionalOrKeyword", false);
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "calling_requirements", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Compatible);
+    assert!(!FailurePolicy::Breaking.rejects(&result));
+
+    let old = positional_parameter_manifest("PositionalOnly", true);
+    let new = positional_parameter_manifest("PositionalOrKeyword", true);
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "calling_requirements", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Breaking);
+    assert!(FailurePolicy::Breaking.rejects(&result));
+
+    let old = positional_parameter_manifest("PositionalOrKeyword", false);
+    let new = positional_parameter_manifest("PositionalOnly", false);
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "calling_requirements", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Breaking);
+}
+
+#[test]
+fn positional_kind_transition_preserves_builder_rust_shape_and_other_impacts() {
+    let old = builder_parameter_manifest("PositionalOnly", false);
+    let mut new = builder_parameter_manifest("PositionalOrKeyword", false);
+    new["builders"][0]["parameters"][0]["has_default"] = false.into();
+    new["builders"][0]["parameters"][0]["required"] = true.into();
+    let result = compare(&old, &new);
+    let kind = parameter_change(&result, "builder_requirement", "value kind");
+    assert_eq!(kind.rust_impact(), Impact::None);
+    assert_eq!(kind.python_impact(), Impact::Compatible);
+    let default = parameter_change(&result, "builder_requirement", "value has_default");
+    assert_eq!(default.rust_impact(), Impact::Breaking);
+    assert_eq!(default.python_impact(), Impact::Breaking);
+
+    let mut old = builder_parameter_manifest("PositionalOnly", false);
+    old["builders"][0]["parameters"][0]["has_default"] = false.into();
+    old["builders"][0]["parameters"][0]["required"] = true.into();
+    let mut new = builder_parameter_manifest("PositionalOrKeyword", false);
+    new["builders"][0]["parameters"][0]["has_default"] = true.into();
+    let result = compare(&old, &new);
+    let kind = parameter_change(&result, "builder_requirement", "value kind");
+    assert_eq!(kind.rust_impact(), Impact::None);
+    assert_eq!(kind.python_impact(), Impact::Compatible);
+    let optional = parameter_change(&result, "builder_requirement", "value has_default");
+    assert_eq!(optional.rust_impact(), Impact::Compatible);
+    assert_eq!(optional.python_impact(), Impact::Compatible);
+
+    let old = builder_parameter_manifest("PositionalOnly", true);
+    let new = builder_parameter_manifest("PositionalOrKeyword", true);
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "builder_requirement", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Breaking);
+
+    let old = builder_parameter_manifest("PositionalOrKeyword", false);
+    let new = builder_parameter_manifest("PositionalOnly", false);
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "builder_requirement", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Breaking);
+
+    let old = builder_parameter_manifest("PositionalOnly", false);
+    let new = builder_parameter_manifest("PositionalOrKeyword", false);
+    let result = compare(&old, &new);
+    assert!(
+        result
+            .changes()
+            .iter()
+            .all(|change| change.rust_impact() != Impact::Breaking),
+        "a kind-only builder transition must preserve the Rust interface"
+    );
+}
+
+#[test]
+fn uncertain_positional_kind_transition_requires_python_review() {
+    let mut old = positional_parameter_manifest("PositionalOnly", false);
+    let mut new = positional_parameter_manifest("PositionalOrKeyword", false);
+    old["callables"][0]["signature_readable"] = false.into();
+    new["callables"][0]["signature_readable"] = false.into();
+    let result = compare(&old, &new);
+    let change = parameter_change(&result, "calling_requirements", "value kind");
+    assert_eq!(change.rust_impact(), Impact::None);
+    assert_eq!(change.python_impact(), Impact::Review);
+}
+
 #[test]
 fn additions_removals_renames_arguments_and_documentation_are_distinct() {
     let old = fixture();

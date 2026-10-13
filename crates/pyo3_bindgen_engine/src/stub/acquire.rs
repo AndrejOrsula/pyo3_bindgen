@@ -161,17 +161,51 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
         &mut diagnostics,
         &mut overloads,
     )?;
+    overloads.sort_by(|left, right| left.path().cmp(right.path()));
+    let mut retained_overloads =
+        Vec::with_capacity(overloads.len().min(crate::overload::MAX_GROUPS));
+    let mut signatures_total = 0usize;
+    for group in overloads {
+        let failure = crate::overload::OverloadMetadata::validate_stub_group(&group)
+            .err()
+            .map(|error| error.to_string())
+            .or_else(|| {
+                (retained_overloads.len() >= crate::overload::MAX_GROUPS)
+                    .then(|| "overload group count limit exceeded".to_owned())
+            })
+            .or_else(|| {
+                signatures_total
+                    .checked_add(group.signatures().len())
+                    .filter(|total| *total <= crate::overload::MAX_SIGNATURES_TOTAL)
+                    .map(|total| signatures_total = total)
+                    .is_none()
+                    .then(|| "total overload signature limit exceeded".to_owned())
+            });
+        if let Some(message) = failure {
+            let prefix = "overload group omitted: ";
+            let message = if prefix.len() + message.len() <= crate::stub_manifest::MAX_TEXT_BYTES {
+                format!("{prefix}{message}")
+            } else {
+                "overload group omitted because it exceeds a reader limit".to_owned()
+            };
+            diagnostics.push(StubDiagnostic::new(
+                "overload_limit",
+                message,
+                None,
+                None,
+                None,
+            ));
+        } else {
+            retained_overloads.push(group);
+        }
+    }
+    overloads = retained_overloads;
     if diagnostics.exceeded() {
         return Err(StubFailure::Limit(
             "static stub diagnostic budget exhausted".to_owned(),
         ));
     }
     diagnostics.sort();
-    let complete = diagnostics.is_empty();
-    if !complete && !options.allow_partial {
-        return Err(StubFailure::Incomplete(diagnostics.len()));
-    }
-    let diagnostics = diagnostics.into_vec();
     let mut sources = acquired
         .into_values()
         .map(|file| StubSource {
@@ -181,7 +215,11 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
         })
         .collect::<Vec<_>>();
     sources.sort_by(|left, right| left.path.cmp(&right.path));
-    overloads.sort_by(|left, right| left.path().cmp(right.path()));
+    let complete = diagnostics.is_empty();
+    if !complete && !options.allow_partial {
+        return Err(StubFailure::Incomplete(diagnostics.len()));
+    }
+    let diagnostics = diagnostics.into_vec();
     Ok(StubOutput {
         schema,
         diagnostics,

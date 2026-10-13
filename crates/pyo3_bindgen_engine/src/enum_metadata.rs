@@ -2,7 +2,6 @@
 
 use crate::schema::{EnumIr, EnumKindIr, SchemaIr};
 use serde::{Serialize, de::DeserializeSeed};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::{cell::Cell, rc::Rc};
@@ -434,30 +433,8 @@ fn enum_index(schema: &SchemaIr) -> Result<BTreeMap<&str, &EnumIr>, EnumMetadata
     Ok(result)
 }
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), EnumMetadataError> {
-    let mut sink = HashSink {
-        hash: Sha256::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut sink, schema)
-        .map_err(|_| EnumMetadataError::Invalid("schema serialization failed"))?;
-    Ok((sink.bytes, format!("{:x}", sink.hash.finalize())))
-}
-struct HashSink {
-    hash: Sha256,
-    bytes: u64,
-}
-impl std::io::Write for HashSink {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(b.len() as u64)
-            .ok_or_else(|| std::io::Error::other("length overflow"))?;
-        self.hash.update(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    crate::schema_identity::serialized_schema_identity(schema, "length overflow")
+        .map_err(|_| EnumMetadataError::Invalid("schema serialization failed"))
 }
 
 #[derive(Debug, Clone)]
@@ -664,6 +641,7 @@ fn invalid<T>(why: &'static str) -> Result<T, EnumMetadataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn empty_module(name: String) -> crate::schema::ModuleIr {
         crate::schema::ModuleIr {

@@ -1,10 +1,11 @@
 //! Process capture and exact text delivery, separate from Rust generation policy.
 
+use crate::outcome::ProducerRun;
 use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen::{
     ArtifactStatus, Codegen, Config, GenerationOptions,
     capture::{CaptureFailure, CaptureOptions},
-    publication::{ExitClass, OperationCode, OperationFailure, Outcome, Request, Session},
+    publication::{ExitClass, OperationCode, OperationFailure, Request},
 };
 use std::{collections::BTreeMap, ffi::OsString, io::Write, path::PathBuf};
 
@@ -132,58 +133,6 @@ impl CaptureArgs {
     }
 }
 
-enum CaptureRun {
-    Delivery(Outcome),
-    BeforeDelivery { code: &'static str, message: String },
-}
-
-impl From<Outcome> for CaptureRun {
-    fn from(delivery: Outcome) -> Self {
-        Self::Delivery(delivery)
-    }
-}
-
-impl CaptureRun {
-    fn failure(session: Session, code: &'static str, message: String) -> Self {
-        drop(session);
-        Self::BeforeDelivery { code, message }
-    }
-
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map_or("ok", |failure| failure.primary.code.as_str()),
-            Self::BeforeDelivery { code, .. } => code,
-        }
-    }
-
-    fn exit_class(&self) -> ExitClass {
-        match self {
-            Self::Delivery(outcome) => outcome.exit_class(),
-            Self::BeforeDelivery { .. } => ExitClass::Failure,
-        }
-    }
-
-    fn message(&self) -> Option<&str> {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map(|failure| failure.primary.message.as_str()),
-            Self::BeforeDelivery { message, .. } => Some(message),
-        }
-    }
-
-    fn related(&self) -> &[OperationFailure] {
-        match self {
-            Self::Delivery(outcome) => outcome
-                .failure()
-                .map_or(&[], |failure| failure.related.as_slice()),
-            Self::BeforeDelivery { .. } => &[],
-        }
-    }
-}
-
 fn failure_message(failure: &CaptureFailure) -> String {
     let mut message = failure.to_string();
     if let Some(assessment) = failure.assessment() {
@@ -210,12 +159,12 @@ fn run_inner<W: Write>(
     options: CaptureOptions,
     writer: &mut W,
     span: &tracing::Span,
-) -> CaptureRun {
+) -> ProducerRun {
     if !pyo3_bindgen::environment::build_info()
         .python()
         .initialization_supported()
     {
-        return CaptureRun::BeforeDelivery {
+        return ProducerRun::BeforeDelivery {
             code: "capture_failed",
             message: "this interpreter build does not support trusted process initialization"
                 .to_owned(),
@@ -243,20 +192,20 @@ fn run_inner<W: Write>(
         .with_capture(options)
     {
         Ok(codegen) => codegen,
-        Err(error) => return CaptureRun::failure(session, "capture_failed", error.to_string()),
+        Err(error) => return ProducerRun::failure(session, "capture_failed", error.to_string()),
     };
     for module in &args.module_names {
         codegen = match codegen.module_name(module) {
             Ok(codegen) => codegen,
             Err(error) => {
-                return CaptureRun::failure(session, "module_parse_failed", error.to_string());
+                return ProducerRun::failure(session, "module_parse_failed", error.to_string());
             }
         };
     }
     let captured = match codegen.capture() {
         Ok(captured) => captured,
         Err(failure) => {
-            return CaptureRun::failure(session, failure.code(), failure_message(&failure));
+            return ProducerRun::failure(session, failure.code(), failure_message(&failure));
         }
     };
     span.record("capture_sha256", captured.raw_sha256());

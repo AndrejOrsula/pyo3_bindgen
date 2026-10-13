@@ -11,6 +11,9 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[package.metadata.cargo-machete]
+ignored = ["tree-sitter-language"]
+
 [dependencies]
 itertools = { workspace = true }
 prettyplease = { workspace = true }

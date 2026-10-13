@@ -2224,7 +2224,7 @@ impl ArtifactLock {
 #[doc(hidden)]
 fn artifact_lock_path_inner(identity_key: &[u8]) -> Result<PathBuf, String> {
     let directory = artifact_lock_directory()?;
-    std::fs::create_dir_all(&directory).map_err(|err| {
+    create_artifact_lock_directory(&directory).map_err(|err| {
         format!(
             "Failed to create artifact lock directory {}: {err}",
             directory.display()
@@ -2259,6 +2259,21 @@ fn artifact_lock_path_inner(identity_key: &[u8]) -> Result<PathBuf, String> {
         })
         .collect::<String>();
     Ok(directory.join(format!("{file_hash}.lock")))
+}
+
+#[cfg(unix)]
+fn create_artifact_lock_directory(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+}
+
+#[cfg(not(unix))]
+fn create_artifact_lock_directory(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
 }
 
 /// Compatibility shim for the pre-session hidden facade surface.
@@ -2899,6 +2914,86 @@ mod identity_fold_tests {
 mod interface_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_lock_directory_is_private_at_creation() {
+        const CHILD_ENV: &str = "PYO3_BINDGEN_PRIVATE_LOCK_DIRECTORY_CHILD";
+        const CHILD_ROLE: &str = "private-lock-directory-child-v1";
+        const TEST_NAME: &str =
+            "publication::interface_tests::artifact_lock_directory_is_private_at_creation";
+
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+            use std::os::unix::fs::PermissionsExt;
+
+            // SAFETY: This exact test is rerun in its own subprocess, so changing
+            // the process umask cannot affect other tests or application threads.
+            unsafe { libc::umask(0) };
+            let parent = test_directory();
+            let directory = parent.join("locks");
+            let creation = create_artifact_lock_directory(&directory);
+            if creation.is_err() {
+                std::fs::remove_dir_all(&parent).unwrap();
+            }
+            creation.unwrap();
+            let mode =
+                std::fs::metadata(&directory).map(|metadata| metadata.permissions().mode() & 0o777);
+            std::fs::remove_dir_all(&parent).unwrap();
+            let mode = mode.unwrap();
+            println!("private-lock-directory-child-executed mode={mode:04o}");
+            assert_eq!(mode, 0o700, "new lock directory mode before repair");
+            return;
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, CHILD_ROLE)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let timeout = std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let kill = child.kill();
+                    let wait = child.wait();
+                    panic!(
+                        "private lock-directory child exceeded {timeout:?}; kill: {kill:?}; wait: {wait:?}"
+                    );
+                }
+                Err(error) => {
+                    let kill = child.kill();
+                    let wait = child.wait();
+                    panic!(
+                        "private lock-directory child status check failed: {error}; kill: {kill:?}; wait: {wait:?}"
+                    );
+                }
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "private lock-directory child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let markers = stdout
+            .lines()
+            .filter(|line| line.contains("private-lock-directory-child-executed mode="))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            markers.len(),
+            1,
+            "private lock-directory child must execute exactly once: {stdout}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

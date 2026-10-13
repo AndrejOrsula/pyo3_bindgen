@@ -957,13 +957,9 @@ impl Class {
                 .get(attr_name.as_py())
                 .map(|index| &annotations[*index]);
 
-            let attr_module = Path::from_live_metadata(
-                &attr
-                    .getattr(pyo3::intern!(py, "__module__"))
-                    .map(|a| a.to_string())
-                    .unwrap_or_default(),
-            )?;
             let attr_type = attr.get_type();
+            let attr_module =
+                super::module::live_attribute_module_path(py, &attr, &attr_type, &name)?;
             let runtime_variant =
                 AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)?;
             let attr_name_full = name.join(&attr_name.clone().into());
@@ -1098,30 +1094,25 @@ impl Class {
                 AttributeVariant::Class => {
                     if facts.nested_classes_enabled() {
                         let class_owner = class
-                            .getattr(pyo3::intern!(py, "__qualname__"))
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        let class_module = class
-                            .getattr(pyo3::intern!(py, "__module__"))
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        let child_qualname = attr
-                            .getattr(pyo3::intern!(py, "__qualname__"))
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        let child_module = attr
-                            .getattr(pyo3::intern!(py, "__module__"))
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
+                            .getattr(pyo3::intern!(py, "__qualname__"))?
+                            .to_string();
+                        let class_module = super::module::live_attribute_module_path(
+                            py,
+                            class.as_any(),
+                            &class.get_type(),
+                            &name,
+                        )?;
+                        let child_qualname =
+                            attr.getattr(pyo3::intern!(py, "__qualname__"))?.to_string();
                         let own_class_dict = class
-                            .getattr(pyo3::intern!(py, "__dict__"))
-                            .and_then(|dict| dict.contains(attr_name.as_py()));
-                        if own_class_dict.is_ok_and(|present| !present) {
+                            .getattr(pyo3::intern!(py, "__dict__"))?
+                            .contains(attr_name.as_py())?;
+                        if !own_class_dict {
                             // Inherited nested classes are Python attributes already. Their
                             // wrapper identity remains the declaring base's canonical path.
                             continue;
                         }
-                        if child_module == class_module
+                        if attr_module == class_module
                             && child_qualname == format!("{}.{}", class_owner, attr_name.as_py())
                             && !child_qualname.contains("<locals>")
                         {
@@ -1157,8 +1148,6 @@ impl Class {
                             true,
                         );
                     }
-                    // let subclass = Self::parse(cfg, attr.cast()?, attr_name_full)?;
-                    // subclasses.push(subclass);
                     crate::report::warn(
                         diagnostics,
                         "class_subclass_skipped",
@@ -1328,37 +1317,27 @@ impl Class {
         // every config so imported-module fingerprints detect MRO-only changes. The
         // transitive MRO/member-owner data remains deduplication-only.
         let direct_base_classes = Self::capture_live_direct_bases(class, &name, facts)?;
-        let (observed_mro, observed_member_owners) = if cfg.deduplicate_inherited_members {
-            Self::capture_live_hierarchy(
-                class,
-                &methods,
-                &properties,
-                &used_property_annotation_owners,
-                &name,
-                facts,
-            )?
-        } else if facts.captures_ownership() {
-            // Selection and analysis share this existing ownership read. Keep the returned
-            // hierarchy in their sidecar while leaving the legacy flat class model unchanged.
-            Self::capture_live_hierarchy(
-                class,
-                &methods,
-                &properties,
-                &used_property_annotation_owners,
-                &name,
-                facts,
-            )?
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (observed_mro, observed_member_owners) =
+            if cfg.deduplicate_inherited_members || facts.captures_ownership() {
+                // Selection and analysis share this existing ownership read. Keep the returned
+                // hierarchy in their sidecar while leaving the legacy flat class model unchanged.
+                Self::capture_live_hierarchy(
+                    class,
+                    &methods,
+                    &properties,
+                    &used_property_annotation_owners,
+                    &name,
+                    facts,
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
         let selection_mro = facts.selection().is_some().then(|| observed_mro.clone());
         let selection_owners = facts
             .selection()
             .is_some()
             .then(|| observed_member_owners.clone());
-        if cfg.deduplicate_inherited_members {
-            facts.record_owners(&name.to_py(), &observed_member_owners);
-        } else if facts.captures_ownership() {
+        if cfg.deduplicate_inherited_members || facts.captures_ownership() {
             // Explicit analysis acquisition must not alter the legacy flat class model.
             facts.record_owners(&name.to_py(), &observed_member_owners);
         }

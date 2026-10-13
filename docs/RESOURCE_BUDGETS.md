@@ -178,6 +178,15 @@ imports with a visited set and the same file/byte budget. Use iterative syntax
 walking and bounded alias resolution. No declaration is registered after a
 limit failure, and partial mode cannot convert a limit failure into success.
 
+The stub manifest has fixed reader limits independent of configurable
+acquisition limits. Serialization checks the source and diagnostic fields, schema
+depth, and the exact encoded manifest size before returning an envelope. An output
+may be complete for programmatic use while exceeding those transport limits;
+`StubOutput::to_json` then returns an error. Reader limits do not silently clamp
+`StubLimits`. Overload facts must also fit their shared reader and lowering limits;
+unrepresentable groups are diagnosed and omitted before producer completeness is
+decided, as described in the producer contract.
+
 Tree-sitter allocates its syntax tree before node/depth validation. These limits
 bound accepted input and traversal, not whole-process peak memory or a hard wall
 deadline; process isolation belongs to callers handling hostile input. The

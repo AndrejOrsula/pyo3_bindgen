@@ -1239,7 +1239,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         rust_workflow
             .matches("uses: ./.github/actions/setup-rust")
             .count(),
-        14,
+        12,
         "every Rust job and selected cargo matrix lane should use the shared setup action"
     );
     assert!(
@@ -1783,14 +1783,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         !embedded_python_action.contains("/opt/"),
         "embedded Python composite action must not hard-code an /opt interpreter path"
     );
-    let cpython_jobs = [
-        "cargo",
-        "platform-runtime",
-        "compile-sweep",
-        "native-platforms",
-        "python-compatibility",
-        "abi3",
-    ];
+    let cpython_jobs = ["cargo", "compile-sweep", "python-compatibility", "abi3"];
     for job_name in cpython_jobs {
         let job = workflow_job(&rust_workflow, job_name);
         assert_eq!(
@@ -1824,9 +1817,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     for job_name in [
         "cargo",
-        "platform-runtime",
         "compile-sweep",
-        "native-platforms",
         "windows-msrv-cross-check",
         "windows-msvc-cross-check",
         "apple-cross-check",
@@ -1924,9 +1915,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     for job_name in [
         "cargo",
-        "platform-runtime",
         "compile-sweep",
-        "native-platforms",
         "windows-msrv-cross-check",
         "windows-msvc-cross-check",
         "apple-cross-check",
@@ -1943,9 +1932,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     for job_name in [
         "rustfmt",
         "cargo",
-        "platform-runtime",
         "compile-sweep",
-        "native-platforms",
         "windows-msrv-cross-check",
         "windows-msvc-cross-check",
         "apple-cross-check",
@@ -1968,13 +1955,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         rust_workflow.contains(r#"CARGO_TARGET_DIR: ${{ github.workspace }}/target"#),
         "Rust workflow must keep Cargo artifacts under the workspace"
     );
-    for job_name in [
-        "cargo",
-        "platform-runtime",
-        "native-platforms",
-        "python-compatibility",
-        "abi3",
-    ] {
+    for job_name in ["cargo", "python-compatibility", "abi3"] {
         let job = workflow_job(&rust_workflow, job_name);
         assert!(
             job.contains("cargo test --workspace --lib --bins --tests --examples"),
@@ -1991,24 +1972,43 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             );
         }
     }
-    let platform_runtime_job = workflow_job(&rust_workflow, "platform-runtime");
     assert!(
-        platform_runtime_job.contains("label: linux-free-threaded")
-            && platform_runtime_job.contains("python: \"3.14.0t\"")
-            && !platform_runtime_job.contains("windows-")
-            && !platform_runtime_job.contains("macos-")
-            && !platform_runtime_job.contains("os:"),
-        "platform-runtime must retain only the Linux free-threaded lane"
+        !rust_workflow.contains("\n  platform-runtime:")
+            && !rust_workflow.contains("\n  native-platforms:"),
+        "Rust workflow must not define duplicate Linux or free-threaded runtime jobs"
     );
-    let native_platforms_job = workflow_job(&rust_workflow, "native-platforms");
+    let cargo_job = workflow_job(&rust_workflow, "cargo");
     assert!(
-        native_platforms_job.contains("name: native | Linux")
-            && !native_platforms_job.contains("strategy:")
-            && !native_platforms_job.contains("matrix:")
-            && !native_platforms_job.contains("windows-")
-            && !native_platforms_job.contains("macos-")
-            && !native_platforms_job.contains("os:"),
-        "native-platforms must be one Linux native lane without an OS matrix"
+        cargo_job.contains("PYO3_BINDGEN_REQUIRE_GYMNASIUM: \"1\"")
+            && cargo_job.contains("gymnasium==1.3.0")
+            && cargo_job.contains("python-version: ${{ env.PYTHON_VERSION }}")
+            && cargo_job.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose")
+            && cargo_job.contains("toolchain:\n          - MSRV\n          - stable\n          - beta"),
+        "Cargo matrix must own required-Gymnasium CPython 3.10 all-feature runtime coverage across MSRV, stable, and beta"
+    );
+    for required in [
+        "cargo check --workspace --all-targets --locked --verbose",
+        "cargo check --workspace --all-targets --all-features --locked --verbose",
+        "cargo test --workspace --lib --bins --tests --examples --locked --verbose",
+        "cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose",
+        "cargo test --workspace --doc --locked --verbose",
+        "cargo test --workspace --doc --all-features --locked --verbose",
+        "cargo test -p pyo3_bindgen_engine --test feature_bindings --features num-complex",
+        "cargo test -p pyo3_bindgen_engine --test feature_bindings --features numpy",
+    ] {
+        assert!(
+            cargo_job.contains(required),
+            "consolidated Cargo matrix must preserve {required}"
+        );
+    }
+    let python_compatibility_job = workflow_job(&rust_workflow, "python-compatibility");
+    assert!(
+        python_compatibility_job.contains("          - \"3.8\"")
+            && python_compatibility_job.contains("          - \"3.14\"")
+            && python_compatibility_job.contains("          - \"3.14t\"")
+            && python_compatibility_job.contains("python-version: ${{ matrix.python }}")
+            && python_compatibility_job.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"),
+        "Python compatibility matrix must own full-suite CPython 3.8, 3.14, and free-threaded 3.14t runtime coverage"
     );
     let apple_cross_check_job = workflow_job(&rust_workflow, "apple-cross-check");
     let normalized_apple_cross_check_job = normalize_whitespace(apple_cross_check_job);
@@ -2045,7 +2045,6 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "\"3.8\"",
         "\"3.14\"",
         "\"3.14t\"",
-        "3.14.0t",
         "pypy3.11",
         "graalpy-cross-check:",
         "PYO3_CROSS_PYTHON_IMPLEMENTATION: \"GraalVM\"",

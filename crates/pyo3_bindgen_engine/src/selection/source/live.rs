@@ -39,14 +39,6 @@ impl LiveInventory {
 }
 
 impl SourceInventory {
-    /// Build from the complete acquired model, before either candidate removes inherited
-    /// copies. Failed/unvisited declarations remain observations, never synthetic type nodes.
-    #[allow(dead_code)]
-    pub(crate) fn from_live(modules: &[Module], facts: &AnnotationFacts) -> Option<Self> {
-        let mut meter = SelectionMeter::unbounded();
-        Self::from_live_metered(modules, facts, &mut meter).expect("unbounded selection meter")
-    }
-
     /// Build live selection headers while charging the sidecar and derived inventory shape.
     pub(crate) fn from_live_metered(
         modules: &[Module],
@@ -222,13 +214,6 @@ impl SourceInventory {
         Ok(Some(inventory))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn member_scopes(&self) -> BTreeMap<Path, MemberScope> {
-        let mut meter = SelectionMeter::unbounded();
-        self.member_scopes_metered(&mut meter)
-            .expect("unbounded selection meter")
-    }
-
     pub(crate) fn member_scopes_metered(
         &self,
         meter: &mut SelectionMeter<'_>,
@@ -238,15 +223,6 @@ impl SourceInventory {
         };
         meter.charge(live.scopes.len())?;
         Ok(live.scopes.clone())
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn validate_live_roots(
-        &self,
-        roots: &BTreeSet<String>,
-    ) -> Result<(), SourceSelectionError> {
-        let mut meter = SelectionMeter::unbounded();
-        self.validate_live_roots_metered(roots, &mut meter)
     }
 
     pub(super) fn validate_live_roots_metered(
@@ -521,65 +497,6 @@ impl Capture {
         declaration.add_edge(EdgeKind::Owner, owner.clone());
         self.insert(declaration);
         self.scope_member(owner, &path);
-    }
-
-    #[allow(dead_code)]
-    fn live_module(&mut self, module: &Module) {
-        self.ensure_module(&module.name);
-        for class in &module.classes {
-            let class_owner = class
-                .name
-                .parent()
-                .filter(|owner| owner != &module.name)
-                .unwrap_or_else(|| module.name.clone());
-            self.live_member(class.name.clone(), DeclarationKind::Class, &class_owner);
-            for method in class.acquired_methods() {
-                let kind = live_callable_kind(&method.typ);
-                let path = class.name.concat(&Path::from(method.name.name().clone()));
-                self.live_member(path, DeclarationKind::Method(kind), &class.name);
-            }
-            for property in class.acquired_properties() {
-                let path = class.name.concat(&Path::from(property.name.name().clone()));
-                self.live_member(path, DeclarationKind::Property, &class.name);
-            }
-        }
-        for py_enum in &module.enums {
-            self.live_member(py_enum.name.clone(), DeclarationKind::Enum, &module.name);
-        }
-        for function in &module.functions {
-            self.live_member(
-                function.name.clone(),
-                DeclarationKind::Function(live_callable_kind(&function.typ)),
-                &module.name,
-            );
-        }
-        for property in &module.properties {
-            self.live_member(
-                property.name.clone(),
-                DeclarationKind::Property,
-                &module.name,
-            );
-        }
-        for type_var in &module.type_vars {
-            self.live_member(
-                type_var.name.clone(),
-                DeclarationKind::TypeVariable,
-                &module.name,
-            );
-        }
-        for import in &module.imports {
-            if import.origin != import.target {
-                self.aliases.push(AliasSpec {
-                    origin: import.origin.clone(),
-                    target: import.target.clone(),
-                    owner: module.name.clone(),
-                    canonical_origin: None,
-                });
-            }
-        }
-        for child in &module.submodules {
-            self.live_module(child);
-        }
     }
 }
 

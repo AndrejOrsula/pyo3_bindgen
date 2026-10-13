@@ -35,6 +35,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  NODE_VERSION: "24"
 
 jobs:
   portable:
@@ -51,6 +52,11 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: "3.10.21"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Check client JavaScript syntax (syntax-only)
+        run: node --check examples/ir_service/site/app.js
       - name: Check formatting
         run: cargo fmt --manifest-path examples/ir_service/Cargo.toml -- --check
       - name: Check the declared MSRV
