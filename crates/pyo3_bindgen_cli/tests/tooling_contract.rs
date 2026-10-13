@@ -187,6 +187,53 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
 }
 
 #[test]
+fn playground_requires_the_real_rust_runner_and_state_suites() {
+    let root = workspace_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should exist");
+    let build = workflow_job(&workflow, "build");
+    let build_step = workflow_step(build, "Build the playground");
+    let runner = workflow_step(build, "Test the Rust runner in a browser");
+    let runner_state = workflow_step(build, "Test Rust runner state in a browser");
+
+    assert!(
+        build.contains("timeout-minutes: 150"),
+        "the bounded build job must allow the real compiler suite to finish"
+    );
+    assert!(
+        build_step.contains("examples/playground/build.sh")
+            && fs::read_to_string(root.join("examples/playground/build.sh"))
+                .expect("playground build script should exist")
+                .contains("build-compiler.py"),
+        "the CI build must prepare compiler assets before required browser tests"
+    );
+    for (name, step, script) in [
+        ("runner", runner, "test:runner"),
+        ("runner state", runner_state, "test:runner-state"),
+    ] {
+        assert!(
+            step.contains("PLAYGROUND_REQUIRE_COMPILER: \"1\"")
+                && step.contains("PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground")
+                && step.contains(&format!("run: npm run {script}")),
+            "the required {name} suite must target the built site with compiler assets"
+        );
+        assert!(
+            !step.contains("continue-on-error"),
+            "the required {name} suite must fail CI on a missing asset or test failure"
+        );
+    }
+
+    let build_position = build.find("name: Build the playground").unwrap();
+    let runner_position = build
+        .find("name: Test the Rust runner in a browser")
+        .unwrap();
+    let state_position = build
+        .find("name: Test Rust runner state in a browser")
+        .unwrap();
+    assert!(build_position < runner_position && runner_position < state_position);
+}
+
+#[test]
 fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
     let root = workspace_root();
     let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))

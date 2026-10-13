@@ -716,14 +716,17 @@ validated `PrecisionPolicy`; `with_max_bytes` replaces the inclusive byte maximu
 Zero permits no nonempty sidecar. Explicitly flat live registration requires
 `with_analysis` before source acquisition.
 
-The private-field `AnalysisOutput` exposes the `AnalyzedArtifact`, optional accepted
-`PrecisionAssessment`, and canonical JSON `TextArtifact`. It writes no files.
-`AnalysisOutputFailure` retains the ordinary correlated report and distinguishes
-generation, precision and sidecar-byte-limit failures. Generation errors and
-precision failures keep their typed forms; byte-limit failure exposes the attempted
-size and limit with code `analysis_byte_limit_exceeded`. Strict discovery failure
-precedes precision; precision rejection precedes sidecar serialization. No rejected
-operation returns publishable artifacts.
+`AnalysisOutput` has private fields and exposes the `AnalyzedArtifact`, optional
+accepted `PrecisionAssessment`, and canonical JSON `TextArtifact`. It writes no
+files. `AnalysisOutputFailure` retains the report and typed generation/precision
+error. Serialization overflow reports attempted size and limit as
+`analysis_byte_limit_exceeded`. Strict discovery, precision checks, and serialization
+run in that order. Only a size failure exposes the Rust artifact and report through
+`generated_artifact()`, allowing Rust-only fallback without reacquiring or rerunning
+Python. This is not a successful `AnalysisOutput`: it has no partial document and
+publishes nothing. The CLI rejects every requested output on analysis failure.
+The artifact keeps its analyzed report identity even when no analysis file
+is requested.
 
 `schemas/analysis.json` defines a strict document. Its root fields, in order,
 are `operation_id`, `generator_version`, `source_kind`, `selected_model`, `effective_features`,

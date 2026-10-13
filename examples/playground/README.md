@@ -2,12 +2,14 @@
 
 A static web page that runs `pyo3_bindgen` in the browser. Visitors paste Python
 source, install a package from PyPI, or name an importable module, and get the
-generated Rust bindings to read, copy, or download as a starter crate. The
-application does not upload source for generation: Python and the real
-`pyo3_bindgen` generator compiled to WebAssembly run locally in
-[Pyodide](https://pyodide.org). Pasted Python and imported packages execute in
+generated Rust bindings to read, copy, or download as a starter crate. Visitors
+can edit the generated `src/main.rs`, compile it, and run it in the browser.
+The application does not upload source for generation or compilation: Python
+and the real `pyo3_bindgen` generator run locally in [Pyodide](https://pyodide.org),
+and a browser worker runs the Rust compiler and linker. Pasted Python and imported packages execute in
 the browser and may make network requests themselves. Shared links include the
-source when it fits in the URL fragment.
+Python source when it fits in the URL fragment. Rust edits are included in crate
+downloads, but not shared links.
 
 This directory is unpublished and is not a workspace member. It has its own Cargo
 workspace and lock file, so that the root workspace, its packaging, and its
@@ -17,12 +19,13 @@ release checks stay unchanged.
 
 | Part | Role |
 | --- | --- |
-| [`src/lib.rs`](src/lib.rs) | A PyO3 extension module, `pyo3_bindgen_playground`, that calls `pyo3_bindgen::Codegen` in the running interpreter and returns the bindings, the generation report as JSON, and on request the type-mapping analysis as JSON. It reports the generator's defaults for the options that the page offers, and applies the playground's limits: 16 MiB of output, 8 MiB of analysis (beyond which the page shows the bindings without it), and 60 s of wall time. Analysis overflow reuses the already acquired Python observations; pasted source executes once per request. |
+| [`src/lib.rs`](src/lib.rs) | A PyO3 extension module, `pyo3_bindgen_playground`, that calls `pyo3_bindgen::Codegen` in the running interpreter and returns the bindings, the generation report as JSON, and on request the type-mapping analysis as JSON. It reports the generator's defaults for the options that the page offers, and applies the playground's limits: 16 MiB of output, 8 MiB of analysis (beyond which the page shows the bindings without it), and 60 s of wall time. Analysis overflow retains the completed Rust artifact and its analyzed report identity; pasted source executes once per request. |
 | [`site/playground.py`](site/playground.py) | Python glue: validates module and skipped names, keeps pasted code from taking the name of a module Python can already import, installs packages with `micropip`, imports pasted code as a module, describes the public Python items of the generated modules with `inspect` (signatures, docstring summaries, enum members, and annotations as written when Python cannot evaluate them), and assembles the starter crate, with a README that says how to regenerate the bindings with the chosen options, and its deterministic ZIP archive. A repeated paste may replace its exact cached module object only while no other module is independently importable under that name. Other cache entries, including `None`, and later importable modules remain collisions. |
-| [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. Cancelling terminates the worker and starts a new one; Python cannot be interrupted otherwise without cross-origin isolation, which a static host cannot provide. |
+| [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. It also loads compiled Rust side modules and calls their entry points in the same interpreter. Cancelling generation or execution terminates this worker and starts a new one. |
+| `site/compiler.js`, `site/compiler-worker.js` | A lazy compiler client and dedicated worker. The browser streams and decompresses the verified Rust runtime archive before guest extraction, with a 512 MiB decompressed limit and 16 MiB staging parts. Official Rust 1.93.0 runs in a v86 Linux VM and emits an Emscripten static library; browser-hosted LLD links it for Pyodide. The prepared 1 GiB guest pauses between runs and is released after five idle minutes. The worker caches only the most recent successful compile, keyed by compiler manifest identity and the exact input file map, and only when the compiled WebAssembly is at most 16 MiB. Every execution loads a fresh module with fresh static state; the existing eight-load limit still applies. The cache is in memory for this page session and does not persist across reloads. Compiler cancellation terminates this worker and frees its VM without clearing Python's installed packages. |
 | [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source. All submitted, generated, and docstring text is rendered as text, never as HTML. |
 | [`site/theme.js`](site/theme.js) | Picks the light or dark theme before the page paints: the theme of a same-origin embedding page when it sets `data-theme`, otherwise the system's. |
-| [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, and Python experiments. Each experiment extends its unchanged fixture and generates a new API through the same worker as visitor edits. |
+| [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, executable Rust starter bodies, and Python experiments. The starter body applies only to the exact fixture or its exact experiment with the expected module and generator options. |
 | [`site/examples/`](site/examples) | The live examples: `greeting` (shown on first load, functions and optional arguments), `shapes` (inheritance), `palette` (enums), `inventory` (dataclasses and containers), and `orbit` (properties and constants). |
 
 The page offers the generator's options (what to generate, the scope, and the
@@ -62,7 +65,8 @@ What the browser cannot do, and how the page reports it:
 ## Starter crate
 
 The live page downloads only the fresh result that was current when packing
-started. If the input or options change while the archive is being packed, the
+started, including the current Rust draft. If Python, options, or Rust edits
+change while the archive is being packed, the
 archive is discarded and the page asks you to generate the current bindings
 before downloading.
 
@@ -70,10 +74,15 @@ before downloading.
 
 - `src/bindings.rs`: the generated bindings, byte for byte what the native CLI
   produces for the same module and Python version.
-- `src/main.rs`: imports the module and provides the starter entry point. A
-  generic first-function call may be commented out when it cannot be generated
-  safely. The live page's **Show starter src/main.rs** action opens this file;
-  curated starters separately execute and assert their example calls.
+- `src/main.rs`: imports the module and provides the starter entry point. For an
+  unchanged built-in fixture or its exact built-in experiment, the starter calls
+  the matching example function and checks its result. Custom source and any
+  generator options outside that example's preset get a compilable generic
+  entry point with a commented binding-call hint when a suitable function exists.
+  Page-only analysis and output limits do not change which starter body applies.
+  The live page's **Show starter src/main.rs** action opens this file for editing.
+  Subsequent generation replaces an untouched starter, while preserving visitor
+  Rust edits until they explicitly reset the draft.
 - `Cargo.toml`: pins PyO3 to the version the bindings were generated for.
 - `README.md`: how to install the Python package at the version used
   (`pip install <name>==<version>`), and how to regenerate the bindings with the
@@ -131,15 +140,46 @@ Pyodide CDN is unavailable. Both pages share a type scale, controls, focus
 treatment, and theme; the browser suites save fixed desktop light/dark and mobile
 captures.
 
-The live page generates Rust in the browser; it does not compile or execute that
-Rust there. A useful next action stays available while Python loads, after
-generation, and after edits. A failed startup offers retry, and recovery shows
+The live page generates, compiles, and executes Rust in the browser. Compilation
+loads its compiler assets only when requested; ordinary binding generation and
+downloads do not need them. The page shows the first-download size before this
+action. The compiler requires a desktop-class memory budget: its guest is
+configured with 1 GiB in addition to the browser's compiler, linker, and Python
+overhead, and the paused guest remains resident between runs. Download and startup
+progress stay visible, and compilation can be cancelled. A later compile may
+reuse the most recent successful program only when the compiler manifest identity
+and exact submitted file map match and the compiled WebAssembly is at most 16 MiB.
+Changed files compile in the retained VM while it is available. A cache hit still
+loads a fresh module for each execution, so module and static state start fresh.
+Each run also uses a fresh module path and counts toward the existing eight-load
+limit. The VM is released after five idle minutes, and the in-memory compile
+cache does not persist across page reloads. Cancellation frees compiler resources
+while preserving the Python worker and its installed packages. A compile has a total 300-second limit;
+execution has a separate 30-second limit. The shipped compiler supports the
+standard library and PyO3 0.29.2 without procedural macros; it does not fetch
+arbitrary Cargo dependencies.
+
+The editable main, generated bindings, and Python input belong to one captured
+run. Stale bindings cannot run; edits made during compilation invalidate that run
+before execution. Compiler diagnostics, standard output, and standard error are
+separate text displays. A Rust error never runs an earlier compiled module.
+Execution uses the current Python interpreter and its installed packages. Each
+Python worker permits eight side-module load attempts, then requires an explicit
+restart; safe unloading has not been qualified. Restart keeps inputs and Rust
+edits, including an intentionally empty `src/main.rs`, but clears installed
+packages. Cancelling or timing out execution also restarts Python. Each captured
+output stream is limited to 65,536 UTF-16 code units without cutting a surrogate
+pair. Crate downloads include the exact current Rust draft; shared links keep
+Python input and options, not Rust edits.
+
+A useful next action stays available while Python loads, after generation, and
+after edits. A failed startup offers retry, and recovery shows
 fresh generated output after connectivity returns without replacing custom code
 with an example. Edits mark previous output stale; copying and downloading stay
 disabled until it matches the current input and options. Shared links and
 curated-to-live navigation retain the selected example, source, and options. The
 live page's **Show starter src/main.rs** action opens that generated file for
-inspection; its generic example call may be commented out. Curated starters
+editing; a custom-input starter's example call may be commented out. Curated starters
 execute and assert their example calls natively. The UI browser suite exercises
 failed CDN or wheel startup and retry after connectivity returns, then checks
 fresh output and preserved user input/options.
@@ -157,15 +197,64 @@ separate from the build and qualification checks.
 ### Browser build
 
 Requirements: CPython 3.14.2, [rustup](https://rustup.rs), and network access
-for the Pyodide cross-build environment. [uv](https://docs.astral.sh/uv/) is
-used when present. The build compiles the native CLI against this interpreter
-before creating the Pyodide environment; set `PLAYGROUND_NATIVE_CLI` to reuse a
-matching native executable.
+for the Pyodide cross-build environment and pinned compiler inputs. The VM
+builder supports Ubuntu 22.04 x86_64 with GCC 11 or newer and freestanding
+32-bit support, GNU binutils `ld` 2.38 or newer, GNU `make` 4.3 or newer,
+Python 3, and the listed build tools:
+`as`, `ar`, `nm`, `objcopy`, `objdump`, `strip`, `cpp`, `perl`, `bc`,
+`dpkg-deb`, `tar`, `xz`, `bzip2`, `gzip`, and `readelf`. The build checks these
+host tools, fetches its pinned build-only helpers into a cache, and does not
+install system packages.
+[uv](https://docs.astral.sh/uv/) is used when present. The build compiles the
+native CLI against this interpreter before creating the Pyodide environment;
+set `PLAYGROUND_NATIVE_CLI` to reuse a matching native executable.
 
 ```bash
 examples/playground/build.sh                 # writes examples/playground/target/site
 PYTHON=/path/to/python3.14.2 examples/playground/build.sh /tmp/site
 ```
+
+The site builder may replace an empty output directory or a validated earlier
+playground build containing only recognized generated entries. It refuses
+unrelated files, malformed build metadata, and symlinked output entries before
+starting the build. A few familiar filenames do not establish ownership of an
+existing directory.
+
+The browser compiler is assembled from hash-pinned Rust 1.93.0, standard
+library, PyO3 0.29.2, v86, WASI shim, linker, and VM inputs. Its source pins
+and VM rebuild recipe are in [`compiler/assets.json`](compiler/assets.json)
+and [`compiler/VM_BUILD.md`](compiler/VM_BUILD.md). The generated VM receipt
+is copied to `compiler/provenance/vm-build.json` in the built site.
+License notices are fetched from hash-pinned upstream URLs or extracted from
+verified source inputs. No preseeded cache is required; the cache only reuses
+inputs that pass their pinned size and checksum checks.
+`build.sh` prepares Pyodide 314.0.7 and its Emscripten 5.0.3 SDK, then builds
+the VM, compiler runtime, and linker assets. Downloads and source archives use
+a local cache at `${TMPDIR:-/tmp}/pyo3-bindgen-compiler-cache` by default;
+choose a dedicated cache with `PLAYGROUND_COMPILER_CACHE` to reuse verified
+inputs across builds. Temporary environments and output stay in system
+temporary directories or the selected site target. The standalone compiler
+builder can be run inside the prepared Emscripten environment:
+
+```bash
+python3 examples/playground/build-compiler.py --output /tmp/pyo3-playground-compiler \
+  --cache-dir /tmp/pyo3-playground-compiler-cache
+```
+
+That command also rebuilds the VM. To build only its guest assets, use this
+command on the supported Linux host; its output directory must be empty:
+
+```bash
+python3 examples/playground/compiler/prepare-vm.py --cache-dir /tmp/pyo3-playground-vm-cache \
+  --output-dir /tmp/pyo3-playground-vm
+```
+
+The standalone compiler command needs the Pyodide 314.0.7 build environment,
+its Emscripten SDK activated, and the SDK's Node.js on `PATH`. The VM-only
+command needs the supported Linux host tools above. For a local browser preview,
+use the complete `build.sh` recipe. The pinned LLD payload carries the exact LLVM
+core version recorded by the asset pin; its upstream wrapper revision is not
+attested, so the build does not claim a fully reproducible upstream LLD build.
 
 The script generates curated bindings and starter archives with the native CLI
 in a temporary directory, then pins Pyodide `314.0.7` (CPython 3.14.2) and
@@ -197,10 +286,41 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$PREVIEW"
 
 ```bash
 cd examples/playground
+npm run test:compiler-runtime  # Node built-ins only; no npm install needed
 npm ci
 npm run test:corpus   # Pyodide in Node.js with the built wheel
 npm run test:curated   # static examples and downloads in headless Chrome
 npm run test:ui       # the page in headless Chrome
+PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner
+PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner-state
+```
+
+The Rust-runner suites use the built compiler assets only when
+`PLAYGROUND_REQUIRE_COMPILER=1` is set; this makes missing assets fail the
+qualification instead of silently skipping it. They require a desktop-class
+browser process with memory for the 1 GiB guest plus browser, compiler, linker,
+and Python overhead. The compiler qualification builds and executes all ten
+default and experiment starters, edited Rust, a plain Rust `main`, and compile
+errors. It also checks unchanged-file cache hits, fresh Rust static state,
+changed-file compilation in the prepared VM, and recovery after invalid Rust.
+The Node-only `test:compiler-runtime` command covers runtime integrity and size
+limits, complete-input cache identity and byte ownership, and compiler idle expiry.
+Add `PLAYGROUND_RUNNER_SMOKE=1` alongside
+`PLAYGROUND_REQUIRE_COMPILER=1` to select the single Greeting compile smoke
+case.
+
+`test:runner-state` also checks share, empty and edited Rust drafts, downloads,
+stale snapshots, and cancellation. Its Python-restart timeout case uses an
+explicit synthetic compiler/runtime fixture and does not count as compiler
+qualification. The compiler-cancel case gates the real asset manifest, then
+checks cancellation and stale-result handling before linking. Only
+`test:runner` demonstrates real Rust compilation, linking, and execution.
+For headless local runs, clear inherited display and preload settings:
+
+```bash
+cd examples/playground
+env -u DISPLAY -u LD_PRELOAD PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner
+env -u DISPLAY -u LD_PRELOAD PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner-state
 ```
 
 The browser suites read the built site from `target/site`, or from

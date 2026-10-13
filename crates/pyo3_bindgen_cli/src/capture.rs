@@ -70,7 +70,9 @@ struct CaptureArgs {
     /// Retain supported flag enum values during acquisition
     #[arg(long)]
     flag_enum_values: bool,
-    /// Retain supported open integer and string enum values during acquisition
+    /// Retain supported open integer enum values during live acquisition.
+    ///
+    /// Open string enum mappings are selected only during external-IR generation.
     #[arg(long)]
     open_enum_values: bool,
     /// Retain canonical identity for imported enum aliases during acquisition

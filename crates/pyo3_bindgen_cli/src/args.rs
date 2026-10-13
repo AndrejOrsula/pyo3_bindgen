@@ -45,7 +45,9 @@ pub struct CliArgs {
     /// Map retained `Flag` enum values.
     flag_enum_values: bool,
     #[arg(long)]
-    /// Map retained values for open integer and string enums
+    /// Map retained values for open integer and external-IR string enums
+    ///
+    /// Live `StrEnum` declarations retain class identity and use the ordinary fallback
     open_enum_values: bool,
     #[arg(long)]
     /// Resolve imported enum aliases to their canonical definition identity

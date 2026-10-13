@@ -84,6 +84,32 @@ struct PreludeExtraction<'py> {
     failed_names: HashSet<Ident>,
 }
 
+/// Read an object's defining module without turning a failing class/function
+/// metadata lookup into an invented empty origin. Ordinary values may lack
+/// `__module__`; preserve their existing empty-origin behavior on AttributeError.
+fn live_attribute_module_path(
+    py: Python<'_>,
+    attr: &Bound<'_, pyo3::types::PyAny>,
+    attr_type: &Bound<'_, pyo3::types::PyType>,
+) -> Result<Path> {
+    let requires_module = attr_type
+        .is_subclass_of::<pyo3::types::PyType>()
+        .unwrap_or(false)
+        || attr.is_instance_of::<pyo3::types::PyFunction>()
+        || attr.is_instance_of::<pyo3::types::PyCFunction>();
+    let module = match attr.getattr(pyo3::intern!(py, "__module__")) {
+        Ok(module) => module.to_string(),
+        Err(error)
+            if !requires_module
+                && error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
+        {
+            String::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Path::from_live_metadata(&module)
+}
+
 impl<'a> GenerationState<'a> {
     pub(crate) fn new(
         diagnostics: &'a mut Vec<DomainDiagnostic>,
@@ -1354,16 +1380,11 @@ impl Module {
                         }
                     }
                 };
-                let attr_module = match Path::from_live_metadata(
-                    &attr
-                        .getattr(pyo3::intern!(py, "__module__"))
-                        .map(|a| a.to_string())
-                        .unwrap_or_default(),
-                ) {
+                let attr_type = attr.get_type();
+                let attr_module = match live_attribute_module_path(py, &attr, &attr_type) {
                     Ok(path) => path,
                     Err(error) => return Some(Err(error)),
                 };
-                let attr_type = attr.get_type();
 
                 Some(Ok((attr, attr_name, attr_module, attr_type)))
             })
@@ -4339,12 +4360,8 @@ impl Module {
                     .get(&attr_name)
                     .expect("resolved names and attributes are populated together");
                 if let Some(root_module) = module_name.root() {
-                    let attr_module = Path::from_live_metadata(
-                        &attr
-                            .getattr(pyo3::intern!(module.py(), "__module__"))
-                            .map(|a| a.to_string())
-                            .unwrap_or_default(),
-                    )?;
+                    let attr_module =
+                        live_attribute_module_path(module.py(), attr, &attr.get_type())?;
                     if attr_module.starts_with(&root_module) {
                         retained.push(attr_name);
                     }

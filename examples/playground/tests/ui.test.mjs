@@ -135,13 +135,16 @@ async function assertInputTabGeometry(page, state) {
   }
 }
 
+const waitForDom = (page, predicate, arg, options = {}) =>
+  page.waitForFunction(predicate, arg, { ...options, polling: 100 });
+
 const waitForReady = (page) =>
-  page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
+  waitForDom(page, () => document.getElementById('status').dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
 
 // The first generation runs by itself once Python is ready.
 async function waitForOutput(page) {
   await waitForReady(page);
-  await page.waitForFunction(
+  await waitForDom(page,
     () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stats').textContent !== '',
     null,
     { timeout: READY_TIMEOUT },
@@ -373,13 +376,65 @@ describe('playground', () => {
     await tabTo(page, '#generate');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'generate');
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => document.getElementById('stale').hidden && document.getElementById('view').textContent.includes('tab_generated'));
+    await waitForDom(page, () => document.getElementById('stale').hidden && document.getElementById('view').textContent.includes('tab_generated'));
     await tabTo(page, '#show-example-call');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'show-example-call');
     await page.keyboard.press('Enter');
     assert.equal(await page.getAttribute('#view-crate', 'aria-selected'), 'true');
     assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/main.rs');
     assert.match(await page.textContent('#code-text'), /pyo3_embed_python_source_code|Python::attach/);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('previews binding-backed starters and falls back after option and source edits', async () => {
+    const { context, page, problems } = await openPlayground({ hash: '#example=greeting' });
+    await waitForOutput(page);
+    await page.click('#show-example-call');
+    assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/main.rs');
+    const starter = await page.textContent('#code-text');
+    assert.match(starter, /greeting::greet_builder\(py, "Ada"\)/);
+    assert.match(starter, /assert_eq!/);
+    assert.match(starter, /println!\(/);
+
+    await page.click('#options summary');
+    await page.uncheck('[data-option="call_builders"]');
+    try {
+      await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        status: document.getElementById('status').dataset.state,
+        stale: !document.getElementById('stale').hidden,
+        message: document.getElementById('message').textContent,
+        builders: document.querySelector('[data-option="call_builders"]').checked,
+        source: document.getElementById('source').value.slice(-80),
+        rust: document.getElementById('code-text').textContent.slice(-120),
+      }));
+      assert.fail(`call_builder-off generation did not settle: ${error.message}; state=${JSON.stringify(state)}`);
+    }
+    await page.click('#show-example-call');
+    const optionFallback = await page.textContent('#code-text');
+    assert.match(optionFallback, /let module = py\.import\("greeting"\)/);
+    assert.match(optionFallback, /\/\/ let value =/);
+    assert.doesNotMatch(optionFallback, /greeting::greet_builder|assert_eq!|println!\("Greeting:/);
+
+    await page.check('[data-option="call_builders"]');
+    await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+    await page.click('#show-example-call');
+    const restoredStarter = await page.textContent('#code-text');
+    assert.match(restoredStarter, /greeting::greet_builder\(py, "Ada"\)/);
+    assert.match(restoredStarter, /assert_eq!/);
+    assert.match(restoredStarter, /println!\(/);
+
+    await page.uncheck('#live');
+    await page.fill('#source', `${await page.inputValue('#source')}\n# visitor edit\n`);
+    await page.click('#generate');
+    await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+    await page.click('#show-example-call');
+    const sourceFallback = await page.textContent('#code-text');
+    assert.match(sourceFallback, /let module = py\.import\("greeting"\)/);
+    assert.match(sourceFallback, /\/\/ let value =/);
+    assert.doesNotMatch(sourceFallback, /greeting::greet_builder|assert_eq!|println!\("Greeting:/);
     assert.deepEqual(problems, []);
     await context.close();
   });
@@ -433,8 +488,8 @@ describe('playground', () => {
         const pristine = await page.inputValue('#source') === fixture;
         if (pristine) await page.selectOption('#example', name);
         else await triggerWithDialog(page, 'accept', () => page.selectOption('#example', name));
-        await page.waitForFunction((module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
-        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+        await waitForDom(page, (module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
+        await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
       }
       const guide = page.locator('#example-guide');
       assert.equal(await guide.getAttribute('data-example'), name);
@@ -461,7 +516,7 @@ describe('playground', () => {
       }
       assert.match(await page.inputValue('#source'), new RegExp(`(?:def|class) ${item}\\b`), `${name} experiment appends its Python item`);
       try {
-        await page.waitForFunction((pattern) => new RegExp(pattern).test(document.getElementById('code-text').textContent), rustItem.source, { timeout: 10_000 });
+        await waitForDom(page, (pattern) => new RegExp(pattern).test(document.getElementById('code-text').textContent), rustItem.source, { timeout: 10_000 });
       } catch (error) {
         const state = await page.evaluate(() => ({
           status: document.getElementById('status').dataset.state,
@@ -472,7 +527,7 @@ describe('playground', () => {
         }));
         assert.fail(`${name} experiment did not generate ${item}: ${error.message}; state=${JSON.stringify(state)}`);
       }
-      await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready');
+      await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready');
       assert.match(await page.inputValue('#source'), new RegExp(`(?:def|class) ${item}\\b`), `${name} experiment changes Python`);
       assert.match(await page.textContent('#code-text'), rustItem, `${name} experiment changes generated Rust`);
       const experimentState = await page.textContent('#example-state');
@@ -489,6 +544,14 @@ describe('playground', () => {
       } else {
         await resultAction.click();
       }
+      await page.click('#show-example-call');
+      assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/main.rs');
+      const experimentStarter = await page.textContent('#code-text');
+      assert.match(experimentStarter, new RegExp(`${name}::`), `${name} experiment starter calls its binding`);
+      assert.match(experimentStarter, /assert(?:_eq|!)/, `${name} experiment starter checks a result`);
+      assert.match(experimentStarter, /println!\(/, `${name} experiment starter prints a result`);
+      assert.match(experimentStarter, new RegExp(`\\b${item}\\b`), `${name} experiment starter uses ${item}`);
+      await resultAction.click();
       await page.waitForSelector('#line-mark:not([hidden])');
       assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/bindings.rs');
       const lineTitle = await page.getAttribute('#toolbar-note button', 'title');
@@ -541,7 +604,7 @@ describe('playground', () => {
         await page.click('#options summary');
         await page.uncheck('[data-option="generate_functions"]');
         try {
-          await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && !document.getElementById('code-text').textContent.includes('pub fn greet_many'), null, { timeout: 10_000 });
+          await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && !document.getElementById('code-text').textContent.includes('pub fn greet_many'), null, { timeout: 10_000 });
         } catch (error) {
           const state = await page.evaluate(() => ({
             status: document.getElementById('status').dataset.state,
@@ -555,14 +618,14 @@ describe('playground', () => {
         assert.ok(await resultAction.isHidden() || await resultAction.isDisabled(), 'omitted Rust items have no result action');
         assert.doesNotMatch(await page.textContent('#example-state'), /generated Rust includes greet_many/i);
         await page.check('[data-option="generate_functions"]');
-        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn greet_many'));
+        await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn greet_many'));
         assert.equal(await resultAction.isVisible(), true, 'a fresh result restores the matching action');
         await page.click('#options summary');
 
         await page.click('#options summary');
         await page.uncheck('[data-option="call_builders"]');
         await page.click('#generate');
-        await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+        await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
         await page.click('#options summary');
 
         await page.uncheck('#live');
@@ -575,12 +638,12 @@ describe('playground', () => {
         assert.equal(await page.inputValue('#source'), custom, 'cancelled reset preserves custom source');
         assert.equal(await page.isVisible('#stale'), true, 'cancelled reset keeps the edited result stale');
         await triggerWithDialog(page, 'accept', () => page.click('#example-reset'));
-        await page.waitForFunction((expected) => document.getElementById('source').value === expected, fixture);
+        await waitForDom(page, (expected) => document.getElementById('source').value === expected, fixture);
         assert.equal(await page.inputValue('#source'), fixture, 'confirmed reset restores the selected fixture');
         if (await page.isChecked('[data-option="call_builders"]') !== callBuilders) resetOptionFailures.push(name);
         if (await page.isChecked('[data-option="traverse_submodules"]') !== false) resetOptionFailures.push(`${name}:traverse_submodules`);
         await page.click('#generate');
-        await page.waitForFunction(() => document.getElementById('stale').hidden);
+        await waitForDom(page, () => document.getElementById('stale').hidden);
         await page.check('#live');
       }
     }
@@ -625,7 +688,7 @@ describe('playground', () => {
       assert.equal(await page.isChecked('[data-option="call_builders"]'), false);
       assert.doesNotMatch(await page.textContent('#code-text'), /pub fn edited_while_loading/, 'discarding a superseded preset does not auto-run edited input with Live off');
       await page.click('#generate');
-      await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn edited_while_loading'));
+      await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn edited_while_loading'));
       assert.match(await page.textContent('#code-text'), /pub mod late_edit/);
       assert.doesNotMatch(await page.textContent('#code-text'), /pub mod greeting/);
       assert.deepEqual(problems, []);
@@ -676,8 +739,8 @@ describe('playground', () => {
 
       releasePalette();
       await paletteResponse;
-      await page.waitForFunction(() => document.getElementById('source-module').value === 'palette' && document.getElementById('example-guide').dataset.example === 'palette');
-      await page.waitForFunction(() => !document.getElementById('example-experiment').disabled);
+      await waitForDom(page, () => document.getElementById('source-module').value === 'palette' && document.getElementById('example-guide').dataset.example === 'palette');
+      await waitForDom(page, () => !document.getElementById('example-experiment').disabled);
       assert.equal(await page.isChecked('#live'), false);
       assert.equal(await page.isDisabled('#example-experiment'), false, 'the current example becomes actionable after its load completes');
       assert.equal(await page.isDisabled('#example-reset'), true, 'the current pristine fixture does not need reset');
@@ -704,7 +767,7 @@ describe('playground', () => {
     await page.click('#options summary');
     await page.uncheck('[data-option="generate_docs"]');
     const pendingHash = page.url();
-    await page.waitForFunction(() => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn in_flight'));
+    await waitForDom(page, () => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn in_flight'));
 
     assert.equal(await page.inputValue('#source-module'), 'changed_midflight');
     assert.match(await page.inputValue('#source'), /def changed_midflight/);
@@ -716,10 +779,10 @@ describe('playground', () => {
     assert.equal(page.url(), pendingHash, 'an old result does not replace the link for current edits');
 
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn changed_midflight') && document.getElementById('stale').hidden);
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn changed_midflight') && document.getElementById('stale').hidden);
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
     assert.doesNotMatch(await page.textContent('#code-text'), /\/\/\/ The latest user input\./);
-    await page.waitForFunction(() => {
+    await waitForDom(page, () => {
       const hash = new URLSearchParams(location.hash.slice(1));
       return hash.get('name') === 'changed_midflight' && hash.has('z') && hash.has('opt');
     });
@@ -740,7 +803,7 @@ describe('playground', () => {
     await selected.page.waitForSelector('#cancel:not([hidden])');
     selected.page.once('dialog', (dialog) => dialog.accept());
     await selected.page.selectOption('#example', 'shapes');
-    await selected.page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod shapes'));
+    await waitForDom(selected.page, () => document.getElementById('code-text').textContent.includes('pub mod shapes'));
     assert.equal(await selected.page.inputValue('#example'), 'shapes');
     assert.match(await selected.page.inputValue('#source'), /class Circle/);
     assert.equal(await selected.page.isChecked('#live'), false);
@@ -759,7 +822,7 @@ describe('playground', () => {
     const currentHash = edited.page.url();
     await edited.page.fill('#source', 'def edit_during_run() -> int:\n    return 2\n');
     await edited.page.fill('#source-module', 'edit_during_run');
-    await edited.page.waitForFunction(() => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn before_edit'));
+    await waitForDom(edited.page, () => document.getElementById('cancel').hidden && document.getElementById('code-text').textContent.includes('pub fn before_edit'));
     assert.match(await edited.page.inputValue('#source'), /def edit_during_run/);
     assert.equal(await edited.page.inputValue('#source-module'), 'edit_during_run');
     assert.match(await edited.page.textContent('#code-text'), /pub fn before_edit/);
@@ -865,7 +928,7 @@ describe('playground', () => {
       assert.equal(await page.isVisible('#stale'), true, 'editing with Live off marks prior output stale immediately');
       assert.equal(await page.isDisabled('#copy'), true, 'the old result cannot be copied while edited');
       await page.click('#generate');
-      await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn recovered_again'));
+      await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn recovered_again'));
       await page.click('#view-crate');
       assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
       assert.match(await page.textContent('#code-text'), /pub fn recovered_again/);
@@ -925,7 +988,7 @@ describe('playground', () => {
 
     await page.fill('#source', '"""<img src=x onerror="window.injected = 1">"""\ndef ok() -> int:\n    """<b>bold</b>"""\n    return 1\n');
     await page.keyboard.press('Control+Enter');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn ok'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn ok'));
     assert.equal(await page.locator('#code-text img, #code-text b, #source-colors img, #source-colors b').count(), 0, 'docstrings render as text');
     assert.equal(await page.evaluate(() => window.injected), undefined);
     // A module name that Rust cannot use is reported before Python runs.
@@ -943,7 +1006,7 @@ describe('playground', () => {
     await page.fill('#modules', 'xml');
     await page.click('#options summary');
     await page.check('[data-option="traverse_submodules"]');
-    await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
+    await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready' && document.getElementById('stale').hidden);
     await page.click('#options summary');
     await page.keyboard.press('Control+Enter');
     await page.waitForSelector('#warnings:not([hidden])', { timeout: READY_TIMEOUT });
@@ -966,7 +1029,7 @@ describe('playground', () => {
     await page.click('#view-crate');
     await page.click('#tab-module');
     await page.click('.chip[data-modules="json"]');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod json'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub mod json'));
     const shared = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
     assert.equal(shared.modules, 'json');
     assert.deepEqual(new Set(shared.opt.split(',')), new Set(['no-traverse_submodules', 'call_builders']));
@@ -992,8 +1055,8 @@ describe('playground', () => {
     await page.fill('#source', source);
     await page.fill('#source-module', 'optics');
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod optics'));
-    await page.waitForFunction(() => {
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub mod optics'));
+    await waitForDom(page, () => {
       const hash = new URLSearchParams(location.hash.slice(1));
       return hash.get('name') === 'optics' && hash.has('z') && hash.has('opt');
     });
@@ -1007,6 +1070,69 @@ describe('playground', () => {
     assert.equal(await page.inputValue('#source'), source);
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false, 'the share link preserves changed options with custom source');
     assert.match(await page.textContent('#code-text'), /Returns 1 Å\./);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('keeps stale share compression from replacing the current URL', async () => {
+    const { context, page, problems } = await openPlayground();
+    await page.addInitScript(() => {
+      const NativeCompressionStream = window.CompressionStream;
+      window.__setHashCompression = (outputLength) => {
+        window.__hashCompressionStarted = false;
+        window.__hashCompressionFinished = false;
+        window.__hashGate = new Promise((resolve) => { window.__releaseHashCompression = resolve; });
+        window.__hashOutputLength = outputLength;
+      };
+      window.CompressionStream = class {
+        constructor() {
+          window.__hashCompressionStarted = true;
+          return new TransformStream({
+            transform() {},
+            async flush(controller) {
+              await window.__hashGate;
+              controller.enqueue(new Uint8Array(window.__hashOutputLength));
+              window.__hashCompressionFinished = true;
+            },
+          });
+        }
+      };
+      window.__nativeCompressionStream = NativeCompressionStream;
+    });
+    await page.reload();
+    await waitForOutput(page);
+    await page.uncheck('#live');
+
+    const runHeldShare = async ({ outputLength, source, editedSource }) => {
+      await page.evaluate((length) => window.__setHashCompression(length), outputLength);
+      await page.fill('#source', source);
+      await page.fill('#source-module', 'share_race');
+      const expectedUrl = page.url();
+      await page.click('#generate');
+      await waitForDom(page, () => window.__hashCompressionStarted === true);
+      await page.fill('#source', editedSource);
+      await page.evaluate(() => window.__releaseHashCompression());
+      await waitForDom(page, () => window.__hashCompressionFinished === true);
+      await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      return { expectedUrl, actualUrl: page.url() };
+    };
+
+    const normal = await runHeldShare({
+      outputLength: 8,
+      source: 'def first_share() -> int:\n    return 1\n',
+      editedSource: 'def newer_share() -> int:\n    return 2\n',
+    });
+    assert.equal(normal.actualUrl, normal.expectedUrl, 'late normal compression preserves the current URL');
+    assert.doesNotMatch(await page.textContent('#note'), /too long to keep in the page link/);
+
+    const oversized = await runHeldShare({
+      outputLength: 16_001,
+      source: 'def second_share() -> int:\n    return 3\n',
+      editedSource: 'def newest_share() -> int:\n    return 4\n',
+    });
+    assert.equal(oversized.actualUrl, oversized.expectedUrl, 'late oversized compression preserves the current URL');
+    assert.doesNotMatch(await page.textContent('#note'), /too long to keep in the page link/,
+      'stale oversized compression does not show its size warning');
     assert.deepEqual(problems, []);
     await context.close();
   });
@@ -1095,7 +1221,7 @@ describe('playground', () => {
     await waitForOutput(page);
     await page.uncheck('#live');
     await page.click('#download');
-    await page.waitForFunction(() => window.__heldZipResponse, null, { timeout: READY_TIMEOUT });
+    await waitForDom(page, () => window.__heldZipResponse, null, { timeout: READY_TIMEOUT });
 
     const source = 'def fresh_download() -> int:\n    """Only the current input should be packaged."""\n    return 42\n';
     await page.fill('#source', source);
@@ -1104,7 +1230,7 @@ describe('playground', () => {
     await page.uncheck('[data-option="generate_docs"]');
     assert.equal(await page.isVisible('#stale'), true, 'editing during crate packing marks the result stale');
     await page.evaluate(() => window.__releaseZipResponse());
-    await page.waitForFunction(() => document.getElementById('status').dataset.state === 'ready');
+    await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready');
     const staleAfterPack = await page.isVisible('#stale');
     const staleZipAnchorClicks = await page.evaluate(() => window.__zipDownloadClicks);
     assert.equal(staleAfterPack, true, 'the completed pack still belongs to stale inputs');
@@ -1112,7 +1238,7 @@ describe('playground', () => {
 
     await page.click('#view-crate');
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn fresh_download'));
+    await waitForDom(page, () => document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn fresh_download'));
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
     const [download] = await Promise.all([page.waitForEvent('download'), page.click('#download')]);
     assert.equal(download.suggestedFilename(), 'greeting_bindings.zip');
@@ -1153,7 +1279,7 @@ describe('playground', () => {
     await page.fill('#source', source);
     await page.fill('#source-module', 'preview_example');
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod preview_example'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub mod preview_example'));
     const expectedRust = await page.locator('#code-text').textContent();
 
     // Compare the preview to the actual generated starter files so syntax spans
@@ -1166,7 +1292,7 @@ describe('playground', () => {
     const starterBytes = readFileSync(starterZip);
 
     const settlePreviewCapture = async (scheme) => {
-      await page.waitForFunction((expected) =>
+      await waitForDom(page, (expected) =>
         document.documentElement.dataset.theme === expected
         && window.matchMedia('(prefers-color-scheme: dark)').matches === (expected === 'dark'), scheme);
       await page.evaluate(async () => {
@@ -1275,7 +1401,7 @@ describe('playground', () => {
     await page.fill('#source', oversizedPython);
     await page.click('#generate');
     await page.click('#files [data-path="preview_example.py"]');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.length > 400_000);
+    await waitForDom(page, () => document.getElementById('code-text').textContent.length > 400_000);
     const oversizedPreview = page.locator('#code-text');
     const oversizedText = await oversizedPreview.textContent();
     assert.equal(oversizedText.length, oversizedPython.length, 'large Python file text is not truncated');
@@ -1354,6 +1480,28 @@ describe('playground', () => {
     await context.close();
   });
 
+  it('leaves an oversized editable Rust main as exact plain text', async () => {
+    const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+    await waitForOutput(page);
+    await page.click('#view-crate');
+    await page.click('#files [data-path="src/main.rs"]');
+    const source = `fn main() {}\n// <img src=x onerror="window.injected=true">\n${'x'.repeat(400_001)}`;
+    await page.fill('#rust-source', source);
+    const colors = page.locator('#rust-colors');
+    assert.equal(await colors.textContent(), source, 'large Rust source remains exact text');
+    assert.equal(await colors.locator('[class^="tok-"]').count(), 0, 'large Rust source skips syntax spans');
+    assert.equal(await colors.locator('img').count(), 0, 'HTML-like Rust text does not create active elements');
+    assert.equal(await page.evaluate(() => window.injected), undefined, 'HTML-like Rust text cannot execute');
+    await page.locator('#rust-source').evaluate((editor) => editor.setSelectionRange(0, 0));
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await shot(page, 'oversized-rust-main-plain-text');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
   it('cancels a long generation and recovers', async () => {
     const { context, page, problems } = await openPlayground();
     await waitForOutput(page);
@@ -1365,14 +1513,14 @@ describe('playground', () => {
     await page.waitForSelector('#cancel:not([hidden])');
     assert.equal(await page.isDisabled('#generate'), true);
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() => document.getElementById('note').textContent.startsWith('Cancelled'));
+    await waitForDom(page, () => document.getElementById('note').textContent.startsWith('Cancelled'));
     assert.equal(await page.isVisible('#stale'), true, 'cancelling a new run marks the previous output stale');
     assert.equal(await page.isDisabled('#copy'), true, 'a cancelled run cannot leave an old copy target active');
     assert.equal(await page.isDisabled('#download'), true, 'a cancelled run cannot leave an old download target active');
     await waitForReady(page);
     await page.fill('#source', 'def awake() -> bool:\n    return True\n');
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn awake'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn awake'));
     assert.equal(await page.isHidden('#message'), true);
     assert.deepEqual(problems, []);
     await context.close();
@@ -1383,13 +1531,13 @@ describe('playground', () => {
     const page = await context.newPage();
     const problems = recordProblems(page);
     await page.goto(`${origin}/embed.html`);
-    await page.waitForFunction(() => window.messages.length > 0, null, { timeout: READY_TIMEOUT });
+    await waitForDom(page, () => window.messages.length > 0, null, { timeout: READY_TIMEOUT });
     const [message] = await page.evaluate(() => window.messages);
     const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
     assert.deepEqual(message, { type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build: config.build });
     const frame = page.frame({ url: new RegExp(ROUTE) });
     try {
-      await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+      await waitForDom(frame, () => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
     } catch (error) {
       const state = await frame.evaluate(() => ({
         status: document.getElementById('status').dataset.state,
@@ -1406,7 +1554,7 @@ describe('playground', () => {
     assert.equal(await frame.isHidden('.foot .about'), true);
     assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'light');
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    await frame.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await waitForDom(frame, () => document.documentElement.dataset.theme === 'dark');
     await page.screenshot({ path: join(evidence, 'embedded-dark.png') });
     assert.deepEqual(problems, []);
     await context.close();
@@ -1428,7 +1576,7 @@ describe('playground', () => {
 
     await page.goto(`${origin}/embed.html`);
     try {
-      await page.waitForFunction(() => window.messages.some((message) => message.type === 'wasm-demo-ready'), null, { timeout: READY_TIMEOUT });
+      await waitForDom(page, () => window.messages.some((message) => message.type === 'wasm-demo-ready'), null, { timeout: READY_TIMEOUT });
       const frame = page.frame({ url: new RegExp(ROUTE) });
       await intercepted;
       const [message] = await page.evaluate(() => window.messages);
@@ -1440,7 +1588,7 @@ describe('playground', () => {
       assert.equal(await frame.evaluate(() => document.getElementById('options').open), true, 'the shell responds while the worker request is held');
 
       releaseRequest();
-      await frame.waitForFunction(() => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+      await waitForDom(frame, () => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
       assert.match(await frame.textContent('#view'), /mod greeting/);
       assert.deepEqual(await page.evaluate(() => window.messages.map((item) => item.type)), ['wasm-demo-ready']);
       assert.deepEqual(problems, []);
@@ -1463,9 +1611,9 @@ describe('playground', () => {
     // A changed option generates again by itself.
     await page.click('#options summary');
     await page.uncheck('[data-option="generate_docs"]');
-    await page.waitForFunction(() => !document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
+    await waitForDom(page, () => !document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
     assert.equal(await page.textContent('#options-changed'), '2 changed');
-    await page.waitForFunction(() => new URLSearchParams(location.hash.slice(1)).get('opt')?.includes('no-generate_docs'));
+    await waitForDom(page, () => new URLSearchParams(location.hash.slice(1)).get('opt')?.includes('no-generate_docs'));
     const optionHash = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
     assert.equal(optionHash.example, 'orbit');
     assert.deepEqual(new Set(optionHash.opt.split(',')), new Set(['no-generate_docs', 'no-traverse_submodules']));
@@ -1480,7 +1628,7 @@ describe('playground', () => {
     await page.click('#files [data-path="src/bindings.rs"]');
     await page.click('#options summary');
     await page.click('#options-reset');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('/// Two-body orbits'));
     assert.equal(await page.textContent('#options-changed'), '', 'reset returns to generator defaults');
     assert.deepEqual(problems, []);
     await context.close();
@@ -1512,7 +1660,7 @@ describe('playground', () => {
     await shot(page, 'report');
     // The view stays when the code generates again.
     await page.selectOption('#example', 'palette');
-    await page.waitForFunction(() => document.getElementById('view').textContent.includes('palette'));
+    await waitForDom(page, () => document.getElementById('view').textContent.includes('palette'));
     assert.equal(await page.getAttribute('#view-report', 'aria-selected'), 'true');
     assert.deepEqual(problems, []);
     await context.close();
@@ -1524,8 +1672,8 @@ describe('playground', () => {
     await page.click('#view-crate');
     const source = await page.inputValue('#source');
     await page.fill('#source', `${source}\n\ndef extra(n: int) -> list[int]:\n    return list(range(n))\n`);
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn extra'));
-    await page.waitForFunction(() => {
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn extra'));
+    await waitForDom(page, () => {
       const hash = new URLSearchParams(location.hash.slice(1));
       return hash.get('name') === 'orbit' && hash.has('z') && hash.has('opt');
     });
@@ -1534,7 +1682,7 @@ describe('playground', () => {
     assert.equal(await page.inputValue('#example'), '', 'edited code is no longer the example');
     await page.fill('#source', `${await page.inputValue('#source')}def broken(:\n`);
     await page.waitForSelector('#stale:not([hidden])');
-    await page.waitForFunction(() => document.getElementById('message').textContent.startsWith('SyntaxError'));
+    await waitForDom(page, () => document.getElementById('message').textContent.startsWith('SyntaxError'));
     assert.match(await page.textContent('#code-text'), /pub fn extra/);
     assert.match(await page.textContent('#message'), /^SyntaxError/);
     assert.equal(await page.isDisabled('#copy'), true, 'copy cannot target stale bindings');
@@ -1546,7 +1694,7 @@ describe('playground', () => {
     await page.waitForTimeout(1500);
     assert.equal(await page.isVisible('#stale'), true);
     await page.click('#generate');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub fn later'));
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub fn later'));
     assert.equal(await page.isHidden('#stale'), true);
     assert.deepEqual(problems, []);
     await context.close();
@@ -1564,14 +1712,14 @@ describe('playground', () => {
     ]) {
       page.once('dialog', (dialog) => dialog.accept());
       await page.selectOption('#example', name);
-      await page.waitForFunction((module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
+      await waitForDom(page, (module) => document.getElementById('code-text').textContent.includes(`pub mod ${module} {`), name);
       assert.match(await page.textContent('#code-text'), expected, name);
       assert.equal(await page.inputValue('#source-module'), name);
     }
     // The greeting example turns call builders on, and says so.
     assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
     assert.match(await page.textContent('#note'), /call builders/);
-    await page.waitForFunction(() => location.hash.includes('example=greeting'));
+    await waitForDom(page, () => location.hash.includes('example=greeting'));
     const finalOptions = new URLSearchParams(page.url().split('#')[1]).get('opt').split(',').sort();
     assert.deepEqual(finalOptions, ['call_builders', 'no-traverse_submodules']);
     assert.deepEqual(problems, []);
@@ -1610,7 +1758,7 @@ describe('playground', () => {
       ['greeting', [/fn greet_builder/, /\.with_greeting\(…\)/, /\.call\(\)/]],
     ]) {
       await page.selectOption('#example', name);
-      await page.waitForFunction((module) => document.getElementById('view').textContent.includes(`mod ${module}`), name);
+      await waitForDom(page, (module) => document.getElementById('view').textContent.includes(`mod ${module}`), name);
       const text = await page.textContent('#view');
       for (const pattern of expected) assert.match(text, pattern, name);
     }
@@ -1642,7 +1790,7 @@ describe('playground', () => {
     await page.click('#view-crate');
     await page.click('#tab-package');
     await page.click('.chip[data-requirement="attrs"]');
-    await page.waitForFunction(() => document.getElementById('code-text').textContent.includes('pub mod attr'), null, {
+    await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub mod attr'), null, {
       timeout: READY_TIMEOUT,
     });
     assert.match(await page.textContent('#installed-title'), /^attrs \d+\.\d+\.\d+: modules to bind$/);

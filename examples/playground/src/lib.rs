@@ -104,19 +104,23 @@ impl Options {
 /// its size limit, the type-mapping analysis as JSON.
 type Generated = (String, String, Option<String>);
 
-/// Generates from one acquired source snapshot. If bounded analysis output is
-/// too large, ordinary generation reuses that snapshot without analysis.
+/// Generates bindings and optionally includes bounded type-mapping analysis.
 fn generate(
     options: &Options,
     source: impl FnOnce(Codegen) -> Result<Codegen, PyBindgenError>,
 ) -> PyResult<Generated> {
+    generate_with_analysis_limit(options, source, MAX_ANALYSIS_BYTES)
+}
+
+fn generate_with_analysis_limit(
+    options: &Options,
+    source: impl FnOnce(Codegen) -> Result<Codegen, PyBindgenError>,
+    max_analysis_bytes: usize,
+) -> PyResult<Generated> {
     let codegen = source(options.codegen(options.analysis)?).map_err(error)?;
     if options.analysis {
-        let limit = AnalysisOutputOptions::default().with_max_bytes(MAX_ANALYSIS_BYTES);
-        match codegen
-            .clone()
-            .generate_artifact_with_analysis_output(limit)
-        {
+        let limit = AnalysisOutputOptions::default().with_max_bytes(max_analysis_bytes);
+        match codegen.generate_artifact_with_analysis_output(limit) {
             Ok(output) => {
                 let generated = output.analyzed().generated();
                 let report = report_json(&generated.report)?;
@@ -126,7 +130,13 @@ fn generate(
                     Some(output.sidecar().as_ref().to_owned()),
                 ));
             }
-            Err(failure) if failure.kind() == AnalysisOutputFailureKind::ByteLimit => {}
+            Err(failure) if failure.kind() == AnalysisOutputFailureKind::ByteLimit => {
+                let generated = failure
+                    .generated_artifact()
+                    .expect("analysis byte-limit failures retain generated bindings");
+                let report = report_json(&generated.report)?;
+                return Ok((generated.artifact.as_ref().to_owned(), report, None));
+            }
             Err(failure) => return Err(PyRuntimeError::new_err(failure.to_string())),
         }
     }
@@ -212,4 +222,52 @@ fn pyo3_bindgen_playground(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_modules, m)?)?;
     m.add_function(wrap_pyfunction!(generate_source, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysis_overflow_executes_pasted_source_once() {
+        pyo3::Python::initialize();
+        let counter_path = std::env::temp_dir().join(format!(
+            "pyo3-bindgen-playground-source-exec-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock should be after the Unix epoch")
+                .as_nanos(),
+        ));
+        let _ = std::fs::remove_file(&counter_path);
+        let counter_literal = serde_json::to_string(&counter_path.to_string_lossy())
+            .expect("temporary path should serialize as a Python string");
+
+        let generated = generate_with_analysis_limit(
+            &Options {
+                analysis: true,
+                ..Options::default()
+            },
+            |codegen| {
+                codegen.module_from_str(
+                    &format!(
+                        "with open({counter_literal}, 'a', encoding='ascii') as counter_file: counter_file.write('x')\ndef value() -> int: return 1\n"
+                    ),
+                    "playground_overflow_regression",
+                )
+            },
+            0,
+        )
+        .expect("generation should fall back when analysis exceeds its byte limit");
+
+        assert!(generated.0.contains("pub fn value"));
+        let report: serde_json::Value = serde_json::from_str(&generated.1)
+            .expect("fallback should retain its generation report");
+        assert_eq!(report["complete"], true);
+        assert!(generated.2.is_none());
+        let executions =
+            std::fs::read(&counter_path).expect("source execution counter file should exist");
+        std::fs::remove_file(&counter_path).expect("counter file should be removed");
+        assert_eq!(executions, b"x");
+    }
 }

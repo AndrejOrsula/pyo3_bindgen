@@ -53,7 +53,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
       - name: Enforce public main Pages source
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy }}
@@ -74,9 +74,14 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      - name: Test playground build output guard
+        run: python -m unittest discover -s examples/playground/tests -p 'test_build_output.py'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+      - name: Test compiler runtime streaming
+        working-directory: examples/playground
+        run: npm run test:compiler-runtime
 
       - name: Build the native CLI for comparison
         env:
@@ -119,6 +124,19 @@ jobs:
           PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
           PLAYGROUND_EVIDENCE: ${{ env.PLAYGROUND_WORK }}/evidence
         run: npm run test:ui
+      - name: Test the Rust runner in a browser
+        working-directory: examples/playground
+        env:
+          PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
+          PLAYGROUND_REQUIRE_COMPILER: "1"
+        run: npm run test:runner
+      - name: Test Rust runner state in a browser
+        working-directory: examples/playground
+        env:
+          PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground
+          PLAYGROUND_REQUIRE_COMPILER: "1"
+          PLAYGROUND_EVIDENCE: ${{ env.PLAYGROUND_WORK }}/evidence
+        run: npm run test:runner-state
       - name: Test the curated page in a browser
         working-directory: examples/playground
         env:

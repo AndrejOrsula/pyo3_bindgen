@@ -46,6 +46,12 @@ Supported conditional guards are static booleans, `typing.TYPE_CHECKING`,
 `sys.version_info` comparisons, `sys.platform` comparisons, and Boolean combinations
 of supported guards. Selection uses the required target profile. Unknown
 conditions produce diagnostics; neither branch is guessed or executed.
+String literals in supported guards use the same checked Python string decoding
+as retained annotation strings. Unsupported literal forms produce a diagnostic;
+raw escape spelling must not silently select a different branch.
+Conflicting class declarations across method and property/attribute categories
+must be diagnosed. Partial production must still return a valid IR graph with
+no duplicate definition path; it must not invent dispatch for an ambiguous name.
 Annotations may use the existing IR grammar. Unsupported typing, decorators,
 dynamic exports, nested classes, and syntax outside this subset remain visible
 as stable diagnostics rather than silently pretending full representation.

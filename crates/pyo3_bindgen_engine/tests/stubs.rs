@@ -307,6 +307,153 @@ fn profiles_choose_version_platform_and_type_checking_branches_without_guessing_
 }
 
 #[test]
+fn platform_guard_decodes_checked_python_string_literals() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_escaped_platform_guard").unwrap();
+    fs::write(
+        temp.path().join("escaped_platform.pyi"),
+        r#"if sys.platform == 'lin\x75x':
+    def selected() -> int: ...
+else:
+    def selected() -> str: ...
+if sys.platform == r"""linux""":
+    def raw() -> int: ...
+else:
+    def raw() -> str: ...
+if sys.platform == u"linux":
+    def unicode_prefix() -> int: ...
+else:
+    def unicode_prefix() -> str: ...
+"#,
+    )
+    .unwrap();
+
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("escaped_platform"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let functions = &module(output.schema(), "escaped_platform").functions;
+    assert_eq!(functions.len(), 3);
+    assert!(
+        functions
+            .iter()
+            .all(|function| function.return_type == "int")
+    );
+    assert!(
+        functions
+            .iter()
+            .any(|function| function.name == "escaped_platform.selected")
+    );
+    assert!(
+        functions
+            .iter()
+            .any(|function| function.name == "escaped_platform.raw")
+    );
+    assert!(
+        functions
+            .iter()
+            .any(|function| function.name == "escaped_platform.unicode_prefix")
+    );
+}
+
+#[test]
+fn class_method_property_collisions_are_omitted_from_partial_ir() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_method_property_collision").unwrap();
+    fs::write(
+        temp.path().join("collisions.pyi"),
+        r##"from typing import overload
+
+class PropertyThenMethod:
+    @property
+    def value(self) -> int: ...
+    def value(self) -> str: ...
+
+class MethodThenProperty:
+    def value(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+
+class AttributeThenMethod:
+    value: int
+    def value(self) -> str: ...
+
+class MethodThenAttribute:
+    def value(self) -> str: ...
+    value: int
+
+class Supported:
+    @property
+    def writable(self) -> int: ...
+    @writable.setter
+    def writable(self, value: int) -> None: ...
+    @overload
+    def lookup(self, value: int) -> int: ...
+    @overload
+    def lookup(self, value: str) -> str: ...
+"##,
+    )
+    .unwrap();
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name("collisions");
+    assert!(matches!(
+        produce_stubs(options.clone()),
+        Err(StubFailure::Incomplete(_))
+    ));
+
+    let partial = produce_stubs(options.allow_partial(true)).unwrap();
+    assert!(!partial.complete());
+    assert_eq!(
+        partial
+            .diagnostics()
+            .iter()
+            .filter(|item| item.code() == "class_member_collision")
+            .count(),
+        4,
+        "diagnostics: {:?}",
+        partial.diagnostics()
+    );
+    let schema_module = module(partial.schema(), "collisions");
+    for class_name in [
+        "PropertyThenMethod",
+        "MethodThenProperty",
+        "AttributeThenMethod",
+        "MethodThenAttribute",
+    ] {
+        let class = schema_module
+            .classes
+            .iter()
+            .find(|item| item.name == format!("collisions.{class_name}"))
+            .unwrap();
+        let conflicting_method = format!("collisions.{class_name}.value");
+        assert!(
+            !class
+                .methods
+                .iter()
+                .any(|item| item.name == conflicting_method)
+        );
+        assert!(!class.properties.iter().any(|item| item.name == "value"));
+    }
+    let supported = schema_module
+        .classes
+        .iter()
+        .find(|item| item.name == "collisions.Supported")
+        .unwrap();
+    assert!(supported.properties.iter().any(|item| {
+        item.name == "writable" && !item.readonly && item.setter_type.as_deref() == Some("int")
+    }));
+    assert_eq!(partial.overloads().len(), 1);
+    assert_eq!(partial.overloads()[0].path(), "collisions.Supported.lookup");
+    Codegen::default()
+        .modules_from_ir(partial.schema().clone())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+}
+
+#[test]
 fn conditional_imports_acquire_only_the_selected_platform_branch() {
     for (platform, expected_path, excluded_path, selected_module) in [
         (

@@ -83,6 +83,13 @@ fn sidecar_byte_limit_is_inclusive_and_counts_the_final_newline() {
             .unwrap_err();
         assert_eq!(failure.kind(), AnalysisOutputFailureKind::ByteLimit);
         assert_eq!(failure.code(), "analysis_byte_limit_exceeded");
+        let retained = failure.generated_artifact().unwrap();
+        assert_eq!(
+            retained.artifact.bytes(),
+            output.analyzed().generated().artifact.bytes()
+        );
+        assert_eq!(retained.report, output.analyzed().generated().report);
+        assert_eq!(failure.report(), &retained.report);
         let exceeded = failure.byte_limit_exceeded().unwrap();
         assert_eq!(exceeded.limit(), limit);
         assert!(exceeded.observed() > limit as u128);
@@ -128,6 +135,7 @@ fn accepted_precision_is_serialized_and_rejection_precedes_byte_limit() {
     assert_eq!(failure.code(), "precision_limit_exceeded");
     assert!(failure.precision_failure().is_some());
     assert!(failure.byte_limit_exceeded().is_none());
+    assert!(failure.generated_artifact().is_none());
 }
 
 #[test]
@@ -313,4 +321,40 @@ fn delivery_limits_do_not_replace_rust_limits_or_generation_errors() {
         matches!(rejected.generation_error(), Some(PyBindgenError::ResourceLimitExceeded(error)) if error.kind == ResourceKind::OutputBytes)
     );
     assert!(rejected.byte_limit_exceeded().is_none());
+    assert!(rejected.generated_artifact().is_none());
+}
+
+#[cfg(not(any(PyPy, GraalPy)))]
+#[test]
+fn byte_limited_analysis_retains_artifact_without_reexecuting_live_source() {
+    use pyo3::prelude::*;
+
+    const PROBE: &str = "_pyo3_bindgen_analysis_output_source_count";
+    Python::initialize();
+    Python::attach(|py| {
+        let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+        let _ = modules.call_method1("pop", (PROBE, py.None()));
+        let source = format!(
+            "import sys\nsys.modules['{PROBE}'] = sys.modules.get('{PROBE}', 0) + 1\ndef answer(value: int) -> int: return value\n"
+        );
+        let codegen = Codegen::new(pyo3_bindgen_engine::Config::default())
+            .with_analysis()
+            .unwrap()
+            .module_from_str(&source, "analysis_output_source_count")
+            .unwrap();
+        let failure = codegen
+            .generate_artifact_with_analysis_output(
+                AnalysisOutputOptions::default().with_max_bytes(0),
+            )
+            .unwrap_err();
+
+        assert_eq!(failure.kind(), AnalysisOutputFailureKind::ByteLimit);
+        assert_eq!(
+            failure.generated_artifact().unwrap().report,
+            *failure.report()
+        );
+        let count: usize = modules.get_item(PROBE).unwrap().extract().unwrap();
+        assert_eq!(count, 1);
+        let _ = modules.call_method1("pop", (PROBE, py.None()));
+    });
 }

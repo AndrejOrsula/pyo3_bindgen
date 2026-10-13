@@ -88,8 +88,9 @@ pub struct Config {
     /// Flag that determines whether to generate code for module and class properties.
     #[builder(default = true)]
     pub generate_properties: bool,
-    /// Flag that determines whether to documentation for the generate code.
-    /// The documentation is based on Python docstrings.
+    /// Whether to include available Python or IR docstrings in generated Rust documentation.
+    /// Live capture also uses this flag to retain or omit docstrings in its schema.
+    /// Replay independently selects whether retained docstrings appear in generated Rust.
     #[builder(default = true)]
     pub generate_docs: bool,
     /// Flag that determines whether to embed lightweight provenance metadata in generated modules.

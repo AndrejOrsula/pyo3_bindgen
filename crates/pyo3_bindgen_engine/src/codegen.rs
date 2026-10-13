@@ -162,14 +162,18 @@ impl GenerationOptions {
         self.flag_enum_values
     }
 
-    /// Enable checked wrappers for open integer and string enum values.
+    /// Enable checked wrappers for open integer and external-IR string enum values.
+    ///
+    /// Live `StrEnum` declarations retain class identity and use the ordinary fallback.
     #[must_use]
     pub const fn with_open_enum_values(mut self, enabled: bool) -> Self {
         self.open_enum_values = enabled;
         self
     }
 
-    /// Whether open integer and string enum values use checked wrappers.
+    /// Whether supported open integer and external-IR string enum values use checked wrappers.
+    ///
+    /// Live `StrEnum` declarations retain class identity and use the ordinary fallback.
     pub const fn open_enum_values(&self) -> bool {
         self.open_enum_values
     }
@@ -2459,10 +2463,13 @@ impl Codegen {
                         Ok(sidecar) => emitted.analysis_output = Some(sidecar),
                         Err(SerializationFailure::Generation(error)) => return Err(error),
                         Err(SerializationFailure::ByteLimit(error)) => {
-                            let failure = AnalysisOutputFailure::byte_limit(
-                                emitted.generated.report.clone(),
-                                error,
-                            );
+                            let work = emitted.work();
+                            let generated = crate::GeneratedArtifact {
+                                artifact: emitted.artifact,
+                                report: emitted.generated.report,
+                                work,
+                            };
+                            let failure = AnalysisOutputFailure::byte_limit(generated, error);
                             let error = PyBindgenError::CodegenError(failure.to_string());
                             budget.checkpoint_wall(ResourcePhase::Emission)?;
                             budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;

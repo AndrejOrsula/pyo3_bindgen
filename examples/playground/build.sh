@@ -6,11 +6,12 @@
 # Builds the curated examples with the native CLI, then compiles pyo3_bindgen
 # for Pyodide and copies both pages into OUTPUT_DIR (default:
 # examples/playground/target/site). Needs Python 3.14.2 (set PYTHON to choose
-# it), rustup and network access for the Pyodide cross-build environment.
+# it), rustup, Node.js from Emscripten, and network access for pinned assets.
 set -euo pipefail
 
 PYODIDE_VERSION="314.0.7"
 PYODIDE_BUILD_VERSION="0.39.1"
+PLAYGROUND_COMPILER_CACHE="${PLAYGROUND_COMPILER_CACHE:-${TMPDIR:-/tmp}/pyo3-bindgen-compiler-cache}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/../.." && pwd)"
@@ -18,14 +19,17 @@ output="${1:-${here}/target/site}"
 python="${PYTHON:-python3.14}"
 native_cli="${PLAYGROUND_NATIVE_CLI:-}"
 
-# The output is replaced, so it must be new, empty, or an earlier build: a
-# playground.json naming its Pyodide beside the page and its wheels.
-earlier_build() {
-    [[ -f "$1/playground.json" && -f "$1/index.html" && -d "$1/wheels" ]] &&
-    grep -q '"pyodide_url"' "$1/playground.json"
+# Validate before expensive generation so malformed or user-owned output is
+# rejected without doing the build work. Revalidate immediately before removal
+# in case anything changed while the build was running.
+validate_output() {
+    "${python}" "${here}/validate-build-output.py" "$1"
 }
-if [[ -e "${output}" && -n "$(ls -A "${output}")" ]] && ! earlier_build "${output}"; then
-    echo "refusing to replace ${output}: it is not empty and holds no earlier playground build" >&2
+if [[ -L "${output}" ]]; then
+    echo "refusing to replace ${output}: output directory is a symlink" >&2
+    exit 1
+elif [[ -e "${output}" ]] && ! validate_output "${output}"; then
+    echo "refusing to replace ${output}: use a fresh build output, then carry forward Pages notices during delivery" >&2
     exit 1
 fi
 
@@ -60,6 +64,10 @@ emsdk="$(pyodide config get emsdk_dir)"
 # shellcheck source=/dev/null
 source "${emsdk}/emsdk_env.sh" >/dev/null 2>&1
 
+# The compiler assets use a private Rust 1.93.0 toolchain and the same
+# Emscripten environment. The builder verifies every cached/downloaded input.
+"${python}" "${here}/build-compiler.py" --output "${work}/compiler" --cache-dir "${PLAYGROUND_COMPILER_CACHE}"
+
 toolchain="$(pyodide config get rust_toolchain)"
 rustup toolchain install "${toolchain}" --profile minimal --target wasm32-unknown-emscripten
 export RUSTUP_TOOLCHAIN="${toolchain}"
@@ -90,13 +98,22 @@ fi
 [[ -z "$(git -C "${repo}" status --porcelain)" ]] || revision="${revision}-dirty"
 generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "${repo}/Cargo.toml")"
 
-rm -rf "${output}"
-mkdir -p "${output}/wheels" "${output}/examples" "${output}/curated"
-cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,highlight.js,overview.js,examples.js,playground.py} "${output}/"
+compiler_download_bytes="$("${python}" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["download_bytes"])' "${work}/compiler/manifest.json")"
+
+if [[ -e "${output}" || -L "${output}" ]]; then
+    if [[ -L "${output}" ]] || ! validate_output "${output}"; then
+        echo "refusing to replace ${output}: output changed during the build; use a fresh build output, then carry forward Pages notices during delivery" >&2
+        exit 1
+    fi
+    rm -rf "${output}"
+fi
+mkdir -p "${output}/wheels" "${output}/examples" "${output}/curated" "${output}/compiler"
+cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,compiler.js,compiler-worker.js,highlight.js,overview.js,examples.js,playground.py} "${output}/"
 cp "${here}"/site/examples/*.py "${output}/examples/"
 cp "${here}"/site/curated/{index.html,style.css,app.js} "${output}/curated/"
 cp "${work}/curated/examples.json" "${output}/curated/"
 cp -R "${work}/curated/archives" "${output}/curated/"
+cp -R "${work}/compiler/." "${output}/compiler/"
 cp "${wheels[0]}" "${output}/wheels/${wheel}"
 cat >"${output}/playground.json" <<EOF
 {
@@ -105,6 +122,8 @@ cat >"${output}/playground.json" <<EOF
   "generator_revision": "${generator_revision}",
   "pyodide": "${PYODIDE_VERSION}",
   "pyodide_url": "https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/",
+  "compiler": "compiler/manifest.json",
+  "compiler_download_bytes": ${compiler_download_bytes},
   "wheel": "wheels/${wheel}"
 }
 EOF

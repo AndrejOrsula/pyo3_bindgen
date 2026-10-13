@@ -91,6 +91,8 @@ impl Default for StubLimits {
 
 impl StubLimits {
     /// Set the maximum number of distinct `.pyi` files acquired.
+    /// This also independently caps explicit source roots. Root handles do not count as
+    /// acquired files.
     #[must_use]
     pub fn with_max_files(mut self, limit: usize) -> Self {
         self.max_files = limit;

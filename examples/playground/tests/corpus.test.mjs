@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -26,7 +26,8 @@ const scratch = mkdtempSync(join(tmpdir(), 'pyo3-bindgen-playground-'));
 const catalogFile = existsSync(join(site, 'examples.js'))
   ? join(site, 'examples.js')
   : join(here, '..', 'site', 'examples.js');
-const { DEFAULT_EXAMPLE, EXAMPLES } = await import(pathToFileURL(catalogFile).href);
+const { DEFAULT_EXAMPLE, EXAMPLES, selectStarterBody } = await import(pathToFileURL(catalogFile).href);
+const defaultsFromGenerator = () => toJs(playground.default_options());
 
 let pyodide;
 let playground;
@@ -52,8 +53,10 @@ function generateModules(modules, options = {}) {
   return toJs(playground.generate_modules(pyodide.toPy(modules), pyodide.toPy(options)));
 }
 
-function generateSource(source, module, options = {}) {
-  return toJs(playground.generate_source(source, module, pyodide.toPy(options)));
+function generateSource(source, module, options = {}, mainBody = null) {
+  const values = [source, module, pyodide.toPy(options)];
+  if (mainBody !== null) values.push(mainBody);
+  return toJs(playground.generate_source(...values));
 }
 
 // The worker shows the line of a Python error that names it; check the same text.
@@ -280,6 +283,57 @@ describe('interactive example experiments', () => {
     assert.match(generated.orbit, /pub fn low_earth_orbit</);
     assert.match(generated.orbit, /altitude: f64/);
     assert.match(generated.orbit, /PyResult<Orbit>/);
+  });
+
+  it('generates useful starters only for exact catalog source and option snapshots', () => {
+    const defaults = defaultsFromGenerator();
+    for (const [name, entry] of Object.entries(EXAMPLES)) {
+      const base = example(name);
+      const options = { ...defaults, ...entry.options };
+      for (const source of [base, experiment(name)]) {
+        const mainBody = selectStarterBody(source, name, options, defaults, base);
+        assert.equal(typeof mainBody, 'string', `${name} exact catalog source selects a starter`);
+        assert.match(mainBody, new RegExp(`${name}::`), `${name} starter calls its generated binding`);
+        assert.match(mainBody, /assert(?:_eq|!)/, `${name} starter checks a result`);
+        assert.match(mainBody, /println!\(/, `${name} starter prints a result`);
+
+        const result = generateSource(source, name, options, mainBody);
+        assert.equal(result.files[`${name}.py`], source, `${name} source is the generated crate input`);
+        assert.match(result.files['src/main.rs'], new RegExp(`${name}::`), `${name} main calls its binding`);
+        assert.match(result.files['src/main.rs'], /assert(?:_eq|!)/, `${name} main checks a result`);
+        assert.match(result.files['src/main.rs'], /println!\(/, `${name} main prints a result`);
+        assert.match(result.files['src/main.rs'], new RegExp(`${name}::pyo3_embed_python_source_code\\(py\\)\\?;`));
+        assert.match(result.files['README.md'], new RegExp(`\\b${name}\\.py\\b`), `${name} README names the source file`);
+        assert.equal(
+          selectStarterBody(source, name, { ...options, analysis: true, max_output_bytes: 1024 }, defaults, base),
+          mainBody,
+          `${name} page-only options do not change starter identity`,
+        );
+
+        const changedOptions = { ...options, call_builders: !options.call_builders };
+        assert.equal(selectStarterBody(source, name, changedOptions, defaults, base), null, `${name} changed option falls back`);
+        const genericOptions = pyodide.toPy(changedOptions);
+        const fallback = toJs(playground.generate_source(source, name, genericOptions));
+        assert.equal(fallback.files['src/main.rs'], generateSource(source, name, changedOptions).files['src/main.rs'], `${name} fallback matches ordinary generic generation`);
+        assert.match(fallback.files['src/main.rs'], /pyo3_embed_python_source_code\(py\)\?;/, `${name} fallback still loads its source`);
+        assert.doesNotMatch(fallback.files['src/main.rs'], /assert(?:_eq|!)|println!\("(?:Greeting|Shapes|Palette|Inventory|Orbit)/,
+          `${name} fallback has no calls or outputs from the selected starter`);
+
+        const editedSource = `${source}\n# visitor edit\n`;
+        assert.equal(selectStarterBody(editedSource, name, options, defaults, base), null, `${name} edited source falls back`);
+        assert.equal(selectStarterBody(source, `renamed_${name}`, options, defaults, base), null, `${name} renamed module falls back`);
+        const changedFamily = { ...options, generate_classes: false };
+        assert.equal(selectStarterBody(source, name, changedFamily, defaults, base), null, `${name} changed class option falls back`);
+        const blocked = { ...options, blocklist_names: [entry.experiment.item] };
+        assert.equal(selectStarterBody(source, name, blocked, defaults, base), null, `${name} changed blocklist falls back`);
+
+        const archiveName = `${name}_starter`;
+        const archive = toJs(playground.crate_zip(pyodide.toPy(result.files), archiveName));
+        const folder = unzip(archive, archiveName);
+        assert.equal(readFileSync(join(folder, 'src', 'main.rs'), 'utf8'), result.files['src/main.rs'], `${name} archive keeps the visible starter`);
+        assert.equal(readFileSync(join(folder, `${name}.py`), 'utf8'), source, `${name} archive keeps the matching Python source`);
+      }
+    }
   });
 
   it('treats pasted text as Python source, never JavaScript', () => {
@@ -548,23 +602,45 @@ describe('incomplete and over limit', () => {
       (_, index) => `def f${index}(value: int) -> int: return value`,
     ).join('\n');
     const source = `import sys, types\nprobe = sys.modules.setdefault('${probe}', types.SimpleNamespace(runs=0))\nprobe.runs += 1\n${functions}\n`;
+    const runs = () => pyodide.runPython(`sys.modules['${probe}'].runs`);
+    const withoutOperationId = ({ operation_id, ...report }) => report;
 
-    const analyzedFallback = generateSource(source, 'analysis_overflow_probe', {
-      analysis: true,
-      generate_docs: false,
-    });
-    assert.equal(analyzedFallback.analysis, undefined);
-    assert.ok(analyzedFallback.code.length > 0);
-    assert.equal(pyodide.runPython(`sys.modules['${probe}'].runs`), 1);
+    try {
+      const analyzedFallback = generateSource(source, 'analysis_overflow_probe', {
+        analysis: true,
+        generate_docs: false,
+      });
+      assert.equal(analyzedFallback.analysis, undefined);
+      assert.ok(analyzedFallback.code.length > 0);
+      assert.equal(runs(), 1, 'the oversized-analysis request executes pasted source once');
+      assert.match(analyzedFallback.report.operation_id, /^op:fnv1a64:[0-9a-f]{16}$/);
 
-    pyodide.runPython(`sys.modules['${probe}'].runs = 0`);
-    const ordinary = generateSource(source, 'analysis_overflow_probe', {
-      generate_docs: false,
-    });
-    assert.equal(pyodide.runPython(`sys.modules['${probe}'].runs`), 1);
-    assert.equal(analyzedFallback.code, ordinary.code);
-    assert.deepEqual(analyzedFallback.report, ordinary.report);
-    pyodide.runPython(`sys.modules.pop('${probe}')`);
+      pyodide.runPython(`sys.modules['${probe}'].runs = 0`);
+      const ordinary = generateSource(source, 'analysis_overflow_probe', {
+        generate_docs: false,
+      });
+      assert.equal(runs(), 1, 'ordinary generation executes pasted source once after counter reset');
+      assert.match(ordinary.report.operation_id, /^op:fnv1a64:[0-9a-f]{16}$/);
+      assert.notEqual(analyzedFallback.report.operation_id, ordinary.report.operation_id);
+      assert.equal(analyzedFallback.code, ordinary.code);
+      assert.deepEqual(
+        withoutOperationId(analyzedFallback.report),
+        withoutOperationId(ordinary.report),
+        'all report fields other than the operation identity match',
+      );
+
+      pyodide.runPython(`sys.modules['${probe}'].runs = 0`);
+      const repeatedFallback = generateSource(source, 'analysis_overflow_probe', {
+        analysis: true,
+        generate_docs: false,
+      });
+      assert.equal(runs(), 1, 'a repeated oversized-analysis request executes pasted source once');
+      assert.equal(repeatedFallback.code, analyzedFallback.code);
+      assert.equal(repeatedFallback.report.operation_id, analyzedFallback.report.operation_id);
+      assert.deepEqual(repeatedFallback.report, analyzedFallback.report);
+    } finally {
+      pyodide.runPython(`sys.modules.pop('${probe}', None)`);
+    }
   });
 
   it('rejects a limit above the playground policy', () => {
@@ -648,38 +724,37 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
     });
   }
 
-  it('compiles every interactive experiment and runs the new list function', () => {
-    const names = Object.keys(EXAMPLES);
-    const results = Object.fromEntries(names.map((name) => [
-      name,
-      generateSource(experiment(name), name, EXAMPLES[name].options),
-    ]));
-    const folder = join(scratch, 'interactive-experiments');
-    mkdirSync(join(folder, 'src'), { recursive: true });
-    writeFileSync(join(folder, 'Cargo.toml'), results.greeting.files['Cargo.toml']);
-    writeFileSync(join(folder, 'src', 'bindings.rs'), names.map((name) => results[name].code).join('\n'));
-    writeFileSync(join(folder, 'src', 'main.rs'), [
-      'include!("bindings.rs");',
-      'fn main() -> pyo3::PyResult<()> {',
-      '    pyo3::Python::attach(|py| {',
-      ...names.map((name) => `        ${name}::pyo3_embed_python_source_code(py)?;`),
-      '        let names = [String::from("Ada"), String::from("Grace")];',
-      '        assert_eq!(',
-      '            greeting::greet_many(py, &names)?,',
-      '            [String::from("Hello, Ada!"), String::from("Hello, Grace!")],',
-      '        );',
-      '        println!("interactive experiments ready");',
-      '        Ok(())',
-      '    })',
-      '}',
-      '',
-    ].join('\n'));
-    const run = spawnSync('cargo', ['run', '--quiet', '--manifest-path', join(folder, 'Cargo.toml')], {
-      env: { ...process.env, CARGO_TARGET_DIR: join(scratch, 'target-interactive'), PYTHONPATH: fixtures },
-      encoding: 'utf8',
-    });
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout, 'interactive experiments ready\n');
+  it('compiles and runs all five default and guided starter programs', () => {
+    const defaults = defaultsFromGenerator();
+    const expected = {
+      greeting: ['greeting: Hello, Ada!\n', 'greeting: Hello, Ada! | Hello, Grace!\n'],
+      shapes: ['shapes: Circle with area 12.57\n', 'shapes: Rectangle with area 12.00\n'],
+      palette: ['palette: yellow\n', 'palette: warm\n'],
+      inventory: ['inventory: 6.50 total\n', 'inventory: apple, tea (total 24.50)\n'],
+      orbit: ['orbit: apoapsis 7448100 m; period 5545 s\n', 'orbit: LEO apoapsis 6771000 m; period 5545 s\n'],
+    };
+    const env = { ...process.env, CARGO_TARGET_DIR: join(scratch, 'target-starters'), PYTHONPATH: fixtures };
+    delete env.LD_PRELOAD;
+
+    for (const [name, entry] of Object.entries(EXAMPLES)) {
+      const base = example(name);
+      const options = { ...defaults, ...entry.options };
+      for (const [kind, source, output] of [
+        ['default', base, expected[name][0]],
+        ['experiment', experiment(name), expected[name][1]],
+      ]) {
+        const mainBody = selectStarterBody(source, name, options, defaults, base);
+        assert.equal(typeof mainBody, 'string', `${name} ${kind} selects a catalog body`);
+        const result = generateSource(source, name, options, mainBody);
+        const crate = `${name}_${kind}_bindings`;
+        const folder = unzip(toJs(playground.crate_zip(pyodide.toPy(result.files), crate)), crate);
+        assert.equal(readFileSync(join(folder, 'src', 'main.rs'), 'utf8'), result.files['src/main.rs']);
+        assert.equal(readFileSync(join(folder, `${name}.py`), 'utf8'), source);
+        const run = spawnSync('cargo', ['run', '--quiet'], { cwd: folder, env, encoding: 'utf8' });
+        assert.equal(run.status, 0, `${name} ${kind}: ${run.stderr}`);
+        assert.equal(run.stdout, output, `${name} ${kind} binding output`);
+      }
+    }
   });
 
   // The README's build script, with this checkout's generator in place of the

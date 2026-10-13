@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Validate that a playground build output is safe for replacement."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path, PurePosixPath
+
+
+ROOT_FILES = {
+    "app.js",
+    "compiler-worker.js",
+    "compiler.js",
+    "examples.js",
+    "highlight.js",
+    "index.html",
+    "overview.js",
+    "playground.json",
+    "playground.py",
+    "style.css",
+    "theme.js",
+    "worker.js",
+}
+PAGE_EXAMPLES = {"greeting.py", "inventory.py", "orbit.py", "palette.py", "shapes.py"}
+CURATED_FILES = {"app.js", "examples.json", "index.html", "style.css"}
+CURATED_IDS = {"greeting", "palette", "shapes"}
+
+
+class InvalidBuild(ValueError):
+    pass
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise InvalidBuild(message)
+
+
+def regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def regular_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def entries(path: Path) -> set[str]:
+    return {item.name for item in path.iterdir()}
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def validate_compiler(
+    root: Path, expected_download_bytes: object, expected_pyodide: str
+) -> None:
+    compiler = root / "compiler"
+    require(regular_dir(compiler), "compiler must be a real directory")
+    sums_path = compiler / "BUILD_TREE.sha256"
+    require(regular_file(sums_path), "compiler build tree checksum is missing")
+    declared: dict[str, str] = {}
+    declared_dirs: set[str] = set()
+    try:
+        lines = sums_path.read_text(encoding="ascii").splitlines()
+        for line in lines:
+            match = re.fullmatch(r"([0-9a-f]{64})  ([^\s]+)", line)
+            require(match is not None, "compiler build tree checksum is malformed")
+            digest, relative = match.groups()
+            path = PurePosixPath(relative)
+            require(
+                not path.is_absolute()
+                and ".." not in path.parts
+                and "\\" not in relative
+                and path.as_posix() == relative
+                and relative != "BUILD_TREE.sha256",
+                "unsafe compiler checksum path",
+            )
+            require(relative not in declared, "duplicate compiler checksum path")
+            declared[relative] = digest
+            declared_dirs.update(
+                parent.as_posix() for parent in path.parents if parent.as_posix() != "."
+            )
+    except (OSError, UnicodeError) as error:
+        raise InvalidBuild("compiler build tree checksum is unreadable") from error
+    require(bool(declared), "compiler build tree checksum is empty")
+
+    actual: set[str] = set()
+    actual_dirs: set[str] = set()
+    for path in compiler.rglob("*"):
+        require(
+            not path.is_symlink(),
+            f"symlink in compiler output: {path.relative_to(compiler)}",
+        )
+        if path.is_file():
+            actual.add(path.relative_to(compiler).as_posix())
+        else:
+            require(
+                path.is_dir(),
+                f"non-regular compiler entry: {path.relative_to(compiler)}",
+            )
+            actual_dirs.add(path.relative_to(compiler).as_posix())
+    require(
+        actual == set(declared) | {"BUILD_TREE.sha256"},
+        "compiler output has missing or unrecognized files",
+    )
+    require(
+        actual_dirs == declared_dirs, "compiler output has unrecognized directories"
+    )
+    for relative, expected in declared.items():
+        path = compiler.joinpath(*PurePosixPath(relative).parts)
+        require(
+            regular_file(path),
+            f"compiler checksum target is not a regular file: {relative}",
+        )
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        require(
+            digest == expected,
+            f"compiler file does not match its build checksum: {relative}",
+        )
+
+    try:
+        manifest = json.loads(
+            (compiler / "manifest.json").read_text(encoding="utf-8"),
+            object_pairs_hook=unique_object,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise InvalidBuild("compiler manifest is malformed") from error
+    require(
+        isinstance(manifest, dict),
+        "compiler manifest is invalid",
+    )
+    require(
+        manifest.get("download_bytes") == expected_download_bytes,
+        "compiler byte total does not match site metadata",
+    )
+    require(
+        manifest.get("pyodide_version") == expected_pyodide,
+        "compiler Pyodide version does not match site metadata",
+    )
+
+
+def validate_curated(root: Path) -> None:
+    curated = root / "curated"
+    require(regular_dir(curated), "curated must be a real directory")
+    require(
+        entries(curated) == CURATED_FILES | {"archives"},
+        "curated output has unrecognized entries",
+    )
+    for name in CURATED_FILES:
+        path = curated / name
+        require(
+            regular_file(path) and path.stat().st_size > 0,
+            f"curated entry is not a nonempty regular file: {name}",
+        )
+    archives = curated / "archives"
+    require(regular_dir(archives), "curated archives must be a real directory")
+    try:
+        manifest = json.loads(
+            (curated / "examples.json").read_text(encoding="utf-8"),
+            object_pairs_hook=unique_object,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise InvalidBuild("curated examples manifest is malformed") from error
+    examples = manifest.get("examples") if isinstance(manifest, dict) else None
+    require(isinstance(examples, list), "curated examples manifest schema is invalid")
+    ids: set[str] = set()
+    for item in examples:
+        require(isinstance(item, dict), "curated example entry is malformed")
+        ident = item.get("id")
+        require(
+            isinstance(ident, str) and ident in CURATED_IDS and ident not in ids,
+            "curated example id is invalid",
+        )
+        ids.add(ident)
+        require(
+            item.get("archive") == f"archives/{ident}.zip",
+            "curated archive path is invalid",
+        )
+    require(ids == CURATED_IDS, "curated example set is incomplete")
+    require(
+        entries(archives) == {f"{ident}.zip" for ident in CURATED_IDS},
+        "curated archives have unrecognized entries",
+    )
+    for archive in archives.iterdir():
+        require(
+            regular_file(archive) and archive.stat().st_size > 0,
+            f"curated archive is not a nonempty regular file: {archive.name}",
+        )
+
+
+def validate(root: Path) -> bool:
+    require(not root.is_symlink(), "output directory is a symlink")
+    require(regular_dir(root), "output is not a real directory")
+    if not entries(root):
+        return False
+
+    allowed = ROOT_FILES | {"examples", "curated", "compiler", "wheels"}
+    require(entries(root) <= allowed, "output contains unrecognized entries")
+    require(entries(root) >= allowed, "playground output is incomplete")
+    for name in ROOT_FILES:
+        path = root / name
+        require(
+            regular_file(path) and path.stat().st_size > 0,
+            f"output entry is not a nonempty regular file: {name}",
+        )
+
+    try:
+        config = json.loads(
+            (root / "playground.json").read_text(encoding="utf-8"),
+            object_pairs_hook=unique_object,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise InvalidBuild("playground.json is malformed") from error
+    require(isinstance(config, dict), "playground.json must be an object")
+    require(
+        set(config)
+        == {
+            "build",
+            "generator",
+            "generator_revision",
+            "pyodide",
+            "pyodide_url",
+            "compiler",
+            "compiler_download_bytes",
+            "wheel",
+        },
+        "playground.json fields are invalid",
+    )
+    require(
+        isinstance(config["build"], str)
+        and re.fullmatch(r"[0-9a-f]{40}(?:-dirty)?", config["build"]) is not None,
+        "playground build revision is invalid",
+    )
+    require(
+        isinstance(config["generator"], str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", config["generator"]) is not None,
+        "generator version is invalid",
+    )
+    require(
+        config["generator_revision"] == ""
+        or (
+            isinstance(config["generator_revision"], str)
+            and re.fullmatch(r"[0-9a-f]{40}", config["generator_revision"]) is not None
+        ),
+        "generator revision is invalid",
+    )
+    pyodide = config["pyodide"]
+    require(
+        isinstance(pyodide, str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pyodide) is not None
+        and config["pyodide_url"]
+        == f"https://cdn.jsdelivr.net/pyodide/v{pyodide}/full/",
+        "Pyodide metadata is invalid",
+    )
+    require(
+        config["compiler"] == "compiler/manifest.json",
+        "compiler metadata path is invalid",
+    )
+    require(
+        type(config["compiler_download_bytes"]) is int
+        and config["compiler_download_bytes"] > 0,
+        "compiler byte total is invalid",
+    )
+    wheel = config["wheel"]
+    require(
+        isinstance(wheel, str)
+        and re.fullmatch(r"wheels/pyo3_bindgen_playground-[A-Za-z0-9._+-]+\.whl", wheel)
+        is not None,
+        "wheel path is invalid",
+    )
+
+    examples = root / "examples"
+    require(
+        regular_dir(examples) and entries(examples) == PAGE_EXAMPLES,
+        "page examples do not match the generated set",
+    )
+    require(
+        all(
+            regular_file(examples / name) and (examples / name).stat().st_size > 0
+            for name in PAGE_EXAMPLES
+        ),
+        "page examples contain non-regular or empty files",
+    )
+    wheels = root / "wheels"
+    require(
+        regular_dir(wheels) and entries(wheels) == {Path(wheel).name},
+        "wheel output does not match playground.json",
+    )
+    require(
+        regular_file(root / wheel) and (root / wheel).stat().st_size > 0,
+        "playground wheel is not a nonempty regular file",
+    )
+
+    validate_curated(root)
+    validate_compiler(root, config["compiler_download_bytes"], pyodide)
+    for path in root.rglob("*"):
+        require(
+            not path.is_symlink(),
+            f"symlink in playground output: {path.relative_to(root)}",
+        )
+    return True
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: validate-build-output.py OUTPUT_DIR", file=sys.stderr)
+        return 2
+    try:
+        earlier = validate(Path(sys.argv[1]))
+    except (InvalidBuild, OSError) as error:
+        print(f"invalid playground output: {error}", file=sys.stderr)
+        return 1
+    print(
+        "validated earlier playground build" if earlier else "empty playground output"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

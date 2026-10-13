@@ -591,6 +591,31 @@ impl ModuleContext<'_> {
                 None,
             ));
         }
+        let method_names = methods
+            .iter()
+            .map(|method| method.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let colliding_members = properties
+            .keys()
+            .filter(|member| {
+                let member_path = format!("{path}.{member}");
+                method_names.contains(member_path.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let colliding_paths = colliding_members
+            .iter()
+            .map(|member| format!("{path}.{member}"))
+            .collect::<BTreeSet<_>>();
+        methods.retain(|method| !colliding_paths.contains(&method.name));
+        for member in colliding_members {
+            properties.remove(&member);
+            self.unsupported(
+                wrapper,
+                "class_member_collision",
+                "method and property declarations share a name; the ambiguous member was omitted",
+            );
+        }
         let overloaded_paths = overload_groups.keys().cloned().collect::<BTreeSet<_>>();
         self.finish_overloads(overload_groups);
         methods.retain(|method| !overloaded_paths.contains(&method.name));
@@ -2143,7 +2168,7 @@ fn compare_guard(node: Node<'_>, source: &str, profile: &StubTargetProfile) -> O
         .find(|child| !child.is_named())
         .map(|child| syntax::text(child, source).trim())?;
     if left == "sys.platform" {
-        let expected = parse_string_value(right)?;
+        let expected = parse_string_value(children[1], source)?;
         return compare_order(left, operator, &profile.platform, &expected);
     }
     if left == "sys.version_info" {
@@ -2180,11 +2205,8 @@ fn parse_version(raw: &str) -> Option<(u8, u8)> {
     Some((major, minor))
 }
 
-fn parse_string_value(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let quote = trimmed.chars().next()?;
-    if quote != '\'' && quote != '"' || trimmed.chars().last()? != quote {
-        return None;
-    }
-    Some(trimmed[1..trimmed.len() - 1].to_owned())
+fn parse_string_value(node: Node<'_>, source: &str) -> Option<String> {
+    matches!(node.kind(), "string" | "concatenated_string")
+        .then(|| syntax::decode_annotation_checked(node, source))
+        .flatten()
 }

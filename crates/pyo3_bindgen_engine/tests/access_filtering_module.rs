@@ -85,6 +85,38 @@ malformed = MalformedDir("pyo3_bindgen_malformed_dir")
 malformed.value = 42
 "#;
 
+const UNREADABLE_MODULE_METADATA_SOURCE: &str = r#"
+class UnreadableModule(type):
+    def __getattribute__(cls, name):
+        if name == "__module__":
+            raise RuntimeError("intentional unreadable defining module")
+        return super().__getattribute__(name)
+
+class Public(metaclass=UnreadableModule):
+    value = 42
+"#;
+
+const UNREADABLE_PRELUDE_MODULE_METADATA_SOURCE: &str = r#"
+import types
+
+class UnreadableModule(type):
+    def __getattribute__(cls, name):
+        if name == "__module__":
+            raise RuntimeError("intentional unreadable defining module")
+        return super().__getattribute__(name)
+
+class Public(metaclass=UnreadableModule):
+    value = 42
+
+class PreludeOnly(types.ModuleType):
+    def __dir__(self):
+        return ["__all__"]
+
+broken = PreludeOnly("unreadable_prelude_metadata")
+broken.Public = Public
+broken.__all__ = ["Public"]
+"#;
+
 fn module_from_factory<'py>(
     py: pyo3::Python<'py>,
     source: &str,
@@ -360,6 +392,104 @@ fn hostile_module_dir_exception_remains_a_public_python_error() {
                 "the public Python error must retain the __dir__ exception: {error}"
             ),
             error => panic!("a hostile __dir__ must remain a Python error: {error}"),
+        }
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn unreadable_defining_module_metadata_remains_a_public_python_error() {
+    let _fixture = python_fixture::isolate();
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let source = std::ffi::CString::new(UNREADABLE_MODULE_METADATA_SOURCE).unwrap();
+        let module = PyModule::from_code(
+            py,
+            source.as_c_str(),
+            pyo3::ffi::c_str!("unreadable_module_metadata.py"),
+            pyo3::ffi::c_str!("unreadable_module_metadata"),
+        )?;
+        let error = Codegen::default()
+            .module(&module)
+            .expect_err("unreadable defining-module metadata must reject discovery");
+
+        match error {
+            pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
+                error
+                    .to_string()
+                    .contains("intentional unreadable defining module"),
+                "the public Python error must retain the metadata exception: {error}"
+            ),
+            error => {
+                panic!("unreadable defining-module metadata must remain a Python error: {error}")
+            }
+        }
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn unreadable_prelude_module_metadata_remains_a_public_python_error() {
+    let _fixture = python_fixture::isolate();
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let module = module_from_factory(
+            py,
+            UNREADABLE_PRELUDE_MODULE_METADATA_SOURCE,
+            pyo3::ffi::c_str!("unreadable_prelude_metadata.py"),
+            pyo3::ffi::c_str!("unreadable_prelude_metadata"),
+            "broken",
+        )?;
+        let error = Codegen::new(Config::builder().generate_dependencies(false).build())
+            .module(&module)
+            .expect_err("unreadable prelude metadata must reject discovery");
+
+        match error {
+            pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
+                error
+                    .to_string()
+                    .contains("intentional unreadable defining module"),
+                "the public Python error must retain the prelude metadata exception: {error}"
+            ),
+            error => panic!("unreadable prelude metadata must remain a Python error: {error}"),
+        }
+        Ok::<_, pyo3::PyErr>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn attribute_error_from_class_defining_module_metadata_is_not_treated_as_absent() {
+    let _fixture = python_fixture::isolate();
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        Codegen::prime_live_runtime(py).unwrap();
+        let source = std::ffi::CString::new(
+            UNREADABLE_MODULE_METADATA_SOURCE.replace("RuntimeError", "AttributeError"),
+        )
+        .unwrap();
+        let module = PyModule::from_code(
+            py,
+            source.as_c_str(),
+            pyo3::ffi::c_str!("attribute_error_module_metadata.py"),
+            pyo3::ffi::c_str!("attribute_error_module_metadata"),
+        )?;
+        let error = Codegen::default()
+            .module(&module)
+            .expect_err("class AttributeError must not become an empty origin");
+
+        match error {
+            pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
+                error
+                    .to_string()
+                    .contains("intentional unreadable defining module"),
+                "the public Python error must retain the class metadata exception: {error}"
+            ),
+            error => panic!("class metadata AttributeError must remain a Python error: {error}"),
         }
         Ok::<_, pyo3::PyErr>(())
     })

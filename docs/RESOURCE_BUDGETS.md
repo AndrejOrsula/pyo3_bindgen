@@ -65,7 +65,10 @@ The boundaries are:
   acceptance. `AnalysisOutputOptions` sets an independent inclusive serialized-byte maximum
   (default 64 MiB including the final newline), checked before appending
   (`analysis_byte_limit_exceeded`); wall/RSS checkpoints run at most every 64 KiB. Filesystem
-  publication is outside generation tracking.
+  publication is outside generation tracking. A byte-limit failure retains the already
+  completed Rust artifact and report until the error is dropped, including when wrapped
+  by selection output. The partial sidecar and analysis graph are not retained. No second
+  generation or unbounded serialization is needed for an explicit Rust-only fallback.
 - **Selected generation:** Selection retains all ordinary definition/depth/model checks. Roots,
   derived inventories, candidate projections, closure states, reference edges, and predecessor
   explanations have independent `max_model_nodes` accounting, checked before insertion, with
@@ -166,6 +169,9 @@ equal to `max_total_bytes`; either cap is a hard producer error in partial mode 
 
 `StubLimits` separately bounds acquisition: by default 1,024 files, 8 MiB per
 file, 32 MiB total source, 100,000 syntax nodes per file, and nesting depth 64.
+The `max_files` value also independently caps the number of explicit source
+roots, bounding the directory handles retained before file discovery. Root
+handles do not consume the distinct acquired-file count.
 Count bytes while reading (including sources reached through imports), before
 parsing. Reject duplicate/ambiguous identities and symlinked paths; traverse
 imports with a visited set and the same file/byte budget. Use iterative syntax

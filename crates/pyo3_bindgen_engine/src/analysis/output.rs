@@ -113,7 +113,11 @@ pub enum AnalysisOutputFailureKind {
     ByteLimit,
 }
 
-/// A failed operation with its correlated report and no publishable artifact.
+/// A failed analysis-output operation with its correlated report.
+///
+/// A sidecar-byte-limit failure retains the generated artifact for callers that
+/// explicitly fall back to Rust-only output. It does not retain partial JSON or
+/// publish either artifact.
 #[derive(Debug)]
 pub struct AnalysisOutputFailure {
     inner: FailureData,
@@ -128,7 +132,7 @@ enum FailureData {
 
 #[derive(Debug)]
 struct ByteFailure {
-    report: GenerationReport,
+    generated: crate::GeneratedArtifact,
     error: AnalysisByteLimitExceeded,
 }
 
@@ -143,9 +147,12 @@ impl AnalysisOutputFailure {
             inner: FailureData::Precision(failure),
         }
     }
-    pub(crate) fn byte_limit(report: GenerationReport, error: AnalysisByteLimitExceeded) -> Self {
+    pub(crate) fn byte_limit(
+        generated: crate::GeneratedArtifact,
+        error: AnalysisByteLimitExceeded,
+    ) -> Self {
         Self {
-            inner: FailureData::ByteLimit(Box::new(ByteFailure { report, error })),
+            inner: FailureData::ByteLimit(Box::new(ByteFailure { generated, error })),
         }
     }
     /// Typed failure category; precision retains its more specific original code.
@@ -169,7 +176,15 @@ impl AnalysisOutputFailure {
         match &self.inner {
             FailureData::Generation(failure) => failure.report(),
             FailureData::Precision(failure) => failure.report(),
-            FailureData::ByteLimit(failure) => &failure.report,
+            FailureData::ByteLimit(failure) => &failure.generated.report,
+        }
+    }
+    /// Generated Rust and its report, retained only when sidecar serialization
+    /// exceeded its byte limit. Other failures do not return an artifact.
+    pub const fn generated_artifact(&self) -> Option<&crate::GeneratedArtifact> {
+        match &self.inner {
+            FailureData::ByteLimit(failure) => Some(&failure.generated),
+            FailureData::Generation(_) | FailureData::Precision(_) => None,
         }
     }
     /// Existing typed generation error, including wall/RSS resource failures.

@@ -660,13 +660,32 @@ impl Type {
         else {
             return Ok(wrapping_type);
         };
+        if inner_types.is_empty() {
+            return Ok(wrapping_type);
+        }
+
+        // Runtime aliases can be mutated after construction, so their `__args__`
+        // tuple may violate the origin's generic arity. Keep malformed aliases
+        // dynamically typed instead of silently discarding extra arguments.
+        match (&wrapping_type, inner_types.len()) {
+            (Self::PyFrozenSet(..) | Self::PyList(..) | Self::PySet(..), 1)
+            | (Self::PyDict { .. }, 2) => {}
+            (Self::PyDict { .. }, _) => {
+                return Ok(Self::PyDict {
+                    key_type: Box::new(Self::Unknown),
+                    value_type: Box::new(Self::Unknown),
+                });
+            }
+            (Self::PyFrozenSet(..), _) => return Ok(Self::PyFrozenSet(Box::new(Self::Unknown))),
+            (Self::PyList(..), _) => return Ok(Self::PyList(Box::new(Self::Unknown))),
+            (Self::PySet(..), _) => return Ok(Self::PySet(Box::new(Self::Unknown))),
+            _ => {}
+        }
+
         let inner_types = inner_types
             .iter()
             .map(|value| Self::from_python(value, facts))
             .collect::<Result<Vec<_>>>()?;
-        if inner_types.is_empty() {
-            return Ok(wrapping_type);
-        }
 
         Ok(match wrapping_type {
             Self::Union(..) => Self::union_from(inner_types),
@@ -1612,6 +1631,18 @@ mod tests {
             parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').List[int]")),
             Type::PyList(Box::new(Type::PyInt))
         );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').Set[int]")),
+            Type::PySet(Box::new(Type::PyInt))
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').FrozenSet[int]")),
+            Type::PyFrozenSet(Box::new(Type::PyInt))
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').Optional[int]")),
+            Type::Optional(Box::new(Type::PyInt))
+        );
     }
 
     #[test]
@@ -1796,6 +1827,37 @@ mod tests {
                 Type::PyList(Box::new(Type::Unknown))
             );
         });
+    }
+
+    #[test]
+    fn malformed_runtime_container_arity_does_not_keep_a_precise_inner_type() {
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "__import__('typing')._GenericAlias(list, (int, str))"
+            )),
+            Type::PyList(Box::new(Type::Unknown))
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "__import__('typing')._GenericAlias(set, (int, str))"
+            )),
+            Type::PySet(Box::new(Type::Unknown))
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "__import__('typing')._GenericAlias(frozenset, (int, str))"
+            )),
+            Type::PyFrozenSet(Box::new(Type::Unknown))
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!(
+                "__import__('typing')._GenericAlias(dict, (int,))"
+            )),
+            Type::PyDict {
+                key_type: Box::new(Type::Unknown),
+                value_type: Box::new(Type::Unknown),
+            }
+        );
     }
 
     #[test]

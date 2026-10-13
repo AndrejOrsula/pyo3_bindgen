@@ -11,5 +11,6 @@
 Repository entry points: [README](../README.md), ,
 [security policy](../SECURITY.md),
 [browser playground](../examples/playground/README.md),
+[browser compiler VM recipe](../examples/playground/compiler/VM_BUILD.md),
 [local external-IR service](../examples/ir_service/README.md).
 Code/tests govern behavior. Update contracts with implementation. Run `scripts/check-docs.sh` after documentation changes.
