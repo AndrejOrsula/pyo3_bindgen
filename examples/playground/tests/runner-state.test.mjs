@@ -34,6 +34,20 @@ let runtimeWorkerOrdinal = 0;
 
 function serve(request, response) {
   const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+  if (pathname === '/fonts/Inter4.woff2') {
+    const file = resolve(site, 'fonts', 'Inter4.woff2');
+    if (!file.startsWith(`${site}${sep}`)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      response.writeHead(200, { 'content-type': 'font/woff2' });
+      response.end(readFileSync(file));
+    } catch {
+      response.writeHead(404).end();
+    }
+    return;
+  }
   if (!pathname.startsWith(route)) return response.writeHead(404).end();
   let file = normalize(join(site, pathname.slice(route.length)));
   if (file !== site && !file.startsWith(`${site}${sep}`)) return response.writeHead(403).end();

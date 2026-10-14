@@ -24,7 +24,8 @@ release checks stay unchanged.
 | [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. It also loads compiled Rust side modules and calls their entry points in the same interpreter. Cancelling generation or execution terminates this worker and starts a new one. |
 | `site/compiler.js`, `site/compiler-worker.js` | A lazy compiler client and dedicated worker. The browser streams and decompresses the verified Rust runtime archive before guest extraction, with a 512 MiB decompressed limit and 16 MiB staging parts. Official Rust 1.93.0 runs in a v86 Linux VM and emits an Emscripten static library; browser-hosted LLD links it for Pyodide. The prepared 1 GiB guest pauses between runs and is released after five idle minutes. The worker caches only the most recent successful compile, keyed by compiler manifest identity and the exact input file map, and only when the compiled WebAssembly is at most 16 MiB. Every execution loads a fresh module with fresh static state; the existing eight-load limit still applies. The cache is in memory for this page session and does not persist across reloads. Compiler cancellation terminates this worker and frees its VM without clearing Python's installed packages. |
 | [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source. All submitted, generated, and docstring text is rendered as text, never as HTML. |
-| [`site/theme.js`](site/theme.js) | Picks the light or dark theme before the page paints: the theme of a same-origin embedding page when it sets `data-theme`, otherwise the system's. |
+| [`site/theme.js`](site/theme.js), [`site/tokens.css`](site/tokens.css) | The versioned demo kit theme selector and shared light/dark design tokens. The kit files are copied byte for byte from `AndrejOrsula.github.io/static/demo-kit/v1/`; keep `theme.js` and `tokens.css` identical to that reviewed kit release. |
+| [`site/fonts/`](site/fonts) | `Inter4.woff2`, copied byte for byte from `AndrejOrsula.github.io/themes/tabi/static/fonts/Inter4.woff2`, plus the Inter Project Authors' SIL Open Font License 1.1 copied from [`rsms/inter/LICENSE.txt`](https://github.com/rsms/inter/blob/3ac1bd32a473ea60d40d8f444820247e96dd7e70/LICENSE.txt) into [`site/fonts/OFL.txt`](site/fonts/OFL.txt). The font is served at `/fonts/Inter4.woff2`, as required by `tokens.css`. |
 | [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, executable Rust starter bodies, and Python experiments. The starter body applies only to the exact fixture or its exact experiment with the expected module and generator options. |
 | [`site/examples/`](site/examples) | The live examples: `greeting` (shown on first load, functions and optional arguments), `shapes` (inheritance), `palette` (enums), `inventory` (dataclasses and containers), and `orbit` (properties and constants). |
 
@@ -282,6 +283,8 @@ printf 'Preview root: %s\n' "$PREVIEW"
 mkdir -p "$PREVIEW/pyo3_bindgen"
 cp examples/playground/site/root.html "$PREVIEW/pyo3_bindgen/index.html"
 cp -a examples/playground/target/site "$PREVIEW/pyo3_bindgen/playground"
+# The demo-kit font URL is rooted at /fonts, outside the playground directory.
+cp -a examples/playground/target/site/fonts "$PREVIEW/fonts"
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$PREVIEW"
 # root:    http://127.0.0.1:8000/pyo3_bindgen/
 # curated: http://127.0.0.1:8000/pyo3_bindgen/playground/curated/
@@ -378,6 +381,20 @@ when updating Playwright.
 
 ## Embedding
 
+Both pages use byte-identical portfolio demo-kit v1 theme and token assets. The
+deployed page loads the kit font from the portfolio host's `/fonts/Inter4.woff2`;
+the project copy supplies the same bytes for standalone previews and test servers.
+Deployment acceptance checks the actual host-root font response and its hash.
+The embedding page's `data-theme` takes precedence, followed by an initial `#light`
+or `#dark` fragment, then the scheme last chosen with a demo's toggle or the
+portfolio's switcher (localStorage `theme` on the same origin), then dark; the
+system preference is not consulted. Full-page headers carry the kit's scheme
+toggle beside the portfolio link; it saves the choice and drops a theme fragment.
+Normal input/example sharing replaces a standalone theme fragment with its
+existing share format, so a later visit to the shared link follows the saved
+choice. Shared inputs do not store a theme choice. Portfolio navigation and the
+toggle are shown in full-page views and hidden in embeds.
+
 The page announces itself to a same-origin parent page, such as the author's
 portfolio, with `postMessage`:
 
@@ -391,7 +408,7 @@ portfolio, with `postMessage`:
 
 `build` is the revision recorded in `playground.json`. Embedded, the page hides
 its tagline and the paragraph about how it works, which the host page presents,
-and follows the host's `data-theme` attribute.
+and follows the host's `data-theme` attribute instead of offering its own toggle.
 
 ## Deploy
 

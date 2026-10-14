@@ -38,8 +38,8 @@ const TYPES = {
 };
 
 // A same-origin parent page, like the portfolio, that records the embedding messages.
-const EMBED = `<!doctype html><meta charset="utf-8"><title>host</title><link rel="icon" href="data:,">
-<iframe id="demo" src="${ROUTE}" style="width:1100px;height:760px;border:0"></iframe>
+const EMBED = `<!doctype html><html data-theme="dark"><meta charset="utf-8"><title>host</title><link rel="icon" href="data:,">
+<iframe id="demo" src="${ROUTE}#light" style="width:1100px;height:760px;border:0"></iframe>
 <script>
   window.messages = [];
   addEventListener('message', (event) => {
@@ -71,6 +71,20 @@ function recordProblems(page) {
 
 function serve(request, response) {
   const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+  if (path === '/fonts/Inter4.woff2') {
+    const file = resolve(site, 'fonts', 'Inter4.woff2');
+    if (!file.startsWith(`${site}${sep}`)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      response.writeHead(200, { 'content-type': 'font/woff2' });
+      response.end(readFileSync(file));
+    } catch {
+      response.writeHead(404).end();
+    }
+    return;
+  }
   if (path === '/embed.html') {
     response.writeHead(200, { 'content-type': TYPES['.html'] });
     response.end(EMBED);
@@ -95,12 +109,29 @@ function serve(request, response) {
   }
 }
 
-async function openPlayground({ viewport = { width: 1280, height: 800 }, colorScheme = 'light', hash = '' } = {}) {
+// `theme` is a scheme the visitor chose earlier, saved as the demo kit saves it.
+async function openPlayground({ viewport = { width: 1280, height: 800 }, colorScheme = 'light', hash = '', theme = null } = {}) {
   const context = await browser.newContext({ viewport, colorScheme, acceptDownloads: true });
+  if (theme) await context.addInitScript(saveThemeOnce, theme);
   const page = await context.newPage();
   const problems = recordProblems(page);
   await page.goto(`${origin}${ROUTE}${hash}`);
   return { context, page, problems };
+}
+
+// Saves a scheme choice before the first page script runs, unless one is saved already.
+function saveThemeOnce(scheme) {
+  try {
+    if (localStorage.getItem('theme') === null) localStorage.setItem('theme', scheme);
+  } catch {
+    // An opaque frame has no storage.
+  }
+}
+
+// Switches the scheme as the header toggle does, and waits for the page to follow.
+async function setTheme(page, scheme) {
+  await page.evaluate((value) => window.demoSetTheme(value), scheme);
+  await waitForDom(page, (value) => document.documentElement.dataset.theme === value && window.demoTheme() === value, scheme);
 }
 
 async function tabTo(page, selector, limit = 100) {
@@ -151,8 +182,56 @@ async function waitForOutput(page) {
   );
 }
 
-const shot = (page, name, fullPage = false) =>
-  page.screenshot({ path: join(evidence, `${ENGINE}-${name}.png`), fullPage });
+async function waitForKitFont(page) {
+  const font = await page.evaluate(async () => {
+    const faces = await document.fonts.load('400 16px "Inter Demo"');
+    await document.fonts.ready;
+    return { count: faces.length, loaded: document.fonts.check('400 16px "Inter Demo"') };
+  });
+  assert.ok(font.count > 0 && font.loaded, 'the demo kit font loaded before capture');
+}
+
+async function editorTypography(page, overlay, textarea) {
+  return page.evaluate(([overlaySelector, textareaSelector]) => {
+    const properties = [
+      'fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'fontStretch', 'lineHeight',
+      'letterSpacing', 'wordSpacing', 'fontKerning', 'fontFeatureSettings',
+      'fontVariationSettings', 'textRendering', 'textTransform', 'textIndent', 'tabSize',
+      'whiteSpace',
+    ];
+    const read = (selector) => {
+      const style = getComputedStyle(document.querySelector(selector));
+      return Object.fromEntries(properties.map((property) => [property, style[property]]));
+    };
+    return { overlay: read(overlaySelector), textarea: read(textareaSelector) };
+  }, [overlay, textarea]);
+}
+
+async function keywordPalette(page) {
+  return page.evaluate(() => {
+    const root = document.documentElement;
+    const original = root.getAttribute('data-theme');
+    const read = () => getComputedStyle(document.querySelector('#view .tok-keyword')).color;
+    const palette = {};
+    for (const scheme of ['light', 'dark']) {
+      root.setAttribute('data-theme', scheme);
+      palette[scheme] = read();
+    }
+    if (original === null) root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', original);
+    return palette;
+  });
+}
+
+async function assertKeywordColor(page, scheme, palette) {
+  const actual = await page.locator('#view .tok-keyword').first().evaluate((element) => getComputedStyle(element).color);
+  assert.equal(actual, palette[scheme], `${scheme} theme keyword color`);
+}
+
+const shot = async (page, name, fullPage = false) => {
+  await waitForKitFont(page);
+  await page.screenshot({ path: join(evidence, `${ENGINE}-${name}.png`), fullPage });
+};
 
 // The entry names of a ZIP archive, from its central directory.
 function zipEntries(bytes) {
@@ -214,13 +293,135 @@ after(async () => {
 });
 
 describe('playground', () => {
-  for (const [name, viewport, colorScheme] of [
+  it('switches the scheme from the header toggle and hides it when embedded', async () => {
+    const { context, page, problems } = await openPlayground({ hash: '#light', colorScheme: 'light' });
+    const toggle = page.locator('header.bar .demo-theme-toggle');
+    assert.equal(await toggle.isVisible(), true, 'the full page shows the toggle');
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(await page.evaluate(() => location.hash), '#light');
+    await toggle.click();
+    await waitForDom(page, () => document.documentElement.dataset.theme === 'dark');
+    assert.deepEqual(
+      await page.evaluate(() => ({ theme: window.demoTheme(), saved: localStorage.getItem('theme'), hash: location.hash })),
+      { theme: 'dark', saved: 'dark', hash: '' },
+      'the toggle saves the choice and drops the theme fragment that would outrank it',
+    );
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    await waitForOutput(page);
+    const palette = await keywordPalette(page);
+    await assertKeywordColor(page, 'dark', palette);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(31, 31, 31)');
+    await toggle.click();
+    await waitForDom(page, () => document.documentElement.dataset.theme === 'light');
+    assert.equal(await page.evaluate(() => localStorage.getItem('theme')), 'light');
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    await assertKeywordColor(page, 'light', palette);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(255, 255, 255)');
+    await shot(page, 'theme-toggle-light');
+
+    // Embedded, the page follows its host instead of offering its own toggle.
+    const host = await context.newPage();
+    const hostProblems = recordProblems(host);
+    await host.goto(`${origin}/embed.html`);
+    const frame = await (await host.waitForSelector('#demo')).contentFrame();
+    await waitForDom(frame, () => document.documentElement.hasAttribute('data-embedded') && document.querySelector('.demo-theme-toggle') !== null);
+    assert.equal(await frame.locator('.demo-theme-toggle').isHidden(), true, 'an embedded page hides the toggle');
+    assert.equal(await frame.evaluate(() => window.demoTheme()), 'dark', 'the host theme overrides the saved light choice');
+    assert.deepEqual(problems, []);
+    assert.deepEqual(hostProblems, []);
+    await context.close();
+  });
+
+  it('keeps highlighted Python and Rust text aligned with editor text', async () => {
+    const { context, page, problems } = await openPlayground();
+    await waitForOutput(page);
+    await waitForKitFont(page);
+    const originalMono = await page.evaluate(() => {
+      const value = getComputedStyle(document.documentElement).getPropertyValue('--mono');
+      document.documentElement.style.setProperty('--mono', '"Inter Demo", monospace');
+      return value;
+    });
+    const python = await editorTypography(page, '#source-colors', '#source');
+
+    await page.click('#view-crate');
+    await page.locator('#files [data-path="src/main.rs"]').click();
+    await page.waitForFunction(() => !document.getElementById('rust-editor-panel').hidden);
+    const rust = await editorTypography(page, '#rust-colors', '#rust-source');
+    await page.evaluate((value) => document.documentElement.style.setProperty('--mono', value), originalMono);
+    await shot(page, 'font-alignment');
+    assert.deepEqual(
+      { python: python.overlay, rust: rust.overlay },
+      { python: python.textarea, rust: rust.textarea },
+      'Python and Rust highlight overlay typography matches its textarea',
+    );
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('loads the demo kit before page styles and links back to the portfolio', async () => {
+    const { context, page, problems } = await openPlayground();
+    const assets = await page.evaluate(() => [...document.head.querySelectorAll('script[src], link[rel="stylesheet"]')]
+      .map((element) => new URL(element.getAttribute('src') ?? element.getAttribute('href'), location.href).pathname));
+    const positions = ['/theme.js', '/tokens.css', '/style.css', '/app.js'].map((asset) => assets.indexOf(`${ROUTE}${asset.slice(1)}`));
+    assert.ok(positions.every((position) => position >= 0), `demo kit and runtime assets are present: ${assets.join(', ')}`);
+    assert.deepEqual(positions, [...positions].sort((a, b) => a - b), 'theme and tokens load before page styling and runtime');
+    assert.deepEqual(await page.locator('a.demo-home').evaluateAll((links) => links.map((link) => link.href)), ['https://andrejorsula.github.io/', 'https://andrejorsula.github.io/demos/']);
+    await waitForKitFont(page);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  for (const [saved, expected] of [
+    [null, 'dark'],
+    ['light', 'light'],
+  ]) {
+    it(`opens ${expected} ${saved ? 'from a saved choice' : 'by default'} over a light system preference`, async () => {
+      const { context, page, problems } = await openPlayground({ colorScheme: 'light', theme: saved });
+      assert.equal(await page.locator('html').getAttribute('data-theme'), expected);
+      assert.equal(await page.evaluate(() => window.demoTheme()), expected);
+      assert.equal(await page.evaluate(() => localStorage.getItem('theme')), saved, 'opening the page saves no choice');
+      assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), expected === 'dark' ? 'rgb(31, 31, 31)' : 'rgb(255, 255, 255)');
+      await waitForKitFont(page);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
+
+  for (const [fragment, saved, expected] of [
+    ['#light', 'dark', 'light'],
+    ['#dark', 'light', 'dark'],
+  ]) {
+    it(`uses standalone ${expected} theme fragment over the saved choice and system preference`, async () => {
+      const { context, page, problems } = await openPlayground({ hash: fragment, colorScheme: saved, theme: saved });
+      assert.equal(await page.locator('html').getAttribute('data-theme'), expected);
+      assert.equal(await page.evaluate(() => window.demoTheme()), expected);
+      await waitForOutput(page);
+      const palette = await keywordPalette(page);
+      assert.notEqual(palette.light, palette.dark, 'light and dark syntax palettes are distinct');
+      await assertKeywordColor(page, expected, palette);
+      await waitForDom(page, (expectedFragment) => location.hash !== expectedFragment, fragment, { timeout: READY_TIMEOUT });
+      const savedFragment = await page.evaluate(() => location.hash);
+      assert.notEqual(savedFragment, fragment, 'the app saved its normal share fragment after generation');
+      const shared = new URLSearchParams(savedFragment.slice(1));
+      assert.ok(['example', 'z', 'code', 'package', 'modules'].some((key) => shared.has(key)), 'the saved fragment retains a shareable input');
+      assert.equal(await page.evaluate(() => window.demoTheme()), expected, 'the share fragment keeps the open scheme');
+      // The shared link carries no scheme, so opening it again follows the saved choice.
+      await page.reload();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), saved);
+      await waitForOutput(page);
+      await assertKeywordColor(page, saved, palette);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
+
+  for (const [name, viewport, theme] of [
     ['desktop-light', { width: 1280, height: 800 }, 'light'],
-    ['desktop-dark', { width: 1280, height: 800 }, 'dark'],
+    ['desktop-dark', { width: 1280, height: 800 }, null],
     ['mobile', { width: 390, height: 844 }, 'light'],
   ]) {
     it(`generates the example on load (${name})`, async () => {
-      const { context, page, problems } = await openPlayground({ viewport, colorScheme });
+      const { context, page, problems } = await openPlayground({ viewport, theme });
       await waitForOutput(page);
       await assertInputTabGeometry(page, name);
       // The page opens on the overview, after the steps of getting ready.
@@ -467,7 +668,7 @@ describe('playground', () => {
   });
 
   it('guides each example through its real API experiment and confirmed reset', async () => {
-    const { context, page, problems } = await openPlayground();
+    const { context, page, problems } = await openPlayground({ theme: 'light' });
     await waitForOutput(page);
     await page.click('#view-crate');
     const examples = [
@@ -592,14 +793,14 @@ describe('playground', () => {
 
       if (name === 'greeting') {
         await shot(page, 'guide-experiment-desktop-light', true);
-        await page.emulateMedia({ colorScheme: 'dark' });
+        await setTheme(page, 'dark');
         await shot(page, 'guide-experiment-desktop-dark', true);
         await page.setViewportSize({ width: 320, height: 844 });
         assert.equal(await page.isVisible('#example-guide'), true, 'the guide remains available on mobile');
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the experiment guide fits at 320px');
         await shot(page, 'guide-experiment-mobile-320', true);
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.emulateMedia({ colorScheme: 'light' });
+        await setTheme(page, 'light');
 
         await page.click('#options summary');
         await page.uncheck('[data-option="generate_functions"]');
@@ -1337,7 +1538,7 @@ describe('playground', () => {
 
   it('highlights Python, Rust, TOML, and Markdown previews and clears preview state between files', async () => {
     const source = '# literal <b>comment</b>\ndef summarize(value: int) -> str:\n    """Return <b>literal</b> safely."""\n    if value < 3:\n        return str(value + 42)\n    return "done"\n';
-    const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+    const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, theme: 'light' });
     await waitForOutput(page);
     await page.click('#view-crate');
     await page.fill('#source', source);
@@ -1356,9 +1557,7 @@ describe('playground', () => {
     const starterBytes = readFileSync(starterZip);
 
     const settlePreviewCapture = async (scheme) => {
-      await waitForDom(page, (expected) =>
-        document.documentElement.dataset.theme === expected
-        && window.matchMedia('(prefers-color-scheme: dark)').matches === (expected === 'dark'), scheme);
+      await waitForDom(page, (expected) => window.demoTheme() === expected, scheme);
       await page.evaluate(async () => {
         await document.fonts.ready;
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -1379,7 +1578,7 @@ describe('playground', () => {
     await settlePreviewCapture('light');
     await shot(page, 'python-preview-desktop-light', true);
 
-    await page.emulateMedia({ colorScheme: 'dark' });
+    await setTheme(page, 'dark');
     await settlePreviewCapture('dark');
     await shot(page, 'python-preview-desktop-dark', true);
     await page.setViewportSize({ width: 320, height: 844 });
@@ -1392,7 +1591,7 @@ describe('playground', () => {
     assert.ok(await rust.locator('.tok-keyword').count() > 0, 'Rust remains highlighted after Python');
     assert.ok(await page.locator('#jump').isVisible(), 'the Rust outline returns for Rust');
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.emulateMedia({ colorScheme: 'light' });
+    await setTheme(page, 'light');
     await settlePreviewCapture('light');
 
     for (const [path, archivePath, classes] of [
@@ -1415,7 +1614,7 @@ describe('playground', () => {
         assert.ok(await preview.locator('.tok-link').count() > 0, 'Markdown link syntax is highlighted');
         await settlePreviewCapture('light');
         await shot(page, 'markdown-preview-desktop-light', true);
-        await page.emulateMedia({ colorScheme: 'dark' });
+        await setTheme(page, 'dark');
         await settlePreviewCapture('dark');
         await shot(page, 'markdown-preview-desktop-dark', true);
         await page.setViewportSize({ width: 320, height: 844 });
@@ -1442,12 +1641,12 @@ describe('playground', () => {
         assert.ok(firstToken.vertical, `Markdown heading intersects the preview vertically: ${JSON.stringify(firstToken)}`);
         await shot(page, 'markdown-preview-mobile-320', true);
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.emulateMedia({ colorScheme: 'light' });
+        await setTheme(page, 'light');
         await settlePreviewCapture('light');
       } else {
         await settlePreviewCapture('light');
         await shot(page, 'toml-preview-desktop-light', true);
-        await page.emulateMedia({ colorScheme: 'dark' });
+        await setTheme(page, 'dark');
         await settlePreviewCapture('dark');
         await shot(page, 'toml-preview-desktop-dark', true);
         await page.setViewportSize({ width: 320, height: 844 });
@@ -1455,7 +1654,7 @@ describe('playground', () => {
         await settlePreviewCapture('dark');
         await shot(page, 'toml-preview-mobile-320', true);
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.emulateMedia({ colorScheme: 'light' });
+        await setTheme(page, 'light');
         await settlePreviewCapture('light');
       }
     }
@@ -1611,15 +1810,24 @@ describe('playground', () => {
       })).catch((frameError) => ({ frameError: frameError.message }));
       assert.fail(`${error.message}; embedded state=${JSON.stringify(state)}; browser problems=${JSON.stringify(problems)}`);
     }
+    await waitForKitFont(frame);
     await page.screenshot({ path: join(evidence, 'embedded.png') });
     assert.equal(await page.evaluate(() => window.messages.length), 1, 'no error follows the ready message');
     // Embedded, the page drops what the host page already says, and follows the host's theme.
-    assert.equal(await frame.evaluate(() => document.documentElement.classList.contains('embedded')), true);
-    assert.equal(await frame.isHidden('.foot .about'), true);
-    assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'light');
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    await waitForDom(frame, () => document.documentElement.dataset.theme === 'dark');
-    await page.screenshot({ path: join(evidence, 'embedded-dark.png') });
+    assert.equal(await frame.evaluate(() => document.documentElement.hasAttribute('data-embedded')), true);
+    assert.deepEqual(await frame.locator('a.demo-home').evaluateAll((links) => links.map((link) => getComputedStyle(link).display === 'none')), [true, true]);
+    assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'dark', 'the same-origin host theme overrides the #light fragment');
+    await waitForKitFont(frame);
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await waitForDom(frame, () => document.documentElement.dataset.theme === 'light');
+    // A dark choice saved elsewhere on the same origin reaches the frame as a storage event.
+    await frame.evaluate(() => {
+      window.stored = new Promise((resolve) => addEventListener('storage', () => requestAnimationFrame(resolve), { once: true }));
+    });
+    await page.evaluate(() => localStorage.setItem('theme', 'dark'));
+    await frame.evaluate(() => window.stored);
+    assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'light', 'the host theme overrides a saved dark choice');
+    await page.screenshot({ path: join(evidence, 'embedded-light.png') });
     assert.deepEqual(problems, []);
     await context.close();
   });

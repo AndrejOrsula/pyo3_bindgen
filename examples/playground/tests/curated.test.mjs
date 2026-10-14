@@ -21,6 +21,8 @@ const ENGINE = process.env.PLAYGROUND_ENGINE || 'chromium';
 const ROUTE = '/pyo3_bindgen/playground/';
 const CURATED_ROUTE = `${ROUTE}curated/`;
 const EXAMPLES = ['greeting', 'shapes', 'palette'];
+const CURATED_EMBED = `<!doctype html><html data-theme="dark"><head><meta charset="utf-8"><title>host</title><link rel="icon" href="data:,"></head>
+<iframe id="demo" src="${CURATED_ROUTE}#light" style="width:1100px;height:760px;border:0"></iframe>`;
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -35,6 +37,25 @@ let browser;
 
 function serve(request, response) {
   const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+  if (path === '/fonts/Inter4.woff2') {
+    const file = resolve(site, 'fonts', 'Inter4.woff2');
+    if (!file.startsWith(`${site}${sep}`)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      response.writeHead(200, { 'content-type': 'font/woff2' });
+      response.end(readFileSync(file));
+    } catch {
+      response.writeHead(404).end();
+    }
+    return;
+  }
+  if (path === '/embed-curated.html') {
+    response.writeHead(200, { 'content-type': TYPES['.html'] });
+    response.end(CURATED_EMBED);
+    return;
+  }
   if (path === '/pyo3_bindgen/' && pagesRoot) {
     try {
       const body = readFileSync(join(pagesRoot, 'index.html'));
@@ -95,18 +116,41 @@ function zipEntries(bytes) {
   return names;
 }
 
-async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light', initialPath = CURATED_ROUTE } = {}) {
+// `theme` is a scheme the visitor chose earlier, saved as the demo kit saves it.
+async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light', initialPath = CURATED_ROUTE, theme = null } = {}) {
   const context = await browser.newContext({ viewport, colorScheme, acceptDownloads: true });
+  if (theme) await context.addInitScript(saveThemeOnce, theme);
   const page = await context.newPage();
   const problems = recordProblems(page);
   await page.goto(`${origin}${initialPath}`);
   return { context, page, problems };
 }
 
-const shot = (page, name, fullPage = false) => page.screenshot({
-  path: join(evidence, `${ENGINE}-curated-${name}.png`),
-  fullPage,
-});
+// Saves a scheme choice before the first page script runs, unless one is saved already.
+function saveThemeOnce(scheme) {
+  try {
+    if (localStorage.getItem('theme') === null) localStorage.setItem('theme', scheme);
+  } catch {
+    // An opaque frame has no storage.
+  }
+}
+
+async function waitForKitFont(page) {
+  const font = await page.evaluate(async () => {
+    const faces = await document.fonts.load('400 16px "Inter Demo"');
+    await document.fonts.ready;
+    return { count: faces.length, loaded: document.fonts.check('400 16px "Inter Demo"') };
+  });
+  assert.ok(font.count > 0 && font.loaded, 'the demo kit font loaded before capture');
+}
+
+const shot = async (page, name, fullPage = false) => {
+  await waitForKitFont(page);
+  await page.screenshot({
+    path: join(evidence, `${ENGINE}-curated-${name}.png`),
+    fullPage,
+  });
+};
 
 before(async () => {
   assert.ok(statSync(join(site, 'curated', 'index.html')).isFile(), `curated built site missing under ${site}`);
@@ -127,8 +171,68 @@ after(async () => {
 });
 
 describe('curated examples page', () => {
-  it('renders the real built examples and pinned starter downloads', async () => {
+  it('loads the demo kit before page styles and links back to the portfolio', async () => {
     const { context, page, problems } = await openPage();
+    const assets = await page.evaluate(() => [...document.head.querySelectorAll('script[src], link[rel="stylesheet"]')]
+      .map((element) => new URL(element.getAttribute('src') ?? element.getAttribute('href'), location.href).pathname));
+    const positions = ['/pyo3_bindgen/playground/theme.js', '/pyo3_bindgen/playground/tokens.css', '/pyo3_bindgen/playground/curated/style.css', '/pyo3_bindgen/playground/curated/app.js']
+      .map((asset) => assets.indexOf(asset));
+    assert.ok(positions.every((position) => position >= 0), `demo kit and runtime assets are present: ${assets.join(', ')}`);
+    assert.deepEqual(positions, [...positions].sort((a, b) => a - b), 'theme and tokens load before page styling and runtime');
+    assert.deepEqual(await page.locator('a.demo-home').evaluateAll((links) => links.map((link) => link.href)), [
+      'https://andrejorsula.github.io/',
+      'https://andrejorsula.github.io/demos/',
+    ]);
+    await waitForKitFont(page);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('hides portfolio navigation in an embedded curated page and follows its host theme', async () => {
+    const { context, page, problems } = await openPage({ initialPath: '/embed-curated.html', theme: 'light' });
+    const frame = page.frame({ url: new RegExp(CURATED_ROUTE) });
+    await frame.waitForSelector('#examples:not([hidden])');
+    assert.equal(await frame.evaluate(() => document.documentElement.hasAttribute('data-embedded')), true);
+    assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'dark', 'the same-origin host theme overrides the #light fragment and the saved light choice');
+    assert.deepEqual(await frame.locator('a.demo-home').evaluateAll((links) => links.map((link) => getComputedStyle(link).display === 'none')), [true, true]);
+    assert.equal(await frame.locator('.demo-theme-toggle').isHidden(), true, 'an embedded page hides the scheme toggle');
+    await waitForKitFont(frame);
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await frame.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    // A dark choice saved elsewhere on the same origin reaches the frame as a storage event.
+    await frame.evaluate(() => {
+      window.stored = new Promise((resolve) => addEventListener('storage', () => requestAnimationFrame(resolve), { once: true }));
+    });
+    await page.evaluate(() => localStorage.setItem('theme', 'dark'));
+    await frame.evaluate(() => window.stored);
+    assert.equal(await frame.evaluate(() => document.documentElement.dataset.theme), 'light', 'the host theme overrides a saved dark choice');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  for (const [fragment, saved, expected] of [
+    ['#light', 'dark', 'light'],
+    ['#dark', 'light', 'dark'],
+  ]) {
+    it(`uses standalone ${expected} theme fragment over the saved choice and system preference`, async () => {
+      const { context, page, problems } = await openPage({ initialPath: `${CURATED_ROUTE}${fragment}`, colorScheme: saved, theme: saved });
+      await page.waitForSelector('#examples:not([hidden])');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), expected);
+      assert.equal(await page.evaluate(() => window.demoTheme()), expected);
+      await page.click('#tab-shapes');
+      await page.waitForFunction(() => location.hash === '#example=shapes');
+      assert.equal(await page.evaluate(() => window.demoTheme()), expected, 'the example fragment keeps the open scheme');
+      // The example link carries no scheme, so opening it again follows the saved choice.
+      await page.reload();
+      await page.waitForSelector('#examples:not([hidden])');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), saved);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+  }
+
+  it('renders the real built examples and pinned starter downloads', async () => {
+    const { context, page, problems } = await openPage({ theme: 'light' });
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
     await page.waitForSelector('#examples:not([hidden])');
     assert.equal(await page.getByText('Precomputed output · no visitor code runs here').count(), 1);
@@ -196,7 +300,7 @@ describe('curated examples page', () => {
 
   it('supports keyboard tabs and fixed mobile layout', async () => {
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
-    const { context, page, problems } = await openPage({ viewport: { width: 320, height: 844 } });
+    const { context, page, problems } = await openPage({ viewport: { width: 320, height: 844 }, theme: 'light' });
     await page.waitForSelector('#examples:not([hidden])');
     await page.focus('#tab-greeting');
     await page.keyboard.press('ArrowRight');
@@ -219,9 +323,11 @@ describe('curated examples page', () => {
     assert.deepEqual(problems, []);
     await context.close();
 
-    const dark = await openPage({ viewport: { width: 1280, height: 850 }, colorScheme: 'dark' });
+    const dark = await openPage({ viewport: { width: 1280, height: 850 }, colorScheme: 'light' });
     await dark.page.waitForSelector('#examples:not([hidden])');
-    assert.equal(await dark.page.locator('html').getAttribute('data-theme'), 'dark');
+    assert.equal(await dark.page.locator('html').getAttribute('data-theme'), 'dark', 'without a fragment or saved choice, the page opens dark over a light system preference');
+    assert.equal(await dark.page.evaluate(() => window.demoTheme()), 'dark');
+    assert.equal(await dark.page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor), 'rgb(31, 31, 31)');
     await shot(dark.page, 'desktop-dark');
     assert.deepEqual(dark.problems, []);
     await dark.context.close();

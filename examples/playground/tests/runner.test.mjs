@@ -50,6 +50,20 @@ let runner;
 
 function serve(request, response) {
   const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+  if (path === '/fonts/Inter4.woff2') {
+    const file = resolve(site, 'fonts', 'Inter4.woff2');
+    if (!file.startsWith(`${site}${sep}`)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      response.writeHead(200, { 'content-type': 'font/woff2' });
+      response.end(readFileSync(file));
+    } catch {
+      response.writeHead(404).end();
+    }
+    return;
+  }
   if (!path.startsWith(ROUTE)) {
     response.writeHead(404).end();
     return;
@@ -252,13 +266,19 @@ async function restartAtLimit(page, inputBefore, rustBefore) {
   await waitForDom(page, () => document.getElementById('code-text')?.textContent.includes('pub mod inventory {'), null, { timeout: READY_TIMEOUT });
 }
 
+// Switches the scheme as the header toggle does, and waits for the page to follow.
+async function setTheme(page, scheme) {
+  await page.evaluate((value) => window.demoSetTheme(value), scheme);
+  await waitForDom(page, (value) => document.documentElement.dataset.theme === value, scheme);
+}
+
 async function captureRunnerViews(page) {
   mkdirSync(evidence, { recursive: true });
-  await page.emulateMedia({ colorScheme: 'light' });
+  await setTheme(page, 'light');
   await page.screenshot({ path: join(evidence, 'chromium-runner-desktop-light.png') });
-  await page.emulateMedia({ colorScheme: 'dark' });
+  await setTheme(page, 'dark');
   await page.screenshot({ path: join(evidence, 'chromium-runner-desktop-dark.png') });
-  await page.emulateMedia({ colorScheme: 'light' });
+  await setTheme(page, 'light');
   await page.setViewportSize({ width: 320, height: 844 });
   await page.locator('#rust-editor-panel').scrollIntoViewIfNeeded();
   await page.evaluate(() => {

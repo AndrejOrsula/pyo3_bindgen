@@ -45,10 +45,18 @@ class BuildOutputGuardTests(unittest.TestCase):
         )
         self.python.chmod(0o755)
 
-    def make_generated_site(self, output: pathlib.Path) -> None:
+    def make_generated_site(
+        self, output: pathlib.Path, *, demo_kit: bool = False
+    ) -> None:
         output.mkdir()
         for name in ROOT_FILES:
             (output / name).write_text(f"generated {name}\n", encoding="utf-8")
+        if demo_kit:
+            (output / "tokens.css").write_text("generated tokens\n", encoding="utf-8")
+            fonts = output / "fonts"
+            fonts.mkdir()
+            (fonts / "Inter4.woff2").write_bytes(b"generated font\n")
+            (fonts / "OFL.txt").write_text("font license\n", encoding="utf-8")
         examples = output / "examples"
         examples.mkdir()
         for name in (
@@ -156,11 +164,44 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.calls.read_text(encoding="utf-8").splitlines()), 1)
 
-    def test_generated_site_without_delivery_notices_is_valid(self) -> None:
+    def test_historical_generated_site_without_demo_kit_assets_is_valid(self) -> None:
         output = self.temp / "generated-site"
         self.make_generated_site(output)
         result = self.validate(output)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_generated_site_with_demo_kit_assets_is_valid(self) -> None:
+        output = self.temp / "demo-kit-site"
+        self.make_generated_site(output, demo_kit=True)
+        result = self.validate(output)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_incomplete_demo_kit_assets_are_rejected(self) -> None:
+        output = self.temp / "incomplete-demo-kit-site"
+        self.make_generated_site(output, demo_kit=True)
+        (output / "fonts" / "OFL.txt").unlink()
+        result = self.validate(output)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unrecognized_font_entry_is_preserved_by_builder_guard(self) -> None:
+        output = self.temp / "site-with-user-font"
+        self.make_generated_site(output, demo_kit=True)
+        sentinel = output / "fonts" / "user.woff2"
+        sentinel.write_bytes(b"keep this file\n")
+        self.assert_rejected_before_build(output)
+        self.assertEqual(sentinel.read_bytes(), b"keep this file\n")
+
+    def test_font_symlink_is_preserved_by_builder_guard(self) -> None:
+        output = self.temp / "site-with-font-link"
+        self.make_generated_site(output, demo_kit=True)
+        font = output / "fonts" / "Inter4.woff2"
+        font.unlink()
+        target = self.temp / "outside-font.woff2"
+        target.write_bytes(b"outside data\n")
+        font.symlink_to(target)
+        self.assert_rejected_before_build(output)
+        self.assertTrue(font.is_symlink())
+        self.assertEqual(target.read_bytes(), b"outside data\n")
 
     def test_prior_pyodide_pin_is_valid_when_build_metadata_agrees(self) -> None:
         output = self.temp / "prior-pin-site"

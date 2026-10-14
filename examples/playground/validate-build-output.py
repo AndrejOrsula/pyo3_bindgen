@@ -27,6 +27,7 @@ ROOT_FILES = {
 PAGE_EXAMPLES = {"greeting.py", "inventory.py", "orbit.py", "palette.py", "shapes.py"}
 CURATED_FILES = {"app.js", "examples.json", "index.html", "style.css"}
 CURATED_IDS = {"greeting", "palette", "shapes"}
+FONT_FILES = {"Inter4.woff2", "OFL.txt"}
 
 
 class InvalidBuild(ValueError):
@@ -205,15 +206,38 @@ def validate(root: Path) -> bool:
     if not entries(root):
         return False
 
-    allowed = ROOT_FILES | {"examples", "curated", "compiler", "wheels"}
-    require(entries(root) <= allowed, "output contains unrecognized entries")
-    require(entries(root) >= allowed, "playground output is incomplete")
+    required = ROOT_FILES | {"examples", "curated", "compiler", "wheels"}
+    kit_assets = {"tokens.css", "fonts"}
+    require(
+        entries(root) <= required | kit_assets,
+        "output contains unrecognized entries",
+    )
+    require(entries(root) >= required, "playground output is incomplete")
+    require(
+        entries(root) & kit_assets in (set(), kit_assets),
+        "demo-kit assets are incomplete",
+    )
     for name in ROOT_FILES:
         path = root / name
         require(
             regular_file(path) and path.stat().st_size > 0,
             f"output entry is not a nonempty regular file: {name}",
         )
+    if "tokens.css" in entries(root):
+        tokens = root / "tokens.css"
+        require(
+            regular_file(tokens) and tokens.stat().st_size > 0,
+            "demo-kit tokens are not a nonempty regular file",
+        )
+        fonts = root / "fonts"
+        require(regular_dir(fonts), "fonts must be a real directory")
+        require(entries(fonts) == FONT_FILES, "font output has unrecognized entries")
+        for name in FONT_FILES:
+            path = fonts / name
+            require(
+                regular_file(path) and path.stat().st_size > 0,
+                f"font entry is not a nonempty regular file: {name}",
+            )
 
     try:
         config = json.loads(
