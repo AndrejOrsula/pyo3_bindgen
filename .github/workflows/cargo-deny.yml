@@ -32,6 +32,8 @@ jobs:
         run: |
           cp "$FIXTURE_DIR/Cargo.toml.fixture" "$FIXTURE_DIR/Cargo.toml"
           cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
+          mkdir -p "$FIXTURE_DIR/src"
+          : > "$FIXTURE_DIR/src/lib.rs"
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable

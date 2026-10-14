@@ -138,7 +138,12 @@ fn name_plan_help_does_not_read_stdin_or_start_python() {
         ] {
             assert!(stdout.contains(expected), "missing {expected:?} in help");
         }
-        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stderr.as_slice(),
+            b"",
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

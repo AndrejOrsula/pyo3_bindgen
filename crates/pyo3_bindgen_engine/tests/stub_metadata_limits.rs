@@ -79,7 +79,7 @@ fn signature_and_group_boundaries_replay_and_overflow_is_diagnosed() {
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
     assert!(!output.complete());
-    assert!(output.overloads().is_empty());
+    assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 
     let root = OwnedTempDir::new();
@@ -190,7 +190,7 @@ fn parameter_name_and_annotation_limits_count_utf8_bytes() {
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
     assert!(!output.complete());
-    assert!(output.overloads().is_empty());
+    assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 
     let root = OwnedTempDir::new();
@@ -201,7 +201,7 @@ fn parameter_name_and_annotation_limits_count_utf8_bytes() {
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
     assert!(!output.complete());
-    assert!(output.overloads().is_empty());
+    assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 }
 
@@ -218,7 +218,7 @@ fn parameter_count_over_limit_is_omitted_before_metadata_is_complete() {
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
     assert!(!output.complete());
-    assert!(output.overloads().is_empty());
+    assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 }
 
@@ -264,7 +264,7 @@ fn overlong_callable_path_is_omitted_with_replayable_bounded_diagnostic() {
 
     let output = produce(&root, &module, true);
     assert!(!output.complete());
-    assert!(output.overloads().is_empty());
+    assert_eq!(output.overloads(), []);
     let diagnostic = output
         .diagnostics()
         .iter()

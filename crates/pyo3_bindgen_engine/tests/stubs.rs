@@ -678,7 +678,7 @@ fn standalone_module_and_class_properties_keep_owner_qualified_ir_paths() {
     assert_eq!(lowered.properties[0].name, "property_paths.value");
     assert_eq!(lowered.properties[0].py_type, "int");
     assert_eq!(lowered.functions[0].params[0].annotation, "int");
-    assert!(lowered.imports.is_empty());
+    assert_eq!(lowered.imports, [] as [pyo3_bindgen_engine::ImportIr; 0]);
     assert_eq!(lowered.classes.len(), 1);
     assert_eq!(lowered.classes[0].properties.len(), 1);
     assert_eq!(lowered.classes[0].properties[0].name, "value");
@@ -1558,7 +1558,7 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
             .any(|item| item.code() == "ambiguous_definition")
     );
     let classes = &module(duplicate.schema(), "duplicate_class").classes;
-    assert!(classes.is_empty());
+    assert_eq!(classes.as_slice(), []);
 
     fs::write(
         root.join("duplicate_function.pyi"),
@@ -1590,10 +1590,9 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
             .iter()
             .any(|item| item.code() == "ambiguous_definition")
     );
-    assert!(
-        module(duplicate_function.schema(), "duplicate_function")
-            .functions
-            .is_empty()
+    assert_eq!(
+        module(duplicate_function.schema(), "duplicate_function").functions,
+        [] as [pyo3_bindgen_engine::FunctionIr; 0]
     );
 }
 
