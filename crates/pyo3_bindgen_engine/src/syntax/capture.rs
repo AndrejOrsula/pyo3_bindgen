@@ -1421,6 +1421,9 @@ impl Projector<'_> {
         let mut base_classes = Vec::new();
         for base in &class.direct_base_classes {
             self.tick()?;
+            if self.facts.ambiguous_live_paths().contains(base) {
+                continue;
+            }
             let base = base.to_py();
             // IR root classes already express Python's implicit object base.
             if base == "object" {
@@ -1662,7 +1665,7 @@ impl Projector<'_> {
             return Ok(None);
         }
         let observations = self.facts.get_property(&name);
-        let module = observations
+        let runtime_module = observations
             .and_then(|item| {
                 source_module(
                     &item.source_member,
@@ -1673,6 +1676,13 @@ impl Projector<'_> {
             })
             .unwrap_or_else(|| module.to_owned());
         let declaration = self.facts.get_class_field(&name);
+        let (getter_module, setter_module) = property_annotation_modules(
+            self.facts,
+            &name,
+            &runtime_module,
+            observations.map_or(PropertyTypeOrigin::Unknown, |item| item.getter_origin),
+            observations.map_or(PropertyTypeOrigin::Unknown, |item| item.setter_origin),
+        );
         let getter_observation = observations.and_then(|item| {
             if item.getter_origin == PropertyTypeOrigin::ClassDeclaration {
                 declaration.map(|item| &item.annotation)
@@ -1691,7 +1701,7 @@ impl Projector<'_> {
         let py_type = self.annotation(
             &property.annotation,
             getter_observation,
-            &module,
+            &getter_module,
             &name,
             Position::Getter,
         )?;
@@ -1707,7 +1717,7 @@ impl Projector<'_> {
                         PropertyTypeOrigin::Getter => getter_observation,
                         _ => Some(&item.setter),
                     }),
-                    &module,
+                    &setter_module,
                     &name,
                     Position::Setter,
                 )
@@ -1991,6 +2001,52 @@ impl Projector<'_> {
             0,
         ))
     }
+}
+
+fn property_annotation_modules(
+    facts: &AnnotationFacts,
+    path: &str,
+    runtime_module: &str,
+    getter_origin: PropertyTypeOrigin,
+    setter_origin: PropertyTypeOrigin,
+) -> (String, String) {
+    let declaration_module = facts
+        .class_field_module(path)
+        .map(|scope| scope.module_or_builtins().to_py());
+    let accessor_module = |accessor| {
+        facts
+            .property_annotation_scope(path, accessor)
+            .map(|scope| scope.module_or_builtins().to_py())
+            .unwrap_or_else(|| runtime_module.to_owned())
+    };
+    let getter_module = match getter_origin {
+        PropertyTypeOrigin::ClassDeclaration => declaration_module
+            .as_deref()
+            .unwrap_or(runtime_module)
+            .to_owned(),
+        PropertyTypeOrigin::Annotation => {
+            accessor_module(crate::annotation::PropertyAccessor::Getter)
+        }
+        _ => runtime_module.to_owned(),
+    };
+    let setter_module = match setter_origin {
+        PropertyTypeOrigin::ClassDeclaration => declaration_module
+            .as_deref()
+            .unwrap_or(runtime_module)
+            .to_owned(),
+        PropertyTypeOrigin::Getter if getter_origin == PropertyTypeOrigin::ClassDeclaration => {
+            declaration_module
+                .as_deref()
+                .unwrap_or(runtime_module)
+                .to_owned()
+        }
+        PropertyTypeOrigin::Getter => getter_module.clone(),
+        PropertyTypeOrigin::Annotation => {
+            accessor_module(crate::annotation::PropertyAccessor::Setter)
+        }
+        _ => runtime_module.to_owned(),
+    };
+    (getter_module, setter_module)
 }
 
 fn source_module(

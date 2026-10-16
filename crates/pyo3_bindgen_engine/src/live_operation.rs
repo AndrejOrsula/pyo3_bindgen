@@ -61,7 +61,10 @@ impl LiveGenerationContext {
     }
 }
 
-/// Parsed dependency-domain values and typed discovery facts. No Python object can escape it.
+/// Python-free dependency-domain values and typed discovery facts.
+///
+/// Operation-owned annotation facts separately retain opaque live type identity pins
+/// until final hierarchy reconciliation; these are never used for later introspection.
 pub(crate) struct LiveDependencyOutput {
     pub(crate) modules: Vec<Module>,
     pub(crate) diagnostics: Vec<DomainDiagnostic>,
@@ -115,10 +118,12 @@ impl<'py> LiveSession<'py> {
 
     /// Complete one live operation under output suppression and stdlib restoration.
     ///
-    /// The callback is intentionally the only way callers receive a session. The callback's
-    /// Python objects cannot escape this owned completion boundary unless the caller explicitly
-    /// stores them in a result type tied to the session lifetime, which the production adapters
-    /// do not do.
+    /// The callback is intentionally the only way callers receive a session. Production
+    /// adapters return Python-free domain values. Their operation-owned annotation facts
+    /// may retain opaque type identity pins across acquisition scopes to prevent pointer
+    /// reuse from hiding a class-path collision. Those pins permit identity comparison
+    /// only and are released after final reconciliation; no session or borrowed Python
+    /// access escapes this boundary.
     fn finish<T>(
         &self,
         prepare: impl FnOnce(&Self) -> Result<()>,

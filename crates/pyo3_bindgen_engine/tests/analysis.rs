@@ -468,7 +468,7 @@ fn container_and_missing_declaration_reasons_follow_selected_branches() {
 }
 
 #[test]
-fn live_inherited_positions_are_canonical_across_adaptive_and_flat_emission() {
+fn live_inherited_positions_are_canonical_across_deduplicated_and_flat_emission() {
     let methods = (0..40).map(|index| format!("    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1\n")).collect::<String>();
     let source = format!(
         "class Base:\n{methods}\nclass Child(Base):\n    pass\nclass Override(Base):\n    def method_0(self, value: int, text: str) -> int: return value\n"
@@ -490,11 +490,7 @@ fn live_inherited_positions_are_canonical_across_adaptive_and_flat_emission() {
         analysis_syntax::assert_matches(&analyzed);
         assert_eq!(
             analyzed.analysis().selected_model(),
-            if deduplicate {
-                "deduplicated"
-            } else {
-                "single"
-            }
+            if deduplicate { "deduplicated" } else { "flat" }
         );
         let positions = analyzed
             .analysis()
@@ -676,12 +672,12 @@ fn live_async_inference_and_class_declarations_preserve_observed_status() {
         inferred.effective_annotation().status(),
         AnnotationStatus::Inferred
     );
-    assert_eq!(inferred.owned_type(), "i64");
+    assert_eq!(inferred.owned_type(), ":: core :: primitive :: i64");
     let getter = &get("analysis_live.Fields.value", PositionKind::Getter).mappings()[0];
     assert_eq!(getter.annotation().status(), AnnotationStatus::Absent);
     assert_eq!(getter.origin(), TypeOrigin::ClassDeclaration);
     assert_eq!(getter.effective_annotation().spelling(), Some("int"));
-    assert_eq!(getter.owned_type(), "i64");
+    assert_eq!(getter.owned_type(), ":: core :: primitive :: i64");
     assert_eq!(
         get("analysis_live.Protocol", PositionKind::TypeAlias).mappings()[0].components()[0]
             .owned_reasons(),

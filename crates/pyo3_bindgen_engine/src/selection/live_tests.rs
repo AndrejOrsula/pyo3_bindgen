@@ -238,15 +238,12 @@ fn live_selection_rejects_late_activation() {
 }
 
 #[test]
-fn live_selection_rejects_unproven_property_scope_atomically() {
+fn live_selection_uses_captured_property_accessor_scope_atomically() {
     let source = "class Item: pass\nclass A:\n    @property\n    def value(self) -> 'Item': return Item()\n    @value.setter\n    def value(self, value: 'Item'): pass\n";
     for policy in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
         for deduplicate in [false, true] {
-            for (root, expected) in [
-                ("fx_live_property_scope.A.value", "UnacquiredRoot"),
-                ("fx_live_property_scope.A", "UnacquiredDependency"),
-            ] {
-                let error = selected(
+            for root in ["fx_live_property_scope.A.value", "fx_live_property_scope.A"] {
+                let emitted = selected(
                     "fx_live_property_scope",
                     source,
                     &[root],
@@ -254,16 +251,75 @@ fn live_selection_rejects_unproven_property_scope_atomically() {
                     deduplicate,
                     false,
                 )
-                .err()
-                .expect("named accessor has no acquired defining scope");
-                assert!(error.to_string().contains(expected), "{error}");
+                .expect("both accessors have captured defining-module scopes");
+                let output = emitted.artifact.contents();
                 assert!(
-                    error.to_string().contains("fx_live_property_scope.A.value"),
-                    "{error}"
+                    output.contains("fn value") && output.contains("fn set_value"),
+                    "selected property surface is incomplete:\n{output}"
+                );
+                assert_eq!(
+                    output.contains("pub struct Item"),
+                    policy == ReferencedTypes::Include,
+                    "property annotations must resolve against their captured module scope:\n{output}"
                 );
             }
         }
     }
+
+    // An explicit inspect.Signature has no trustworthy globals provenance. Its string
+    // annotations must stay dynamic and must not borrow Item from the containing module.
+    let untrusted = r#"
+import inspect
+class Item: pass
+def _get(self): return Item()
+_get.__signature__ = inspect.Signature(
+    [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)],
+    return_annotation="Item",
+)
+def _set(self, value): pass
+_set.__signature__ = inspect.Signature([
+    inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    inspect.Parameter("value", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation="Item"),
+])
+class A:
+    value = property(_get, _set)
+"#;
+    for policy in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
+        for root in [
+            "fx_live_untrusted_property_scope.A.value",
+            "fx_live_untrusted_property_scope.A",
+        ] {
+            let emitted = selected(
+                "fx_live_untrusted_property_scope",
+                untrusted,
+                &[root],
+                policy,
+                false,
+                false,
+            )
+            .expect("untrusted accessor annotations remain a dynamic property");
+            let output = emitted.artifact.contents();
+            assert!(output.contains("fn value") && output.contains("fn set_value"));
+            assert!(
+                !output.contains("pub struct Item"),
+                "untrusted accessor globals must not resolve against the child module:\n{output}"
+            );
+            assert!(
+                output.contains("PyAny"),
+                "untrusted accessor annotations must lower dynamically:\n{output}"
+            );
+            assert!(
+                !emitted
+                    .selection
+                    .unwrap()
+                    .selection
+                    .retained
+                    .contains_key("fx_live_untrusted_property_scope.Item"),
+                "untrusted accessors must not select a module-local Item"
+            );
+        }
+    }
+
     // A generation-policy exclusion stays disabled even when the excluded member's
     // annotation owner was not acquired.
     let mut cfg = config(false);
@@ -319,7 +375,7 @@ fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
 }
 
 #[test]
-fn live_selection_mixed_property_accessors_do_not_share_descriptor_owner_scope() {
+fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
     let source = include_str!("../../tests/fixtures/selection/live_mixed_owner_property.py")
         .replace("live_baseline_property_pkg", "fx_live_mixed_property");
     crate::live_operation::with_attached(
@@ -339,7 +395,7 @@ fn live_selection_mixed_property_accessors_do_not_share_descriptor_owner_scope()
     for deduplicate in [false, true] {
         let mut cfg = config(deduplicate);
         cfg.traverse_submodules = true;
-        let error = Codegen::new(cfg)
+        let emitted = Codegen::new(cfg)
             .with_live_selection(
                 &["fx_live_mixed_property.b.B.value"],
                 ReferencedTypes::Include,
@@ -348,9 +404,19 @@ fn live_selection_mixed_property_accessors_do_not_share_descriptor_owner_scope()
             .module_names(["fx_live_mixed_property.a", "fx_live_mixed_property.b"])
             .unwrap()
             .generate_selected_fixture()
-            .err()
-            .expect("different named accessor scopes are unproven");
-        assert!(error.to_string().contains("UnacquiredRoot"), "{error}");
+            .expect("both mixed-owner accessor scopes were captured");
+        let output = emitted.artifact.contents();
+        assert!(
+            output.contains("-> ::pyo3::PyResult<super::a::Item>"),
+            "getter must retain A's declaring module scope:\n{output}"
+        );
+        assert!(
+            output.contains("p_value: &Item") && !output.contains("p_value: &super::a::Item"),
+            "setter must retain B's declaring module scope:\n{output}"
+        );
+        let retained = emitted.selection.unwrap().selection.retained;
+        assert!(retained.contains_key("fx_live_mixed_property.a.Item"));
+        assert!(retained.contains_key("fx_live_mixed_property.b.Item"));
     }
 }
 

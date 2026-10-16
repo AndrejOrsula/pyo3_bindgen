@@ -26,5 +26,9 @@ path = "os_sys.rs"
 name = "random"
 path = "random.rs"
 
+[[example]]
+name = "typed_wrapper"
+path = "typed_wrapper.rs"
+
 [lints]
 workspace = true

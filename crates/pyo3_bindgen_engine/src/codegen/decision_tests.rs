@@ -351,7 +351,10 @@ class Example:
     );
     let setter = find("decision_names.Example.bind", MemberKind::Setter);
     assert_eq!(setter.signature.ident, "set_bind1");
-    assert_eq!(setter.signature.parameters[0].1.tokens.to_string(), "i64");
+    assert_eq!(
+        setter.signature.parameters[0].1.tokens.to_string(),
+        ":: core :: primitive :: i64"
+    );
     assert!(matches!(setter.signature.result, SignatureResult::Setter));
     assert_eq!(
         find(

@@ -12,6 +12,33 @@ const INHERITED_SCOPE_CONSUMER: &str =
     include_str!("../../tests/fixtures/selection/live_inherited_scope_consumer.rs");
 const MIXED_OWNER_PROPERTY: &str =
     include_str!("../../tests/fixtures/selection/live_mixed_owner_property.py");
+const MIXED_OWNER_PROPERTY_CONSUMER: &str = r#"
+include!("bindings.rs");
+
+use live_baseline_property_pkg::b::BMethods;
+use pyo3::prelude::*;
+
+fn main() -> PyResult<()> {
+    Python::attach(|py| {
+        pyo3::types::PyModule::from_code(
+            py,
+            &std::ffi::CString::new(include_str!("setup.py")).unwrap(),
+            pyo3::ffi::c_str!("live_mixed_owner_property_setup.py"),
+            pyo3::ffi::c_str!("live_mixed_owner_property_setup"),
+        )?;
+        let b = py.import("live_baseline_property_pkg.b")?;
+        let child = live_baseline_property_pkg::b::B::from_py_any(b.getattr("B")?.call0()?)?;
+        let b_item = live_baseline_property_pkg::b::Item::from_py_any(
+            b.getattr("Item")?.call0()?,
+        )?;
+        child.set_value(py, &b_item)?;
+        let value: live_baseline_property_pkg::a::Item = child.value(py)?;
+        let a = py.import("live_baseline_property_pkg.a")?;
+        assert!(value.bind(py).get_type().is(a.getattr("Item")?.as_any()));
+        Ok(())
+    })
+}
+"#;
 
 static INHERITED_SCOPE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -84,6 +111,17 @@ fn register_inherited_scope(config: Config, with_analysis: bool) -> Codegen {
         .expect("inherited-scope modules must register")
 }
 
+fn register_selected_inherited_scope(config: Config) -> Codegen {
+    execute_fixture(INHERITED_SCOPE, "live_inherited_scope_selected_setup");
+    Codegen::new(config)
+        .with_selection(crate::selection::SelectionOptions::new([
+            "live_baseline_pkg.b.B",
+        ]))
+        .expect("selection must activate before live registration")
+        .module_names(["live_baseline_pkg.a", "live_baseline_pkg.b"])
+        .expect("selected inherited-scope modules must register")
+}
+
 fn run_inherited_scope_consumer(artifact: &crate::RustArtifact, flat_dispatch: bool) {
     let mut consumer = bounded_consumer::OwnedTempDir::allocate(if flat_dispatch {
         "selection-live-flat-baseline"
@@ -141,6 +179,53 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
     );
 }
 
+fn run_mixed_owner_property_consumer(artifact: &crate::RustArtifact) {
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("selection-live-property-scope")
+        .expect("property consumer directory must be allocated exclusively");
+    let source = consumer.path().join("src");
+    fs::create_dir(&source).expect("consumer source directory must be created");
+    fs::write(source.join("bindings.rs"), artifact.contents())
+        .expect("generated bindings must be written");
+    fs::write(source.join("setup.py"), MIXED_OWNER_PROPERTY)
+        .expect("Python setup fixture must be written");
+    fs::write(source.join("main.rs"), MIXED_OWNER_PROPERTY_CONSUMER)
+        .expect("consumer source must be written");
+    fs::write(
+        consumer.path().join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "pyo3_bindgen_selection_live_property_consumer"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[dependencies]
+pyo3 = {{ version = "={}", default-features = false, features = ["auto-initialize"] }}
+"#,
+            env!("PYO3_BINDGEN_PYO3_VERSION")
+        ),
+    )
+    .expect("consumer manifest must be written");
+
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .args(["run", "--offline", "--quiet"])
+        .current_dir(consumer.path())
+        .env("CARGO_TARGET_DIR", consumer.path().join("target"));
+    let output = consumer
+        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .unwrap_or_else(|error| panic!("property scope consumer did not complete: {error}"));
+    assert!(
+        output.status.success(),
+        "property scope consumer failed: {}\n{}",
+        output.stdout,
+        output.stderr
+    );
+}
+
 #[test]
 fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
     let _test_lock = INHERITED_SCOPE_TEST_LOCK
@@ -175,8 +260,8 @@ fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
         flat_rust.contains("fn bar"),
         "flat output must retain B.bar:\n{flat_rust}"
     );
-    // The consumer's independent typed calls pin ordinary flat lookup: inherited foo is called
-    // through B and resolves its annotation in B's local namespace; bar is B.Item.
+    // Inherited signature annotations resolve in A's declaration module while Python dispatch
+    // remains bound through B; bar remains local to B.
     run_inherited_scope_consumer(&flat_generated.generated().artifact, true);
 
     let adaptive = register_inherited_scope(live_config(true), false);
@@ -217,6 +302,26 @@ fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
         &adaptive_generated.generated().artifact,
         adaptive_generated.analysis().selected_model() != "deduplicated",
     );
+
+    let selected_flat = register_selected_inherited_scope(live_config(false))
+        .generate_artifact_with_selection()
+        .expect("selected explicit-flat inheritance must generate");
+    run_inherited_scope_consumer(&selected_flat.generated().artifact, true);
+
+    let selected_default = register_selected_inherited_scope(Config {
+        generate_dependencies: false,
+        traverse_submodules: true,
+        generate_provenance: false,
+        ..Config::default()
+    })
+    .generate_artifact_with_selection()
+    .expect("selected default inheritance must generate");
+    let selected_is_flat = !selected_default
+        .generated()
+        .artifact
+        .contents()
+        .contains("pub trait AMethods");
+    run_inherited_scope_consumer(&selected_default.generated().artifact, selected_is_flat);
 }
 
 #[test]
@@ -243,7 +348,7 @@ fn late_flat_analysis_rejects_without_an_extra_owner_read() {
 }
 
 #[test]
-fn mixed_owner_property_fixture_retains_accessor_types_but_one_owner_identity() {
+fn mixed_owner_property_fixture_lowers_getter_and_setter_in_their_own_scopes() {
     execute_fixture(MIXED_OWNER_PROPERTY, "live_mixed_owner_property_setup");
     let codegen = Codegen::new(live_config(false))
         .with_analysis()
@@ -303,15 +408,41 @@ fn mixed_owner_property_fixture_retains_accessor_types_but_one_owner_identity() 
     let rust = generated.generated().artifact.contents();
     assert!(rust.contains("fn value"), "getter missing:\n{rust}");
     assert!(rust.contains("fn set_value"), "setter missing:\n{rust}");
-    // The legacy property lowerer receives B's local namespace for both accessors. The
-    // retained facts expose only one B.value owner, so this baseline records the bounded
-    // mixed-owner limitation before selected projection can reject or refine it.
     assert!(
-        !rust.contains("PyResult<super::a::Item>"),
-        "flat mixed-owner baseline must not invent a distinct A getter scope:\n{rust}"
+        rust.contains("-> ::pyo3::PyResult<super::a::Item>"),
+        "getter must resolve Item in A's declaring scope:\n{rust}"
     );
     assert!(
         rust.contains("p_value: &Item"),
-        "setter must retain B.Item scope:\n{rust}"
+        "setter must resolve Item in B's declaring scope:\n{rust}"
     );
+    run_mixed_owner_property_consumer(&generated.generated().artifact);
+
+    execute_fixture(
+        MIXED_OWNER_PROPERTY,
+        "live_mixed_owner_property_selected_setup",
+    );
+    let selected = Codegen::new(live_config(true))
+        .with_selection(crate::selection::SelectionOptions::new([
+            "live_baseline_property_pkg.b.B.value",
+        ]))
+        .expect("selected property mode must activate before registration")
+        .module_names([
+            "live_baseline_property_pkg.a",
+            "live_baseline_property_pkg.b",
+        ])
+        .expect("selected mixed-owner property modules must register")
+        .generate_artifact_with_selection()
+        .expect("selected mixed-owner property must generate");
+    let selected_rust = selected.generated().artifact.contents();
+    assert!(
+        selected_rust.contains("-> ::pyo3::PyResult<super::a::Item>"),
+        "selected getter must resolve Item in A's declaring scope:\n{selected_rust}"
+    );
+    assert!(
+        selected_rust.contains("p_value: &Item")
+            && !selected_rust.contains("p_value: &super::a::Item"),
+        "selected setter must resolve Item in B's declaring scope:\n{selected_rust}"
+    );
+    run_mixed_owner_property_consumer(&selected.generated().artifact);
 }

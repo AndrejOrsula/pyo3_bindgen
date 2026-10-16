@@ -73,7 +73,7 @@ fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
         rust.contains("pub enum Pyo3BindgenLiteralUnion1 {"),
         "{rust}"
     );
-    assert!(rust.contains("p_value: i64"), "{rust}");
+    assert!(rust.contains("p_value: ::core::primitive::i64"), "{rust}");
     assert!(rust.contains("p_value: ::std::option::Option<"), "{rust}");
     assert_eq!(
         rust.matches("pub enum Pyo3BindgenLiteralUnion1 {").count(),
@@ -572,7 +572,7 @@ fn assert_runtime_consumer(source: &str, edition: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"literal_unions_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"literal_unions_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .unwrap();

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,11 @@ ROOT_FILES = (
     "theme.js",
     "worker.js",
 )
+PREPARE_VM = PLAYGROUND / "compiler" / "prepare-vm.py"
+PREPARE_VM_SPEC = importlib.util.spec_from_file_location("prepare_vm", PREPARE_VM)
+assert PREPARE_VM_SPEC is not None and PREPARE_VM_SPEC.loader is not None
+prepare_vm = importlib.util.module_from_spec(PREPARE_VM_SPEC)
+PREPARE_VM_SPEC.loader.exec_module(prepare_vm)
 
 
 class BuildOutputGuardTests(unittest.TestCase):
@@ -303,6 +310,51 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertTrue(output_link.is_symlink())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep this file\n")
+
+
+class VmBuildEnvironmentTests(unittest.TestCase):
+    def test_task_local_loader_path_reaches_make_recipe_children(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pyo3-vm-env-test-") as temporary:
+            root = pathlib.Path(temporary)
+            libdir = root / "pinned-lib"
+            libdir.mkdir()
+            tool_bin = root / "tool-bin"
+            tool_bin.mkdir()
+            m4 = tool_bin / "m4"
+            m4.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "import sys\n"
+                f"expected = {str(libdir)!r}\n"
+                "actual = os.environ.get('LD_LIBRARY_PATH')\n"
+                "if actual != expected:\n"
+                "    print(f'expected {expected}, got {actual!r}', file=sys.stderr)\n"
+                "    raise SystemExit(1)\n"
+                "print('task-local loader path reached m4')\n",
+                encoding="utf-8",
+            )
+            m4.chmod(0o755)
+            makefile = root / "Makefile"
+            makefile.write_text("all:\n\t$(M4) --version\n", encoding="ascii")
+
+            inherited = {**os.environ, "LD_LIBRARY_PATH": str(root / "inherited-lib")}
+            base_env = prepare_vm.sanitized_build_environment(inherited)
+            self.assertNotIn("LD_LIBRARY_PATH", base_env)
+            tool_env = {
+                **base_env,
+                "PATH": os.pathsep.join((str(tool_bin), base_env.get("PATH", os.defpath))),
+                "M4": str(m4),
+                "LD_LIBRARY_PATH": str(libdir),
+            }
+            build_env = prepare_vm.clean_build_env({"env": tool_env}, root)
+            output = prepare_vm.run_checked(
+                [shutil.which("make") or "make"],
+                root,
+                build_env,
+                "task-local-loader-path",
+                root,
+            )
+            self.assertIn("task-local loader path reached m4", output)
 
 
 if __name__ == "__main__":

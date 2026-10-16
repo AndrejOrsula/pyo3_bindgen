@@ -524,7 +524,7 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
         "entrypoints use allocated suffixes after the reserved ordinary name:\n{generated}"
     );
     assert!(
-        generated.contains("PyResult<i64>")
+        generated.contains("PyResult<::core::primitive::i64>")
             && generated.contains("PyResult<::std::string::String>"),
         "overload signatures keep their correlated Rust return types:\n{generated}"
     );

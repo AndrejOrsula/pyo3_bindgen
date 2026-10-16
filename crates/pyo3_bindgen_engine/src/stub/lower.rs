@@ -1,6 +1,7 @@
 use super::{
     StubDiagnostic, StubDiagnostics, StubFailure, StubOverload, StubOverloadParameter,
-    StubOverloadSignature, StubTargetProfile, acquire::AcquiredFile, empty_module, syntax,
+    StubOverloadSignature, StubTargetProfile, acquire::AcquiredFile, attributes, empty_module,
+    syntax,
 };
 use crate::{
     ClassIr, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr, ModuleIr, ParameterIr,
@@ -22,6 +23,7 @@ pub(super) fn lower_all(
         work_remaining: max_alias_expansion_bytes,
         exceeded: false,
     };
+    let mut class_facts = BTreeMap::<String, ClassFacts>::new();
     for file in files.values() {
         let mut module = empty_module(
             file.module.clone(),
@@ -128,6 +130,7 @@ pub(super) fn lower_all(
             overloads,
             alias_expansion: &mut alias_expansion,
             top_overloads: BTreeMap::new(),
+            class_facts: &mut class_facts,
         };
         context.module.docstring = context.docstring(root);
         context.lower_suite(root, None, &mut exported)?;
@@ -185,7 +188,14 @@ pub(super) fn lower_all(
         ));
     }
     modules.sort_by(|left, right| left.name.cmp(&right.name));
-    let schema = SchemaIr { modules };
+    let mut schema = SchemaIr { modules };
+    materialize_inherited_special_methods(
+        &mut schema,
+        overloads,
+        &class_facts,
+        max_alias_expansion_bytes,
+        diagnostics,
+    )?;
     retain_schema_valid_overloads(&schema, overloads, diagnostics);
     Ok(schema)
 }
@@ -265,6 +275,727 @@ fn retain_schema_valid_overloads(
     }
 }
 
+fn materialize_inherited_special_methods(
+    schema: &mut SchemaIr,
+    overloads: &mut Vec<StubOverload>,
+    facts: &BTreeMap<String, ClassFacts>,
+    max_bytes: usize,
+    diagnostics: &mut StubDiagnostics,
+) -> Result<(), StubFailure> {
+    let mut direct_bases = BTreeMap::new();
+    let mut own_methods = BTreeMap::<String, BTreeMap<String, &FunctionIr>>::new();
+    let mut class_modules = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut expansion = ExpansionBudget {
+        remaining: max_bytes,
+        work_remaining: max_bytes,
+    };
+    let mut graph_copy_bytes = 0usize;
+    for module in &schema.modules {
+        expansion.charge_work(1)?;
+        expansion.charge_bytes(module.name.len().saturating_add(24))?;
+        let local_type_names = class_modules.entry(module.name.clone()).or_default();
+        for item in &module.enums {
+            let name = item.name.rsplit('.').next().unwrap_or(&item.name);
+            expansion.charge_work(1)?;
+            expansion.charge_bytes(name.len().saturating_add(24))?;
+            local_type_names.insert(name.to_owned());
+        }
+        for name in &module.type_vars {
+            expansion.charge_work(1)?;
+            expansion.charge_bytes(name.len().saturating_add(24))?;
+            local_type_names.insert(name.clone());
+        }
+        for class in &module.classes {
+            graph_copy_bytes = class
+                .base_classes
+                .iter()
+                .try_fold(graph_copy_bytes, |total, base| {
+                    total.checked_add(base.len().saturating_add(24))
+                })
+                .ok_or_else(|| {
+                    StubFailure::Limit(
+                        "inherited class hierarchy exceeded its configured bound".to_owned(),
+                    )
+                })?;
+            if graph_copy_bytes > max_bytes {
+                return Err(StubFailure::Limit(
+                    "inherited class hierarchy exceeded its configured bound".to_owned(),
+                ));
+            }
+            expansion.charge_work(1)?;
+            expansion.charge_bytes(class.name.len().saturating_add(24))?;
+            for base in &class.base_classes {
+                expansion.charge_work(1)?;
+                expansion.charge_bytes(base.len().saturating_add(24))?;
+            }
+            direct_bases.insert(class.name.clone(), class.base_classes.clone());
+            let short_name = class.name.rsplit('.').next().unwrap_or(&class.name);
+            expansion.charge_bytes(short_name.len().saturating_add(24))?;
+            local_type_names.insert(short_name.to_owned());
+            let mut members = BTreeMap::new();
+            for method in &class.methods {
+                expansion.charge_work(1)?;
+                let Some(name) = method
+                    .name
+                    .strip_prefix(&class.name)
+                    .and_then(|name| name.strip_prefix('.'))
+                    .filter(|name| !name.contains('.'))
+                else {
+                    continue;
+                };
+                expansion.charge_bytes(name.len().saturating_add(24))?;
+                members.insert(name.to_owned(), method);
+            }
+            expansion.charge_bytes(class.name.len().saturating_add(24))?;
+            own_methods.insert(class.name.clone(), members);
+        }
+    }
+    let mros = match crate::hierarchy::c3_linearizations(
+        &direct_bases,
+        Some(crate::hierarchy::C3Limits {
+            max_work: max_bytes,
+            max_retained_bytes: max_bytes,
+        }),
+    ) {
+        Ok(mros) => mros,
+        Err(
+            error @ (crate::hierarchy::C3Error::WorkLimitExceeded { .. }
+            | crate::hierarchy::C3Error::RetainedBytesLimitExceeded { .. }),
+        ) => {
+            return Err(StubFailure::Limit(format!(
+                "inherited class hierarchy exceeded its configured bound: {error:?}"
+            )));
+        }
+        Err(error) => {
+            diagnostics.push(StubDiagnostic::new(
+                "inheritance_resolution",
+                format!("inherited callable expansion was omitted because the class graph is not resolvable: {error:?}"),
+                None,
+                None,
+                None,
+            ));
+            drop(own_methods);
+            for module in &mut schema.modules {
+                for class in &mut module.classes {
+                    class.base_classes.clear();
+                }
+            }
+            return Ok(());
+        }
+    };
+    for _ in overloads.iter() {
+        expansion.charge_work(1)?;
+        expansion.charge_bytes(24)?;
+    }
+    let own_overloads = overloads
+        .iter()
+        .map(|group| (group.path.as_str(), group))
+        .collect::<BTreeMap<_, _>>();
+    let mut additions = BTreeMap::<String, Vec<FunctionIr>>::new();
+    let mut overload_additions = Vec::new();
+    for (child, mro) in &mros {
+        expansion.charge_work(1)?;
+        let child_facts = facts.get(child);
+        if child_facts.is_some_and(|facts| facts.opaque) {
+            continue;
+        }
+        let mut decided = BTreeSet::new();
+        if let Some(child_facts) = child_facts {
+            for member in &child_facts.declared {
+                expansion.charge_work(1)?;
+                expansion.charge_bytes(member.len().saturating_add(24))?;
+                decided.insert(member.clone());
+            }
+        }
+        for ancestor in mro.iter().skip(1) {
+            expansion.charge_work(1)?;
+            let ancestor_facts = facts.get(ancestor);
+            if ancestor_facts.is_some_and(|facts| facts.opaque) {
+                break;
+            }
+            let ancestor_module = ancestor.rsplit_once('.').map_or("", |(module, _)| module);
+            let empty_types = BTreeSet::new();
+            let local_types = class_modules.get(ancestor_module).unwrap_or(&empty_types);
+            let empty_roots = BTreeSet::new();
+            let canonical_roots = ancestor_facts
+                .map(|facts| &facts.canonical_roots)
+                .unwrap_or(&empty_roots);
+            let empty_imports = BTreeSet::new();
+            let canonical_imports = ancestor_facts
+                .map(|facts| &facts.canonical_imports)
+                .unwrap_or(&empty_imports);
+            for (member, function) in own_methods.get(ancestor).into_iter().flatten() {
+                expansion.charge_work(1)?;
+                if decided.contains(member) {
+                    continue;
+                }
+                expansion.charge_bytes(member.len().saturating_add(24))?;
+                decided.insert(member.clone());
+                if !is_inheritable_method(&function.kind) {
+                    continue;
+                }
+                expansion
+                    .charge_bytes(child.len().saturating_add(member.len()).saturating_add(1))?;
+                let child_path = format!("{child}.{member}");
+                match qualify_inherited_function(
+                    function,
+                    &child_path,
+                    ancestor_module,
+                    local_types,
+                    canonical_roots,
+                    canonical_imports,
+                    &mut expansion,
+                )? {
+                    Some(copied) => {
+                        expansion.charge_bytes(24)?;
+                        if let Some(existing) = additions.get_mut(child) {
+                            existing.push(copied);
+                        } else {
+                            expansion.charge_bytes(child.len().saturating_add(24))?;
+                            additions.insert(child.clone(), vec![copied]);
+                        }
+                    }
+                    None => diagnostics.push(StubDiagnostic::new(
+                        "inherited_annotation_unsupported",
+                        format!("inherited callable '{child_path}' has annotation metadata whose scope cannot be preserved"),
+                        None,
+                        None,
+                        None,
+                    )),
+                }
+            }
+            for (path, group) in own_overloads.iter() {
+                expansion.charge_work(1)?;
+                let Some(member) = path
+                    .strip_prefix(ancestor)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                else {
+                    continue;
+                };
+                if member.contains('.')
+                    || decided.contains(member)
+                    || !is_inheritable_method(&group.kind)
+                {
+                    continue;
+                }
+                expansion.charge_bytes(member.len().saturating_add(24))?;
+                decided.insert(member.to_owned());
+                expansion
+                    .charge_bytes(child.len().saturating_add(member.len()).saturating_add(1))?;
+                let child_path = format!("{child}.{member}");
+                if let Some(copied) = qualify_inherited_overload(
+                    group,
+                    &child_path,
+                    ancestor_module,
+                    local_types,
+                    canonical_roots,
+                    canonical_imports,
+                    &mut expansion,
+                )? {
+                    expansion.charge_bytes(24)?;
+                    overload_additions.push(copied);
+                } else {
+                    diagnostics.push(StubDiagnostic::new(
+                        "inherited_annotation_unsupported",
+                        format!("inherited callable '{child_path}' has annotation metadata whose scope cannot be preserved"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            if let Some(ancestor_facts) = ancestor_facts {
+                for member in &ancestor_facts.declared {
+                    expansion.charge_work(1)?;
+                    if !decided.contains(member) {
+                        expansion.charge_bytes(member.len().saturating_add(24))?;
+                        decided.insert(member.clone());
+                    }
+                }
+            }
+        }
+    }
+    for module in &mut schema.modules {
+        for class in &mut module.classes {
+            if let Some(mut copied) = additions.remove(&class.name) {
+                class.methods.append(&mut copied);
+                class
+                    .methods
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+            }
+        }
+    }
+    overloads.extend(overload_additions);
+    Ok(())
+}
+
+fn is_inheritable_method(kind: &FunctionKindIr) -> bool {
+    matches!(
+        kind,
+        FunctionKindIr::Method {
+            method_type: MethodKindIr::Constructor | MethodKindIr::Static | MethodKindIr::Class
+        }
+    )
+}
+
+struct ExpansionBudget {
+    remaining: usize,
+    work_remaining: usize,
+}
+
+impl ExpansionBudget {
+    fn charge_work(&mut self, amount: usize) -> Result<(), StubFailure> {
+        self.work_remaining = self.work_remaining.checked_sub(amount).ok_or_else(|| {
+            StubFailure::Limit(
+                "inherited callable expansion work exceeded its configured byte budget".to_owned(),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, amount: usize) -> Result<(), StubFailure> {
+        self.remaining = self.remaining.checked_sub(amount).ok_or_else(|| {
+            StubFailure::Limit(
+                "inherited callable expansion exceeded its configured byte budget".to_owned(),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn qualify_inherited_function(
+    function: &FunctionIr,
+    path: &str,
+    declaring_module: &str,
+    local_types: &BTreeSet<String>,
+    canonical_roots: &BTreeSet<String>,
+    canonical_imports: &BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<FunctionIr>, StubFailure> {
+    if !function.return_type.is_ascii()
+        || has_unsupported_annotation_metadata(&function.return_type)
+    {
+        return Ok(None);
+    }
+    budget.charge_bytes(
+        function
+            .name
+            .len()
+            .saturating_add(24)
+            .saturating_add(path.len())
+            .saturating_add(function.return_type.len())
+            .saturating_add(function.docstring.as_ref().map_or(0, String::len))
+            .saturating_add(function.params.len().saturating_mul(24))
+            .saturating_add(function.params.iter().fold(0usize, |total, parameter| {
+                total
+                    .saturating_add(parameter.name.len())
+                    .saturating_add(parameter.annotation.len())
+            })),
+    )?;
+    let mut copied = function.clone();
+    copied.name = path.to_owned();
+    for parameter in &mut copied.params {
+        if !parameter.annotation.is_ascii()
+            || has_unsupported_annotation_metadata(&parameter.annotation)
+        {
+            return Ok(None);
+        }
+        parameter.annotation = qualify_inherited_annotation(
+            &parameter.annotation,
+            declaring_module,
+            local_types,
+            canonical_roots,
+            canonical_imports,
+            budget,
+        )?;
+    }
+    copied.return_type = qualify_inherited_annotation(
+        &copied.return_type,
+        declaring_module,
+        local_types,
+        canonical_roots,
+        canonical_imports,
+        budget,
+    )?;
+    Ok(Some(copied))
+}
+
+fn qualify_inherited_overload(
+    group: &StubOverload,
+    path: &str,
+    declaring_module: &str,
+    local_types: &BTreeSet<String>,
+    canonical_roots: &BTreeSet<String>,
+    canonical_imports: &BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<StubOverload>, StubFailure> {
+    let copied_bytes = group
+        .path
+        .len()
+        .saturating_add(24)
+        .saturating_add(path.len())
+        .saturating_add(group.signatures.len().saturating_mul(24))
+        .saturating_add(group.signatures.iter().fold(0usize, |total, signature| {
+            total
+                .saturating_add(signature.return_type.len())
+                .saturating_add(signature.parameters.len().saturating_mul(24))
+                .saturating_add(signature.parameters.iter().fold(
+                    0usize,
+                    |parameter_total, parameter| {
+                        parameter_total
+                            .saturating_add(parameter.name.len())
+                            .saturating_add(parameter.annotation.len())
+                    },
+                ))
+        }));
+    budget.charge_bytes(copied_bytes)?;
+    let mut copied = group.clone();
+    copied.path = path.to_owned();
+    for signature in &mut copied.signatures {
+        if !signature.return_type.is_ascii()
+            || has_unsupported_annotation_metadata(&signature.return_type)
+        {
+            return Ok(None);
+        }
+        signature.return_type = qualify_inherited_annotation(
+            &signature.return_type,
+            declaring_module,
+            local_types,
+            canonical_roots,
+            canonical_imports,
+            budget,
+        )?;
+        for parameter in &mut signature.parameters {
+            if !parameter.annotation.is_ascii()
+                || has_unsupported_annotation_metadata(&parameter.annotation)
+            {
+                return Ok(None);
+            }
+            parameter.annotation = qualify_inherited_annotation(
+                &parameter.annotation,
+                declaring_module,
+                local_types,
+                canonical_roots,
+                canonical_imports,
+                budget,
+            )?;
+        }
+    }
+    Ok(Some(copied))
+}
+
+fn has_unsupported_annotation_metadata(annotation: &str) -> bool {
+    ["Literal", "Annotated"].iter().any(|name| {
+        annotation.match_indices(name).any(|(start, _)| {
+            let before = annotation[..start].chars().next_back();
+            let end = start + name.len();
+            let after = annotation[end..].chars().next();
+            !before.is_some_and(is_identifier_continue)
+                && !after.is_some_and(is_identifier_continue)
+                && annotation[end..].trim_start().starts_with('[')
+        })
+    })
+}
+
+fn qualify_inherited_annotation(
+    annotation: &str,
+    declaring_module: &str,
+    local_types: &BTreeSet<String>,
+    canonical_roots: &BTreeSet<String>,
+    canonical_imports: &BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+) -> Result<String, StubFailure> {
+    qualify_inherited_annotation_depth(
+        annotation,
+        declaring_module,
+        local_types,
+        canonical_roots,
+        canonical_imports,
+        budget,
+        0,
+    )
+}
+
+fn qualify_inherited_annotation_depth(
+    annotation: &str,
+    declaring_module: &str,
+    local_types: &BTreeSet<String>,
+    canonical_roots: &BTreeSet<String>,
+    canonical_imports: &BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+    depth: usize,
+) -> Result<String, StubFailure> {
+    if depth > 64 {
+        return Err(StubFailure::Limit(
+            "inherited annotation qualification exceeded its nesting bound".to_owned(),
+        ));
+    }
+    let mut output = String::new();
+    let mut previous_non_whitespace = None;
+    let mut index = 0;
+    while index < annotation.len() {
+        budget.charge_work(1)?;
+        let character = annotation[index..]
+            .chars()
+            .next()
+            .expect("index stays on a character boundary");
+        if character == '\'' || character == '"' {
+            let mut cursor = index + character.len_utf8();
+            let mut escaped = false;
+            let mut close = None;
+            while cursor < annotation.len() {
+                budget.charge_work(1)?;
+                let inner = annotation[cursor..]
+                    .chars()
+                    .next()
+                    .expect("cursor stays on a character boundary");
+                if inner == character && !escaped {
+                    close = Some(cursor);
+                    break;
+                }
+                escaped = inner == '\\' && !escaped;
+                if inner != '\\' {
+                    escaped = false;
+                }
+                cursor += inner.len_utf8();
+            }
+            let quote_end = close.unwrap_or(annotation.len());
+            let interior = &annotation[index + character.len_utf8()..quote_end];
+            append_annotation_char(&mut output, character, budget)?;
+            previous_non_whitespace = Some(character);
+            if interior.contains('\\') {
+                append_annotation_text(&mut output, interior, budget)?;
+                previous_non_whitespace = interior
+                    .chars()
+                    .rev()
+                    .find(|character| !character.is_whitespace())
+                    .or(previous_non_whitespace);
+            } else {
+                let qualified = qualify_inherited_annotation_depth(
+                    interior,
+                    declaring_module,
+                    local_types,
+                    canonical_roots,
+                    canonical_imports,
+                    budget,
+                    depth + 1,
+                )?;
+                previous_non_whitespace = qualified
+                    .chars()
+                    .rev()
+                    .find(|character| !character.is_whitespace())
+                    .or(previous_non_whitespace);
+                append_annotation_text(&mut output, &qualified, budget)?;
+            }
+            if let Some(close) = close {
+                append_annotation_char(&mut output, character, budget)?;
+                previous_non_whitespace = Some(character);
+                index = close + character.len_utf8();
+            } else {
+                index = annotation.len();
+            }
+            continue;
+        }
+        if character == '_' || character.is_ascii_alphabetic() {
+            let mut imported_match = None;
+            for imported in canonical_imports {
+                budget.charge_work(imported.len().saturating_add(1))?;
+                if imported.len() <= imported_match.map_or(0, |current: &String| current.len())
+                    || !annotation[index..].starts_with(imported)
+                {
+                    continue;
+                }
+                let next = annotation[index + imported.len()..].chars().next();
+                if next.is_none_or(|next| !is_identifier_continue(next)) {
+                    imported_match = Some(imported);
+                }
+            }
+            if let Some(imported) = imported_match {
+                append_annotation_text(&mut output, imported, budget)?;
+                previous_non_whitespace = imported.chars().next_back().or(previous_non_whitespace);
+                index += imported.len();
+                continue;
+            }
+            let mut end = index + character.len_utf8();
+            while end < annotation.len() {
+                let next = annotation[end..]
+                    .chars()
+                    .next()
+                    .expect("end stays on a character boundary");
+                if next != '_' && !next.is_ascii_alphanumeric() {
+                    break;
+                }
+                budget.charge_work(1)?;
+                end += next.len_utf8();
+            }
+            let token = &annotation[index..end];
+            let mut after_token = end;
+            while after_token < annotation.len() {
+                let next = annotation[after_token..]
+                    .chars()
+                    .next()
+                    .expect("after-token index stays on a character boundary");
+                if !next.is_whitespace() {
+                    break;
+                }
+                budget.charge_work(1)?;
+                after_token += next.len_utf8();
+            }
+            let next_non_whitespace = annotation[after_token..].chars().next();
+            if previous_non_whitespace == Some('.') {
+                append_annotation_text(&mut output, token, budget)?;
+            } else if next_non_whitespace == Some('.') {
+                if local_types.contains(token) {
+                    append_qualified_name(&mut output, declaring_module, token, budget)?;
+                } else if canonical_roots.contains(token)
+                    || matches!(token, "builtins" | "typing" | "typing_extensions")
+                {
+                    append_annotation_text(&mut output, token, budget)?;
+                } else {
+                    append_qualified_name(&mut output, declaring_module, token, budget)?;
+                }
+            } else {
+                append_inherited_type_name(
+                    &mut output,
+                    token,
+                    declaring_module,
+                    local_types,
+                    budget,
+                )?;
+            }
+            previous_non_whitespace = token.chars().next_back().or(previous_non_whitespace);
+            index = end;
+            continue;
+        }
+        append_annotation_char(&mut output, character, budget)?;
+        if !character.is_whitespace() {
+            previous_non_whitespace = Some(character);
+        }
+        index += character.len_utf8();
+    }
+    budget.charge_bytes(output.len())?;
+    Ok(output)
+}
+
+fn append_annotation_text(
+    output: &mut String,
+    text: &str,
+    budget: &ExpansionBudget,
+) -> Result<(), StubFailure> {
+    let new_len = output.len().checked_add(text.len()).ok_or_else(|| {
+        StubFailure::Limit(
+            "inherited annotation qualification exceeded its configured byte budget".to_owned(),
+        )
+    })?;
+    if new_len > budget.remaining {
+        return Err(StubFailure::Limit(
+            "inherited annotation qualification exceeded its configured byte budget".to_owned(),
+        ));
+    }
+    output.try_reserve_exact(text.len()).map_err(|_| {
+        StubFailure::Limit(
+            "inherited annotation qualification exceeded its configured byte budget".to_owned(),
+        )
+    })?;
+    output.push_str(text);
+    Ok(())
+}
+
+fn append_annotation_char(
+    output: &mut String,
+    character: char,
+    budget: &ExpansionBudget,
+) -> Result<(), StubFailure> {
+    let mut encoded = [0u8; 4];
+    append_annotation_text(output, character.encode_utf8(&mut encoded), budget)
+}
+
+fn append_qualified_name(
+    output: &mut String,
+    declaring_module: &str,
+    name: &str,
+    budget: &ExpansionBudget,
+) -> Result<(), StubFailure> {
+    append_annotation_text(output, declaring_module, budget)?;
+    append_annotation_text(output, ".", budget)?;
+    append_annotation_text(output, name, budget)
+}
+
+fn append_inherited_type_name(
+    output: &mut String,
+    name: &str,
+    declaring_module: &str,
+    local_types: &BTreeSet<String>,
+    budget: &ExpansionBudget,
+) -> Result<(), StubFailure> {
+    if matches!(name, "None" | "True" | "False" | "self" | "cls" | "...") {
+        return append_annotation_text(output, name, budget);
+    }
+    if local_types.contains(name) {
+        return append_qualified_name(output, declaring_module, name, budget);
+    }
+    if matches!(
+        name,
+        "bool"
+            | "bytearray"
+            | "bytes"
+            | "complex"
+            | "dict"
+            | "float"
+            | "frozenset"
+            | "int"
+            | "list"
+            | "object"
+            | "set"
+            | "str"
+            | "tuple"
+            | "type"
+    ) {
+        append_qualified_name(output, "builtins", name, budget)
+    } else if matches!(
+        name,
+        "AbstractSet"
+            | "Any"
+            | "AsyncIterable"
+            | "AsyncIterator"
+            | "Awaitable"
+            | "Callable"
+            | "ClassVar"
+            | "Collection"
+            | "Concatenate"
+            | "Dict"
+            | "FrozenSet"
+            | "Final"
+            | "Generator"
+            | "Generic"
+            | "Iterable"
+            | "Iterator"
+            | "Literal"
+            | "List"
+            | "Mapping"
+            | "Never"
+            | "NoReturn"
+            | "NotRequired"
+            | "Optional"
+            | "Protocol"
+            | "Required"
+            | "Sequence"
+            | "Self"
+            | "Set"
+            | "Type"
+            | "Tuple"
+            | "TypeGuard"
+            | "TypeIs"
+            | "TypedDict"
+            | "TypeVar"
+            | "Union"
+    ) {
+        append_qualified_name(output, "typing", name, budget)
+    } else {
+        append_qualified_name(output, declaring_module, name, budget)
+    }
+}
+
 struct ModuleContext<'a> {
     module: &'a mut ModuleIr,
     module_name: &'a str,
@@ -279,6 +1010,15 @@ struct ModuleContext<'a> {
     overloads: &'a mut Vec<StubOverload>,
     alias_expansion: &'a mut AliasExpansionBudget,
     top_overloads: BTreeMap<String, Vec<FunctionIr>>,
+    class_facts: &'a mut BTreeMap<String, ClassFacts>,
+}
+
+#[derive(Default, Clone)]
+struct ClassFacts {
+    declared: BTreeSet<String>,
+    opaque: bool,
+    canonical_roots: BTreeSet<String>,
+    canonical_imports: BTreeSet<String>,
 }
 
 struct AliasExpansionBudget {
@@ -417,14 +1157,36 @@ impl ModuleContext<'_> {
         }
         let path = format!("{}.{}", self.module_name, name);
         let mut bases = Vec::new();
+        let mut unsupported_header = false;
         if let Some(superclasses) = syntax::field(declaration, "superclasses") {
             for base in syntax::named_children(superclasses) {
+                if base.kind() == "keyword_argument" {
+                    self.unsupported(
+                        base,
+                        "unsupported_class_header",
+                        "class header arguments are not represented",
+                    );
+                    unsupported_header = true;
+                    continue;
+                }
+                if !is_nominal_base(base) {
+                    self.unsupported(
+                        base,
+                        "unsupported_class_base",
+                        "class bases must be nominal names or dotted nominal paths",
+                    );
+                    unsupported_header = true;
+                    continue;
+                }
                 let spelling = canonical_name(syntax::text(base, self.source), &self.imports);
                 if is_supported_base(&spelling) {
                     continue;
                 }
                 bases.push(self.resolve_local_name(&spelling, None));
             }
+        }
+        if unsupported_header {
+            bases.clear();
         }
         let docstring = syntax::field(declaration, "body").and_then(|body| self.docstring(body));
         let mut class_ir = ClassIr {
@@ -439,12 +1201,18 @@ impl ModuleContext<'_> {
         let mut methods = Vec::<FunctionIr>::new();
         let mut overload_groups = BTreeMap::<String, Vec<FunctionIr>>::new();
         let mut noncallable_members = BTreeSet::<String>::new();
+        let mut declared_members = BTreeSet::<String>::new();
+        let mut opaque_members = false;
         let mut scoped_aliases = BTreeMap::<String, Option<String>>::new();
         if let Some(body) = body {
             for item in syntax::named_children(body) {
                 match item.kind() {
                     "decorated_definition" | "function_definition" => {
                         let function = syntax::declaration(item).unwrap_or(item);
+                        if let Some(member_name) = syntax::field(function, "name") {
+                            declared_members
+                                .insert(syntax::text(member_name, self.source).to_owned());
+                        }
                         let (decorators, unsupported) = self.parse_decorators(item);
                         if unsupported {
                             self.unsupported(
@@ -481,6 +1249,7 @@ impl ModuleContext<'_> {
                             continue;
                         }
                         if let Some(property_name) = decorators.setter.as_deref() {
+                            declared_members.insert(property_name.to_owned());
                             if let Some(setter) = self.setter_from_function(function, &path) {
                                 if let Some(property) = properties.get_mut(property_name) {
                                     property.readonly = false;
@@ -527,7 +1296,9 @@ impl ModuleContext<'_> {
                             .and_then(|assignment| syntax::field(assignment, "left"))
                             .filter(|name| name.kind() == "identifier")
                         {
-                            noncallable_members.insert(syntax::text(name, self.source).to_owned());
+                            let name = syntax::text(name, self.source).to_owned();
+                            noncallable_members.insert(name.clone());
+                            declared_members.insert(name);
                         }
                         let is_type_alias = syntax::named_children(item)
                             .into_iter()
@@ -546,6 +1317,7 @@ impl ModuleContext<'_> {
                                 {
                                     let name = syntax::text(name, self.source).to_owned();
                                     noncallable_members.insert(name.clone());
+                                    declared_members.insert(name.clone());
                                     if let std::collections::btree_map::Entry::Vacant(entry) =
                                         scoped_aliases.entry(name.clone())
                                     {
@@ -563,16 +1335,26 @@ impl ModuleContext<'_> {
                         } else if let Some(property) = self.property_from_assignment(item) {
                             properties.insert(property.name.clone(), property);
                         } else {
-                            self.unsupported(
-                                item,
-                                "unsupported_class_member",
-                                "class-level assignment without an annotation is omitted",
-                            );
+                            let annotated = syntax::named_children(item)
+                                .into_iter()
+                                .find(|node| node.kind() == "assignment")
+                                .is_some_and(|assignment| {
+                                    syntax::field(assignment, "type").is_some()
+                                });
+                            if !annotated {
+                                self.unsupported(
+                                    item,
+                                    "unsupported_class_member",
+                                    "class-level assignment without an annotation is omitted",
+                                );
+                            }
                         }
                     }
                     "pass_statement" => {}
                     "import_from_statement" | "import_statement" => {
-                        noncallable_members.extend(imported_binding_names(item, self.source));
+                        let names = imported_binding_names(item, self.source);
+                        declared_members.extend(names.iter().cloned());
+                        noncallable_members.extend(names);
                         self.unsupported(
                             item,
                             "unsupported_class_member",
@@ -581,7 +1363,9 @@ impl ModuleContext<'_> {
                     }
                     "type_alias_statement" => {
                         if let Some(name) = syntax::named_children(item).first() {
-                            noncallable_members.insert(syntax::text(*name, self.source).to_owned());
+                            let name = syntax::text(*name, self.source).to_owned();
+                            declared_members.insert(name.clone());
+                            noncallable_members.insert(name);
                         }
                         self.unsupported(
                             item,
@@ -590,6 +1374,7 @@ impl ModuleContext<'_> {
                         );
                     }
                     "if_statement" => {
+                        opaque_members = true;
                         self.unsupported(
                             item,
                             "conditional_class_member",
@@ -598,15 +1383,20 @@ impl ModuleContext<'_> {
                     }
                     "class_definition" => {
                         if let Some(name) = syntax::field(item, "name") {
-                            noncallable_members.insert(syntax::text(name, self.source).to_owned());
+                            let name = syntax::text(name, self.source).to_owned();
+                            declared_members.insert(name.clone());
+                            noncallable_members.insert(name);
                         }
                         self.unsupported(item, "nested_class", "nested classes are not represented")
                     }
-                    _ => self.unsupported(
-                        item,
-                        "unsupported_class_member",
-                        "unsupported class member is omitted",
-                    ),
+                    _ => {
+                        opaque_members = true;
+                        self.unsupported(
+                            item,
+                            "unsupported_class_member",
+                            "unsupported class member is omitted",
+                        );
+                    }
                 }
             }
         }
@@ -659,6 +1449,26 @@ impl ModuleContext<'_> {
         methods.retain(|method| !overloaded_paths.contains(&method.name));
         class_ir.methods = methods;
         class_ir.properties = properties.into_values().collect();
+        self.class_facts.insert(
+            path.clone(),
+            ClassFacts {
+                declared: declared_members,
+                opaque: opaque_members,
+                canonical_roots: self
+                    .imports
+                    .values()
+                    .filter_map(|origin| origin.split('.').next())
+                    .filter(|root| is_identifier(root))
+                    .map(str::to_owned)
+                    .collect(),
+                canonical_imports: self
+                    .imports
+                    .values()
+                    .filter(|origin| origin.contains('.'))
+                    .cloned()
+                    .collect(),
+            },
+        );
         for (name, previous) in scoped_aliases {
             if let Some(previous) = previous {
                 self.aliases.insert(name, previous);
@@ -782,6 +1592,8 @@ impl ModuleContext<'_> {
                 method_type: explicit_kind.unwrap_or(match short_name {
                     "__init__" => MethodKindIr::Constructor,
                     "__call__" => MethodKindIr::Callable,
+                    "__new__" => MethodKindIr::Static,
+                    "__init_subclass__" | "__class_getitem__" => MethodKindIr::Class,
                     _ => MethodKindIr::Instance,
                 }),
             },
@@ -1071,13 +1883,37 @@ impl ModuleContext<'_> {
         let left = syntax::field(assignment, "left")?;
         let name = syntax::text(left, self.source).to_owned();
         let annotation = syntax::field(assignment, "type")?;
-        let py_type = self.resolve_typed_annotation(annotation, None);
-        self.note_typing_loss(annotation, &py_type);
+        let classified =
+            match attributes::classify_annotation(annotation, self.source, &self.imports) {
+                Ok(classified) => classified,
+                Err(attributes::InvalidQualifier::MissingTypeArgument) => {
+                    self.unsupported(
+                        annotation,
+                        "unsupported_typing",
+                        "Final and ClassVar qualifiers require a supported type argument",
+                    );
+                    return None;
+                }
+                Err(attributes::InvalidQualifier::MalformedTypeArgument) => {
+                    self.unsupported(
+                        annotation,
+                        "unsupported_typing",
+                        "Final and ClassVar qualifiers require exactly one supported type argument",
+                    );
+                    return None;
+                }
+            };
+        let py_type = if let Some(spelling) = classified.annotation_spelling.as_deref() {
+            self.resolve_annotation(spelling.to_owned(), None)
+        } else {
+            self.resolve_typed_annotation(classified.annotation, None)
+        };
+        self.note_typing_loss(classified.annotation, &py_type);
         Some(PropertyIr {
             name,
             py_type,
             setter_type: None,
-            readonly: true,
+            readonly: classified.readonly,
             docstring: None,
             setter_docstring: None,
         })
@@ -1331,7 +2167,14 @@ impl ModuleContext<'_> {
     }
 
     fn resolve_local_name(&mut self, name: &str, owner: Option<&str>) -> String {
-        let canonical = self.resolve_annotation(name.to_owned(), owner);
+        // Imported paths are canonicalized before this call. Re-resolving their leaf name
+        // through the local import map duplicates the module prefix (e.g. `pkg.Base` to
+        // `pkg.pkg.Base`). Only short names need local alias expansion.
+        let canonical = if name.contains('.') {
+            name.to_owned()
+        } else {
+            self.resolve_annotation(name.to_owned(), owner)
+        };
         if canonical.contains('.') || canonical == "object" {
             canonical
         } else {
@@ -1908,7 +2751,17 @@ fn collect_imports(
                             .map(|alias| syntax::text(alias, source))
                             .unwrap_or(name);
                         if is_identifier(name) && is_identifier(alias) {
-                            insert_import_alias(imports, alias, name, diagnostics, path, child);
+                            // Preserve the identity of renamed typing imports. Expanding
+                            // `DynamicAny` to bare `Any` would let a same-module class named
+                            // `Any` capture that imported annotation when methods are copied.
+                            let origin = if matches!(from, "typing" | "typing_extensions")
+                                && alias != name
+                            {
+                                format!("{from}.{name}")
+                            } else {
+                                name.to_owned()
+                            };
+                            insert_import_alias(imports, alias, &origin, diagnostics, path, child);
                         }
                     } else if child.kind() == "dotted_name" {
                         let name = syntax::text(child, source);
@@ -2156,6 +3009,19 @@ fn is_supported_base(name: &str) -> bool {
         name,
         "object" | "typing.Generic" | "Generic" | "enum.Enum" | "Enum"
     )
+}
+
+fn is_nominal_base(node: Node<'_>) -> bool {
+    match node.kind() {
+        "identifier" => true,
+        "attribute" => {
+            let children = syntax::named_children(node);
+            children.len() == 2
+                && is_nominal_base(children[0])
+                && children[1].kind() == "identifier"
+        }
+        _ => false,
+    }
 }
 
 fn canonical_name(name: &str, imports: &BTreeMap<String, String>) -> String {

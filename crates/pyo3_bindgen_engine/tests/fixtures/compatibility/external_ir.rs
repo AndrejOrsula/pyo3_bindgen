@@ -29,7 +29,10 @@ pub trait PyObjectBase {
     fn try_downcast<U: PyTypeMarker>(
         &self,
         py: ::pyo3::marker::Python<'_>,
-    ) -> ::pyo3::PyResult<::std::option::Option<U>> {
+    ) -> ::pyo3::PyResult<::std::option::Option<U>>
+    where
+        Self: ::core::marker::Sized,
+    {
         let expected_type = __pyo3_bindgen_resolve_py_type(
             py,
             <U as PyTypeMarker>::PY_CLASS,
@@ -52,7 +55,10 @@ pub trait PyObjectBase {
     fn downcast<U: PyTypeMarker>(
         &self,
         py: ::pyo3::marker::Python<'_>,
-    ) -> ::pyo3::PyResult<U> {
+    ) -> ::pyo3::PyResult<U>
+    where
+        Self: ::core::marker::Sized,
+    {
         match self.try_downcast::<U>(py)? {
             ::std::option::Option::Some(value) => ::std::result::Result::Ok(value),
             ::std::option::Option::None => {
@@ -72,7 +78,7 @@ pub trait PyObjectBase {
 ///impls and the checked downcasts. Emitted once per generation.
 pub trait PyTypeMarker: ::core::marker::Sized + PyObjectBase {
     ///Fully-qualified, dotted Python class name of this newtype.
-    const PY_CLASS: &'static str;
+    const PY_CLASS: &'static ::core::primitive::str;
     ///Wrap a Python handle as this newtype without any type check.
     fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self;
     ///Unwrap this newtype back into its underlying Python handle.
@@ -90,7 +96,7 @@ pub trait PyTypeMarker: ::core::marker::Sized + PyObjectBase {
 ///generation; powers the checked downcasts on [`PyObjectBase`].
 pub fn __pyo3_bindgen_resolve_py_type<'py>(
     py: ::pyo3::marker::Python<'py>,
-    py_class: &str,
+    py_class: &::core::primitive::str,
 ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
     match py_class.rsplit_once('.') {
         ::std::option::Option::Some((module_path, attr)) => {
@@ -127,13 +133,13 @@ pub mod compatibility {
     }
     #[automatically_derived]
     impl Color {
-        pub fn as_py_name(self) -> &'static str {
+        pub fn as_py_name(self) -> &'static ::core::primitive::str {
             match self {
                 Self::Blue => "BLUE",
                 Self::Red => "RED",
             }
         }
-        pub fn from_py_name(name: &str) -> ::pyo3::PyResult<Self> {
+        pub fn from_py_name(name: &::core::primitive::str) -> ::pyo3::PyResult<Self> {
             match name {
                 "BLUE" => ::std::result::Result::Ok(Self::Blue),
                 "RED" => ::std::result::Result::Ok(Self::Red),
@@ -294,7 +300,7 @@ pub mod compatibility {
     impl Base {
         pub fn new<'py>(
             py: ::pyo3::marker::Python<'py>,
-            p_value: i64,
+            p_value: ::core::primitive::i64,
         ) -> ::pyo3::PyResult<Self> {
             ::std::result::Result::Ok(
                 ::pyo3::types::PyAnyMethods::extract(
@@ -320,8 +326,8 @@ pub mod compatibility {
         fn method<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_extra: i64,
-        ) -> ::pyo3::PyResult<i64> {
+            p_extra: ::core::primitive::i64,
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             ::std::result::Result::Ok(
                 ::pyo3::types::PyAnyMethods::extract(
                     &::pyo3::types::PyAnyMethods::call_method1(
@@ -335,7 +341,10 @@ pub mod compatibility {
                 )?,
             )
         }
-        fn double<'py>(&self, py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<i64> {
+        fn double<'py>(
+            &self,
+            py: ::pyo3::marker::Python<'py>,
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             ::std::result::Result::Ok(
                 ::pyo3::types::PyAnyMethods::extract(
                     &::pyo3::types::PyAnyMethods::getattr(
@@ -361,7 +370,7 @@ pub mod compatibility {
         fn set_text<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_value: i64,
+            p_value: ::core::primitive::i64,
         ) -> ::pyo3::PyResult<()> {
             ::pyo3::types::PyAnyMethods::setattr(
                 self.__pyo3_obj().bind(py),
@@ -369,7 +378,10 @@ pub mod compatibility {
                 p_value,
             )
         }
-        fn value<'py>(&self, py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<i64> {
+        fn value<'py>(
+            &self,
+            py: ::pyo3::marker::Python<'py>,
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             ::std::result::Result::Ok(
                 ::pyo3::types::PyAnyMethods::extract(
                     &::pyo3::types::PyAnyMethods::getattr(
@@ -382,7 +394,7 @@ pub mod compatibility {
         fn set_value<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_value: i64,
+            p_value: ::core::primitive::i64,
         ) -> ::pyo3::PyResult<()> {
             ::pyo3::types::PyAnyMethods::setattr(
                 self.__pyo3_obj().bind(py),
@@ -406,15 +418,15 @@ pub mod compatibility {
         pub fn method<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_extra: i64,
-        ) -> ::pyo3::PyResult<i64> {
+            p_extra: ::core::primitive::i64,
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             <Self as BaseMethods>::method(self, py, p_extra)
         }
         #[inline]
         pub fn double<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<i64> {
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             <Self as BaseMethods>::double(self, py)
         }
         #[inline]
@@ -428,7 +440,7 @@ pub mod compatibility {
         pub fn set_text<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_value: i64,
+            p_value: ::core::primitive::i64,
         ) -> ::pyo3::PyResult<()> {
             <Self as BaseMethods>::set_text(self, py, p_value)
         }
@@ -436,21 +448,21 @@ pub mod compatibility {
         pub fn value<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-        ) -> ::pyo3::PyResult<i64> {
+        ) -> ::pyo3::PyResult<::core::primitive::i64> {
             <Self as BaseMethods>::value(self, py)
         }
         #[inline]
         pub fn set_value<'py>(
             &self,
             py: ::pyo3::marker::Python<'py>,
-            p_value: i64,
+            p_value: ::core::primitive::i64,
         ) -> ::pyo3::PyResult<()> {
             <Self as BaseMethods>::set_value(self, py, p_value)
         }
     }
     #[automatically_derived]
     impl super::PyTypeMarker for Base {
-        const PY_CLASS: &'static str = "compatibility.Base";
+        const PY_CLASS: &'static ::core::primitive::str = "compatibility.Base";
         #[inline]
         fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
             Self { obj }
@@ -548,7 +560,7 @@ pub mod compatibility {
     impl Child {}
     #[automatically_derived]
     impl super::PyTypeMarker for Child {
-        const PY_CLASS: &'static str = "compatibility.Child";
+        const PY_CLASS: &'static ::core::primitive::str = "compatibility.Child";
         #[inline]
         fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
             Self { obj }
@@ -610,8 +622,8 @@ pub mod compatibility {
     }
     pub fn configured<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_count: i64,
-        p_label: &str,
+        p_count: ::core::primitive::i64,
+        p_label: &::core::primitive::str,
     ) -> ::pyo3::PyResult<::std::string::String> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
@@ -622,7 +634,7 @@ pub mod compatibility {
                         py,
                         [::pyo3::IntoPyObjectExt::into_bound_py_any(p_count, py)?],
                     )?,
-                    Some(
+                    ::core::option::Option::Some(
                         &{
                             let __internal__kwargs = ::pyo3::types::PyDict::new(py);
                             ::pyo3::types::PyDictMethods::set_item(
@@ -639,7 +651,7 @@ pub mod compatibility {
     }
     pub fn fetch<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_value: i64,
+        p_value: ::core::primitive::i64,
     ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
@@ -656,8 +668,8 @@ pub mod compatibility {
     }
     pub fn r#gen<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_value: i64,
-    ) -> ::pyo3::PyResult<i64> {
+        p_value: ::core::primitive::i64,
+    ) -> ::pyo3::PyResult<::core::primitive::i64> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
                 &::pyo3::types::PyAnyMethods::call_method1(
@@ -690,15 +702,15 @@ pub mod compatibility {
     }
     pub fn kinds<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_first: i64,
-        p_second: i64,
-        p_named: i64,
+        p_first: ::core::primitive::i64,
+        p_second: ::core::primitive::i64,
+        p_named: ::core::primitive::i64,
         p_items: &::pyo3::Bound<'py, ::pyo3::types::PyTuple>,
-        p_required_label: &str,
-        p_label: &str,
+        p_required_label: &::core::primitive::str,
+        p_label: &::core::primitive::str,
         p_extras: ::std::option::Option<::pyo3::Bound<'py, ::pyo3::types::PyDict>>,
     ) -> ::pyo3::PyResult<::std::string::String> {
-        let p_extras = if let Some(p_extras) = p_extras {
+        let p_extras = if let ::core::option::Option::Some(p_extras) = p_extras {
             ::pyo3::types::IntoPyDict::into_py_dict(p_extras, py)?
         } else {
             ::pyo3::types::PyDict::new(py)
@@ -709,7 +721,7 @@ pub mod compatibility {
                     py.import(::pyo3::intern!(py, "compatibility"))?.as_any(),
                     ::pyo3::intern!(py, "kinds"),
                     {
-                        let mut __internal__args = Vec::with_capacity(
+                        let mut __internal__args = ::std::vec::Vec::with_capacity(
                             3usize + ::pyo3::types::PyTupleMethods::len(p_items),
                         );
                         __internal__args
@@ -725,7 +737,7 @@ pub mod compatibility {
                             );
                         ::pyo3::types::PyTuple::new(py, __internal__args)?
                     },
-                    Some(
+                    ::core::option::Option::Some(
                         &{
                             let __internal__kwargs = ::pyo3::types::PyDictMethods::copy(
                                 &p_extras,
@@ -842,7 +854,7 @@ pub mod compatibility {
     }
     pub fn values<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_value: i64,
+        p_value: ::core::primitive::i64,
     ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
@@ -857,7 +869,9 @@ pub mod compatibility {
             )?,
         )
     }
-    pub fn count<'py>(py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<i64> {
+    pub fn count<'py>(
+        py: ::pyo3::marker::Python<'py>,
+    ) -> ::pyo3::PyResult<::core::primitive::i64> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
                 &::pyo3::types::PyAnyMethods::getattr(
@@ -869,7 +883,7 @@ pub mod compatibility {
     }
     pub fn set_count<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_value: i64,
+        p_value: ::core::primitive::i64,
     ) -> ::pyo3::PyResult<()> {
         ::pyo3::types::PyAnyMethods::setattr(
             py.import(::pyo3::intern!(py, "compatibility"))?.as_any(),

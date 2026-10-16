@@ -189,7 +189,7 @@ fn helper_storage_and_method_counts_grow_linearly_with_optional_parameters() {
 }
 
 #[test]
-fn adaptive_selection_and_output_budgets_include_all_builder_bytes() {
+fn deduplicated_builder_output_budgets_include_all_builder_bytes() {
     let _fixture = python_fixture::isolate();
     let methods = (0..40)
         .map(|index| format!("    def method_{index}(self, value: int = 1) -> int: return value\n"))
@@ -219,8 +219,10 @@ fn adaptive_selection_and_output_budgets_include_all_builder_bytes() {
     let selected = generate(true, usize::MAX).unwrap();
     let flat = generate(false, usize::MAX).unwrap();
     assert_eq!(selected.analysis().selected_model(), "deduplicated");
-    assert_eq!(selected.generated().work.canonical_renders, 2);
+    assert_eq!(selected.generated().work.canonical_renders, 1);
+    assert_eq!(selected.generated().work.module_tree_clones, 0);
     assert_eq!(flat.generated().work.canonical_renders, 1);
+    assert_eq!(flat.generated().work.module_tree_clones, 0);
     assert!(selected.generated().artifact.len() < flat.generated().artifact.len());
     assert!(
         flat.generated()

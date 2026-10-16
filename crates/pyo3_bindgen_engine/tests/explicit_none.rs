@@ -196,7 +196,9 @@ fn generated_live_none_consumers_round_trip_none_and_reject_non_none_results() {
         consumer.path().join("src/main.rs"),
         r#"mod bindings { include!("bindings.rs"); }
 use pyo3::prelude::*;
-use bindings::live_explicit_none_runtime::{ExplicitBoxMethods as _, ExplicitDerivedMethods as _};
+use bindings::live_explicit_none_runtime::{
+    ExplicitBaseMethods as _, ExplicitBoxMethods as _,
+};
 fn main() -> PyResult<()> {
     Python::attach(|py| {
         bindings::live_explicit_none_runtime::pyo3_embed_python_source_code(py)?;

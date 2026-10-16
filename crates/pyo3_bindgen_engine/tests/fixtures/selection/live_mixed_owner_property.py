@@ -35,7 +35,7 @@ class A:
 _install(
     "live_baseline_property_pkg.b",
     """
-from live_baseline_property_pkg.a import A
+from live_baseline_property_pkg.a import A, Item as AItem
 
 
 class Item:
@@ -45,6 +45,6 @@ class Item:
 class B(A):
     @A.value.setter
     def value(self, value: "Item") -> None:
-        self._value = value
+        self._value = AItem()
 """,
 )

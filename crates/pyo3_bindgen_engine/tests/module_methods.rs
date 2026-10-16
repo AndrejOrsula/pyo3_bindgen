@@ -177,6 +177,8 @@ fn generated_module_bound_methods_compile_and_run() {
             edition = "2024"
             publish = false
 
+            [workspace]
+
             [dependencies]
             pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         "# },
@@ -299,6 +301,8 @@ fn partial_callables_use_annotation_source_globals() {
             version = "0.0.0"
             edition = "2024"
             publish = false
+
+            [workspace]
 
             [dependencies]
             pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
@@ -627,6 +631,8 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
             version = "0.0.0"
             edition = "2024"
             publish = false
+
+            [workspace]
 
             [dependencies]
             pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
@@ -1117,7 +1123,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         .unwrap_or_else(|| panic!("missing nested shadow signature: {generated_code}"));
     assert!(
         echo_many_signature.contains("p_values: &[int]")
-            && echo_many_signature.contains("PyResult<Vec<int>>"),
+            && echo_many_signature.contains("PyResult<::std::vec::Vec<int>>"),
         "local shadowing must recurse through simple list generics: {echo_many_signature}"
     );
     let control_signature = generated_code
@@ -1126,7 +1132,8 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing builtin control signature: {generated_code}"));
     assert!(
-        control_signature.contains("p_value: i64") && control_signature.contains("PyResult<i64>"),
+        control_signature.contains("p_value: ::core::primitive::i64")
+            && control_signature.contains("PyResult<::core::primitive::i64>"),
         "ordinary postponed `int` must remain the genuine builtin: {control_signature}"
     );
     let typing_any_control_signature = generated_code
@@ -1145,8 +1152,8 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing builtin-alias control signature: {generated_code}"));
     assert!(
-        alias_control_signature.contains("p_value: i64")
-            && alias_control_signature.contains("PyResult<i64>"),
+        alias_control_signature.contains("p_value: ::core::primitive::i64")
+            && alias_control_signature.contains("PyResult<::core::primitive::i64>"),
         "a globals binding to the exact builtin must remain builtin: {alias_control_signature}"
     );
 
@@ -1166,6 +1173,8 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             version = "0.0.0"
             edition = "2024"
             publish = false
+
+            [workspace]
 
             [dependencies]
             pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}

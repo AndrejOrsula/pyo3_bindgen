@@ -147,9 +147,9 @@ fn public_stdlib_replacements_do_not_change_live_api_classification() {
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing typed function:\n{source}"));
     assert!(
-        typed.contains("p_values: &[i64]")
-            && typed.contains("p_maybe: ::std::option::Option<i64>")
-            && typed.contains("PyResult<Vec<i64>>"),
+        typed.contains("p_values: &[::core::primitive::i64]")
+            && typed.contains("p_maybe: ::std::option::Option<::core::primitive::i64>")
+            && typed.contains("PyResult<::std::vec::Vec<::core::primitive::i64>>"),
         "GenericAlias/UnionType replacements corrupted the function signature:\n{typed}",
     );
 }
@@ -200,7 +200,8 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("typed was misclassified as a property:\n{source}"));
     assert!(
-        typed.contains("p_value: i64") && typed.contains("PyResult<i64>"),
+        typed.contains("p_value: ::core::primitive::i64")
+            && typed.contains("PyResult<::core::primitive::i64>"),
         "an added inspect global corrupted the callable signature:\n{typed}",
     );
 }

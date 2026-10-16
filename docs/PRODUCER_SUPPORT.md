@@ -24,12 +24,30 @@ The accepted subset includes module functions, top-level classes and inheritance
 instance/class/static methods, constructors, callable methods, properties and
 setters, annotated attributes, imports and aliases, literal `__all__`, parameter
 kinds, default presence, and annotations. Function bodies are never executed.
+Undecorated `__new__` follows Python's implicit static-method rule and retains
+its explicit class parameter. Undecorated `__init_subclass__` and
+`__class_getitem__` follow Python's implicit class-method rule and omit their
+bound class parameter from IR. Explicit supported decorators take precedence;
+ordinary `__init__` remains a constructor. These rules use the existing method
+kinds and never require Python execution during stub production.
 Default values are not evaluated or serialized. Missing annotations remain empty
 strings in IR and overload metadata; generation keeps them dynamic. Explicit
 `typing.Any` and declared `None` stay distinct. Quoted forward annotations
 are decoded as strings, never evaluated. Module-level annotations and aliases resolve
 against the selected module namespace. Class-scoped `TypeAlias` declarations are
 unsupported and diagnosed; they are omitted rather than emitted as properties.
+
+Ordinary annotated instance attributes emit both a getter and a setter. Resolved
+`typing.Final[T]` and `typing.ClassVar[T]` qualifiers (including their
+`typing_extensions` equivalents and either nesting order) retain the underlying
+type but expose only an instance getter. This read-only view uses normal Python
+attribute lookup; it neither freezes the object or referenced value nor provides
+class-level mutation. Qualifiers are interpreted statically, without evaluating
+runtime annotation expressions. Missing or malformed qualifier arguments are
+diagnosed and omitted instead of becoming writable fields. Unsupported class
+decorators, including frozen dataclasses, remain diagnosed and omitted. See the
+typing specification for [class variables](https://typing.python.org/en/latest/spec/class-compat.html)
+and [final declarations](https://typing.python.org/en/latest/spec/qualifiers.html).
 
 Imports resolve only within the supplied roots; `.pyi` files take precedence over
 implementation files, which are never read or imported. Package identities come
@@ -41,6 +59,37 @@ candidate can name an imported symbol, but an
 unsafe or ambiguous candidate remains an error, including in partial mode. Output
 order and source identities depend on relative module paths and source content,
 never root location or filesystem enumeration order.
+Dotted imports acquire existing parent `__init__.pyi` files as well as the named
+module, including imports made under an alias. This retains parent-package
+definitions that annotations can reference. A missing parent package stub is
+allowed for namespace packages; unsafe, ambiguous, or unreadable parent sources
+remain errors. Parent acquisition uses the same source and resource limits.
+
+Class bases must be nominal names or dotted nominal paths in the supported
+subset. Parameterized bases such as `Base[int]`, dynamic base expressions, and
+unsupported class-header arguments produce diagnostics. Strict production refuses
+them. In partial mode, any such diagnostic clears the affected class's entire
+`base_classes` list, including otherwise nominal bases in the same header. The
+producer remains incomplete, and it retains nominal descendant references only
+when their base class remains present in the schema. This avoids unresolved base
+identities while preserving valid parts of the graph.
+
+After acquisition, the producer computes C3 member winners and materializes
+inherited constructors, static methods, and class methods on each child. Instance
+methods continue to use ancestor traits. A nearer declaration of any kind blocks
+the same name, including an unsupported declaration retained as a shadow fact;
+an unknown class suite cannot justify guessing inherited dispatch. Copied
+annotations retain their declaring module's resolution, while classmethod calls
+bind the accessed child class. Correlated overload groups are copied to the same
+child sites and revalidated under their existing aggregate limits. Serialized
+bases remain direct and authored external IR is unchanged. Graph traversal and
+inherited output obey the independent bounds in the
+[resource contract](RESOURCE_BUDGETS.md#static-stub-acquisition).
+If the remaining nominal graph has a missing base, duplicate base, cycle, or
+inconsistent C3 order, production records `inheritance_resolution`. Strict mode
+refuses that incomplete result. Partial mode conservatively removes all base
+edges and performs no inherited-callable expansion, retaining only the acquired
+own declarations. It must not serialize an invalid graph or guess a repair order.
 
 Supported conditional guards are static booleans, `typing.TYPE_CHECKING`,
 `sys.version_info` comparisons, `sys.platform` comparisons, and Boolean combinations

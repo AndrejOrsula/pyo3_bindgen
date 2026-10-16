@@ -169,9 +169,14 @@ impl CallShape {
             }
         });
         let receiver_arg = self.receiver.then(|| quote!(&self,));
+        let receiver_bound = (self.receiver
+            && required.iter().any(|((_, lowered), _)| {
+                super::common::function_definition::lowered_type_is_impl_trait(lowered)
+            }))
+        .then(|| quote!(where Self: ::core::marker::Sized));
         let declaration = quote! {
             fn #entry<'py>(#receiver_arg py: ::pyo3::Python<'py>, #params)
-                -> ::pyo3::PyResult<#builder<'py>>
+                -> ::pyo3::PyResult<#builder<'py>> #receiver_bound
         };
         let body = quote! {
             #(#preprocessing)*

@@ -5,6 +5,7 @@
 //! source expression or starts a Python interpreter.
 
 mod acquire;
+mod attributes;
 mod lower;
 mod syntax;
 

@@ -39,34 +39,77 @@ fn config() -> Config {
         .build()
 }
 
-fn task_signature(source: &str) -> String {
-    let compact = source
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>();
-    let derived_impl_start = compact
-        .rfind("implasync_alias_derived_7e21::Derived{")
-        .or_else(|| compact.rfind("implsuper::async_alias_derived_7e21::Derived{"))
-        .or_else(|| compact.rfind("implDerived{"))
-        .expect("inherited adapter is emitted on Derived");
-    let derived_impl = &compact[derived_impl_start..];
-    let helper = derived_impl
-        .split("pubfnfetch_task<'py>")
-        .nth(1)
-        .expect("Derived fetch_task helper is emitted");
-    helper
-        .split('{')
-        .next()
-        .expect("helper signature")
-        .to_owned()
+fn task_implementation(source: &str) -> (Vec<String>, String) {
+    use quote::ToTokens as _;
+
+    fn find(items: &[syn::Item], modules: &mut Vec<String>) -> Option<(Vec<String>, String)> {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    modules.push(module.ident.to_string());
+                    let found = module
+                        .content
+                        .as_ref()
+                        .and_then(|(_, items)| find(items, modules));
+                    modules.pop();
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+                syn::Item::Impl(implementation) => {
+                    let is_derived = match implementation.self_ty.as_ref() {
+                        syn::Type::Path(ty) => ty
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Derived"),
+                        _ => false,
+                    };
+                    if is_derived {
+                        if let Some(function) =
+                            implementation.items.iter().find_map(|item| match item {
+                                syn::ImplItem::Fn(function)
+                                    if function.sig.ident == "fetch_task" =>
+                                {
+                                    Some(function)
+                                }
+                                _ => None,
+                            })
+                        {
+                            let signature = function
+                                .sig
+                                .to_token_stream()
+                                .to_string()
+                                .chars()
+                                .filter(|character| !character.is_whitespace())
+                                .collect();
+                            return Some((modules.clone(), signature));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    let file = syn::parse_file(source).expect("generated bindings parse as Rust");
+    find(&file.items, &mut Vec::new()).expect("Derived fetch_task implementation is emitted")
 }
 
 fn assert_declaring_module_type(source: &str) {
-    let signature = task_signature(source);
-    assert!(
-        signature.contains("super::async_alias_base_7e21::TokenA"),
-        "awaited result must resolve from Base's annotation module: {signature}"
-    );
+    let (module, signature) = task_implementation(source);
+    match module.last().map(String::as_str) {
+        Some(BASE_NAME) => assert!(
+            signature.contains("Task<'py,TokenA>"),
+            "Base-scoped inherited forwarder must resolve TokenA locally: {signature}"
+        ),
+        Some(DERIVED_NAME) => assert!(
+            signature.contains("super::async_alias_base_7e21::TokenA"),
+            "Derived-scoped helper must resolve TokenA from Base: {signature}"
+        ),
+        _ => panic!("unexpected module for Derived fetch_task: {module:?}"),
+    }
     assert!(
         !signature.contains("async_alias_derived_7e21::TokenA"),
         "Derived shadow alias captured the base annotation: {signature}"
@@ -74,7 +117,12 @@ fn assert_declaring_module_type(source: &str) {
 }
 
 fn assert_replay_task_type(source: &str) {
-    let signature = task_signature(source);
+    let (module, signature) = task_implementation(source);
+    assert_eq!(
+        module.last().map(String::as_str),
+        Some(BASE_NAME),
+        "replayed inherited adapter must remain in Base's lexical module"
+    );
     assert!(signature.contains("Task<'py,TokenA>"), "{signature}");
     assert!(
         !signature.contains("async_alias_derived_7e21"),

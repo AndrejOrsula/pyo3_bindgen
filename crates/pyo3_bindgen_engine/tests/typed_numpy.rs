@@ -89,9 +89,9 @@ fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
         )
         .unwrap();
     let rust = enabled.analyzed().generated().artifact.contents();
-    assert!(rust.contains("PyArray2<f32>"), "{rust}");
+    assert!(rust.contains("PyArray2<::core::primitive::f32>"), "{rust}");
     assert!(
-        rust.contains("p_value: &::pyo3::Bound<'py, ::numpy::PyArray2<f32>>"),
+        rust.contains("p_value: &::pyo3::Bound<'py, ::numpy::PyArray2<::core::primitive::f32>>"),
         "{rust}"
     );
     assert!(rust.contains("PyUntypedArray"), "{rust}");
@@ -113,7 +113,7 @@ fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
     let property_type_lines = |rust: &str| {
         let mut lines = rust
             .lines()
-            .filter(|line| line.contains("PyArray2<f32>"))
+            .filter(|line| line.contains("PyArray2<::core::primitive::f32>"))
             .map(|line| line.trim().trim_end_matches(['{', ';']).trim())
             .map(str::to_owned)
             .collect::<Vec<_>>();
@@ -158,7 +158,7 @@ fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
                 property
                     .artifact
                     .contents()
-                    .matches("PyArray2<f32>")
+                    .matches("PyArray2<::core::primitive::f32>")
                     .count(),
                 8,
                 "getter/setter and two invalid getters must all retain the fixed array type"
@@ -298,7 +298,7 @@ fn live_numpy_aliases_and_future_annotations_normalize_before_lowering() {
         evaluated
             .artifact
             .contents()
-            .matches("PyArray2<f32>")
+            .matches("PyArray2<::core::primitive::f32>")
             .count(),
         4
     );
@@ -313,7 +313,11 @@ fn live_numpy_aliases_and_future_annotations_normalize_before_lowering() {
         .generate_artifact_with_report()
         .unwrap();
     assert_eq!(
-        future.artifact.contents().matches("PyArray2<f32>").count(),
+        future
+            .artifact
+            .contents()
+            .matches("PyArray2<::core::primitive::f32>")
+            .count(),
         4
     );
 }
@@ -334,7 +338,10 @@ fn nested_numpy_wrappers_match_evaluated_future_and_ir_lowering() {
         .generate_artifact_with_report()
         .unwrap();
     let ir_rust = ir.artifact.contents().to_owned();
-    assert_eq!(ir_rust.matches("PyArray2<f32>").count(), 4);
+    assert_eq!(
+        ir_rust.matches("PyArray2<::core::primitive::f32>").count(),
+        4
+    );
     assert!(ir_rust.contains("Option<"));
     assert!(ir_rust.contains("Vec<"));
     if !embedded_numpy_available() {
@@ -361,7 +368,7 @@ fn nested_numpy_wrappers_match_evaluated_future_and_ir_lowering() {
         .unwrap();
     let typed_lines = |rust: &str| {
         rust.lines()
-            .filter(|line| line.contains("PyArray2<f32>"))
+            .filter(|line| line.contains("PyArray2<::core::primitive::f32>"))
             .map(str::trim)
             .map(str::to_owned)
             .collect::<Vec<_>>()

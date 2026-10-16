@@ -143,6 +143,8 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[workspace]
+
 [dependencies]
 pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#

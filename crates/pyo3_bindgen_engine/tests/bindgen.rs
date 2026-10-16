@@ -46,7 +46,7 @@ fn live_static_method_keeps_parameter_named_self() {
         "descriptor-proven static method must remain associated: {generated}"
     );
     assert!(
-        generated.contains("p_self: i64"),
+        generated.contains("p_self: ::core::primitive::i64"),
         "static method must keep its legal 'self' argument: {generated}"
     );
     assert!(
@@ -123,7 +123,8 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
         .and_then(|rest| rest.split('}').next())
         .unwrap_or_else(|| panic!("missing explicit function signature: {generated_code}"));
     assert!(
-        explicit.contains("p_self: i64") && explicit.contains("p_other: &str"),
+        explicit.contains("p_self: ::core::primitive::i64")
+            && explicit.contains("p_other: &::core::primitive::str"),
         "the free function must retain both typed keyword-only parameters: {explicit}"
     );
     assert!(
@@ -579,7 +580,8 @@ fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing aliased-list signature: {generated}"));
     assert!(
-        lists.contains("p_value: &[i64]") && lists.contains("PyResult<Vec<::std::string::String>>"),
+        lists.contains("p_value: &[::core::primitive::i64]")
+            && lists.contains("PyResult<::std::vec::Vec<::std::string::String>>"),
         "aliases to `list` must retain concrete list semantics: {lists}"
     );
 
@@ -588,10 +590,17 @@ fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing aliased-dict signature: {generated}"));
+    let dictionaries_compact = dictionaries
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .replace(",>", ">");
     assert!(
-        dictionaries.contains("p_value: &::std::collections::HashMap<::std::string::String, i64>",)
-            && dictionaries
-                .contains("PyResult<::std::collections::HashMap<::std::string::String, i64>>",),
+        dictionaries_compact.contains(
+            "p_value:&::std::collections::HashMap<::std::string::String,::core::primitive::i64>",
+        ) && dictionaries_compact.contains(
+            "PyResult<::std::collections::HashMap<::std::string::String,::core::primitive::i64>>",
+        ),
         "aliases to `dict` must retain dictionary semantics: {dictionaries}"
     );
 
@@ -975,17 +984,19 @@ fn bindgen_property() {
                 }
                 pub fn my_property<'py>(
                     py: ::pyo3::marker::Python<'py>,
-                ) -> ::pyo3::PyResult<f64> {
-                    ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
-                        &::pyo3::types::PyAnyMethods::getattr(
-                            py.import(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
-                            ::pyo3::intern!(py, "my_property"),
+                ) -> ::pyo3::PyResult<::core::primitive::f64> {
+                    ::std::result::Result::Ok(
+                        ::pyo3::types::PyAnyMethods::extract(
+                            &::pyo3::types::PyAnyMethods::getattr(
+                                py.import(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
+                                ::pyo3::intern!(py, "my_property"),
+                            )?,
                         )?,
-                    )?)
+                    )
                 }
                 pub fn set_my_property<'py>(
                     py: ::pyo3::marker::Python<'py>,
-                    p_value: f64,
+                    p_value: ::core::primitive::f64,
                 ) -> ::pyo3::PyResult<()> {
                     ::pyo3::types::PyAnyMethods::setattr(
                         py.import(::pyo3::intern!(py, "mod_bindgen_property"))?.as_any(),
@@ -1042,18 +1053,20 @@ fn bindgen_function() {
                 /// My docstring for `my_function`
                 pub fn my_function<'py>(
                     py: ::pyo3::marker::Python<'py>,
-                    p_my_arg1: &str,
-                ) -> ::pyo3::PyResult<i64> {
-                    ::std::result::Result::Ok(::pyo3::types::PyAnyMethods::extract(
-                        &::pyo3::types::PyAnyMethods::call_method1(
-                            py.import(::pyo3::intern!(py, "mod_bindgen_function"))?.as_any(),
-                            ::pyo3::intern!(py, "my_function"),
-                            ::pyo3::types::PyTuple::new(
-                                py,
-                                [::pyo3::IntoPyObjectExt::into_bound_py_any(p_my_arg1, py)?],
+                    p_my_arg1: &::core::primitive::str,
+                ) -> ::pyo3::PyResult<::core::primitive::i64> {
+                    ::std::result::Result::Ok(
+                        ::pyo3::types::PyAnyMethods::extract(
+                            &::pyo3::types::PyAnyMethods::call_method1(
+                                py.import(::pyo3::intern!(py, "mod_bindgen_function"))?.as_any(),
+                                ::pyo3::intern!(py, "my_function"),
+                                ::pyo3::types::PyTuple::new(
+                                    py,
+                                    [::pyo3::IntoPyObjectExt::into_bound_py_any(p_my_arg1, py)?],
+                                )?,
                             )?,
                         )?,
-                    )?)
+                    )
                 }
             }
         "# },
@@ -1254,8 +1267,8 @@ fn bindgen_enum_mirror_contract() {
         "#[doc(alias = \"GREEN\")]\n        Green,",
         "Python enum alias `mod_bindgen_enum.Color.SCARLET` for `mod_bindgen_enum.Color.RED` with value `'red'`.",
         "pub const Scarlet: Self = Self::Red;",
-        "pub fn as_py_name(self) -> &'static str",
-        "pub fn from_py_name(name: &str) -> ::pyo3::PyResult<Self>",
+        "pub fn as_py_name(self) -> &'static ::core::primitive::str",
+        "pub fn from_py_name(name: &::core::primitive::str) -> ::pyo3::PyResult<Self>",
         "impl<'py> ::pyo3::FromPyObject<'_, 'py> for Color",
         "impl<'py> ::pyo3::IntoPyObject<'py> for Color",
         "impl<'a, 'py> ::pyo3::IntoPyObject<'py> for &'a Color",
@@ -1992,9 +2005,7 @@ fn config_without_dedup() -> pyo3_bindgen_engine::Config {
         .build()
 }
 
-/// A block of `count` distinct instance methods, each with parameters and a docstring, so a
-/// hierarchy sharing them clears the deduplication cost model's break-even by a wide margin
-/// -- keeping the dedup tests robust to exact cost-constant tuning.
+/// A block of `count` distinct instance methods, each with parameters and a docstring.
 fn documented_methods(count: usize) -> String {
     (0..count)
         .map(|i| {
@@ -2010,10 +2021,9 @@ fn documented_methods(count: usize) -> String {
 
 #[test]
 fn live_deduplicates_inherited_members_via_supertraits() {
-    // A deep hierarchy: `Base` carries the bulk of the members (enough to clear the cost
-    // model's root-support break-even), inherited by `Mid` and `Leaf`. Deduplication should
-    // share them through `*Methods` supertrait bounds rather than redeclaring them on
-    // every subclass.
+    // A deep hierarchy: `Base` carries the bulk of the members, inherited by `Mid` and
+    // `Leaf`. Default generation must share them through `*Methods` supertrait bounds rather
+    // than redeclaring them on every subclass.
     let base_methods = documented_methods(20);
     let code = format!(
         "class Base:\n\
@@ -2069,14 +2079,6 @@ fn live_deduplicates_inherited_members_via_supertraits() {
         3 * dedup_m0,
         "the flat model must redeclare m0 on all 3 classes, dedup only on its owner \
          (dedup {dedup_m0} vs flat {flat_m0})"
-    );
-
-    // Strict size win for a deep hierarchy.
-    assert!(
-        dedup.len() < flat.len(),
-        "deduplicated output ({}) must be smaller than the flat output ({})",
-        dedup.len(),
-        flat.len()
     );
 }
 
@@ -2282,7 +2284,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
 }
 
 #[test]
-fn live_dedup_falls_back_when_exact_output_would_grow() {
+fn live_dedup_preserves_base_traits_when_dedup_output_would_grow() {
     let base_name = format!("Base{}", "A".repeat(5_000));
     let methods = documented_methods(20);
     let code = format!(
@@ -2292,13 +2294,30 @@ fn live_dedup_falls_back_when_exact_output_would_grow() {
         \x20   def own(self): ...\n"
     );
 
-    let adaptive = generate_bindings(&code, "mod_dedup_long_path");
+    let default_output = generate_bindings(&code, "mod_dedup_long_path");
     let flat = generate_bindings_with_config(&code, "mod_dedup_long_path", config_without_dedup());
+    let compact_default = default_output
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    let compact_flat = flat
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    let base_trait_impl = format!("impl{base_name}MethodsforDerived{{}}");
 
-    assert_eq!(
-        adaptive, flat,
-        "adaptive live dedup must choose the flat candidate when long emitted paths make \
-         the deduplicated candidate larger"
+    assert!(
+        default_output.contains("pub trait DerivedMethods: ")
+            && compact_default.contains(&base_trait_impl),
+        "default generation must preserve the base-trait contract even when its output grows:\n{default_output}"
+    );
+    assert!(
+        flat.contains("pub trait DerivedMethods {") && !compact_flat.contains(&base_trait_impl),
+        "explicitly disabled deduplication must retain the legacy flat model:\n{flat}"
+    );
+    assert!(
+        default_output.len() > flat.len(),
+        "the long-path fixture must keep exercising a larger deduplicated output"
     );
 }
 
@@ -2326,7 +2345,7 @@ fn live_dedup_preserves_subclass_field_reannotations() {
     assert!(
         derived_methods.contains("fn value<'py>(")
             && derived_methods.contains("::std::string::String")
-            && derived_methods.contains("p_value: &str"),
+            && derived_methods.contains("p_value: &::core::primitive::str"),
         "a subclass field re-annotation must remain an own typed property instead of \
          inheriting the base property's Rust type:\n{derived_methods}"
     );
@@ -2368,7 +2387,7 @@ fn live_dedup_preserves_out_of_scope_intermediate_field_reannotations() {
     assert!(
         leaf_methods.contains("fn value<'py>(")
             && leaf_methods.contains("::std::string::String")
-            && leaf_methods.contains("p_value: &str"),
+            && leaf_methods.contains("p_value: &::core::primitive::str"),
         "a field re-annotation on an out-of-scope intermediate base must remain on the \
          generated leaf instead of inheriting an older base type:\n{leaf_methods}"
     );
@@ -2569,8 +2588,7 @@ fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
 }
 
 /// `count` no-parameter methods each carrying a large docstring, so documentation dominates
-/// their emitted size. A hierarchy sharing them shrinks dramatically with docs on but barely
-/// at all with docs off -- the case the cost model must not misjudge into a size increase.
+/// their emitted size.
 fn big_doc_methods(count: usize) -> String {
     let doc = "x".repeat(2000);
     (0..count)
@@ -2581,17 +2599,12 @@ fn big_doc_methods(count: usize) -> String {
 }
 
 #[test]
-fn live_dedup_never_grows_a_docs_disabled_build() {
-    // Regression for the strict-win violation: `estimated_flat_size` used the RAW docstring
-    // length and ignored `generate_docs`, so with documentation disabled the cost model
-    // over-credited phantom docstring bytes the flat model never emits and could deduplicate
-    // a hierarchy whose real (doc-less) saving does not clear the root-support block --
-    // enlarging the output. These big-docstring, no-parameter methods shrink under dedup
-    // with docs on, but with docs off dedup must decline rather than grow.
+fn live_dedup_preserves_base_traits_when_docs_are_disabled() {
+    // Doc suppression changes the output size, not the default inheritance contract.
     let methods = big_doc_methods(20);
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
 
-    // Docs on: the hierarchy still deduplicates and shrinks.
+    // Docs on: sharing the long methods reduces repeated output.
     let dedup_docs = generate_bindings(&code, "mod_bigdoc");
     let flat_docs = generate_bindings_with_config(&code, "mod_bigdoc", config_without_dedup());
     assert!(
@@ -2601,7 +2614,7 @@ fn live_dedup_never_grows_a_docs_disabled_build() {
         flat_docs.len()
     );
 
-    // Docs off: the real saving is tiny, so dedup must never enlarge the output.
+    // Docs off: the hierarchy still exposes the ancestor trait on the derived wrapper.
     let docs_off_dedup = pyo3_bindgen_engine::Config::builder()
         .generate_docs(false)
         .build();
@@ -2612,21 +2625,19 @@ fn live_dedup_never_grows_a_docs_disabled_build() {
     let dedup = generate_bindings_with_config(&code, "mod_bigdoc", docs_off_dedup);
     let flat = generate_bindings_with_config(&code, "mod_bigdoc", docs_off_flat);
     assert!(
-        dedup.len() <= flat.len(),
-        "with documentation disabled, deduplication must never enlarge the output \
-         (dedup {} vs flat {} bytes)",
-        dedup.len(),
-        flat.len()
+        dedup.contains("pub trait SubMethods: ") && dedup.contains("BaseMethods for Sub"),
+        "docs-disabled default output must preserve the base-trait contract:\n{dedup}"
+    );
+    assert!(
+        flat.contains("pub trait SubMethods {") && !flat.contains("BaseMethods for Sub"),
+        "explicitly disabled deduplication must retain the legacy flat model:\n{flat}"
     );
 }
 
 #[test]
-fn live_dedup_does_not_overcount_whitespace_collapsed_docstrings() {
-    // The other half of the strict-win fix (and the originally reproduced case): docstrings
-    // dominated by whitespace runs, which `format_docstring` collapses to almost nothing
-    // before emission. The cost model must credit the *emitted* (collapsed) size, not the
-    // raw docstring length -- else it over-credits the saving and deduplicates a hierarchy
-    // whose real emission is tiny, enlarging the output.
+fn live_dedup_preserves_base_traits_with_whitespace_collapsed_docstrings() {
+    // Docstrings dominated by whitespace collapse before emission. That size change must
+    // not make default generation drop the base-trait implementation.
     let pad = " ".repeat(4000);
     let methods: String = (0..4)
         .map(|i| format!("    def m{i}(self):\n        \"\"\"A{pad}B\"\"\"\n        ...\n"))
@@ -2635,21 +2646,20 @@ fn live_dedup_does_not_overcount_whitespace_collapsed_docstrings() {
     let dedup = generate_bindings(&code, "mod_ws_doc");
     let flat = generate_bindings_with_config(&code, "mod_ws_doc", config_without_dedup());
     assert!(
-        dedup.len() <= flat.len(),
-        "whitespace-collapsed docstrings must not be over-counted into a size increase \
-         (dedup {} vs flat {})",
-        dedup.len(),
-        flat.len()
+        dedup.contains("pub trait SubMethods: ") && dedup.contains("BaseMethods for Sub"),
+        "collapsed-doc default output must preserve the base-trait contract:\n{dedup}"
+    );
+    assert!(
+        flat.contains("pub trait SubMethods {") && !flat.contains("BaseMethods for Sub"),
+        "explicitly disabled deduplication must retain the legacy flat model:\n{flat}"
     );
 }
 
 #[test]
-fn live_dedup_declines_a_marginal_hierarchy_and_stays_flat() {
-    // An in-scope hierarchy whose members are trivial (no docstrings, no parameters) saves
-    // too little to clear the one-time root-support block, so the strict-win gate must
-    // decline to deduplicate it, leaving the output byte-identical to the non-deduplicated
-    // build. Guards the global `total_beneficial > ROOT_SUPPORT_COST` threshold: deleting it
-    // would let this marginal hierarchy grow by the root block.
+fn live_dedup_preserves_base_traits_for_a_small_hierarchy() {
+    // Even a hierarchy with trivial members must keep the ancestor trait implemented by the
+    // derived wrapper under default generation. Callers may still request the historical flat
+    // output explicitly.
     let code = indoc::indoc! { r#"
         class Base:
             def a(self): ...
@@ -2659,9 +2669,47 @@ fn live_dedup_declines_a_marginal_hierarchy_and_stays_flat() {
     "# };
     let dedup = generate_bindings(code, "mod_marginal");
     let flat = generate_bindings_with_config(code, "mod_marginal", config_without_dedup());
-    assert_eq!(
-        dedup, flat,
-        "a marginal (trivial-member) hierarchy must decline dedup and stay byte-identical"
+    assert!(
+        dedup.contains("pub trait SubMethods: ") && dedup.contains("BaseMethods for Sub"),
+        "default output must preserve the base-trait contract for small hierarchies:\n{dedup}"
+    );
+    assert!(
+        flat.contains("pub trait SubMethods {") && !flat.contains("BaseMethods for Sub"),
+        "explicit false keeps the historical flat surface:\n{flat}"
+    );
+}
+
+#[test]
+fn live_dedup_preserves_small_components_beside_a_large_component() {
+    let methods = documented_methods(20);
+    let code = format!(
+        "class LargeBase:\n{methods}class LargeSub(LargeBase):\n\x20   def large_own(self): ...\n\
+         class SmallBase:\n\x20   def small_base(self): ...\n\
+         class SmallSub(SmallBase):\n\x20   def small_own(self): ...\n"
+    );
+    let default_output = generate_bindings(&code, "mod_mixed_dedup_components");
+    let flat =
+        generate_bindings_with_config(&code, "mod_mixed_dedup_components", config_without_dedup());
+
+    for trait_name in ["LargeSubMethods", "SmallSubMethods"] {
+        assert!(
+            default_output.contains(&format!("pub trait {trait_name}: ")),
+            "every emitted inheritance component must retain its supertrait, including the small one:\n{default_output}"
+        );
+    }
+    for implementation in [
+        "LargeBaseMethods for LargeSub",
+        "SmallBaseMethods for SmallSub",
+    ] {
+        assert!(
+            default_output.contains(implementation),
+            "every emitted inheritance component must implement its base trait `{implementation}`:\n{default_output}"
+        );
+    }
+    assert!(
+        flat.contains("pub trait SmallSubMethods {")
+            && !flat.contains("SmallBaseMethods for SmallSub"),
+        "explicit false retains the flat model for all components:\n{flat}"
     );
 }
 
@@ -2926,22 +2974,26 @@ fn live_dedup_emits_no_root_support_when_classes_disabled() {
 }
 
 #[test]
-fn live_dedup_falls_back_for_a_module_named_like_the_root_trait() {
+fn live_dedup_rejects_a_module_named_like_the_root_trait() {
     // A top-level module named `PyObjectBase` collides with the synthetic root trait emitted
-    // for a deduplicating hierarchy. Adaptive live generation can avoid that optional
-    // optimization, so it must fall back to the valid flat model rather than emitting a
-    // collision or rejecting an input the historical model supports.
+    // for a deduplicating hierarchy. Default generation must report the reserved-name
+    // collision instead of dropping the base-trait contract. Explicit false retains the
+    // historical flat output.
     let methods = documented_methods(20);
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
-    let generated = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
+    let default_result = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
         .module_from_str(&code, "PyObjectBase")
         .unwrap()
-        .generate()
-        .expect("a dedup-only root-support collision must fall back to the flat model");
-    let generated = prettyplease::unparse(&syn::parse2(generated).unwrap());
+        .generate();
     assert!(
-        generated.contains("pub mod PyObjectBase") && !generated.contains("trait PyObjectBase"),
-        "fallback must emit only the user module, without colliding root support:\n{generated}"
+        default_result.is_err(),
+        "default generation must reject the reserved root-trait collision"
+    );
+
+    let legacy_flat = generate_bindings_with_config(&code, "PyObjectBase", config_without_dedup());
+    assert!(
+        legacy_flat.contains("pub mod PyObjectBase") && !legacy_flat.contains("trait PyObjectBase"),
+        "explicit false must keep the historical output without synthetic root support:\n{legacy_flat}"
     );
 }
 

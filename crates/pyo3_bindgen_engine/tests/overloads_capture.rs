@@ -210,7 +210,7 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     let first = replay.find("choose_overload_1").unwrap();
     let second = replay.find("choose_overload_2").unwrap();
     assert!(first < second);
-    assert!(replay[first..second].contains("PyResult < i64 >"));
+    assert!(replay[first..second].contains("PyResult < :: core :: primitive :: i64 >"));
     assert!(replay[second..].contains("PyResult < :: std :: string :: String >"));
 }
 

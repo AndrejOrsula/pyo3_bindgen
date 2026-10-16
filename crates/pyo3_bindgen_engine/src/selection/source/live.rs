@@ -363,17 +363,47 @@ fn collect_property_scopes(
         for property in class.acquired_properties() {
             meter.visit()?;
             let path = class.name.concat(&Path::from(property.name.name().clone()));
+            let accessor_scope = facts
+                .property_annotation_scope(
+                    &path.to_py(),
+                    crate::annotation::PropertyAccessor::Getter,
+                )
+                .or_else(|| {
+                    facts.property_annotation_scope(
+                        &path.to_py(),
+                        crate::annotation::PropertyAccessor::Setter,
+                    )
+                });
             scopes.insert(
                 path.clone(),
-                property.selection_annotation_scope(&path, facts, class_modules),
+                accessor_scope
+                    .map(|scope| Ok(scope.module().cloned()))
+                    .unwrap_or_else(|| {
+                        property.selection_annotation_scope(&path, facts, class_modules)
+                    }),
             );
         }
     }
     for property in &module.properties {
         meter.visit()?;
+        let accessor_scope = facts
+            .property_annotation_scope(
+                &property.name.to_py(),
+                crate::annotation::PropertyAccessor::Getter,
+            )
+            .or_else(|| {
+                facts.property_annotation_scope(
+                    &property.name.to_py(),
+                    crate::annotation::PropertyAccessor::Setter,
+                )
+            });
         scopes.insert(
             property.name.clone(),
-            property.selection_annotation_scope(&property.name, facts, class_modules),
+            accessor_scope
+                .map(|scope| Ok(scope.module().cloned()))
+                .unwrap_or_else(|| {
+                    property.selection_annotation_scope(&property.name, facts, class_modules)
+                }),
         );
     }
     for child in &module.submodules {

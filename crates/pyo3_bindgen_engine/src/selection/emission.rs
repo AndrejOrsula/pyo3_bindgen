@@ -253,7 +253,7 @@ fn generate(
         },
         &BudgetTracker::new(crate::GenerationBudget::default()),
     )?;
-    let candidate = candidates.primary();
+    let candidate = &candidates;
     let plan = NormalizedPlan::build(candidate.graph(), candidate.config(), None)?;
     let original_modules = serde_json::to_vec(plan.graph().modules()).unwrap();
     let original_hashes = plan.graph().input_hashes().clone();
@@ -827,7 +827,7 @@ fn selected_ir_full_root_preserves_canonical_output_and_report() {
             &BudgetTracker::new(crate::GenerationBudget::default()),
         )
         .unwrap();
-        let candidate = candidates.primary();
+        let candidate = &candidates;
         let plan = NormalizedPlan::build(candidate.graph(), candidate.config(), None).unwrap();
         let full = crate::emission::emit_plan(
             &plan,

@@ -281,7 +281,10 @@ fn check_external_ir_consumer(edition: &str) {
     assert!(generated.contains("facade_smoke"));
     assert!(generated.contains("pub fn r#gen"));
     let compact: String = generated.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(compact.contains("p_gen:i64"), "{generated}");
+    assert!(
+        compact.contains("p_gen:::core::primitive::i64"),
+        "{generated}"
+    );
 
     let Some(root) =
         bounded_consumer::workspace_root("facade_generates_external_ir_for_a_direct_consumer")

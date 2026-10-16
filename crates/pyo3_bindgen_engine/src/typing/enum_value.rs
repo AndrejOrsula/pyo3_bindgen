@@ -124,8 +124,8 @@ enum Scalar {
 impl Scalar {
     fn rust_type(self) -> TokenStream {
         match self {
-            Self::I64 => quote!(i64),
-            Self::U64 => quote!(u64),
+            Self::I64 => quote!(::core::primitive::i64),
+            Self::U64 => quote!(::core::primitive::u64),
         }
     }
 
@@ -277,6 +277,9 @@ fn emit_numeric(
             impl ::core::ops::BitOr for #type_ident { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
             impl ::core::ops::BitAnd for #type_ident { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
             impl ::core::ops::BitXor for #type_ident { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
+            impl ::core::ops::BitOrAssign for #type_ident { fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; } }
+            impl ::core::ops::BitAndAssign for #type_ident { fn bitand_assign(&mut self, rhs: Self) { self.0 &= rhs.0; } }
+            impl ::core::ops::BitXorAssign for #type_ident { fn bitxor_assign(&mut self, rhs: Self) { self.0 ^= rhs.0; } }
         }
     } else {
         TokenStream::new()
@@ -295,30 +298,30 @@ fn emit_numeric(
                 let py = value.py();
                 let expected_type = #class;
                 if !::pyo3::types::PyAnyMethods::is_instance(value, &expected_type)? {
-                    return Err(::pyo3::exceptions::PyTypeError::new_err("unexpected Python enum class"));
+                    return ::core::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err("unexpected Python enum class"));
                 }
                 let raw = ::pyo3::types::PyAnyMethods::getattr(value, ::pyo3::intern!(py, "value"))?;
                 if !::pyo3::types::PyAnyMethods::is_exact_instance_of::<::pyo3::types::PyInt>(&raw) {
-                    return Err(::pyo3::exceptions::PyTypeError::new_err("Python enum value is not an exact int"));
+                    return ::core::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err("Python enum value is not an exact int"));
                 }
-                Ok(Self(::pyo3::types::PyAnyMethods::extract::<#scalar_ty>(&raw)?))
+                ::core::result::Result::Ok(Self(::pyo3::types::PyAnyMethods::extract::<#scalar_ty>(&raw)?))
             }
 
             pub fn into_py<'py>(self, py: ::pyo3::Python<'py>) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
                 let enum_type = #class;
                 let py_value = ::pyo3::types::PyAnyMethods::call1(&enum_type, (self.0,))?;
                 if !::pyo3::types::PyAnyMethods::is_instance(&py_value, &enum_type)? {
-                    return Err(::pyo3::exceptions::PyTypeError::new_err("Python enum constructor returned a different type"));
+                    return ::core::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err("Python enum constructor returned a different type"));
                 }
                 let raw = ::pyo3::types::PyAnyMethods::getattr(&py_value, ::pyo3::intern!(py, "value"))?;
                 if !::pyo3::types::PyAnyMethods::is_exact_instance_of::<::pyo3::types::PyInt>(&raw) {
-                    return Err(::pyo3::exceptions::PyTypeError::new_err("Python enum value is not an exact int"));
+                    return ::core::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err("Python enum value is not an exact int"));
                 }
                 let checked = ::pyo3::types::PyAnyMethods::extract::<#scalar_ty>(&raw)?;
                 if checked != self.0 {
-                    return Err(::pyo3::exceptions::PyTypeError::new_err("Python enum constructor changed the value"));
+                    return ::core::result::Result::Err(::pyo3::exceptions::PyTypeError::new_err("Python enum constructor changed the value"));
                 }
-                Ok(py_value)
+                ::core::result::Result::Ok(py_value)
             }
         }
 
@@ -370,18 +373,18 @@ fn emit_string(
     }
     Ok(quote! {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-        pub struct #type_ident(::std::borrow::Cow<'static, str>);
+        pub struct #type_ident(::std::borrow::Cow<'static, ::core::primitive::str>);
 
         impl #type_ident {
             #constants
             pub fn from_value(value: ::std::string::String) -> Self { Self(::std::borrow::Cow::Owned(value)) }
-            pub fn value(&self) -> &str { self.0.as_ref() }
+            pub fn value(&self) -> &::core::primitive::str { self.0.as_ref() }
             pub fn into_value(self) -> ::std::string::String { self.0.into_owned() }
             pub fn from_py(value: &::pyo3::Bound<'_, ::pyo3::types::PyAny>) -> ::pyo3::PyResult<Self> {
-                Ok(Self::from_value(::pyo3::types::PyAnyMethods::extract::<::std::string::String>(value)?))
+                ::core::result::Result::Ok(Self::from_value(::pyo3::types::PyAnyMethods::extract::<::std::string::String>(value)?))
             }
             pub fn into_py<'py>(self, py: ::pyo3::Python<'py>) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-                Ok(::pyo3::types::PyString::new(py, self.0.as_ref()).into_any())
+                ::core::result::Result::Ok(::pyo3::types::PyString::new(py, self.0.as_ref()).into_any())
             }
         }
 
@@ -402,7 +405,7 @@ fn emit_string(
             type Output = ::pyo3::Bound<'py, ::pyo3::types::PyAny>;
             type Error = ::pyo3::PyErr;
             fn into_pyobject(self, py: ::pyo3::Python<'py>) -> ::pyo3::PyResult<Self::Output> {
-                Ok(::pyo3::types::PyString::new(py, self.0.as_ref()).into_any())
+                ::core::result::Result::Ok(::pyo3::types::PyString::new(py, self.0.as_ref()).into_any())
             }
         }
     })

@@ -56,7 +56,10 @@ fn canonical_sidecar_keeps_selected_rust_and_analysis_identity() {
         value["positions"][0]["identity"],
         json!({"symbol":"analysis_output.f", "symbol_kind":"function", "position":{"kind":"parameter","ordinal":0}})
     );
-    assert_eq!(value["positions"][0]["mappings"][0]["emitted_type"], "i64");
+    assert_eq!(
+        value["positions"][0]["mappings"][0]["emitted_type"],
+        ":: core :: primitive :: i64"
+    );
     let repeated = codegen()
         .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();

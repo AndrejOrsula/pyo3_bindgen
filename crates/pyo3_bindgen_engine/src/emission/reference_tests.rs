@@ -38,7 +38,7 @@ fn generate() -> PlanEmission {
         &BudgetTracker::new(crate::GenerationBudget::default()),
     )
     .unwrap();
-    let candidate = candidates.primary();
+    let candidate = &candidates;
     let plan = NormalizedPlan::build(candidate.graph(), candidate.config(), None).unwrap();
     let aliases = plan
         .all_types()

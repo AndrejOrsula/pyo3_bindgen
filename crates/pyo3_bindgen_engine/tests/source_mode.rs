@@ -641,7 +641,7 @@ fn closed_flag_enum_mirrors_as_value_newtype_struct() {
     let (source, _report) = generate_flag_fixture("mod_flag_mirror_struct");
 
     assert!(
-        source.contains("pub struct Perm(u64);"),
+        source.contains("pub struct Perm(::core::primitive::u64);"),
         "a closed Flag class must mirror as a value newtype:\n{source}"
     );
     assert!(
@@ -655,16 +655,23 @@ fn closed_flag_enum_mirrors_as_value_newtype_struct() {
         "a composite member must become a const with its composite bits:\n{source}"
     );
     assert!(
-        source.contains("pub const fn value(self) -> u64")
-            && source.contains("pub const fn contains(self, other: Perm) -> bool")
-            && source.contains("pub const fn is_empty(self) -> bool"),
+        source.contains("pub const fn value(self) -> ::core::primitive::u64")
+            && source
+                .contains("pub const fn contains(self, other: Perm) -> ::core::primitive::bool",)
+            && source.contains("pub const fn is_empty(self) -> ::core::primitive::bool")
+            && source.contains(
+                "extract::<\n                ::core::primitive::u64,\n            >(&value_attr)",
+            ),
         "the flag mirror must expose value/contains/is_empty:\n{source}"
     );
     assert!(
         source.contains("::core::ops::BitOr for Perm")
             && source.contains("::core::ops::BitAnd for Perm")
-            && source.contains("::core::ops::BitXor for Perm"),
-        "the flag mirror must implement the three set operators:\n{source}"
+            && source.contains("::core::ops::BitXor for Perm")
+            && source.contains("::core::ops::BitOrAssign for Perm")
+            && source.contains("::core::ops::BitAndAssign for Perm")
+            && source.contains("::core::ops::BitXorAssign for Perm"),
+        "the flag mirror must implement set and assignment operators:\n{source}"
     );
     assert!(
         !source.contains("::core::ops::Not for Perm"),
@@ -693,7 +700,7 @@ fn flag_enum_alias_member_becomes_a_const_with_its_target_bits() {
     let (source, _report) = generate_flag_fixture("mod_flag_mirror_alias");
 
     assert!(
-        source.contains("pub struct Mode(u64);"),
+        source.contains("pub struct Mode(::core::primitive::u64);"),
         "a closed IntFlag class must mirror as a value newtype:\n{source}"
     );
     assert!(

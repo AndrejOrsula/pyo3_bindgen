@@ -9,7 +9,7 @@
 use crate::{
     Result,
     codegen::GeneratedBindings,
-    normalized::{NormalizedCandidate, NormalizedCandidates, NormalizedPlan},
+    normalized::{Normalized, NormalizedPlan},
     planning::ImportPrefixes,
     report::{
         DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, GenerationDiagnostic,
@@ -148,107 +148,6 @@ impl EmittedBindings {
             module_tree_clones: self.module_tree_clones,
             canonical_renders: self.canonical_renders,
         }
-    }
-}
-
-/// Select between the adaptive live model and its historical flat fallback.
-///
-/// Either model can fail independently. Preserve whichever model is valid and compare exact
-/// canonical sizes only when both can be measured; if neither succeeds, prefer the historical
-/// flat-path error.
-fn select_live_candidate<T>(
-    candidate: Result<T>,
-    flat: Result<T>,
-    measure: impl Fn(&T) -> Result<usize>,
-) -> Result<T> {
-    let (candidate, flat) = match (candidate, flat) {
-        (Err(error), _) if operation_global_resource_failure(&error) => return Err(error),
-        (_, Err(error)) if operation_global_resource_failure(&error) => return Err(error),
-        (Ok(candidate), Ok(flat)) => (candidate, flat),
-        (Ok(candidate), Err(error)) => {
-            tracing::debug!(
-                selected_model = "deduplicated",
-                flat_error = %error,
-                "adaptive model selection used the only valid candidate"
-            );
-            return Ok(candidate);
-        }
-        (Err(error), Ok(flat)) => {
-            tracing::debug!(
-                selected_model = "flat",
-                candidate_error = %error,
-                "adaptive model selection used the only valid candidate"
-            );
-            return Ok(flat);
-        }
-        (Err(candidate_error), Err(flat_error)) => {
-            tracing::error!(
-                candidate_error = %candidate_error,
-                flat_error = %flat_error,
-                "both adaptive generation models failed"
-            );
-            return Err(flat_error);
-        }
-    };
-
-    match (measure(&candidate), measure(&flat)) {
-        (Err(error), _) if operation_global_resource_failure(&error) => Err(error),
-        (_, Err(error)) if operation_global_resource_failure(&error) => Err(error),
-        (Ok(candidate_size), Ok(flat_size)) if candidate_size < flat_size => {
-            tracing::debug!(
-                selected_model = "deduplicated",
-                candidate_bytes = candidate_size,
-                flat_bytes = flat_size,
-                "adaptive model selected"
-            );
-            Ok(candidate)
-        }
-        (Ok(candidate_size), Ok(flat_size)) => {
-            tracing::debug!(
-                selected_model = "flat",
-                candidate_bytes = candidate_size,
-                flat_bytes = flat_size,
-                "adaptive model selected"
-            );
-            Ok(flat)
-        }
-        (Ok(candidate_size), Err(error)) => {
-            tracing::debug!(
-                selected_model = "deduplicated",
-                candidate_bytes = candidate_size,
-                flat_measure_error = %error,
-                "adaptive model selected after measurement failure"
-            );
-            Ok(candidate)
-        }
-        (Err(error), Ok(flat_size)) => {
-            tracing::debug!(
-                selected_model = "flat",
-                candidate_measure_error = %error,
-                flat_bytes = flat_size,
-                "adaptive model selected after measurement failure"
-            );
-            Ok(flat)
-        }
-        (Err(candidate_error), Err(flat_error)) => {
-            tracing::error!(
-                candidate_measure_error = %candidate_error,
-                flat_measure_error = %flat_error,
-                "both adaptive model measurements failed"
-            );
-            Err(flat_error)
-        }
-    }
-}
-
-fn operation_global_resource_failure(error: &crate::PyBindgenError) -> bool {
-    match error {
-        crate::PyBindgenError::ResourceLimitExceeded(error) => matches!(
-            error.kind,
-            ResourceKind::WallTime | ResourceKind::PeakRssDeltaBytes
-        ),
-        crate::PyBindgenError::ResourceMeasurementUnavailable(_) => true,
-        _ => false,
     }
 }
 
@@ -436,117 +335,62 @@ impl EmissionPolicy {
     }
 }
 
-/// Plan, emit, and select one immutable normalized candidate set.
-pub(crate) fn emit_candidates(
-    candidates: &NormalizedCandidates,
+/// Plan and emit the single immutable normalized graph.
+pub(crate) fn emit(
+    normalized: &Normalized,
     live_import_prefixes: Option<ImportPrefixes>,
     policy: &EmissionPolicy,
     budget: &BudgetTracker,
 ) -> Result<EmittedBindings> {
-    let canonical_renders = std::cell::Cell::new(0usize);
     let selection_span = tracing::debug_span!(
         "pyo3_bindgen.generate.selection",
         operation_id = policy.operation_id(),
     );
     let _selection = selection_span.enter();
-    let emit_candidate = |candidate: &NormalizedCandidate,
-                          policy: &EmissionPolicy,
-                          selected_model| {
-        let emitted = NormalizedPlan::build(
-            candidate.graph(),
-            candidate.config(),
-            live_import_prefixes.clone(),
-        )
-        .and_then(|plan| {
-            if let Some(request) = &policy.selection {
-                return crate::selection::emission::emit_candidate(&plan, request, policy, budget)
-                    .map(|(emitted, selection)| (emitted, Some(selection)));
-            }
-            emit_plan(&plan, policy).map(|emitted| (emitted, None))
+    let emitted = NormalizedPlan::build(
+        normalized.graph(),
+        normalized.config(),
+        live_import_prefixes.clone(),
+    )
+    .and_then(|plan| {
+        if let Some(request) = &policy.selection {
+            return crate::selection::emission::emit_candidate(&plan, request, policy, budget)
+                .map(|(emitted, selection)| (emitted, Some(selection)));
+        }
+        emit_plan(&plan, policy).map(|emitted| (emitted, None))
+    })
+    .and_then(|emission| {
+        let (emission, selection) = emission;
+        let PlanEmission {
+            generated,
+            decisions,
+        } = emission;
+        let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
+        budget.check_whole_resource(
+            ResourceKind::OutputBytes,
+            ResourcePhase::Emission,
+            artifact.len() as u128,
+        )?;
+        Ok(EmittedBindings {
+            generated,
+            artifact,
+            selected_model: normalized.model(),
+            canonical_renders: 1,
+            module_tree_clones: 0,
+            validation_lowering_passes: 0,
+            normalization_passes: 0,
+            decisions,
+            analysis: None,
+            precision: None,
+            analysis_output: None,
+            selection,
+            semantic: None,
+            semantic_bytes: None,
         })
-        .and_then(|emission| {
-            let (emission, selection) = emission;
-            let PlanEmission {
-                generated,
-                decisions,
-            } = emission;
-            let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
-            canonical_renders.set(canonical_renders.get() + 1);
-            budget.check_whole_resource(
-                ResourceKind::OutputBytes,
-                ResourcePhase::Emission,
-                artifact.len() as u128,
-            )?;
-            Ok(EmittedBindings {
-                generated,
-                artifact,
-                selected_model,
-                canonical_renders: canonical_renders.get(),
-                module_tree_clones: candidates.module_tree_clones(),
-                validation_lowering_passes: 0,
-                normalization_passes: 0,
-                decisions,
-                analysis: None,
-                precision: None,
-                analysis_output: None,
-                selection,
-                semantic: None,
-                semantic_bytes: None,
-            })
-        });
-        #[cfg(test)]
-        candidate_observation::record(selected_model, &emitted);
-        emitted
-    };
-    let candidate = emit_candidate(
-        candidates.primary(),
-        policy,
-        if candidates.flat().is_some() {
-            "deduplicated"
-        } else {
-            "single"
-        },
-    );
-    let selected = if let Some(flat) = candidates.flat() {
-        // Once normalization elects the adaptive model, exact canonical byte size remains the
-        // authoritative selector. The proof-based early-winner optimization is intentionally
-        // not performed here.
-        let flat_policy = EmissionPolicy::new(policy.token_stream_metadata())
-            .with_generation_options(policy.generation_options().clone())
-            .with_python_metadata(policy.python_metadata())
-            .with_operation_id(policy.operation_id());
-        let flat_policy = if let Some(entries) = policy.enum_values() {
-            flat_policy.with_enum_values(
-                entries.clone(),
-                policy
-                    .enum_value_observations()
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            flat_policy
-        };
-        let flat_policy = if let Some(groups) = policy.overload_groups() {
-            flat_policy.with_overload_groups(groups.clone())
-        } else {
-            flat_policy
-        };
-        let flat_policy = if let Some(request) = &policy.selection {
-            flat_policy.with_selection(request.clone())
-        } else {
-            flat_policy
-        };
-        let flat = emit_candidate(flat, &flat_policy, "flat");
-        select_live_candidate(candidate, flat, |emitted| Ok(emitted.artifact.len())).map(
-            |mut emitted| {
-                emitted.canonical_renders = canonical_renders.get();
-                emitted
-            },
-        )
-    } else {
-        candidate
-    };
-    let emitted = selected?;
+    });
+    #[cfg(test)]
+    candidate_observation::record(normalized.model(), &emitted);
+    let emitted = emitted?;
     tracing::debug!(
         operation_id = policy.operation_id(),
         selected_candidate = emitted.selected_model,
@@ -931,60 +775,6 @@ fn report_for_tokens(
 mod tests {
     use super::*;
 
-    #[test]
-    fn adaptive_selection_preserves_operation_global_resource_failures() {
-        for kind in [ResourceKind::WallTime, ResourceKind::PeakRssDeltaBytes] {
-            let failure = || {
-                crate::PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
-                    kind,
-                    phase: ResourcePhase::Emission,
-                    observed: 2,
-                    limit: 1,
-                })
-            };
-            for (first, second) in [(Err(failure()), Ok(1)), (Ok(1), Err(failure()))] {
-                assert!(matches!(
-                    select_live_candidate(first, second, |_| Ok(1)),
-                    Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == kind
-                ));
-            }
-            for failed in [0, 1] {
-                assert!(matches!(
-                    select_live_candidate(Ok(0), Ok(1), |value| {
-                        if *value == failed { Err(failure()) } else { Ok(1) }
-                    }),
-                    Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == kind
-                ));
-            }
-        }
-        let unavailable = || {
-            crate::PyBindgenError::ResourceMeasurementUnavailable(
-                crate::ResourceMeasurementUnavailable {
-                    kind: ResourceKind::PeakRssDeltaBytes,
-                    phase: ResourcePhase::Emission,
-                    limit: 1,
-                },
-            )
-        };
-        for (first, second) in [(Err(unavailable()), Ok(1)), (Ok(1), Err(unavailable()))] {
-            assert!(matches!(
-                select_live_candidate(first, second, |_| Ok(1)),
-                Err(crate::PyBindgenError::ResourceMeasurementUnavailable(_))
-            ));
-        }
-        for failed in [0, 1] {
-            assert!(matches!(
-                select_live_candidate(Ok(0), Ok(1), |value| {
-                    if *value == failed {
-                        Err(unavailable())
-                    } else {
-                        Ok(1)
-                    }
-                }),
-                Err(crate::PyBindgenError::ResourceMeasurementUnavailable(_))
-            ));
-        }
-    }
     use crate::{
         Config,
         normalized::NormalizedGraph,
@@ -1129,68 +919,6 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-
-    fn selection_error(message: &str) -> crate::PyBindgenError {
-        crate::PyBindgenError::CodegenError(message.to_owned())
-    }
-
-    #[test]
-    fn adaptive_selection_covers_win_tie_and_fallback() {
-        let measure = |value: &&str| match *value {
-            "candidate" => Ok(10),
-            "flat" => Ok(20),
-            "bad_candidate_artifact" => Err(selection_error("candidate artifact")),
-            "bad_flat_artifact" => Err(selection_error("flat artifact")),
-            _ => unreachable!(),
-        };
-
-        assert_eq!(
-            select_live_candidate(Ok("candidate"), Err(selection_error("flat")), measure).unwrap(),
-            "candidate",
-        );
-        assert_eq!(
-            select_live_candidate(Err(selection_error("candidate")), Ok("flat"), measure).unwrap(),
-            "flat",
-        );
-        assert_eq!(
-            select_live_candidate(Ok("candidate"), Ok("flat"), measure).unwrap(),
-            "candidate",
-            "the exact smaller canonical artifact wins",
-        );
-        assert_eq!(
-            select_live_candidate(Ok("candidate"), Ok("flat"), |_| Ok(10)).unwrap(),
-            "flat",
-            "an exact-size tie preserves the historical flat model",
-        );
-        assert_eq!(
-            select_live_candidate(Ok("candidate"), Ok("bad_flat_artifact"), measure).unwrap(),
-            "candidate",
-        );
-        assert_eq!(
-            select_live_candidate(Ok("bad_candidate_artifact"), Ok("flat"), measure).unwrap(),
-            "flat",
-        );
-        assert!(
-            select_live_candidate(
-                Err::<&str, _>(selection_error("candidate")),
-                Err(selection_error("flat")),
-                measure,
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("flat")
-        );
-        assert!(
-            select_live_candidate(
-                Ok("bad_candidate_artifact"),
-                Ok("bad_flat_artifact"),
-                measure,
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("flat artifact")
-        );
     }
 
     #[test]

@@ -148,6 +148,16 @@ mod tests {
         types::{PyDict, PyDictMethods, PyModule, PyModuleMethods},
     };
 
+    fn with_python_runtime(f: impl for<'py> FnOnce(Python<'py>)) {
+        #[cfg(not(any(PyPy, GraalPy)))]
+        Python::initialize();
+        Python::attach(|py| {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("Python runtime coordination permit");
+            f(py);
+        });
+    }
+
     fn module<'py>(py: Python<'py>, source: &str, name: &str) -> Bound<'py, PyModule> {
         let module = PyModule::new(py, name).expect("test module");
         py.import("builtins")
@@ -168,7 +178,7 @@ mod tests {
 
     #[test]
     fn returns_real_overload_functions_in_registration_order_without_calling_them() {
-        Python::attach(|py| {
+        with_python_runtime(|py| {
             crate::runtime_sentinels::prime(py).expect("runtime sentinel priming");
             let fixture = module(
                 py,
@@ -217,7 +227,7 @@ mod tests {
 
     #[test]
     fn preserves_class_and_static_method_descriptors_in_both_decorator_orders() {
-        Python::attach(|py| {
+        with_python_runtime(|py| {
             crate::runtime_sentinels::prime(py).expect("runtime sentinel priming");
             let fixture = module(
                 py,
@@ -283,7 +293,7 @@ mod tests {
 
     #[test]
     fn distinguishes_empty_unreadable_and_over_cap_results() {
-        Python::attach(|py| {
+        with_python_runtime(|py| {
             let fixture = module(
                 py,
                 "def f(): pass\ndef not_callable(): pass",
@@ -340,7 +350,7 @@ mod tests {
 
     #[test]
     fn api_call_failure_is_unreadable() {
-        Python::attach(|py| {
+        with_python_runtime(|py| {
             crate::runtime_sentinels::prime(py).expect("runtime sentinel priming");
             let fixture = module(py, "def f(): pass", "live_overloads_failure");
             let function = fixture.getattr("f").expect("function");
@@ -360,7 +370,7 @@ mod tests {
 
     #[test]
     fn optional_typing_extensions_suppresses_only_exact_absence() {
-        Python::attach(|py| {
+        with_python_runtime(|py| {
             let exact = PyModuleNotFoundError::new_err("typing_extensions is absent");
             exact
                 .value(py)

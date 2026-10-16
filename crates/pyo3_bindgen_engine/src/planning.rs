@@ -896,6 +896,7 @@ pub(crate) enum KnownTypeResolution {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OriginalLookupKey {
     lookup_scope: Option<Path>,
+    declaring_class: Option<Path>,
     spelling: String,
     base: String,
 }
@@ -920,6 +921,7 @@ pub(crate) struct LocalTypes {
     local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
     global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
     lookup_scope: Option<Path>,
+    declaring_class: Option<Path>,
     annotation_scope: Option<std::rc::Rc<Path>>,
     /// Stable module identity used by emission caches. `scoped_to` changes annotation and lookup
     /// scope while preserving this original emitting module.
@@ -998,6 +1000,7 @@ impl LocalTypes {
             local_by_python_path,
             global_by_python_path,
             lookup_scope: None,
+            declaring_class: None,
             annotation_scope: None,
             emission_scope: None,
             collection_wrapper,
@@ -1056,7 +1059,42 @@ impl LocalTypes {
 
     pub(crate) fn bound_lookup_path(&self, path: &Path) -> Path {
         if let Some(scope) = &self.lookup_scope {
-            return scope.concat(path);
+            let scoped = scope.concat(path);
+            let owner_alias = self
+                .declaring_class
+                .as_ref()
+                .filter(|owner| path == &Path::from(owner.name().clone()))
+                .cloned();
+            let owner_child = self
+                .declaring_class
+                .as_ref()
+                .filter(|_| path.len() == 1)
+                .map(|owner| owner.concat(path));
+            let candidates = [
+                Some(scoped.clone()),
+                Some(path.clone()),
+                owner_alias,
+                owner_child,
+            ];
+
+            if let Some(selection) = &self.selection {
+                if let Some(candidate) = candidates
+                    .iter()
+                    .flatten()
+                    .find(|candidate| selection.known_global.contains_key(*candidate))
+                {
+                    return candidate.clone();
+                }
+            }
+            if let Some(candidate) = candidates
+                .iter()
+                .flatten()
+                .find(|candidate| self.global_by_python_path.contains_key(*candidate))
+            {
+                return candidate.clone();
+            }
+            // Preserve the historical spelling for callers without a retained lookup map.
+            return scoped;
         }
         match (&self.annotation_scope, path.parent()) {
             (Some(scope), None) => scope.concat(path),
@@ -1100,11 +1138,16 @@ impl LocalTypes {
         self.annotation_scope.clone()
     }
 
+    pub(crate) fn has_original_lookup_for(&self, scope: &Path) -> bool {
+        self.lookup_scope.is_none() && self.annotation_scope.as_deref() == Some(scope)
+    }
+
     /// Stable cache identity for the emitting module and its current lookup scope.
-    pub(crate) fn namespace_key(&self) -> (Option<Path>, Option<Path>) {
+    pub(crate) fn namespace_key(&self) -> (Option<Path>, Option<Path>, Option<Path>) {
         (
             self.emission_scope.as_deref().cloned(),
             self.lookup_scope.clone(),
+            self.declaring_class.clone(),
         )
     }
 
@@ -1145,6 +1188,7 @@ impl LocalTypes {
             local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
             global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
             lookup_scope: self.lookup_scope.clone(),
+            declaring_class: self.declaring_class.clone(),
             annotation_scope: self.annotation_scope.clone(),
             emission_scope: self.emission_scope.clone(),
             collection_wrapper: self.collection_wrapper.clone(),
@@ -1164,10 +1208,34 @@ impl LocalTypes {
             self.global_by_python_path
                 .get(&scoped_path)
                 .or_else(|| self.global_by_python_path.get(path))
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .and_then(|owner| self.global_by_python_path.get(owner))
+                })
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|_| path.len() == 1)
+                        .and_then(|owner| self.global_by_python_path.get(&owner.concat(path)))
+                })
         } else {
             self.local_by_python_path
                 .get(path)
                 .or_else(|| self.global_by_python_path.get(path))
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .and_then(|owner| self.global_by_python_path.get(owner))
+                })
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|_| path.len() == 1)
+                        .and_then(|owner| self.global_by_python_path.get(&owner.concat(path)))
+                })
         }
     }
 
@@ -1188,6 +1256,7 @@ impl LocalTypes {
         let selection = self.selection.as_ref()?;
         let key = OriginalLookupKey {
             lookup_scope: self.lookup_scope.clone(),
+            declaring_class: self.declaring_class.clone(),
             spelling: spelling.to_owned(),
             base: base.to_owned(),
         };
@@ -1199,12 +1268,36 @@ impl LocalTypes {
                 .known_global
                 .get(&scope.concat(path))
                 .or_else(|| selection.known_global.get(path))
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .and_then(|owner| selection.known_global.get(owner))
+                })
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|_| path.len() == 1)
+                        .and_then(|owner| selection.known_global.get(&owner.concat(path)))
+                })
                 .map(|known| KnownTypeResolution::Local(Rc::new(known.clone())))
         } else {
             selection
                 .known_local
                 .get(path)
                 .or_else(|| selection.known_global.get(path))
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .and_then(|owner| selection.known_global.get(owner))
+                })
+                .or_else(|| {
+                    self.declaring_class
+                        .as_ref()
+                        .filter(|_| path.len() == 1)
+                        .and_then(|owner| selection.known_global.get(&owner.concat(path)))
+                })
                 .map(|known| KnownTypeResolution::Local(Rc::new(known.clone())))
         }
         .unwrap_or_else(|| {
@@ -1289,6 +1382,7 @@ impl LocalTypes {
             global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
             annotation_scope: Some(std::rc::Rc::new(scope.clone())),
             lookup_scope: Some(scope),
+            declaring_class: None,
             emission_scope: self.emission_scope.clone(),
             collection_wrapper: self.collection_wrapper.clone(),
             nested_module_depth: self.nested_module_depth,
@@ -1299,6 +1393,21 @@ impl LocalTypes {
             typed_numpy: self.typed_numpy,
             literal_union_helpers: self.literal_union_helpers.clone(),
         }
+    }
+
+    /// Scope inherited annotations to their trusted source and retain only that
+    /// declaration's exact short self alias.
+    pub(crate) fn scoped_to_declaration(&self, scope: Path, owner: Path) -> Self {
+        let mut scoped = self.scoped_to(scope);
+        scoped.declaring_class = Some(owner);
+        scoped
+    }
+
+    /// Attach one validated declaration identity without changing local lookup rules.
+    pub(crate) fn with_declaring_class(&self, owner: Path) -> Self {
+        let mut view = self.clone_view();
+        view.declaring_class = Some(owner);
+        view
     }
 }
 
@@ -1379,11 +1488,15 @@ mod tests {
         let emitting = local_types.clone().in_module(Path::from_py("root"));
         assert_eq!(
             emitting.namespace_key(),
-            (Some(Path::from_py("root")), None)
+            (Some(Path::from_py("root")), None, None)
         );
         assert_eq!(
             emitting.scoped_to(Path::from_py("pkg")).namespace_key(),
-            (Some(Path::from_py("root")), Some(Path::from_py("pkg")))
+            (
+                Some(Path::from_py("root")),
+                Some(Path::from_py("pkg")),
+                None
+            )
         );
     }
 
@@ -1414,6 +1527,182 @@ mod tests {
                 .bound_lookup_path(&Path::from_py("PublicMode"))
                 .to_py(),
             "enum_analysis_runtime.PublicMode"
+        );
+    }
+
+    #[test]
+    fn scoped_bound_lookup_matches_original_type_resolution_precedence() {
+        let mut global = HashMap::default();
+        for (python_path, rust_path) in [
+            ("enum_analysis_runtime.PublicMode", "runtime_alias"),
+            ("enum_analysis_runtime.Mode", "scoped_mode"),
+            ("Mode", "global_mode"),
+            ("enum_analysis_runtime.Outer.Mode", "scoped_nested_mode"),
+            ("Outer.Mode", "global_nested_mode"),
+            ("enum_analysis_owner.Mode", "canonical_mode"),
+            ("pkg.Outer", "declaring_outer"),
+            ("pkg.Outer.Inner", "declaring_inner"),
+        ] {
+            global.insert(
+                Path::from_py(python_path),
+                LocalType::try_from_path(Path::from_rs(rust_path), true).unwrap(),
+            );
+        }
+        let types = LocalTypes::from_maps(Rc::new(HashMap::default()), Rc::new(global), None)
+            .in_module(Path::from_py("emitting"))
+            .scoped_to(Path::from_py("enum_analysis_runtime"));
+
+        assert_eq!(
+            types
+                .bound_lookup_path(&Path::from_py("PublicMode"))
+                .to_py(),
+            "enum_analysis_runtime.PublicMode",
+            "unqualified aliases resolve in the retained annotation module"
+        );
+        assert_eq!(
+            types.bound_lookup_path(&Path::from_py("Mode")).to_py(),
+            "enum_analysis_runtime.Mode",
+            "a scoped match wins when the same unqualified spelling exists globally"
+        );
+        assert_eq!(
+            types
+                .bound_lookup_path(&Path::from_py("Outer.Mode"))
+                .to_py(),
+            "enum_analysis_runtime.Outer.Mode",
+            "dotted names can still resolve relative to the annotation module"
+        );
+        assert_eq!(
+            types
+                .bound_lookup_path(&Path::from_py("enum_analysis_owner.Mode"))
+                .to_py(),
+            "enum_analysis_owner.Mode",
+            "an exact global address is preserved when no scoped address matches"
+        );
+
+        let declaration = types.scoped_to_declaration(
+            Path::from_py("enum_analysis_runtime"),
+            Path::from_py("pkg.Outer"),
+        );
+        assert_eq!(
+            declaration
+                .bound_lookup_path(&Path::from_py("Outer"))
+                .to_py(),
+            "pkg.Outer",
+            "a verified declaring class can bind its own short alias"
+        );
+        assert_eq!(
+            declaration
+                .bound_lookup_path(&Path::from_py("Inner"))
+                .to_py(),
+            "pkg.Outer.Inner",
+            "a verified declaring class can bind its direct child alias"
+        );
+    }
+
+    #[test]
+    fn scoped_bound_lookup_uses_frozen_selection_addresses() {
+        let known_type = |definition: &str, rust_path: &str| {
+            KnownType::new(
+                Rc::new(Path::from_py(definition)),
+                None,
+                true,
+                Some(LocalType::try_from_path(Path::from_rs(rust_path), true).unwrap()),
+                KnownTypeAvailability::Enabled,
+            )
+        };
+        let mut known_global = HashMap::default();
+        known_global.insert(
+            Path::from_py("enum_analysis_runtime.Mode"),
+            known_type("enum_analysis_owner.ScopedMode", "scoped_mode"),
+        );
+        known_global.insert(
+            Path::from_py("Mode"),
+            known_type("enum_analysis_owner.GlobalMode", "global_mode"),
+        );
+        let types = LocalTypes::default()
+            .with_selection(
+                HashMap::default(),
+                known_global,
+                SelectedTypePolicy::Include,
+                Rc::new(BTreeSet::new()),
+            )
+            .in_module(Path::from_py("emitting"))
+            .scoped_to(Path::from_py("enum_analysis_runtime"));
+
+        assert_eq!(
+            types.bound_lookup_path(&Path::from_py("Mode")).to_py(),
+            "enum_analysis_runtime.Mode",
+            "enum references follow the frozen original scoped match"
+        );
+
+        let mut exact_original = HashMap::default();
+        exact_original.insert(
+            Path::from_py("Mode"),
+            known_type("enum_analysis_owner.Mode", "original_global_mode"),
+        );
+        let mut conflicting_active = HashMap::default();
+        conflicting_active.insert(
+            Path::from_py("enum_analysis_runtime.Mode"),
+            LocalType::try_from_path(Path::from_rs("active_scoped_mode"), true).unwrap(),
+        );
+        let original_precedence = LocalTypes::from_maps(
+            Rc::new(HashMap::default()),
+            Rc::new(conflicting_active),
+            None,
+        )
+        .with_selection(
+            HashMap::default(),
+            exact_original,
+            SelectedTypePolicy::Include,
+            Rc::new(BTreeSet::new()),
+        )
+        .in_module(Path::from_py("emitting"))
+        .scoped_to(Path::from_py("enum_analysis_runtime"));
+        assert_eq!(
+            original_precedence
+                .bound_lookup_path(&Path::from_py("Mode"))
+                .to_py(),
+            "Mode",
+            "an original exact-global match wins over an active scoped match"
+        );
+    }
+
+    #[test]
+    fn scoped_bound_lookup_falls_back_to_active_types_without_original_candidate() {
+        let mut active_global = HashMap::default();
+        for python_path in [
+            "enum_analysis_owner.Mode",
+            "enum_analysis_runtime.Outer.Mode",
+        ] {
+            active_global.insert(
+                Path::from_py(python_path),
+                LocalType::try_from_path(Path::from_rs("active_enum"), true).unwrap(),
+            );
+        }
+        let types =
+            LocalTypes::from_maps(Rc::new(HashMap::default()), Rc::new(active_global), None)
+                .with_selection(
+                    HashMap::default(),
+                    HashMap::default(),
+                    SelectedTypePolicy::Include,
+                    Rc::new(BTreeSet::new()),
+                )
+                .in_module(Path::from_py("emitting"))
+                .scoped_to(Path::from_py("enum_analysis_runtime"));
+
+        assert_eq!(
+            types
+                .bound_lookup_path(&Path::from_py("enum_analysis_owner.Mode"))
+                .to_py(),
+            "enum_analysis_owner.Mode",
+            "an active exact-global match survives an empty frozen selection map"
+        );
+        assert_eq!(
+            types
+                .bound_lookup_path(&Path::from_py("Outer.Mode"))
+                .to_py(),
+            "enum_analysis_runtime.Outer.Mode",
+            "an active relative dotted match is retained"
         );
     }
 

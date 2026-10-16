@@ -45,6 +45,10 @@ pub(crate) struct PropertyAnnotationPolicy {
     setter_literal_union_spelling: Option<String>,
     getter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
     setter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
+    getter_scope: Option<crate::annotation::RetainedAnnotationScope>,
+    setter_scope: Option<crate::annotation::RetainedAnnotationScope>,
+    getter_owner: Option<Path>,
+    setter_owner: Option<Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +97,50 @@ impl PropertyAnnotationPolicy {
                 .map(str::to_owned),
             getter_literal_union_fallback: facts.literal_union_property_fallback(path, false),
             setter_literal_union_fallback: facts.literal_union_property_fallback(path, true),
+            getter_scope: None,
+            setter_scope: None,
+            getter_owner: None,
+            setter_owner: None,
         }
+    }
+
+    pub(crate) fn with_accessor_scopes(
+        mut self,
+        facts: Option<&AnnotationFacts>,
+        path: &str,
+    ) -> Self {
+        if let Some(facts) = facts {
+            self.getter_scope = facts
+                .property_annotation_scope(path, crate::annotation::PropertyAccessor::Getter)
+                .cloned();
+            self.setter_scope = facts
+                .property_annotation_scope(path, crate::annotation::PropertyAccessor::Setter)
+                .cloned();
+            self.getter_owner = facts
+                .property_annotation_owner(path, crate::annotation::PropertyAccessor::Getter)
+                .and_then(|owner| facts.verified_nested_annotation_owner(owner));
+            self.setter_owner = facts
+                .property_annotation_owner(path, crate::annotation::PropertyAccessor::Setter)
+                .and_then(|owner| facts.verified_nested_annotation_owner(owner));
+            let declaration_scope = facts.class_field_module(path).cloned();
+            if let Some(observations) = facts.get_property(path) {
+                if observations.getter_origin == PropertyTypeOrigin::ClassDeclaration {
+                    self.getter_scope = declaration_scope.clone();
+                }
+                match observations.setter_origin {
+                    PropertyTypeOrigin::ClassDeclaration => {
+                        self.setter_scope = declaration_scope.clone();
+                    }
+                    PropertyTypeOrigin::Getter
+                        if observations.getter_origin == PropertyTypeOrigin::ClassDeclaration =>
+                    {
+                        self.setter_scope = declaration_scope;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self
     }
 }
 
@@ -291,38 +338,6 @@ impl Property {
         self.is_mutable &= class_allows_assignment;
     }
 
-    /// Rough byte size this property contributes under the flat model: a base for the
-    /// getter (and setter, when mutable) plus the *emitted* docstrings. See
-    /// [`super::Function::estimated_flat_size`].
-    pub(crate) fn estimated_flat_size(&self, cfg: &Config) -> i64 {
-        // A property emits nothing under the flat model when property generation is
-        // disabled, so deduplicating it saves nothing.
-        if !cfg.generate_properties {
-            return 0;
-        }
-        const GETTER_BASE: i64 = 200;
-        const SETTER_BASE: i64 = 200;
-        let mut size = if self.has_getter {
-            GETTER_BASE + crate::utils::text::emitted_docstring_len(cfg, self.docstring.as_deref())
-        } else {
-            0
-        };
-        if self.is_mutable {
-            size += SETTER_BASE
-                + crate::utils::text::emitted_docstring_len(cfg, self.setter_docstring.as_deref());
-        }
-        size
-    }
-
-    /// Number of inherent forwarders emitted by the deduplicated model.
-    ///
-    /// Ordinary mutable properties emit a getter and setter. A write-only Python
-    /// `property(fget=None, fset=...)` emits only the setter and must therefore count as
-    /// one unit rather than inheriting the ordinary mutable-property cost.
-    pub(crate) fn forwarder_units(&self) -> usize {
-        usize::from(self.has_getter) + usize::from(self.is_mutable)
-    }
-
     pub(crate) fn plan_module_names(&self, name_allocator: &mut super::naming::NameAllocator) {
         let name = self.name.name();
         let Some(ident) = super::naming::rust_ident(name, super::naming::SymbolKind::Function)
@@ -419,6 +434,21 @@ impl Property {
                     if has_getter {
                         let signature_chain =
                             super::Function::signature_annotation_chain(&inspect, &getter, true);
+                        facts.record_property_annotation_scope(
+                            name.to_py(),
+                            crate::annotation::PropertyAccessor::Getter,
+                            signature_chain
+                                .as_deref()
+                                .and_then(super::Function::signature_annotation_scope),
+                            facts
+                                .nested_classes_enabled()
+                                .then(|| {
+                                    signature_chain
+                                        .as_deref()
+                                        .and_then(super::Function::signature_annotation_owner)
+                                })
+                                .flatten(),
+                        );
                         let returns_async_handle =
                             super::Function::property_accessor_returns_async_handle(
                                 &inspect, &getter,
@@ -616,6 +646,21 @@ impl Property {
                                         super::Function::signature_annotation_chain(
                                             &inspect, &setter, true,
                                         );
+                                    facts.record_property_annotation_scope(
+                                        name.to_py(),
+                                        crate::annotation::PropertyAccessor::Setter,
+                                        signature_chain
+                                            .as_deref()
+                                            .and_then(super::Function::signature_annotation_scope),
+                                        facts
+                                            .nested_classes_enabled()
+                                            .then(|| {
+                                                signature_chain.as_deref().and_then(
+                                                    super::Function::signature_annotation_owner,
+                                                )
+                                            })
+                                            .flatten(),
+                                    );
                                     setter_annotation = {
                                         let param = function_signature
                                             .getattr(pyo3::intern!(py, "parameters"))?
@@ -869,7 +914,36 @@ impl Property {
             setter_literal_union_spelling,
             getter_literal_union_fallback,
             setter_literal_union_fallback,
+            getter_scope,
+            setter_scope,
+            getter_owner,
+            setter_owner,
         } = annotations;
+        let emitted_owner = self.name.parent().unwrap_or_default();
+        let accessor_types = |scope: Option<crate::annotation::RetainedAnnotationScope>,
+                              owner: Option<Path>| {
+            scope.map(|scope| {
+                let own_declaration = owner.as_ref() == Some(&emitted_owner)
+                    && scope
+                        .module()
+                        .is_some_and(|scope| local_types.has_original_lookup_for(scope));
+                if own_declaration {
+                    owner
+                        .map(|owner| local_types.with_declaring_class(owner))
+                        .unwrap_or_else(|| local_types.scoped_to(scope.module_or_builtins()))
+                } else {
+                    let scope = scope.module_or_builtins();
+                    match owner {
+                        Some(owner) => local_types.scoped_to_declaration(scope, owner),
+                        None => local_types.scoped_to(scope),
+                    }
+                }
+            })
+        };
+        let getter_types = accessor_types(getter_scope, getter_owner);
+        let setter_types = accessor_types(setter_scope, setter_owner);
+        let getter_types = getter_types.as_ref().unwrap_or(local_types);
+        let setter_types = setter_types.as_ref().unwrap_or(local_types);
         // A property whose name cannot be lowered to a valid Rust identifier (even
         // with the fallback prefix) can emit neither a getter nor a setter. Skip the
         // whole property consistently, rather than silently dropping the getter
@@ -894,7 +968,7 @@ impl Property {
                     let getter = self.generate_getter(
                         cfg,
                         name_allocator,
-                        local_types,
+                        getter_types,
                         import_mode,
                         PropertyLoweringObservation {
                             explicit_none: getter_declared,
@@ -915,7 +989,7 @@ impl Property {
                     let setter = self.generate_setter(
                         cfg,
                         name_allocator,
-                        local_types,
+                        setter_types,
                         import_mode,
                         PropertyLoweringObservation {
                             explicit_none: setter_declared,
@@ -944,7 +1018,7 @@ impl Property {
                     let getter = self.generate_getter(
                         cfg,
                         name_allocator,
-                        local_types,
+                        getter_types,
                         import_mode,
                         PropertyLoweringObservation {
                             explicit_none: getter_declared,
@@ -967,7 +1041,7 @@ impl Property {
                     let setter = self.generate_setter(
                         cfg,
                         name_allocator,
-                        local_types,
+                        setter_types,
                         import_mode,
                         PropertyLoweringObservation {
                             explicit_none: setter_declared,
@@ -1356,12 +1430,15 @@ impl Property {
                 } else {
                     quote::quote! { self.bind(py) }
                 };
+                let receiver_bound =
+                    super::common::function_definition::lowered_type_is_impl_trait(param_type)
+                        .then(|| quote::quote!(where Self: ::core::marker::Sized));
                 let method = quote::quote! {
                     fn #function_ident<'py>(
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                         p_value: #param_type,
-                    ) -> ::pyo3::PyResult<()> {
+                    ) -> ::pyo3::PyResult<()> #receiver_bound {
                         #param_preprocessing
                         ::pyo3::types::PyAnyMethods::setattr(#obj_access, ::pyo3::intern!(py, #param_name), p_value)
                     }
@@ -1377,12 +1454,15 @@ impl Property {
                         signature: signature.clone(),
                     });
                 } else {
+                    let receiver_bound =
+                        super::common::function_definition::lowered_type_is_impl_trait(param_type)
+                            .then(|| quote::quote!(where Self: ::core::marker::Sized));
                     trait_fn.extend(quote::quote! {
                         fn #function_ident<'py>(
                             &self,
                             py: ::pyo3::marker::Python<'py>,
                             p_value: #param_type,
-                        ) -> ::pyo3::PyResult<()>;
+                        ) -> ::pyo3::PyResult<()> #receiver_bound;
                     });
                     impl_fn.extend(method);
                 }
@@ -1414,9 +1494,16 @@ fn class_declaration_scope(
     let source_member = Path::from_py(&observations.source_member);
     [bound_member, property_name, &source_member]
         .iter()
-        .filter_map(|path| facts.get_class_field(&path.to_py()))
-        .find(|field| field.is_instance_field)
-        .and_then(|field| {
+        .find_map(|path| {
+            facts
+                .get_class_field(&path.to_py())
+                .filter(|field| field.is_instance_field)
+                .map(|field| (*path, field))
+        })
+        .and_then(|(field_path, field)| {
+            if let Some(module) = facts.class_field_module(&field_path.to_py()) {
+                return module.module().cloned();
+            }
             let owner = Path::from_py(&field.source_member).parent()?;
             class_modules.get(&owner).and_then(Clone::clone)
         })

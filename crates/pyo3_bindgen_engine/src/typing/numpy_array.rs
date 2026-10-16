@@ -55,17 +55,17 @@ impl TypedArrayPlan {
     pub(crate) fn emit(self, position: TypePosition) -> TokenStream {
         let rank = format_ident!("PyArray{}", self.rank);
         let scalar = match self.scalar {
-            Scalar::Bool => quote!(bool),
-            Scalar::I8 => quote!(i8),
-            Scalar::I16 => quote!(i16),
-            Scalar::I32 => quote!(i32),
-            Scalar::I64 => quote!(i64),
-            Scalar::U8 => quote!(u8),
-            Scalar::U16 => quote!(u16),
-            Scalar::U32 => quote!(u32),
-            Scalar::U64 => quote!(u64),
-            Scalar::F32 => quote!(f32),
-            Scalar::F64 => quote!(f64),
+            Scalar::Bool => quote!(::core::primitive::bool),
+            Scalar::I8 => quote!(::core::primitive::i8),
+            Scalar::I16 => quote!(::core::primitive::i16),
+            Scalar::I32 => quote!(::core::primitive::i32),
+            Scalar::I64 => quote!(::core::primitive::i64),
+            Scalar::U8 => quote!(::core::primitive::u8),
+            Scalar::U16 => quote!(::core::primitive::u16),
+            Scalar::U32 => quote!(::core::primitive::u32),
+            Scalar::U64 => quote!(::core::primitive::u64),
+            Scalar::F32 => quote!(::core::primitive::f32),
+            Scalar::F64 => quote!(::core::primitive::f64),
         };
         match position {
             TypePosition::Owned => quote!(::pyo3::Bound<'py, ::numpy::#rank<#scalar>>),
@@ -271,11 +271,11 @@ mod tests {
         );
         assert_eq!(
             plan.emit(TypePosition::Owned).to_string(),
-            ":: pyo3 :: Bound < 'py , :: numpy :: PyArray2 < f32 >>"
+            ":: pyo3 :: Bound < 'py , :: numpy :: PyArray2 < :: core :: primitive :: f32 >>"
         );
         assert_eq!(
             plan.emit(TypePosition::Borrowed).to_string(),
-            "& :: pyo3 :: Bound < 'py , :: numpy :: PyArray2 < f32 >>"
+            "& :: pyo3 :: Bound < 'py , :: numpy :: PyArray2 < :: core :: primitive :: f32 >>"
         );
         assert_eq!(
             plan_static(

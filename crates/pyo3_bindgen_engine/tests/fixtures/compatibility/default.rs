@@ -37,8 +37,8 @@ pub mod compatibility_default {
     }
     pub fn echo<'py>(
         py: ::pyo3::marker::Python<'py>,
-        p_value: i64,
-    ) -> ::pyo3::PyResult<i64> {
+        p_value: ::core::primitive::i64,
+    ) -> ::pyo3::PyResult<::core::primitive::i64> {
         ::std::result::Result::Ok(
             ::pyo3::types::PyAnyMethods::extract(
                 &::pyo3::types::PyAnyMethods::call_method1(

@@ -100,7 +100,7 @@ pub mod compatibility_eager {
         p_args: &::pyo3::Bound<'py, ::pyo3::types::PyTuple>,
         p_kwargs: ::std::option::Option<::pyo3::Bound<'py, ::pyo3::types::PyDict>>,
     ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
-        let p_kwargs = if let Some(p_kwargs) = p_kwargs {
+        let p_kwargs = if let ::core::option::Option::Some(p_kwargs) = p_kwargs {
             ::pyo3::types::IntoPyDict::into_py_dict(p_kwargs, py)?
         } else {
             ::pyo3::types::PyDict::new(py)
@@ -111,7 +111,7 @@ pub mod compatibility_eager {
                     py.import(::pyo3::intern!(py, "compatibility_eager"))?.as_any(),
                     ::pyo3::intern!(py, "signatureless"),
                     p_args,
-                    Some(&p_kwargs),
+                    ::core::option::Option::Some(&p_kwargs),
                 )?,
             )?,
         )

@@ -35,6 +35,13 @@ pub(crate) struct Signature {
     pub(crate) call_builder: Option<super::super::call_builder::CallShape>,
 }
 
+/// Whether an emitted argument type uses argument-position `impl Trait`.
+/// This reads the already-lowered parameter type before method emission; Python
+/// annotation spellings do not reliably identify anonymous Rust generics.
+pub(crate) fn lowered_type_is_impl_trait(lowered: &LoweredType) -> bool {
+    lowered.argument_impl_trait
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) enum MemberLocation {

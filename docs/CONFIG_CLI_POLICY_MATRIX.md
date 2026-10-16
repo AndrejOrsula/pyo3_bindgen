@@ -109,9 +109,10 @@ local targets; it cannot replace required structural dependencies. Configuration
 always governs availability. Selection follows full acquisition and validation;
 it does not avoid live imports, suppress omitted-source diagnostics or prove
 complete discovery. External IR does not initialize or execute Python.
-Unproven named live property-accessor scopes fail explicitly. Candidate projections
-preserve original declaring scopes and actual dispatch, then use exact canonical
-Rust bytes to select the adaptive winner. Full namespaces still reserve names.
+Unproven named live property-accessor scopes fail explicitly. The selected projection
+preserves original declaring scopes and actual dispatch. Full namespaces still reserve
+names. Generation emits one normalized model; model values `single`, `deduplicated`,
+and `flat` remain in existing analysis and semantic wire contracts.
 
 All generation, build, analysis and precision terminals honor selection.
 `generate_artifact_with_selection()` and its `_detailed()` variant additionally
@@ -563,6 +564,14 @@ dispatches the target. Owned Python handles keep converted values and a method
 receiver alive without borrowing the caller's Rust inputs. The builder stays
 within its Python attachment and resolves the callable/defaults at call time.
 
+Generated method-trait calls with a required argument lowered to argument-position
+`impl Trait` have `where Self: Sized`; the same applies to a builder entry whose required
+arguments include such a type. These bounds keep the containing method trait dyn-compatible, but
+the sized-only methods cannot be called through `dyn`. Methods with concrete typed arguments or
+lifetime-only generics remain callable through `dyn`. Optional setters live on the builder as
+inherent methods, so an opaque optional type does not make the method-trait entry sized-only. The
+sized-only method itself remains available on concrete wrappers.
+
 Without nonempty `*args`, positional-only values form a contiguous prefix and
 other supplied named values are passed by keyword. Nonempty `*args` require all
 preceding positional slots. Omission holes and raw-kwargs collisions with supplied
@@ -611,8 +620,8 @@ final absolute Rust paths and are not recursively expanded, including aliases.
 Coverage includes emitted callable parameters/results, getter results, setter
 values/unit results, and dynamic type aliases; constructors explain their `Self`
 result. Python tokens, receivers, lifetimes, `PyResult` shells, wrapper storage,
-conversion/helper methods, support traits, suppressed members and discarded
-adaptive candidates contribute no positions. Explanations describe generated
+conversion/helper methods, support traits, suppressed members and other non-emitted
+source members contribute no positions. Explanations describe generated
 conversions, not enforcement of all Python runtime constraints.
 
 Each contextual mapping retains owned, parameter and emitted Rust type spellings,

@@ -232,11 +232,12 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 | `set[T]` where `T` is a class / non-hashable | `Bound<'py, PySet>` | `&Bound<'py, PySet>` |
 | `dict[K, V]`, `K` hashable (including `bytes`) or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
 | `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `impl IntoPyDict<'py>` |
-| `tuple[...]` (≥2 non-`...`) | `(T0, T1, …)` | ditto |
+| `tuple[...]` (2–12 fixed elements) | `(T0, T1, …)` | ditto |
+| other tuples (empty, singleton, variadic, or more than 12 fixed elements) | `Bound<'py, PyTuple>` | `&Bound<'py, PyTuple>` |
 | `Collection[T]` (IR-only) | lazy opaque `PyCollection<T>` view | `&PyCollection<T>` |
 | `Array[T; d1, d2, …]` (IR-only) | `[T; d1]` / nested `[[T; d2]; d1]` | ditto |
-| a **mirror-enum** reference | the mirror `enum` type | the mirror `enum` type |
-| a **class** reference (in the IR) | that class newtype | that class newtype |
+| a **mirror-enum** reference | the mirror `enum` type | `&` the mirror `enum` type |
+| a **class** reference (in the IR) | that class newtype | `&` that class newtype |
 | a reference to a type **omitted from the IR** | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
 | `Union[...]`, `Any`, unresolved | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
 
@@ -245,13 +246,34 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 
 **Container elements never borrow.** Only the outermost parameter type borrows; elements use
 `T_owned`. So `Optional[str]` is `Option<String>`, `list[str]` is `&[String]`, and `dict[str, int]` is
-`&HashMap<String, i64>`; byte keys and set items are owned `Vec<u8>`. `bytearray` stays unhashable for
-typed containers.
+`&HashMap<String, i64>`; byte keys and set items are owned `Vec<u8>`. Direct class and mirror-enum
+parameters borrow their generated type (`&Class` or `&Enum`); returned values remain owned.
+`bytearray` stays unhashable for typed containers.
+
+Fixed tuples above PyO3 0.29.2's supported native conversion arity retain their
+Python tuple identity through the existing tuple-handle mapping. Their elements
+are opaque, just as for the existing empty, singleton, and variadic mappings;
+the fallback does not validate the annotated length or element types. Nested
+containers use that same owned handle mapping. Native tuples at arities 2–12
+retain PyO3's checked length and element conversions.
+
+The generated scalar mappings and the affected standard-library paths use fully qualified names,
+including `::core::primitive::i64`, `::std::vec::Vec<T>`, and `::core::option::Option::Some`.
+Python definitions named `i64`, `Vec`, or `Some` therefore cannot capture these generated Rust
+references. This changes Rust token output only; Python identities and naming remain unchanged.
 
 `PyCollection<T>` extraction only retains the Python object handle, with no protocol or element
 validation. `len`, `get`, `get_by_key`, and `iter` invoke the matching Python operations when called.
 `get(index)` maps only `IndexError` to `None`, and `get_by_key(key)` maps only `KeyError` to `None`;
 every other Python error propagates.
+
+`get_item(py, key)` is additive and invokes Python's `obj[key]` operation for any key that
+implements PyO3 `IntoPyObject`. It returns `PyResult<T>`; lookup and extraction errors propagate,
+and Python's normal indexing rules apply, including negative sequence indexes. `try_iter(py)` is
+also additive: it returns `PyResult<impl Iterator<Item = PyResult<T>> + use<'py, T>>`, owns the
+Python iterator, and converts items lazily. The iterator can outlive the `PyCollection` wrapper,
+but remains tied to the Python attachment. Existing eager `iter`, `get`, and `get_by_key` behavior
+is preserved.
 
 ## Structural lowering
 
@@ -266,10 +288,79 @@ every other Python error propagates.
 | wrapper boilerplate | inherent `from_py_any` and `into_py_any`; `bind`/`as_any` are `PyObjectBase` default methods and `clone_ref` is a `PyTypeMarker` default method (both traits `pub` at the generated root, implemented by every generated Python class newtype, not auxiliary wrappers such as `PyCollection`); bring them into scope to call them |
 | **base class not in the IR** | **hard error**, the one non-degradable rule (include the base, or drop the `base_classes` entry) |
 
+For static-stub input, the stub lowerer classifies `__new__` as static even when the source omits
+`@staticmethod`; its explicit `cls` remains part of the callable signature. It classifies
+`__init_subclass__` and `__class_getitem__` as class methods and removes their bound `cls`. An
+explicit decorator controls their classification and receiver handling. Authored external IR
+uses its supplied method kind, while live capture follows runtime descriptor binding. `__init__`
+remains the constructor entry point. See the Python
+[data model for `__new__`](https://docs.python.org/3.10/reference/datamodel.html#object.__new__),
+[`__init_subclass__`](https://docs.python.org/3.10/reference/datamodel.html#object.__init_subclass__),
+and [`__class_getitem__`](https://docs.python.org/3.10/reference/datamodel.html#object.__class_getitem__).
+
+Static-stub production also supplies inherited constructors and static/class
+methods at each child owner according to Python C3 lookup. A nearer declaration
+blocks the same inherited name regardless of callable kind. Their annotations
+retain the declaring module's resolution, while class methods bind the accessed
+child. Ordinary instance methods stay on ancestor traits. This is producer
+finalization; authored external IR still determines its own supplied members.
+
+Ordinary annotated stub fields are mutable properties. Explicit `Final` and
+`ClassVar` declarations expose a getter-only view of their underlying type,
+using instance attribute lookup. This does not enforce Python runtime
+immutability or add class-level setters. The
+[producer contract](PRODUCER_SUPPORT.md#static-stubs) defines supported qualifiers
+and incomplete-input handling.
+
+The shared `PyObjectBase` checked `try_downcast` and `downcast` methods remain generic and
+therefore require a sized receiver (`Self: Sized`). Generated method-trait members whose
+signatures contain an argument-position `impl Trait` also require a sized receiver and cannot be
+dispatched through `dyn`. Their `Self: Sized` bounds keep the containing trait dyn-compatible.
+Other methods, including those with typed arguments and lifetime-only generics, remain callable
+through a `dyn` method-trait object. Rust 1.85 does not support trait
+upcasting, so callers cannot rely on coercing one generated `dyn` subtrait to another. Existing
+`?Sized` generic callers of the sized methods must use sized receivers. These bounds are an API
+change; this contract makes no blanket source-compatibility claim. A `?Sized` generic caller can
+retain checked conversion by converting the bound Python object through the concrete target
+wrapper, whose `from_py_any` checks `isinstance`:
+
+```rust
+fn checked<T: PyObjectBase + ?Sized>(
+    value: &T,
+    py: Python<'_>,
+) -> PyResult<TargetWrapper> {
+    TargetWrapper::from_py_any(value.bind(py).clone())
+}
+```
+
+The equivalent `::pyo3::types::PyAnyMethods::extract::<TargetWrapper>(value.as_any(py))` uses the
+generated `FromPyObject` implementation, which delegates to the same checked conversion and also
+accepts a `?Sized` source.
+
 > **Emission-scope caveat.** A base that is in the IR but outside the emission scope (e.g. in a sibling
 > submodule with `traverse_submodules` off) is not an error: its supertrait and upcast are dropped with
 > a `base_class_out_of_scope` warning. Keep named bases inside the emitted set (the default
 > `traverse_submodules = true` does) to retain inherited surface.
+
+Live generation with inheritance deduplication enabled preserves the same
+ancestor-trait relationship for emitted classes, even for small hierarchies. A
+`Circle` wrapper implements `ShapeMethods` when its emitted Python base is `Shape`.
+Importing only `ShapeMethods` permits calls through that base interface, and
+`T: ShapeMethods` accepts `Circle`. Default inherent forwarders also allow concrete
+calls without trait imports. Python performs the runtime attribute lookup, so
+subclass overrides remain active. A base trait does not acquire subclass-only
+methods; generic calls with colliding trait names require explicit trait
+qualification. Disabling live inheritance deduplication explicitly retains the
+legacy flat interface, which requires the concrete class's method trait.
+Symbol selection can retain an ancestor only as a structural dependency and omit
+its shadowed declarations. In that case its method trait exposes the retained
+members, not the ancestor's entire unselected interface.
+
+For live annotations, signature source and dispatch target are separate. Inherited
+callables resolve strings in their declaring signature scope while calls still
+bind to the accessed wrapper. Property getter and setter annotations may use
+different scopes. This applies to both full and selected generation and does not
+evaluate annotation strings.
 
 ## Enum semantics
 

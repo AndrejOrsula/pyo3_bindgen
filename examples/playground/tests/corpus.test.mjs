@@ -127,7 +127,7 @@ describe('normal', () => {
     const result = generateSource(source, 'orbit');
     assert.match(result.code, /pub mod orbit \{/);
     assert.match(result.code, /pub fn pyo3_embed_python_source_code</);
-    assert.match(result.code, /pub fn period<'py>\(\s*py: ::pyo3::marker::Python<'py>,\s*p_semi_major_axis: f64,/);
+    assert.match(result.code, /pub fn period<'py>\(\s*py: ::pyo3::marker::Python<'py>,\s*p_semi_major_axis: ::core::primitive::f64,/);
     assert.match(result.code, /pub struct Orbit \{/);
     assert.equal(result.report.complete, true);
     assert.equal(result.report.python.implementation, 'CPython');
@@ -334,7 +334,7 @@ describe('interactive example experiments', () => {
 
     assert.match(generated.greeting, /pub fn greet_many</);
     assert.match(generated.greeting, /p_names: &\[::std::string::String\]/);
-    assert.match(generated.greeting, /PyResult<Vec<::std::string::String>>/);
+    assert.match(generated.greeting, /PyResult<::std::vec::Vec<::std::string::String>>/);
 
     assert.match(generated.shapes, /pub struct Rectangle/);
     assert.match(generated.shapes, /pub struct Shape/);
@@ -343,17 +343,17 @@ describe('interactive example experiments', () => {
 
     assert.match(generated.palette, /pub enum Colour/);
     assert.match(generated.palette, /pub fn is_warm</);
-    assert.match(generated.palette, /colour: Colour/);
-    assert.match(generated.palette, /PyResult<bool>/);
+    assert.match(generated.palette, /colour: &Colour/);
+    assert.match(generated.palette, /PyResult<::core::primitive::bool>/);
 
     assert.match(generated.inventory, /pub struct Item/);
     assert.match(generated.inventory, /items: &\[Item\]/);
     assert.match(generated.inventory, /pub fn affordable</);
-    assert.match(generated.inventory, /PyResult<Vec<Item>>/);
+    assert.match(generated.inventory, /PyResult<::std::vec::Vec<Item>>/);
 
     assert.match(generated.orbit, /pub struct Orbit/);
     assert.match(generated.orbit, /pub fn low_earth_orbit</);
-    assert.match(generated.orbit, /altitude: f64/);
+    assert.match(generated.orbit, /altitude: ::core::primitive::f64/);
     assert.match(generated.orbit, /PyResult<Orbit>/);
   });
 
@@ -590,8 +590,38 @@ describe('overview', () => {
     const [palette] = overview.parseBindings(generateSource(example('palette'), 'palette').code);
     assert.deepEqual(palette.enums.map((item) => item.variants.map((variant) => `${variant.python}:${variant.rust}`)), [['RED:Red', 'GREEN:Green', 'BLUE:Blue'], ['MATTE:Matte', 'GLOSS:Gloss']]);
 
-    const flag = overview.parseBindings(generateModules(['re']).code)[0].enums.find((item) => item.name === 'RegexFlag');
+    const reCode = generateModules(['re']).code;
+    const reLines = reCode.split('\n');
+    const [re] = overview.parseBindings(reCode);
+    const flag = re.enums.find((item) => item.name === 'RegexFlag');
+    assert.ok(flag, 'the flag newtype is listed as an enum');
+    assert.ok(!re.classes.some((item) => item.name === 'RegexFlag'), 'the flag newtype is not listed as a class');
     assert.ok(flag.variants.some((variant) => variant.python === 'IGNORECASE' && variant.rust === 'Ignorecase'), 'flags list their members');
+    const ignorecase = flag.variants.find((variant) => variant.python === 'IGNORECASE');
+    assert.match(reLines[flag.line - 1], /^    pub struct RegexFlag\(::core::primitive::u64\);$/);
+    assert.match(reLines[ignorecase.line - 1], /^        pub const Ignorecase: RegexFlag/);
+    assert.ok(re.classes.some((item) => item.name === 'Pattern'), 'a PyObject-backed struct remains a class');
+
+    for (const type of ['u64', '::core::primitive::u64']) {
+      for (const wrapped of [false, true]) {
+        const field = wrapped ? `\n        ${type},\n    ` : type;
+        const fixture = `pub mod flags {\n    pub struct TestFlag(${field});\n    impl TestFlag {\n        #[doc(alias = "ACTIVE")]\n        pub const Active: TestFlag = TestFlag(1u64);\n    }\n}\n`;
+        const fixtureLines = fixture.split('\n');
+        const [parsed] = overview.parseBindings(fixture);
+        const parsedFlag = parsed.enums.find((item) => item.name === 'TestFlag');
+        assert.ok(parsedFlag, `${wrapped ? 'wrapped ' : ''}${type} flag newtype is listed`);
+        assert.ok(!parsed.classes.some((item) => item.name === 'TestFlag'), `${type} flag newtype is not a class`);
+        assert.deepEqual(parsedFlag.variants.map(({ python, rust }) => [python, rust]), [['ACTIVE', 'Active']]);
+        assert.equal(parsedFlag.line, 2);
+        assert.match(fixtureLines[parsedFlag.line - 1], /^    pub struct TestFlag\(/);
+        assert.match(fixtureLines[parsedFlag.variants[0].line - 1], /^        pub const Active: TestFlag/);
+      }
+    }
+    for (const fields of ['u64, u32', 'custom::u64']) {
+      const [parsed] = overview.parseBindings(`pub mod structs {\n    pub struct TestStruct(${fields});\n}\n`);
+      assert.ok(parsed.classes.some((item) => item.name === 'TestStruct'), `${fields} stays an ordinary struct`);
+      assert.ok(!parsed.enums.some((item) => item.name === 'TestStruct'), `${fields} is not a flag`);
+    }
 
     const [greeting] = overview.parseBindings(generateSource(example('greeting'), 'greeting', { call_builders: true }).code);
     const greet = greeting.functions.find((item) => item.name === 'greet');

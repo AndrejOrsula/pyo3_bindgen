@@ -781,8 +781,16 @@ fn canonical_key(branches: &[PlannedBranch]) -> String {
 
 fn literal_parts(value: &ScalarValue) -> (TokenStream, TokenStream, TokenStream) {
     match value {
-        ScalarValue::Bool(value) => (quote!(bool), quote!(#value), quote!(::pyo3::types::PyBool)),
-        ScalarValue::Int(value) => (quote!(i64), quote!(#value), quote!(::pyo3::types::PyInt)),
+        ScalarValue::Bool(value) => (
+            quote!(::core::primitive::bool),
+            quote!(#value),
+            quote!(::pyo3::types::PyBool),
+        ),
+        ScalarValue::Int(value) => (
+            quote!(::core::primitive::i64),
+            quote!(#value),
+            quote!(::pyo3::types::PyInt),
+        ),
         ScalarValue::Str(value) => (
             quote!(::std::string::String),
             quote!(#value),
@@ -795,12 +803,12 @@ fn broad_parts(scalar: ScalarType) -> (syn::Ident, TokenStream, TokenStream) {
     match scalar {
         ScalarType::Bool => (
             format_ident!("Bool"),
-            quote!(bool),
+            quote!(::core::primitive::bool),
             quote!(::pyo3::types::PyBool),
         ),
         ScalarType::Int => (
             format_ident!("Int"),
-            quote!(i64),
+            quote!(::core::primitive::i64),
             quote!(::pyo3::types::PyInt),
         ),
         ScalarType::Str => (

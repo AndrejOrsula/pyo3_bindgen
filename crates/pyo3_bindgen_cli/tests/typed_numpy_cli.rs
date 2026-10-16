@@ -48,8 +48,10 @@ fn typed_numpy_flag_is_gated_by_the_existing_cargo_feature() {
 
     if cfg!(feature = "numpy") {
         assert!(baseline.contains("::numpy::PyUntypedArray"));
-        assert!(explicit.contains("::numpy::PyArray2<f64>"));
-        assert!(explicit.contains("&::pyo3::Bound<'py, ::numpy::PyArray2<f64>>"));
+        assert!(explicit.contains("::numpy::PyArray2<::core::primitive::f64>"));
+        assert!(
+            explicit.contains("&::pyo3::Bound<'py, ::numpy::PyArray2<::core::primitive::f64>>")
+        );
     } else {
         assert_eq!(explicit, baseline);
         assert!(!explicit.contains("::numpy::PyArray2<"));
@@ -82,7 +84,7 @@ fn typed_numpy_analysis_uses_type_family_only_with_numpy_feature() {
     let analysis: Value =
         serde_json::from_slice(&fs::read(directory.join("analysis.json")).unwrap()).unwrap();
     if cfg!(feature = "numpy") {
-        assert!(rust.contains("::numpy::PyArray2<f64>"));
+        assert!(rust.contains("::numpy::PyArray2<::core::primitive::f64>"));
         assert_eq!(analysis["options"]["type_families"]["numpy_dtype_rank"], 1);
         let schema: Value =
             serde_json::from_str(include_str!("../../../schemas/analysis.json")).unwrap();
@@ -124,7 +126,7 @@ fn typed_numpy_flag_reaches_live_registration() {
     }
     let rust = String::from_utf8(run(true)).unwrap();
     if cfg!(feature = "numpy") {
-        assert!(rust.contains("::numpy::PyArray2<f64>"));
+        assert!(rust.contains("::numpy::PyArray2<::core::primitive::f64>"));
         assert!(!baseline.contains("::numpy::PyArray2<"));
     } else {
         assert_eq!(rust, baseline);

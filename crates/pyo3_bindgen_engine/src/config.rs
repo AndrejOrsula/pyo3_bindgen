@@ -110,14 +110,13 @@ pub struct Config {
     #[builder(default = false)]
     pub include_private: bool,
 
-    /// When enabled (the default), inherited members are deduplicated across the class
-    /// hierarchy on the live-introspection path: each class that participates in in-scope
-    /// inheritance carries only its own members and inherits the rest through `*Methods`
-    /// supertrait bounds (the compact external-IR object model), while classes that cannot
-    /// benefit stay on the flat model. Deduplication is therefore a strict size win -- it
-    /// never enlarges the output and shrinks it dramatically for deep hierarchies. When
-    /// disabled, every inherited member is redeclared on each subclass (the historical
-    /// behavior).
+    /// When enabled (the default), every connected component with an emitted base edge uses
+    /// the object model on the live-introspection path: each class carries its own members and
+    /// inherits ancestor members through `*Methods` supertrait bounds. This preserves ancestor
+    /// trait bounds for every descendant, including small hierarchies where root support may
+    /// increase output size. A flat candidate that loses those bounds is not eligible for size
+    /// comparison. When disabled, every inherited member is redeclared on each subclass using
+    /// the historical flat interface.
     ///
     /// Only applies to the live-introspection path; the external-IR path always emits the
     /// deduplicated model.

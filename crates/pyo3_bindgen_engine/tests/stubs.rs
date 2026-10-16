@@ -1913,11 +1913,26 @@ fn quoted_forward_annotation_escapes_are_decoded_and_generated_bindings_run() {
         .artifact
         .as_ref()
         .to_owned();
-    assert!(generated.contains("value: i64"), "{generated}");
-    assert!(generated.contains("octal_value: i64"), "{generated}");
-    assert!(generated.contains("unicode_lower: i64"), "{generated}");
-    assert!(generated.contains("unicode_upper: i64"), "{generated}");
-    assert!(generated.contains("PyResult<i64>"), "{generated}");
+    assert!(
+        generated.contains("value: ::core::primitive::i64"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("octal_value: ::core::primitive::i64"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("unicode_lower: ::core::primitive::i64"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("unicode_upper: ::core::primitive::i64"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("PyResult<::core::primitive::i64>"),
+        "{generated}"
+    );
     let mut consumer = bounded_consumer::OwnedTempDir::allocate("stub_escaped_consumer").unwrap();
     fs::create_dir(consumer.path().join("src")).unwrap();
     fs::write(consumer.path().join("src/bindings.rs"), generated).unwrap();

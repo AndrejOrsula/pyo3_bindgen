@@ -29,7 +29,6 @@ struct CandidateCase {
     name: &'static str,
     roots: &'static [&'static str],
     consumer: &'static str,
-    expects_deduplicated_win: bool,
 }
 
 struct ConsumerRun<'a> {
@@ -87,22 +86,19 @@ const BROAD_ROOTS: &[&str] = &[
 
 const CASES: &[CandidateCase] = &[
     CandidateCase {
-        name: "small-flat",
+        name: "small-selection",
         roots: SMALL_ROOTS,
         consumer: SMALL_CONSUMER,
-        expects_deduplicated_win: false,
     },
     CandidateCase {
-        name: "shadow-closure-flat",
+        name: "shadow-closure",
         roots: SHADOW_ROOTS,
         consumer: SHADOW_CONSUMER,
-        expects_deduplicated_win: false,
     },
     CandidateCase {
-        name: "broad-deduplicated",
+        name: "broad-selection",
         roots: BROAD_ROOTS,
         consumer: BROAD_CONSUMER,
-        expects_deduplicated_win: true,
     },
 ];
 
@@ -323,7 +319,7 @@ fn assert_shadow_closure(candidate: &candidate_observation::CandidateOutput, ret
 }
 
 #[test]
-fn live_candidates_compile_independently_and_adaptively() {
+fn live_hierarchy_is_default_and_flat_remains_an_explicit_opt_out() {
     let _test_lock = LIVE_CANDIDATE_TEST_LOCK
         .lock()
         .expect("live candidate tests must serialize fixture installation");
@@ -339,39 +335,31 @@ fn live_candidates_compile_independently_and_adaptively() {
                 });
                 let adaptive = adaptive_result.unwrap_or_else(|error| {
                     panic!(
-                        "{} adaptive generation failed for {referenced_types:?}, builders={builders}: {error}",
+                        "{} default generation failed for {referenced_types:?}, builders={builders}: {error}",
                         case.name
                     )
                 });
                 let deduplicated = observed(&observations, "deduplicated");
-                let flat = observed(&observations, "flat");
-                if case.name == "shadow-closure-flat" {
-                    assert_shadow_closure(deduplicated, true);
-                    assert_shadow_closure(flat, true);
-                }
-                let expected_model = if deduplicated.artifact.len() < flat.artifact.len() {
-                    "deduplicated"
-                } else {
-                    "flat"
-                };
                 assert_eq!(
-                    expected_model == "deduplicated",
-                    case.expects_deduplicated_win,
-                    "{} candidate sizes: deduplicated={}, flat={}, referenced={referenced_types:?}, builders={builders}",
-                    case.name,
-                    deduplicated.artifact.len(),
-                    flat.artifact.len(),
+                    observations.len(),
+                    1,
+                    "default live generation should emit only the required hierarchy"
                 );
-                assert_selected_matches_winner(&adaptive, &observations, expected_model);
+                if case.name == "shadow-closure" {
+                    assert_shadow_closure(deduplicated, true);
+                }
+                assert_selected_matches_winner(&adaptive, &observations, "deduplicated");
+                assert_eq!(adaptive.canonical_renders, 1);
+                assert_eq!(adaptive.module_tree_clones, 0);
                 super::semantic_tests::assert_manifest_artifact(&adaptive);
                 let semantic = adaptive.semantic.as_ref().unwrap();
-                assert_eq!(semantic.selected_model, expected_model);
+                assert_eq!(semantic.selected_model, "deduplicated");
                 let has_supertrait_contract = semantic.interfaces.iter().any(|item| {
                     item.kind == "trait"
                         && item.path.ends_with("Methods")
                         && !item.supertraits.is_empty()
                 });
-                assert_eq!(has_supertrait_contract, expected_model == "deduplicated");
+                assert!(has_supertrait_contract);
                 let wrapper = semantic
                     .wrappers
                     .iter()
@@ -392,8 +380,9 @@ fn live_candidates_compile_independently_and_adaptively() {
                             case.name
                         )
                     });
-                assert_eq!(explicit_flat.selected_model, "single");
-                assert_eq!(explicit_flat.artifact.contents(), flat.artifact.contents());
+                assert_eq!(explicit_flat.selected_model, "flat");
+                assert_eq!(explicit_flat.canonical_renders, 1);
+                assert_eq!(explicit_flat.module_tree_clones, 0);
                 super::semantic_tests::assert_manifest_artifact(&explicit_flat);
 
                 for edition in ["2021", "2024"] {
@@ -411,42 +400,6 @@ fn live_candidates_compile_independently_and_adaptively() {
                             typed: referenced_types == ReferencedTypes::Include,
                             builders,
                             deduplicated: true,
-                            label: &label,
-                        },
-                    );
-
-                    let label = format!(
-                        "{} flat {referenced_types:?} builders={builders} edition={edition}",
-                        case.name
-                    );
-                    run_consumer(
-                        &mut consumer,
-                        &flat.artifact,
-                        LIVE_CANDIDATES_SOURCE,
-                        case.consumer,
-                        ConsumerRun {
-                            edition,
-                            typed: referenced_types == ReferencedTypes::Include,
-                            builders,
-                            deduplicated: false,
-                            label: &label,
-                        },
-                    );
-
-                    let label = format!(
-                        "{} adaptive({expected_model}) {referenced_types:?} builders={builders} edition={edition}",
-                        case.name
-                    );
-                    run_consumer(
-                        &mut consumer,
-                        &adaptive.artifact,
-                        LIVE_CANDIDATES_SOURCE,
-                        case.consumer,
-                        ConsumerRun {
-                            edition,
-                            typed: referenced_types == ReferencedTypes::Include,
-                            builders,
-                            deduplicated: expected_model == "deduplicated",
                             label: &label,
                         },
                     );
@@ -475,14 +428,14 @@ fn live_candidates_compile_independently_and_adaptively() {
 }
 
 #[test]
-fn live_candidate_analysis_and_output_budget_keep_the_winner_context() {
+fn live_analysis_and_output_budget_keep_the_hierarchy_context() {
     let _test_lock = LIVE_CANDIDATE_TEST_LOCK
         .lock()
         .expect("live candidate tests must serialize fixture installation");
     let broad_case = CASES
         .iter()
         .copied()
-        .find(|case| case.name == "broad-deduplicated")
+        .find(|case| case.name == "broad-selection")
         .expect("broad candidate case must be registered");
 
     let (adaptive_result, observations) = candidate_observation::observe(|| {
@@ -490,13 +443,10 @@ fn live_candidate_analysis_and_output_budget_keep_the_winner_context() {
     });
     let adaptive = adaptive_result.expect("broad candidate baseline must generate");
     let deduplicated = observed(&observations, "deduplicated");
-    let flat = observed(&observations, "flat");
-    assert!(
-        deduplicated.artifact.len() < flat.artifact.len(),
-        "budget witness requires a strict deduplicated win: deduplicated={}, flat={}",
-        deduplicated.artifact.len(),
-        flat.artifact.len()
-    );
+    assert_eq!(observations.len(), 1);
+    assert_eq!(adaptive.selected_model, "deduplicated");
+    assert_eq!(adaptive.canonical_renders, 1);
+    assert_eq!(adaptive.module_tree_clones, 0);
 
     let analyzed = register(broad_case.roots, ReferencedTypes::Include, true, true)
         .expect("analysis registration must succeed")
@@ -514,9 +464,10 @@ fn live_candidate_analysis_and_output_budget_keep_the_winner_context() {
     );
     assert_eq!(
         analyzed.generated().work.canonical_renders,
-        2,
-        "analysis must observe both live candidates before finalization"
+        1,
+        "analysis must render the required hierarchy once"
     );
+    assert_eq!(analyzed.generated().work.module_tree_clones, 0);
     assert_eq!(
         analyzed.generated().report.operation_id.as_deref(),
         Some(analyzed.analysis().operation_id()),
@@ -567,21 +518,38 @@ fn live_candidate_analysis_and_output_budget_keep_the_winner_context() {
         .iter()
         .find(|observation| observation.model == "deduplicated")
         .expect("bounded deduplicated candidate must be observed");
-    let bounded_flat = bounded_observations
-        .iter()
-        .find(|observation| observation.model == "flat")
-        .expect("bounded flat candidate must be observed");
+    assert_eq!(bounded_observations.len(), 1);
     assert!(
         bounded_deduplicated.result.is_ok(),
         "the exact selected output budget must admit deduplicated emission"
     );
-    assert!(
-        bounded_flat.result.is_err(),
-        "the larger flat candidate must fail the exact selected output budget"
+    assert_eq!(
+        bounded_deduplicated.result.as_ref().unwrap().artifact.len(),
+        deduplicated.artifact.len()
     );
     assert_eq!(bounded.selected_model, "deduplicated");
     assert_eq!(
         bounded.artifact.contents(),
         deduplicated.artifact.contents()
     );
+
+    let too_small = register_with_budget(
+        broad_case.roots,
+        ReferencedTypes::Include,
+        true,
+        true,
+        GenerationBudget {
+            max_output_bytes: deduplicated.artifact.len() - 1,
+            ..GenerationBudget::default()
+        },
+    )
+    .expect("under-budget registration must succeed");
+    let (too_small_result, too_small_observations) =
+        candidate_observation::observe(|| too_small.generate_selected_fixture());
+    assert!(
+        too_small_result.is_err(),
+        "one byte below output size must fail"
+    );
+    assert_eq!(too_small_observations.len(), 1);
+    assert!(too_small_observations[0].result.is_err());
 }

@@ -90,7 +90,12 @@ fn typed_numpy_capture_retains_exact_spelling_and_disabled_policy_keeps_default_
         .unwrap()
         .generate_artifact_with_report()
         .unwrap();
-    assert!(replay.artifact.contents().contains("PyArray2<f32>"));
+    assert!(
+        replay
+            .artifact
+            .contents()
+            .contains("PyArray2<::core::primitive::f32>")
+    );
     assert!(replay.artifact.contents().contains("Option<"));
     assert!(replay.artifact.contents().contains("&[::pyo3::Bound"));
 }

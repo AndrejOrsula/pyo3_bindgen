@@ -16,6 +16,7 @@ mod enum_metadata;
 pub mod environment;
 mod extension_metadata;
 mod external_ir;
+mod hierarchy;
 mod live_enum_values;
 mod live_operation;
 mod live_overloads;

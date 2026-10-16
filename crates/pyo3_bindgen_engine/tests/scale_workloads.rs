@@ -370,12 +370,20 @@ fn combined_external_ir_is_deterministic_and_registration_equivalent() {
             .any(|module| { module.name == "scale_combined.entry" && module.counts.imports > 0 })
     );
     // The imported alias must remain a typed dictionary value, not degrade to `PyDict`.
-    assert!(
-        first
-            .artifact
-            .contents()
-            .contains("::std::collections::HashMap<::std::string::String, Vec<TypeAlias0>>")
-    );
+    // Ignore pretty-printer whitespace and trailing generic commas while keeping the
+    // concrete type paths and argument order under assertion.
+    let mut compact = first
+        .artifact
+        .contents()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    while compact.contains(",>") {
+        compact = compact.replace(",>", ">");
+    }
+    assert!(compact.contains(
+        "::std::collections::HashMap<::std::string::String,::std::vec::Vec<TypeAlias0>>"
+    ));
 }
 
 fn run_scale_child(

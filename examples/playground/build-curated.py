@@ -195,9 +195,9 @@ def rust_main(example: dict[str, object]) -> str:
         assert_eq!(greeting, "Hello, Ada!");
         println!("greeting: {greeting}");'''
     elif ident == "shapes":
-        body = '''        use shapes::CircleMethods;
+        body = '''        use shapes::ShapeMethods;
         let circle = shapes::Circle::new(py, 2.0)?;
-        let description = circle.describe(py)?;
+        let description = ShapeMethods::describe(&circle, py)?;
         assert_eq!(description, "Circle with area 12.57");
         println!("shapes: {description}");'''
     elif ident == "palette":

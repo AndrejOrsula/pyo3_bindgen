@@ -331,6 +331,88 @@ Positional-only arguments must form a contiguous supplied prefix; nonempty
 fail before the target call. See the [builder contract](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-call-builders)
 for inheritance and naming rules.
 
+### Calling inherited methods
+
+Use the live tutorial dependencies and `build.rs` from the build-script example.
+Create `tutorial.py` with a base method and a concrete shape:
+
+```py
+class Shape:
+    def area(self) -> float:
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        return f"{type(self).__name__} with area {self.area():.2f}"
+
+
+class Circle(Shape):
+    def __init__(self, radius: float) -> None:
+        self.radius = radius
+
+    def area(self) -> float:
+        return 3.141592653589793 * self.radius**2
+```
+
+The default live configuration preserves the generated method-trait hierarchy.
+Concrete calls use inherent forwarders, while a base trait provides a shared
+interface for generic Rust code. Replace `src/main.rs` with:
+
+```rs
+use pyo3::Python;
+use tutorial::{Circle, ShapeMethods};
+
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn describe<S: ShapeMethods>(shape: &S, py: Python<'_>) -> pyo3::PyResult<String> {
+    shape.describe(py)
+}
+
+fn main() -> pyo3::PyResult<()> {
+    Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        let circle = Circle::new(py, 2.0)?;
+        assert_eq!(circle.describe(py)?, "Circle with area 12.57");
+        assert_eq!(describe(&circle, py)?, "Circle with area 12.57");
+        Ok(())
+    })
+}
+```
+
+Run `cargo run`. `ShapeMethods` works as a generic bound for `Circle`; concrete
+calls such as `circle.describe(py)` need no trait import with the default
+inherent forwarders. Setting `deduplicate_inherited_members` to `false` keeps
+the legacy flat live interface. With deduplication enabled but
+`generate_inherent_forwarders` disabled, call methods through their declaring
+traits; use fully qualified syntax when generic bounds contain colliding names.
+External IR always uses the deduplicated hierarchy. See the
+[inheritance lowering contract](docs/EXTERNAL_IR_LOWERING_CONTRACT.md#structural-lowering).
+
+### Handwritten application wrappers
+
+Generated classes already own their Python object handles. An application can
+keep one inside a small Rust newtype, validate domain inputs, expose `&self`
+methods that take the caller's `Python<'_>` attachment, and return owned Rust
+values. The [runnable wallet wrapper](examples/typed_wrapper.rs) demonstrates
+contextual errors that retain the original `PyErr`, plus a generic consumer
+over an application trait. It also wraps existing Python objects with generated
+`isinstance` checks and domain validation, and composes calls through borrowed
+generated handles while revalidating returned objects. Its Python fixture is
+embedded at build time and registered in the process when the example starts:
+
+```sh
+cargo run -p pyo3_bindgen_examples --example typed_wrapper
+```
+
+This example enables PyO3 auto-initialization for standalone execution. When adapting
+this pattern into a hosted library, pass the host's existing Python attachment
+and configure interpreter initialization and linking for that host; generated
+handles remain tied to the process's single live interpreter.
+
+For APIs with Python defaults, [call builders](#omitting-python-default-arguments)
+can omit arguments. The optional [explicit-`None` mapping](docs/CONFIG_CLI_POLICY_MATRIX.md#optional-type-families)
+returns checked Rust `()` for declared Python `None` results. Both can simplify a
+handwritten wrapper without adding application policy to the generated bindings.
+
 ### Selecting Python symbols
 
 Use the live tutorial's dependencies and select exact Python names before adding

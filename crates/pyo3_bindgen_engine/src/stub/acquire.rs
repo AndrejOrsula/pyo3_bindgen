@@ -464,7 +464,9 @@ fn local_imports(
                 let from = source.get(module_node.byte_range()).unwrap_or("").trim();
                 if !from.starts_with('.') {
                     if !is_external_stdlib(from) {
-                        imports.insert(from.to_owned());
+                        let from_exists = find_module(roots, from)?.is_some();
+                        let mut has_named_imports = false;
+                        let mut candidate_modules = Vec::new();
                         for index in 0..node.child_count() {
                             let Ok(child_index) = u32::try_from(index) else {
                                 continue;
@@ -483,16 +485,25 @@ fn local_imports(
                             } else {
                                 source.get(imported.byte_range()).unwrap_or("")
                             };
-                            if !name.is_empty()
-                                && name != "*"
-                                && find_module(roots, &format!("{from}.{name}"))?.is_some()
-                            {
-                                imports.insert(format!("{from}.{name}"));
+                            if !name.is_empty() && name != "*" {
+                                has_named_imports = true;
+                                let candidate = format!("{from}.{name}");
+                                if find_module(roots, &candidate)?.is_some() || !from_exists {
+                                    candidate_modules.push(candidate);
+                                }
                             }
+                        }
+                        if from_exists || !has_named_imports {
+                            insert_dotted_import(&mut imports, from, roots)?;
+                        }
+                        for candidate in candidate_modules {
+                            insert_dotted_import(&mut imports, &candidate, roots)?;
                         }
                     }
                 } else if let Some(base) = resolve_relative_import(module, package, from) {
-                    imports.insert(base.clone());
+                    let base_exists = find_module(roots, &base)?.is_some();
+                    let mut has_named_imports = false;
+                    let mut candidate_modules = Vec::new();
                     for index in 0..node.child_count() {
                         let Ok(child_index) = u32::try_from(index) else {
                             continue;
@@ -512,11 +523,18 @@ fn local_imports(
                             source.get(imported.byte_range()).unwrap_or("")
                         };
                         if !name.is_empty() && name != "*" {
+                            has_named_imports = true;
                             let candidate = format!("{base}.{name}");
-                            if find_module(roots, &candidate)?.is_some() {
-                                imports.insert(candidate);
+                            if find_module(roots, &candidate)?.is_some() || !base_exists {
+                                candidate_modules.push(candidate);
                             }
                         }
+                    }
+                    if base_exists || !has_named_imports {
+                        insert_dotted_import(&mut imports, &base, roots)?;
+                    }
+                    for candidate in candidate_modules {
+                        insert_dotted_import(&mut imports, &candidate, roots)?;
                     }
                 }
             }
@@ -536,7 +554,7 @@ fn local_imports(
                         source.get(child.byte_range()).unwrap_or("")
                     };
                     if !name.is_empty() && !is_external_stdlib(name) {
-                        imports.insert(name.to_owned());
+                        insert_dotted_import(&mut imports, name, roots)?;
                     }
                 }
             }
@@ -555,6 +573,22 @@ fn local_imports(
         .filter(|name| valid_module_name(name))
         .filter_map(|name| if name == module { None } else { Some(name) })
         .collect())
+}
+
+fn insert_dotted_import(
+    imports: &mut BTreeSet<String>,
+    name: &str,
+    roots: &[StubRoot],
+) -> Result<(), StubFailure> {
+    let parts = name.split('.').collect::<Vec<_>>();
+    for end in 1..parts.len() {
+        let parent = parts[..end].join(".");
+        if find_module(roots, &parent)?.is_some_and(|(_, _, is_package)| is_package) {
+            imports.insert(parent);
+        }
+    }
+    imports.insert(name.to_owned());
+    Ok(())
 }
 
 fn is_external_stdlib(name: &str) -> bool {

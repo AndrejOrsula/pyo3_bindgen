@@ -23,16 +23,16 @@ The boundaries are:
   custom acquisition, and any pre-operation allocation needed to retain it occur outside
   `GenerationBudget`.
 - **Structural generation:** The generation budget checks the complete materialized graph before
-  recursive external-IR validation/lowering, and checks the normalized candidate set again. These
+  recursive external-IR validation/lowering, and checks the normalized graph again. These
   are iterative shape/count checks, not byte limits over the wire, parser values, or allocator
   overhead. With nested classes enabled, recursion depth includes the real module path,
   the companion namespace, and each class-owner namespace segment. Check this depth before
   constructing the recursive Rust namespace tree; flat `ClassIr` records do not bypass it.
-- **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes. In
-  adaptive live generation it is candidate-local: an oversized candidate may lose to one that fits.
+- **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes from
+  the single normalized model. An oversized result fails generation; no alternate model is tried.
 - **Optional call builders:** One builder per callable (not per optional-argument subset), one
   call-shape record and at most one supplied-value slot per finalized parameter. Helper bytes count
-  toward each candidate's canonical-output limit; they add no source definitions.
+  toward the canonical-output limit; they add no source definitions.
 - **Capture acquisition:** Retained ownership/overload observations hold one key and fixed-size
   states per observed definition, callable, or property accessor; no overload bodies, qualified-name
   text, or exception messages. Qualified names above 4,096 UTF-8 bytes produce an unavailable
@@ -70,12 +70,11 @@ The boundaries are:
   by selection output. The partial sidecar and analysis graph are not retained. No second
   generation or unbounded serialization is needed for an explicit Rust-only fallback.
 - **Selected generation:** Selection retains all ordinary definition/depth/model checks. Roots,
-  derived inventories, candidate projections, closure states, reference edges, and predecessor
+  derived inventories, the selected projection, closure states, reference edges, and predecessor
   explanations have independent `max_model_nodes` accounting, checked before insertion, with
-  wall/RSS checkpoints at entry, every 128 visits, and completion. Each candidate has its own
-  derived counter but shares the terminal wall/RSS tracker; a candidate-specific structural/output
-  failure may let another candidate win, while wall/RSS and measurement-unavailable failures fail
-  the operation. Counters measure cumulative work, not peak live allocation. The semantic result's
+  wall/RSS checkpoints at entry, every 128 visits, and completion. The selected projection shares
+  the terminal wall/RSS tracker; structural, output, wall/RSS, and measurement-unavailable failures
+  fail the operation. Counters measure cumulative work, not peak live allocation. The semantic result's
   compact JSON has an independent inclusive 64 MiB ceiling, checked before buffer growth, with
   checkpoints at most every 64 KiB.
 - **Semantic comparison:** Uses `ComparisonOptions`, not `GenerationBudget`; see
@@ -96,7 +95,7 @@ does not prove that total process memory stayed below the configured delta.
 | Definitions | 100,000 | Modules, classes, enums, enum variants/aliases, functions, properties, and type variables in the complete graph. Imports and preludes are references, not definitions. |
 | Recursion depth | 32 | Maximum explicit module nesting or dotted-path expansion, parsed type-relation depth, and class-inheritance chain in external IR or live acquisition with inherited-member deduplication enabled. Non-deduplicated live acquisition retains direct-base identity but does not materialize a transitive hierarchy for this limit. Existing parser hard guards remain last-resort ceilings above this default. |
 | Normalized model nodes | 1,000,000 | Domain entities and type-relation nodes in the complete raw or normalized graph; field labels and string bytes are not nodes. |
-| Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes, or capture's compact JSON envelope including its newline. In adaptive live generation this is candidate-local: an oversized candidate may lose to one that fits. |
+| Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes from the single normalized model, or capture's compact JSON envelope including its newline. Oversize fails the operation. |
 | Wall time | 300 s | Cooperative elapsed time checked at validation, lowering, the terminal live dependency/context checkpoint, normalization, and emission seams. Initial source acquisition/registration precedes this timer. |
 | Peak RSS delta | 2 GiB | Increase in process high-water RSS after the terminal-generation baseline, using `getrusage` on supported Unix targets and `K32GetProcessMemoryInfo` on Windows. |
 
@@ -113,7 +112,7 @@ node counts remain a separate check. A 256-level explicit submodule hard ceiling
 is checked iteratively before recursive indexing even when the configurable
 budget is raised. Registration rejection, raw-state validation failure, and disposal
 drain nested modules iteratively, including when an unused `Codegen` is dropped.
-Wall/RSS failures are operation-global and cannot be swallowed by adaptive fallback. Every failure
+Wall/RSS failures fail the operation. Every failure
 is typed: `ResourceLimitExceeded` carries `ResourceKind`,
 `ResourcePhase`, observed value, and limit. A requested finite RSS limit on an unsupported target
 returns `ResourceMeasurementUnavailable` instead of silently disabling enforcement.
@@ -166,6 +165,19 @@ Alias dependency discovery tokenizes references once and uses bounded graph walk
 it must not scan every alias spelling for every definition. Retained diagnostics
 have a hard cap of 100,000 records and a separate cumulative UTF-8 text-byte cap
 equal to `max_total_bytes`; either cap is a hard producer error in partial mode too.
+
+Inheritance finalization uses `max_total_bytes` as independent ceilings for cumulative
+C3 path/vector accounting, non-C3 graph/member facts plus copied inherited
+declaration bytes, and deterministic traversal work. Charge paths, names, signatures, annotations, and docstrings
+before retaining or cloning them, and use checked accounting. These are independent
+of the alias-expansion and diagnostic budgets. C3 charges UTF-8 path bytes and a
+fixed 24 units per vector slot, including temporary merge sequences; the logical
+slot cost is target-independent and does not claim exact process memory usage.
+Cycles, inconsistent C3 order, and
+unresolved bases never produce guessed inherited callables. Resource exhaustion
+is a hard failure even in partial mode. The shared C3 helper retains the existing
+unlimited normalization policy outside stub production; ordinary generation
+budgets remain owned by generation.
 
 `StubLimits` separately bounds acquisition: by default 1,024 files, 8 MiB per
 file, 32 MiB total source, 100,000 syntax nodes per file, and nesting depth 64.

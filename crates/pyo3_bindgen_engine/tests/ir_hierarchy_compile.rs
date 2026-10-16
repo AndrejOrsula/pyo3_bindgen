@@ -586,7 +586,8 @@ fn external_ir_contract_shapes_lower_as_documented() {
     // `[[f64; 3]; 2]` -- guards the dimension-nesting (`.rev()`) in `into_rs`.
     let compact = generated.replace(' ', "");
     assert!(
-        compact.contains("[[f64;3];2]") || compact.contains("[[f64;3usize];2usize]"),
+        compact.contains("[[::core::primitive::f64;3];2]")
+            || compact.contains("[[::core::primitive::f64;3usize];2usize]"),
         "Array[float; 2, 3] must lower to a nested fixed array [[f64; 3]; 2]:\n{generated}"
     );
 
@@ -973,7 +974,7 @@ fn external_ir_dict_enum_key_lowers_to_hashmap_both_positions() {
 
     // Both positions lower to the typed HashMap<Color, i64>.
     assert!(
-        generated.contains("HashMap < Color , i64 >"),
+        generated.contains("HashMap < Color , :: core :: primitive :: i64 >"),
         "dict[Color, int] must lower to HashMap<Color, i64> in both positions:\n{generated}"
     );
     // No degradation: neither the untyped `Bound<PyDict>` handle nor the `IntoPyDict`

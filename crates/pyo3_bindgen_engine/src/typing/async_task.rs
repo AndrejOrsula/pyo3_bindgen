@@ -61,13 +61,13 @@ pub(crate) fn emit_task_support(module_ident: &Ident) -> TokenStream {
                 /// represented as `Ok(Some(...))` according to the generated result
                 /// type and conversion expression. Python exceptions and cancellation
                 /// remain `PyErr` values.
-                pub fn result(&self) -> PyResult<Option<T>> {
+                pub fn result(&self) -> PyResult<::core::option::Option<T>> {
                     let py = self.task.py();
                     if !self.is_done()? {
-                        return Ok(None);
+                        return ::core::result::Result::Ok(::core::option::Option::None);
                     }
                     let value = self.task.call_method0("result")?;
-                    (self.convert_result)(py, value).map(Some)
+                    (self.convert_result)(py, value).map(::core::option::Option::Some)
                 }
             }
         }
@@ -105,18 +105,18 @@ pub(crate) fn emit_task_helper(
             use ::pyo3::exceptions::PyRuntimeError;
             use ::pyo3::types::PyAnyMethods as _;
 
-            let __pyo3_bindgen_loop_closed: bool =
+            let __pyo3_bindgen_loop_closed: ::core::primitive::bool =
                 #loop_ident.call_method0("is_closed")?.extract()?;
             if __pyo3_bindgen_loop_closed {
-                return Err(PyRuntimeError::new_err(
+                return ::core::result::Result::Err(PyRuntimeError::new_err(
                     "async task adapter requires an open event loop",
                 ));
             }
 
-            let __pyo3_bindgen_loop_running: bool =
+            let __pyo3_bindgen_loop_running: ::core::primitive::bool =
                 #loop_ident.call_method0("is_running")?.extract()?;
             if !__pyo3_bindgen_loop_running {
-                return Err(PyRuntimeError::new_err(
+                return ::core::result::Result::Err(PyRuntimeError::new_err(
                     "async task adapter requires a running event loop",
                 ));
             }
@@ -124,7 +124,7 @@ pub(crate) fn emit_task_helper(
             let __pyo3_bindgen_current_loop =
                 py.import("asyncio")?.call_method0("get_running_loop")?;
             if !__pyo3_bindgen_current_loop.is(#loop_ident) {
-                return Err(PyRuntimeError::new_err(
+                return ::core::result::Result::Err(PyRuntimeError::new_err(
                     "async task adapter must use the running loop on the calling thread",
                 ));
             }
@@ -135,18 +135,18 @@ pub(crate) fn emit_task_helper(
                 "create_task",
                 (&__pyo3_bindgen_coroutine,),
             ) {
-                Ok(task) => task,
-                Err(schedule_error) => {
-                    if let Err(close_error) =
+                ::core::result::Result::Ok(task) => task,
+                ::core::result::Result::Err(schedule_error) => {
+                    if let ::core::result::Result::Err(close_error) =
                         __pyo3_bindgen_coroutine.call_method0("close")
                     {
-                        schedule_error.set_cause(py, Some(close_error));
+                        schedule_error.set_cause(py, ::core::option::Option::Some(close_error));
                     }
-                    return Err(schedule_error);
+                    return ::core::result::Result::Err(schedule_error);
                 }
             };
 
-            Ok(#task_type_path::from_task(
+            ::core::result::Result::Ok(#task_type_path::from_task(
                 __pyo3_bindgen_task,
                 |py, value| {
                     let _ = py;

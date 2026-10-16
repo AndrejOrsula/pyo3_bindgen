@@ -94,9 +94,9 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
     let nested_marker_items = nested_classes.then(|| {
         quote::quote! {
             #[doc = "Actual Python module containing this class, when it is nested."]
-            const PY_MODULE: &'static str = "";
+            const PY_MODULE: &'static ::core::primitive::str = "";
             #[doc = "Attribute path from `PY_MODULE` to this class, when it is nested."]
-            const PY_ATTR: &'static str = "";
+            const PY_ATTR: &'static ::core::primitive::str = "";
             #[doc = "Resolve this class by importing its real module and following attributes."]
             fn __resolve_py_type<'py>(
                 py: ::pyo3::marker::Python<'py>,
@@ -151,7 +151,10 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
             fn try_downcast<U: #marker_ident>(
                 &self,
                 py: ::pyo3::marker::Python<'_>,
-            ) -> ::pyo3::PyResult<::std::option::Option<U>> {
+            ) -> ::pyo3::PyResult<::std::option::Option<U>>
+            where
+                Self: ::core::marker::Sized,
+            {
                 let expected_type = #expected_type;
                 let obj = self.__pyo3_obj().bind(py);
                 if ::pyo3::types::PyAnyMethods::is_instance(obj, expected_type.as_any())? {
@@ -170,7 +173,10 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
             fn downcast<U: #marker_ident>(
                 &self,
                 py: ::pyo3::marker::Python<'_>,
-            ) -> ::pyo3::PyResult<U> {
+            ) -> ::pyo3::PyResult<U>
+            where
+                Self: ::core::marker::Sized,
+            {
                 match self.try_downcast::<U>(py)? {
                     ::std::option::Option::Some(value) => ::std::result::Result::Ok(value),
                     ::std::option::Option::None => ::std::result::Result::Err(
@@ -189,7 +195,7 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
         #[doc = "impls and the checked downcasts. Emitted once per generation."]
         pub trait #marker_ident: ::core::marker::Sized + #trait_ident {
             #[doc = "Fully-qualified, dotted Python class name of this newtype."]
-            const PY_CLASS: &'static str;
+            const PY_CLASS: &'static ::core::primitive::str;
             #nested_marker_items
             #[doc = "Wrap a Python handle as this newtype without any type check."]
             fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self;
@@ -210,7 +216,7 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
         #[doc = "generation; powers the checked downcasts on [`PyObjectBase`]."]
         pub fn #resolve_fn<'py>(
             py: ::pyo3::marker::Python<'py>,
-            py_class: &str,
+            py_class: &::core::primitive::str,
         ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>> {
             match py_class.rsplit_once('.') {
                 ::std::option::Option::Some((module_path, attr)) => {
@@ -264,12 +270,18 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             }
 
             #[doc = "Number of elements in the collection (`len(obj)`)."]
-            pub fn len(&self, py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<usize> {
+            pub fn len(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+            ) -> ::pyo3::PyResult<::core::primitive::usize> {
                 ::pyo3::types::PyAnyMethods::len(self.obj.bind(py))
             }
 
             #[doc = "Whether the collection is empty."]
-            pub fn is_empty(&self, py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<bool> {
+            pub fn is_empty(
+                &self,
+                py: ::pyo3::marker::Python<'_>,
+            ) -> ::pyo3::PyResult<::core::primitive::bool> {
                 ::std::result::Result::Ok(self.len(py)? == 0)
             }
 
@@ -287,7 +299,7 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             pub fn get<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,
-                index: usize,
+                index: ::core::primitive::usize,
             ) -> ::pyo3::PyResult<::std::option::Option<T>>
             where
                 T: ::pyo3::prelude::FromPyObjectOwned<'py>,
@@ -315,7 +327,7 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
             pub fn get_by_key<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,
-                key: &str,
+                key: &::core::primitive::str,
             ) -> ::pyo3::PyResult<::std::option::Option<T>>
             where
                 T: ::pyo3::prelude::FromPyObjectOwned<'py>,
@@ -334,6 +346,48 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
                     }
                     ::std::result::Result::Err(err) => ::std::result::Result::Err(err),
                 }
+            }
+
+            #[doc = "Get an element with Python's `obj[key]` operation and convert it to `T`."]
+            #[doc = ""]
+            #[doc = "The key can be any type PyO3 can convert to a Python object. Python's"]
+            #[doc = "indexing and key behavior, including negative sequence indexes, applies."]
+            #[doc = "Lookup and conversion errors propagate unchanged."]
+            pub fn get_item<'py, K>(
+                &self,
+                py: ::pyo3::marker::Python<'py>,
+                key: K,
+            ) -> ::pyo3::PyResult<T>
+            where
+                K: ::pyo3::IntoPyObject<'py>,
+                T: ::pyo3::prelude::FromPyObjectOwned<'py>,
+            {
+                let item = ::pyo3::types::PyAnyMethods::get_item(self.obj.bind(py), key)?;
+                ::pyo3::types::PyAnyMethods::extract::<T>(&item)
+                    .map_err(::std::convert::Into::<::pyo3::PyErr>::into)
+            }
+
+            #[doc = "Create a lazy iterator that converts each Python item to `T` fallibly."]
+            #[doc = ""]
+            #[doc = "The returned iterator owns Python's iterator, so it may outlive this"]
+            #[doc = "collection wrapper. It remains tied to the current Python attachment."]
+            #[doc = "Unvisited items are not fetched or converted."]
+            pub fn try_iter<'py>(
+                &self,
+                py: ::pyo3::marker::Python<'py>,
+            ) -> ::pyo3::PyResult<
+                impl ::core::iter::Iterator<Item = ::pyo3::PyResult<T>> + use<'py, T>,
+            >
+            where
+                T: ::pyo3::prelude::FromPyObjectOwned<'py>,
+            {
+                let iterator = ::pyo3::types::PyAnyMethods::try_iter(self.obj.bind(py))?;
+                ::std::result::Result::Ok(iterator.map(|item| {
+                    item.and_then(|item| {
+                        ::pyo3::types::PyAnyMethods::extract::<T>(&item)
+                            .map_err(::std::convert::Into::<::pyo3::PyErr>::into)
+                    })
+                }))
             }
 
             #[doc = "Collect every element into a `Vec`, each wrapped as `T`."]
@@ -1583,7 +1637,10 @@ impl Class {
                 );
                 continue;
             };
-            let annotation_globals = Self::live_class_globals(&owner);
+            let annotation_module = Self::live_class_module(&owner);
+            let annotation_globals = annotation_module
+                .as_deref()
+                .and_then(|module| Self::live_class_globals(py, module));
             for item in items {
                 let Ok(item) = item else {
                     facts.class_annotation_failure(
@@ -1706,8 +1763,9 @@ impl Class {
                         }
                     }
                 };
+                let field_path = class_name.join(&name.clone().into()).to_py();
                 facts.insert_class_field(
-                    class_name.join(&name.clone().into()).to_py(),
+                    field_path.clone(),
                     ClassFieldObservation {
                         source_member: owner_path.join(&name.clone().into()).to_py(),
                         annotation: AnnotationObservation::Declared {
@@ -1722,6 +1780,10 @@ impl Class {
                         is_instance_field,
                     },
                 );
+                facts.record_class_field_module(
+                    field_path,
+                    annotation_module.as_deref().map(Path::from_py),
+                );
                 annotations.push(LiveClassAnnotation {
                     name,
                     annotation,
@@ -1733,15 +1795,18 @@ impl Class {
         annotations
     }
 
-    fn live_class_globals<'py>(
-        class: &pyo3::Bound<'py, PyAny>,
-    ) -> Option<pyo3::Bound<'py, pyo3::types::PyDict>> {
-        let py = class.py();
-        let module_name = class
-            .getattr(pyo3::intern!(py, "__module__"))
+    fn live_class_module(class: &pyo3::Bound<'_, PyAny>) -> Option<String> {
+        class
+            .getattr(pyo3::intern!(class.py(), "__module__"))
             .ok()?
             .extract::<String>()
-            .ok()?;
+            .ok()
+    }
+
+    fn live_class_globals<'py>(
+        py: pyo3::Python<'py>,
+        module_name: &str,
+    ) -> Option<pyo3::Bound<'py, pyo3::types::PyDict>> {
         let modules = py
             .import(pyo3::intern!(py, "sys"))
             .ok()?
@@ -1750,7 +1815,7 @@ impl Class {
             .cast_into::<pyo3::types::PyDict>()
             .ok()?;
         let module = modules
-            .get_item(module_name.as_str())
+            .get_item(module_name)
             .ok()
             .flatten()?
             .cast_into::<pyo3::types::PyModule>()
@@ -2072,11 +2137,21 @@ impl Class {
         };
         let mut annotation_rank = None;
         let mut runtime_rank = None;
+        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut pyo3::ffi::PyObject> =
+            rustc_hash::FxHashMap::default();
+        let mut ambiguous_paths = rustc_hash::FxHashSet::default();
         for (rank, owner) in mro.filter_map(std::result::Result::ok).enumerate() {
-            if annotation_rank.is_none()
-                && Self::canonical_live_class_path(&owner).as_ref() == Some(annotation_owner)
-            {
-                annotation_rank = Some(rank);
+            if let Some(path) = Self::canonical_live_class_path(&owner) {
+                if let Some(first) = first_by_path.get(&path) {
+                    if *first != owner.as_ptr() {
+                        ambiguous_paths.insert(path.clone());
+                    }
+                } else {
+                    first_by_path.insert(path.clone(), owner.as_ptr());
+                }
+                if annotation_rank.is_none() && &path == annotation_owner {
+                    annotation_rank = Some(rank);
+                }
             }
             if runtime_rank.is_none()
                 && owner
@@ -2086,9 +2161,9 @@ impl Class {
             {
                 runtime_rank = Some(rank);
             }
-            if annotation_rank.is_some() && runtime_rank.is_some() {
-                break;
-            }
+        }
+        if ambiguous_paths.contains(annotation_owner) {
+            return None;
         }
         match (annotation_rank, runtime_rank) {
             (Some(annotation_rank), Some(runtime_rank)) => Some(annotation_rank.cmp(&runtime_rank)),
@@ -2136,19 +2211,66 @@ impl Class {
         }
     }
 
+    /// Canonical live paths identify Rust declarations, so two distinct Python types may
+    /// not share one. Keep such paths out of inheritance and ownership facts.
+    fn ambiguous_live_paths(
+        types: &[pyo3::Bound<pyo3::types::PyAny>],
+        class: &Path,
+        facts: &mut AnnotationFacts,
+    ) -> rustc_hash::FxHashSet<Path> {
+        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut pyo3::ffi::PyObject> =
+            rustc_hash::FxHashMap::default();
+        let mut ambiguous = rustc_hash::FxHashSet::default();
+        for typ in types {
+            let Some(path) = Self::canonical_live_class_path(typ) else {
+                continue;
+            };
+            facts.record_live_class_identity(class.clone(), path.clone(), typ);
+            if let Some(first) = first_by_path.get(&path) {
+                if *first != typ.as_ptr() && ambiguous.insert(path.clone()) {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        class,
+                        &path,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                }
+            } else {
+                first_by_path.insert(path, typ.as_ptr());
+            }
+        }
+        ambiguous
+    }
+
     fn capture_live_direct_bases(
         class: &pyo3::Bound<pyo3::types::PyType>,
         name: &Path,
         facts: &mut AnnotationFacts,
     ) -> Result<Vec<Path>> {
         let py = class.py();
-        Ok(class
+        let bases: Vec<pyo3::Bound<pyo3::types::PyAny>> = class
             .getattr(pyo3::intern!(py, "__bases__"))?
             .try_iter()?
+            .filter_map(|base| match base {
+                Ok(base) => Some(base),
+                Err(_) => {
+                    Self::capture_hierarchy_issue(
+                        facts,
+                        name,
+                        name,
+                        ClassAnnotationIssue::HierarchyUnavailable,
+                    );
+                    None
+                }
+            })
+            .collect();
+        let mut identities = vec![class.as_any().clone()];
+        identities.extend(bases.iter().cloned());
+        Self::ambiguous_live_paths(&identities, name, facts);
+        Ok(bases
+            .iter()
             .filter_map(|base| {
-                let path = base
-                    .ok()
-                    .and_then(|base| Self::canonical_live_class_path(&base));
+                let path = Self::canonical_live_class_path(base);
                 if path.is_none() {
                     Self::capture_hierarchy_issue(
                         facts,
@@ -2196,6 +2318,7 @@ impl Class {
                 typ.ok()
             })
             .collect();
+        let ambiguous_paths = Self::ambiguous_live_paths(&mro, name, facts);
 
         // Ancestor closure: the MRO minus the class head.
         let base_classes: Vec<Path> = mro
@@ -2211,7 +2334,7 @@ impl Class {
                         ClassAnnotationIssue::HierarchyUnavailable,
                     );
                 }
-                path
+                path.filter(|path| !ambiguous_paths.contains(path))
             })
             .collect();
 
@@ -2259,11 +2382,16 @@ impl Class {
             })
             .collect();
 
-        let owner_of = |py_name: &str| -> Option<Path> {
-            mro_dicts
+        let owner_of = |py_name: &str| -> (Option<Path>, bool) {
+            let owner = mro_dicts
                 .iter()
                 .find(|(_, names)| names.contains(py_name))
-                .map(|(path, _)| path.clone())
+                .map(|(path, _)| path);
+            match owner {
+                Some(path) if ambiguous_paths.contains(path) => (None, true),
+                Some(path) => (Some(path.clone()), false),
+                None => (None, false),
+            }
         };
         let nearest_owner = |runtime_owner: Option<Path>, annotation_owner: Option<Path>| match (
             runtime_owner,
@@ -2290,16 +2418,21 @@ impl Class {
         let mut member_owners: Vec<(String, Path)> = Vec::new();
         for method in methods {
             let py_name = method.name.name().as_py();
-            if let Some(owner) = owner_of(py_name) {
+            if let (Some(owner), false) = owner_of(py_name) {
                 member_owners.push((py_name.to_owned(), owner));
             }
         }
         for property in properties {
             let py_name = property.name.name().as_py();
-            if let Some(owner) = nearest_owner(
-                owner_of(py_name),
-                used_property_annotation_owners.get(py_name).cloned(),
-            ) {
+            let (runtime_owner, ambiguous_runtime_owner) = owner_of(py_name);
+            let annotation_owner = used_property_annotation_owners
+                .get(py_name)
+                .filter(|owner| !ambiguous_paths.contains(*owner))
+                .cloned();
+            if let Some(owner) = (!ambiguous_runtime_owner)
+                .then(|| nearest_owner(runtime_owner, annotation_owner))
+                .flatten()
+            {
                 member_owners.push((py_name.to_owned(), owner));
             }
         }
@@ -2323,56 +2456,49 @@ impl Class {
             .and_then(|owner| facts.get_async_callable(owner, role))
     }
 
-    /// Deduplicated live path: reconcile the captured hierarchy against the set of
-    /// generated class newtype paths. Drops out-of-scope entries from the base lists and
-    /// removes any member whose owner is an in-scope ancestor -- that member stays
-    /// callable through the ancestor's `*Methods` supertrait, so nothing is lost. A
-    /// member whose owner is out of scope (e.g. `object`, a C-level base, or a class not
-    /// being generated) is kept and redeclared, exactly as on the non-deduplicated path.
-    ///
-    /// Returns the number of members dropped -- the direct size saving this class gets
-    /// from the deduplicated model, weighed against the model's per-class overhead when
-    /// Normalized live-inheritance planning decides whether the class's inheritance
-    /// component is worth deduplicating.
-    ///
-    /// Deduplicated live path, step 1: filter the captured hierarchy to the in-scope
-    /// classes and report `(dropped_forwarder_units, estimated_saving_bytes)` for the
-    /// members deduplication would drop -- their forwarder-unit count (a mutable property
-    /// counts as two; subtracted from [`Self::forwarder_units`] for the surviving-own
-    /// tally) and the estimated bytes the flat model would otherwise re-emit for them,
-    /// measured against `cfg` so a docs-disabled or generation-gated build is not credited
-    /// bytes it never emits (the direct size saving the per-component cost model weighs).
-    /// Members are NOT dropped yet; a class only drops
-    /// them (via [`Self::apply_inheritance_dedup`]) once its whole component is judged worth
-    /// deduplicating, because a flat class has no supertrait to inherit them through.
-    pub(crate) fn filter_bases_report_droppable(
-        &mut self,
-        class_paths: &rustc_hash::FxHashSet<Path>,
-        cfg: &Config,
-    ) -> (usize, i64) {
+    /// Keep only generated classes in the captured base hierarchy.
+    pub(crate) fn filter_bases(&mut self, class_paths: &rustc_hash::FxHashSet<Path>) {
         self.base_classes.retain(|base| class_paths.contains(base));
+    }
 
-        let inherited = self.inherited_member_names();
-        let mut dropped_units = 0usize;
-        let mut saving = 0i64;
-        for method in &self.methods {
-            if inherited.contains(method.name.name().as_py()) {
-                dropped_units += 1;
-                saving += method.estimated_flat_size(cfg);
+    /// Remove globally ambiguous canonical paths from generation-only hierarchy facts.
+    /// Keep `direct_base_classes` intact so the source fingerprint still records the
+    /// exact live input; the effective list is what live generation emits.
+    pub(crate) fn sanitize_ambiguous_live_paths(
+        &mut self,
+        ambiguous: &rustc_hash::FxHashSet<Path>,
+    ) -> bool {
+        let mut affected = ambiguous.contains(&self.name);
+        affected |= self
+            .direct_base_classes
+            .iter()
+            .any(|path| ambiguous.contains(path));
+        affected |= self
+            .base_classes
+            .iter()
+            .any(|path| ambiguous.contains(path));
+        self.base_classes.retain(|path| !ambiguous.contains(path));
+        self.member_owners.retain(|(_, owner)| {
+            if ambiguous.contains(owner) {
+                affected = true;
+                false
+            } else {
+                true
             }
-        }
-        for property in &self.properties {
-            if inherited.contains(property.name.name().as_py()) {
-                dropped_units += property.forwarder_units();
-                saving += property.estimated_flat_size(cfg);
-            }
-        }
-        (dropped_units, saving)
+        });
+        let safe_direct = self
+            .direct_base_classes
+            .iter()
+            .filter(|path| !ambiguous.contains(*path))
+            .cloned()
+            .collect();
+        self.effective_direct_base_classes = Some(safe_direct);
+        affected
     }
 
     /// Deduplicated live path, step 2: drop the members reachable through an in-scope
     /// ancestor's `*Methods` supertrait. Called only once this class's whole inheritance
-    /// component has been judged worth deduplicating -- a flat class must keep every
+    /// component has been selected for deduplication -- a flat class must keep every
     /// member, since it has no supertrait through which to inherit them.
     pub(crate) fn apply_inheritance_dedup(&mut self) {
         let inherited = self.inherited_member_names();
@@ -2421,24 +2547,6 @@ impl Class {
             .collect()
     }
 
-    /// Number of inherent forwarders the deduplicated model emits for this class's own
-    /// members: one per method and per emitted property accessor. The cost model charges
-    /// the per-surviving-member forwarder tax against this.
-    pub(crate) fn forwarder_units(&self) -> usize {
-        self.methods.len()
-            + self
-                .properties
-                .iter()
-                .map(Property::forwarder_units)
-                .sum::<usize>()
-    }
-
-    /// Number of in-scope ancestors (after
-    /// [`Self::filter_bases_report_droppable`] filtering).
-    pub(crate) fn ancestor_count(&self) -> usize {
-        self.base_classes.len()
-    }
-
     /// Direct + transitive in-scope bases, used to union a class with its ancestors into
     /// one inheritance component.
     pub(crate) fn base_class_paths(&self) -> &[Path] {
@@ -2446,7 +2554,7 @@ impl Class {
     }
 
     /// Deduplicated live path: record whether this class's inheritance component was
-    /// judged worth deduplicating by normalized live-inheritance planning. Every
+    /// selected for deduplication by normalized live-inheritance planning. Every
     /// class in one component shares the same decision -- a deduplicated class cannot
     /// inherit from a flat one -- so the choice is made per component, not per class.
     ///
@@ -2646,10 +2754,36 @@ impl Class {
                     let observations = annotations.and_then(|facts| {
                         facts.get_selected_callable(&method.name.to_py(), method.annotation_kind())
                     });
+                    let source_owner = annotations.and_then(|facts| {
+                        facts
+                            .callable_annotation_owner(&method.name.to_py())
+                            .and_then(|owner| facts.verified_nested_annotation_owner(owner))
+                    });
+                    let scoped_types = annotations
+                        .and_then(|facts| facts.callable_annotation_scope(&method.name.to_py()))
+                        .and_then(|scope| {
+                            let own_declaration = source_owner.as_ref() == Some(&self.name)
+                                && scope.module().is_some_and(|scope| {
+                                    local_types.has_original_lookup_for(scope)
+                                });
+                            if own_declaration {
+                                source_owner
+                                    .as_ref()
+                                    .map(|owner| local_types.with_declaring_class(owner.clone()))
+                            } else {
+                                let scope = scope.module_or_builtins();
+                                Some(match &source_owner {
+                                    Some(owner) => {
+                                        local_types.scoped_to_declaration(scope, owner.clone())
+                                    }
+                                    None => local_types.scoped_to(scope),
+                                })
+                            }
+                        });
                     method.generate(
                         cfg,
                         &mut scoped_function_names,
-                        local_types,
+                        scoped_types.as_ref().unwrap_or(local_types),
                         diagnostics,
                         import_mode,
                         super::function::FunctionGenerationPolicy {
@@ -2712,6 +2846,13 @@ impl Class {
                             annotations,
                             &format!("{}.{}", self.name.to_py(), property.name.name().as_py()),
                             explicit_none,
+                        )
+                        .with_accessor_scopes(
+                            annotations,
+                            &self
+                                .name
+                                .concat(&Path::from(property.name.name().clone()))
+                                .to_py(),
                         )
                         .with_async_getter_handle(
                             async_adapters
@@ -4088,8 +4229,8 @@ impl Class {
             };
             let nested_marker_consts = nested_class.then(|| {
                 quote::quote! {
-                    const PY_MODULE: &'static str = #python_module;
-                    const PY_ATTR: &'static str = #python_attr;
+                    const PY_MODULE: &'static ::core::primitive::str = #python_module;
+                    const PY_ATTR: &'static ::core::primitive::str = #python_attr;
                 }
             });
 
@@ -4245,7 +4386,7 @@ impl Class {
             output.extend(quote::quote! {
                 #[automatically_derived]
                 impl #marker_trait_path for #struct_ident {
-                    const PY_CLASS: &'static str = #object_name;
+                    const PY_CLASS: &'static ::core::primitive::str = #object_name;
                     #nested_marker_consts
                     #[inline]
                     fn __from_obj(obj: ::pyo3::Py<::pyo3::types::PyAny>) -> Self {
@@ -4339,6 +4480,36 @@ mod forwarder_planning_tests {
         SchemaIr,
     };
     use std::collections::BTreeSet;
+
+    #[test]
+    fn annotation_owner_with_colliding_mro_path_has_unknown_property_rank() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let source = std::ffi::CString::new(
+                "from typing import ClassVar\nclass Ancestor:\n    @property\n    def value(self) -> int:\n        return 1\n_Hidden = type('Clash', (Ancestor,), {})\n_Hidden.__module__ = __name__\n_Hidden.__qualname__ = 'Clash'\nclass Clash(_Hidden):\n    value: ClassVar[int]\n",
+            )
+            .unwrap();
+            let module = pyo3::types::PyModule::from_code(
+                py,
+                source.as_c_str(),
+                pyo3::ffi::c_str!("ambiguous_property_owner.py"),
+                pyo3::ffi::c_str!("ambiguous_property_owner"),
+            )
+            .unwrap();
+            let class = module
+                .getattr("Clash")
+                .unwrap()
+                .cast_into::<pyo3::types::PyType>()
+                .unwrap();
+            let annotation_owner = Class::canonical_live_class_path(class.as_any()).unwrap();
+
+            assert_eq!(
+                Class::annotation_runtime_order(&class, "value", &annotation_owner),
+                None,
+                "the duplicated path cannot establish which MRO declaration owns the annotation"
+            );
+        });
+    }
 
     fn fixture(method_count: usize) -> ModuleIr {
         let classes = ["A", "B", "C"]

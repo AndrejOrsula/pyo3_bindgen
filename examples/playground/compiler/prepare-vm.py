@@ -381,6 +381,9 @@ def set_fixed_mtime(root: Path, epoch: int) -> None:
 
 def clean_build_env(tool_info: dict[str, Any], scratch: Path) -> dict[str, str]:
     env = sanitized_build_environment(tool_info["env"])
+    task_local_library_path = tool_info["env"].get("LD_LIBRARY_PATH")
+    if task_local_library_path is not None:
+        env["LD_LIBRARY_PATH"] = task_local_library_path
     for name in ("LD_PRELOAD", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "DISPLAY"):
         env.pop(name, None)
     env.update({

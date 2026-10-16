@@ -3,6 +3,7 @@ use pyo3_bindgen_engine::{
     capture::{CaptureLossReason, CaptureOptions},
     selection::SelectionOptions,
 };
+use quote::ToTokens;
 use std::{fs, process::Command, time::Duration};
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -222,6 +223,9 @@ class Base:
         def read(self) -> int:
             return self.value
 
+    def make_base_child(self) -> "Child":
+        return Base.Child(17)
+
 
 class Inherits(Base):
     pass
@@ -243,9 +247,13 @@ def echo_alias(value: OuterAlias.Inner) -> OuterAlias.Inner:
 "#;
 
 fn config() -> Config {
+    config_with_inheritance_deduplication(true)
+}
+
+fn config_with_inheritance_deduplication(enabled: bool) -> Config {
     Config::builder()
         .traverse_submodules(false)
-        .deduplicate_inherited_members(true)
+        .deduplicate_inherited_members(enabled)
         .generate_dependencies(false)
         .generate_provenance(false)
         .build()
@@ -513,6 +521,166 @@ fn selected_nested_method_retains_canonical_owners() {
 }
 
 #[test]
+fn selected_nested_self_annotation_keeps_original_owner() {
+    let selected = Codegen::new(config())
+        .with_generation_options(options())
+        .with_selection(SelectionOptions::new([
+            "nested_selected.Outer.Inner.same_local",
+        ]))
+        .expect("select nested-self method")
+        .module_from_str(&source("nested_selected"), "nested_selected")
+        .expect("register nested module")
+        .generate_artifact_with_selection()
+        .expect("generate selected nested-self method");
+    let rust = selected.generated().artifact.contents();
+    assert_method_return(rust, "same_local", "InnerClass");
+}
+
+#[test]
+fn unverified_class_bound_signature_does_not_use_nested_alias_in_selected_output() {
+    let source = "class Outer:\n    class Inner:\n        def echo(self, other: 'Inner') -> 'Inner':\n            return other\n\nOuter.Inner.echo.__qualname__ = 'echo'\n";
+    let full = artifact(
+        Codegen::new(config())
+            .with_generation_options(options())
+            .module_from_str(source, "unverified_owner")
+            .expect("register full unverified-owner module"),
+    );
+    let selected = Codegen::new(config())
+        .with_generation_options(options())
+        .with_selection(SelectionOptions::new(["unverified_owner.Outer.Inner.echo"]))
+        .expect("select class-bound unverified-owner method")
+        .module_from_str(source, "unverified_owner")
+        .expect("register selected unverified-owner module")
+        .generate_artifact_with_selection()
+        .expect("generate selected unverified-owner method");
+    let selected = selected.generated().artifact.contents();
+
+    assert_method_signature_uses_dynamic_types(&full, "echo");
+    assert_method_signature_uses_dynamic_types(selected, "echo");
+}
+
+#[test]
+fn selected_nested_child_uses_declaring_owner_over_same_name_shadow() {
+    for deduplicated in [true, false] {
+        let selected = Codegen::new(config_with_inheritance_deduplication(deduplicated))
+            .with_generation_options(options())
+            .with_selection(SelectionOptions::new([
+                "nested_selected.Shadows.make_base_child",
+            ]))
+            .expect("select inherited nested-child method")
+            .module_from_str(&source("nested_selected"), "nested_selected")
+            .expect("register nested shadow source")
+            .generate_artifact_with_selection()
+            .expect("generate selected nested-child method");
+        assert_method_return(
+            selected.generated().artifact.contents(),
+            "make_base_child",
+            "__nested_classes::Base::Child::ChildClass",
+        );
+    }
+}
+
+fn assert_method_return(rust: &str, method: &str, expected: &str) {
+    fn collect(items: &[syn::Item], method: &str, returns: &mut Vec<String>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    if let Some((_, items)) = &module.content {
+                        collect(items, method, returns);
+                    }
+                }
+                syn::Item::Impl(implementation) => {
+                    for item in &implementation.items {
+                        if let syn::ImplItem::Fn(function) = item {
+                            if function.sig.ident == method {
+                                returns.push(function.sig.output.to_token_stream().to_string());
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(declaration) => {
+                    for item in &declaration.items {
+                        if let syn::TraitItem::Fn(function) = item {
+                            if function.sig.ident == method {
+                                returns.push(function.sig.output.to_token_stream().to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let parsed = syn::parse_file(rust).expect("generated Rust should parse");
+    let mut returns = Vec::new();
+    collect(&parsed.items, method, &mut returns);
+    assert!(!returns.is_empty(), "generated method {method} is missing");
+    for output in returns {
+        assert!(
+            output.replace(' ', "").contains(expected),
+            "{method} must return {expected}, got {output}"
+        );
+    }
+}
+
+fn assert_method_signature_uses_dynamic_types(rust: &str, method: &str) {
+    fn collect(items: &[syn::Item], method: &str, signatures: &mut Vec<syn::Signature>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    if let Some((_, items)) = &module.content {
+                        collect(items, method, signatures);
+                    }
+                }
+                syn::Item::Impl(implementation) => {
+                    for item in &implementation.items {
+                        if let syn::ImplItem::Fn(function) = item {
+                            if function.sig.ident == method {
+                                signatures.push(function.sig.clone());
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(declaration) => {
+                    for item in &declaration.items {
+                        if let syn::TraitItem::Fn(function) = item {
+                            if function.sig.ident == method {
+                                signatures.push(function.sig.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let parsed = syn::parse_file(rust).expect("generated Rust should parse");
+    let mut signatures = Vec::new();
+    collect(&parsed.items, method, &mut signatures);
+    assert!(
+        !signatures.is_empty(),
+        "generated method {method} is missing"
+    );
+    for signature in signatures {
+        let inputs = signature.inputs.to_token_stream().to_string();
+        let output = signature.output.to_token_stream().to_string();
+        assert!(
+            inputs.contains("impl :: pyo3 :: IntoPyObject")
+                || inputs.contains("impl pyo3 :: IntoPyObject")
+                || inputs.contains("impl IntoPyObject"),
+            "{method} must leave its unverified nested input dynamic, got {inputs}"
+        );
+        assert!(
+            output.contains("Bound < 'py , :: pyo3 :: types :: PyAny >")
+                || output.contains("Bound < 'py , pyo3 :: types :: PyAny >")
+                || output.contains("Bound < 'py , PyAny >"),
+            "{method} must leave its unverified nested return dynamic, got {output}"
+        );
+    }
+}
+
+#[test]
 fn selected_nested_typed_property_runs_in_generated_consumer() {
     let source = "class Outer:\n    class Item:\n        pass\n    class Inner:\n        item: 'Outer.Item | None' = None\n";
     let selected = Codegen::new(config())
@@ -615,8 +783,19 @@ LocalAlias = make_local()
 fn nested_wrappers_run_real_python_lookup_in_both_rust_editions() {
     let live = artifact(live_codegen("pkg"));
     for edition in ["2021", "2024"] {
-        run_runtime_consumer(&live, edition);
+        run_runtime_consumer(&live, edition, true);
     }
+}
+
+#[test]
+fn flat_nested_self_alias_survives_same_name_descendant() {
+    let generated = artifact(
+        Codegen::new(config_with_inheritance_deduplication(false))
+            .with_generation_options(options())
+            .module_from_str(&source("pkg"), "pkg")
+            .expect("register explicit-flat nested source"),
+    );
+    run_runtime_consumer(&generated, "2021", false);
 }
 
 #[test]
@@ -687,7 +866,7 @@ fn run_compile_consumer(generated: &str, edition: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"nested_parity_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"nested_parity_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .expect("write parity consumer manifest");
@@ -727,7 +906,7 @@ fn run_selected_property_consumer(generated: &str) {
     fs::create_dir(root.join("src")).expect("create selected consumer source directory");
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"selected_nested_property_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\npyo3 = { version = \"=0.29.2\", features = [\"auto-initialize\"] }\n",
+        "[package]\nname = \"selected_nested_property_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\npyo3 = { version = \"=0.29.2\", features = [\"auto-initialize\"] }\n",
     )
     .expect("write selected consumer manifest");
     fs::write(
@@ -804,7 +983,21 @@ mod tests {{
     }
 }
 
-fn run_runtime_consumer(generated: &str, edition: &str) {
+fn run_runtime_consumer(generated: &str, edition: &str, deduplicated: bool) {
+    let method_trait = if deduplicated {
+        "BaseMethods"
+    } else {
+        "ShadowsMethods"
+    };
+    let base_child_call = format!(
+        r#"
+            let shadows = pkg::Shadows::from_py_any(
+                py.import("pkg")?.getattr("Shadows")?.call0()?,
+            )?;
+            let base_child: __nested_classes::Base::Child::ChildClass =
+                pkg::{method_trait}::make_base_child(&shadows, py)?;
+"#
+    );
     let signatures = ["pub fn from_value", "pub fn echo_alias"]
         .into_iter()
         .map(|needle| {
@@ -830,7 +1023,7 @@ fn run_runtime_consumer(generated: &str, edition: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"nested_classes_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"nested_classes_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .expect("write consumer manifest");
@@ -912,6 +1105,10 @@ mod tests {{
                 __nested_classes::Shadows::Child::ChildClassMethods::read(&shadow, py)?,
                 "shadow",
             );
+            {base_child_call}
+            assert!(base_child.as_any(py).is_instance(
+                py.import("pkg")?.getattr("Base")?.getattr("Child")?.as_any(),
+            )?);
 
             let alias = py.import("pkg")?.getattr("OuterAlias")?.getattr("Inner")?;
             assert!(python_inner.is(alias.as_any()));

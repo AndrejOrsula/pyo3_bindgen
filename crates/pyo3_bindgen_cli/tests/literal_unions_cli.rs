@@ -125,7 +125,7 @@ fn ir_flag_maps_finite_values_and_reports_family_and_fallbacks() {
     assert_ne!(enabled.as_bytes(), baseline.as_slice());
     assert!(enabled.contains("Literal0"));
     assert!(enabled.contains("pub fn scalar"));
-    assert!(enabled.contains("value: i64"));
+    assert!(enabled.contains("value: ::core::primitive::i64"));
 
     let analysis = analysis(&directory, &["--literal-unions"], "analysis.json");
     assert_eq!(analysis["options"]["type_families"]["literal_unions"], 1);
@@ -179,7 +179,10 @@ fn trusted_live_evaluated_and_future_annotations_receive_the_flag_before_registr
         let enabled = String::from_utf8(run(true)).unwrap();
         assert_ne!(enabled.as_bytes(), baseline.as_slice(), "{module}");
         assert!(enabled.contains("Literal0"), "{module}");
-        assert!(enabled.contains("value: i64"), "{module}");
+        assert!(
+            enabled.contains("value: ::core::primitive::i64"),
+            "{module}"
+        );
         assert!(enabled.contains("pub fn scalar"), "{module}");
         assert!(enabled.contains("pub fn optional"), "{module}");
     }

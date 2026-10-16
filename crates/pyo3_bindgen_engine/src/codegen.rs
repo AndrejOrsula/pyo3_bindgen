@@ -3,7 +3,7 @@ use crate::{
     emission::EmissionPolicy,
     normalized::{AcquisitionFacts, NormalizationInput, SourceKind, normalize},
     report::{DomainDiagnostic, GenerationReport, OutputMetadata},
-    resource::{BudgetTracker, ResourcePhase, StructuralResources},
+    resource::{BudgetTracker, ResourcePhase},
     schema::SchemaIr,
     syntax::{Module, Path},
 };
@@ -435,9 +435,9 @@ pub struct GenerationWork {
     pub validation_lowering_passes: usize,
     /// Complete candidate sets normalized.
     pub normalization_passes: usize,
-    /// Full module-tree clones used to preserve adaptive candidates.
+    /// Full module-tree clones used to compare emission models. Current generation uses one model.
     pub module_tree_clones: usize,
-    /// Canonical Rust artifacts rendered across all attempted candidates.
+    /// Canonical Rust artifacts rendered by the generation operation.
     pub canonical_renders: usize,
 }
 
@@ -558,6 +558,42 @@ impl Codegen {
         );
         self.modules.push(parsed);
         Ok(self)
+    }
+
+    fn sanitize_ambiguous_live_hierarchies(
+        modules: &mut [Module],
+        facts: &mut crate::annotation::AnnotationFacts,
+    ) {
+        let ambiguous = facts
+            .ambiguous_live_paths()
+            .iter()
+            .cloned()
+            .collect::<rustc_hash::FxHashSet<_>>();
+        if ambiguous.is_empty() {
+            facts.clear_live_class_identities();
+            return;
+        }
+        fn apply(
+            modules: &mut [Module],
+            ambiguous: &rustc_hash::FxHashSet<Path>,
+            facts: &mut crate::annotation::AnnotationFacts,
+        ) {
+            for module in modules {
+                for class in &mut module.classes {
+                    if class.sanitize_ambiguous_live_paths(ambiguous) && facts.capture().is_some() {
+                        facts.class_annotation_failure(
+                            class.name.to_py(),
+                            class.name.to_py(),
+                            crate::annotation::ClassAnnotationIssue::HierarchyUnavailable,
+                        );
+                    }
+                }
+                apply(&mut module.submodules, ambiguous, facts);
+            }
+        }
+        apply(modules, &ambiguous, facts);
+        facts.sanitize_ambiguous_live_sidecars();
+        facts.clear_live_class_identities();
     }
 
     /// Create a new `Codegen` engine with the given configuration.
@@ -765,6 +801,10 @@ impl Codegen {
                 crate::syntax::capture::checkpoint(&budget)?;
                 session.capture_environment(options.distributions(), &budget)
             })?;
+            Self::sanitize_ambiguous_live_hierarchies(
+                &mut self.modules,
+                &mut self.annotation_facts,
+            );
             let nested_owners = if self.nested_classes_active() {
                 Some(
                     crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(
@@ -2197,6 +2237,9 @@ impl Codegen {
                 (parents, Some(prefixes), metadata)
             }
         };
+        if source_kind == SourceKind::Live {
+            Self::sanitize_ambiguous_live_hierarchies(&mut modules, &mut self.annotation_facts);
+        }
         enum_value_entries.extend(std::mem::take(&mut self.enum_value_entries));
         policy = policy.with_enum_values(
             enum_value_entries.clone(),
@@ -2237,7 +2280,6 @@ impl Codegen {
         };
         if source_kind == SourceKind::Live && policy.generation_options().overloads() {
             let groups = normalized
-                .primary()
                 .graph()
                 .annotations()
                 .overload_emission_groups()
@@ -2252,7 +2294,7 @@ impl Codegen {
             .as_ref()
             .map(|request| {
                 crate::operation::OperationId::for_graph_with_selection(
-                    normalized.primary().graph(),
+                    normalized.graph(),
                     &config,
                     policy.precision().map(|value| value.as_ref()),
                     policy.generation_options(),
@@ -2269,7 +2311,7 @@ impl Codegen {
             || !policy.generation_options().type_families().is_empty()
         {
             crate::operation::OperationId::for_graph_with_analysis(
-                normalized.primary().graph(),
+                normalized.graph(),
                 &config,
                 policy.precision().map(|value| value.as_ref()),
                 policy.generation_options(),
@@ -2277,21 +2319,13 @@ impl Codegen {
                 policy.enum_values(),
             )?
         } else {
-            crate::operation::OperationId::for_graph(normalized.primary().graph(), &config)?
+            crate::operation::OperationId::for_graph(normalized.graph(), &config)?
         };
         if let Some(operation_id_out) = operation_id_out {
             *operation_id_out = Some(operation_id.as_str().to_owned());
         }
         span.record("operation_id", operation_id.as_str());
-        let mut resources = normalized.primary().graph().resources()?;
-        if let Some(flat) = normalized.flat() {
-            let flat = flat.graph().resources()?;
-            resources = StructuralResources {
-                definitions: resources.definitions.max(flat.definitions),
-                recursion_depth: resources.recursion_depth.max(flat.recursion_depth),
-                model_nodes: resources.model_nodes.max(flat.model_nodes),
-            };
-        }
+        let mut resources = normalized.graph().resources()?;
         let enum_value_nodes = enum_value_entries
             .values()
             .try_fold(0usize, |total, entry| {
@@ -2309,20 +2343,18 @@ impl Codegen {
         budget.check_structure(ResourcePhase::Normalization, resources)?;
         budget.checkpoint_wall(ResourcePhase::Normalization)?;
         budget.checkpoint_peak_rss_delta(ResourcePhase::Normalization)?;
-        let primary = normalized.primary();
-        let graph_complete = primary.graph().completeness().is_complete();
+        let graph_complete = normalized.graph().completeness().is_complete();
         let policy = policy
             .with_python_metadata(python_metadata)
             .with_operation_id(operation_id.as_str());
-        let result =
-            crate::emission::emit_candidates(&normalized, live_import_prefixes, &policy, &budget)
-                .and_then(|mut emitted| {
-                    budget.checkpoint_wall(ResourcePhase::Emission)?;
-                    budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
-                    emitted.validation_lowering_passes = validation_lowering_passes;
-                    emitted.normalization_passes = 1;
-                    Ok(emitted)
-                });
+        let result = crate::emission::emit(&normalized, live_import_prefixes, &policy, &budget)
+            .and_then(|mut emitted| {
+                budget.checkpoint_wall(ResourcePhase::Emission)?;
+                budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
+                emitted.validation_lowering_passes = validation_lowering_passes;
+                emitted.normalization_passes = 1;
+                Ok(emitted)
+            });
 
         let mut precision_failure = None;
         let mut analysis_failure = None;
@@ -2479,11 +2511,6 @@ impl Codegen {
                 emitted.analysis = Some(projected.analysis);
             }
             if let Some(request) = &self.selection_request {
-                let winner = if emitted.selected_model == "flat" {
-                    normalized.flat().unwrap_or(normalized.primary())
-                } else {
-                    normalized.primary()
-                };
                 let selection = emitted.selection.as_ref().ok_or_else(|| {
                     PyBindgenError::CodegenError("selected emission lost its source facts".into())
                 })?;
@@ -2496,7 +2523,7 @@ impl Codegen {
                     &emitted,
                     request,
                     &config,
-                    winner.graph(),
+                    normalized.graph(),
                     &selection_enum_sources,
                     &policy,
                     &budget,
@@ -2781,7 +2808,7 @@ mod tests {
     }
 
     #[test]
-    fn annotation_origins_are_shared_across_candidates_without_changing_models_or_hashes() {
+    fn annotation_origins_do_not_change_required_inheritance_models_or_hashes() {
         let methods = (0..40)
             .map(|index| {
                 format!(
@@ -2811,23 +2838,15 @@ mod tests {
         };
         let baseline = normalize(crate::annotation::AnnotationFacts::default());
         let observed = normalize(codegen.annotation_facts.clone());
-        let primary = observed.primary().graph();
-        let flat = observed
-            .flat()
-            .expect("fixture requires both adaptive candidates")
-            .graph();
-        assert!(std::ptr::eq(primary.annotations(), flat.annotations()));
+        let primary = observed.graph();
+        assert_eq!(observed.model(), "deduplicated");
         assert_eq!(primary.annotations(), &codegen.annotation_facts);
-        assert_eq!(primary.modules(), baseline.primary().graph().modules());
-        assert_eq!(flat.modules(), baseline.flat().unwrap().graph().modules());
         assert_eq!(
-            primary.input_hashes(),
-            baseline.primary().graph().input_hashes()
+            primary.modules(),
+            baseline.graph().modules(),
+            "annotation observations must not change the required inheritance model"
         );
-        assert_eq!(
-            flat.input_hashes(),
-            baseline.flat().unwrap().graph().input_hashes()
-        );
+        assert_eq!(primary.input_hashes(), baseline.graph().input_hashes());
     }
 
     #[test]
@@ -3548,34 +3567,10 @@ mod tests {
             .unwrap()
             .generate_with_report_inner_tracking(EmissionPolicy::new(false), None)
             .unwrap();
-        assert_eq!(adaptive.canonical_renders, 2);
-        assert_eq!(adaptive.module_tree_clones, 1);
+        assert_eq!(adaptive.canonical_renders, 1);
+        assert_eq!(adaptive.module_tree_clones, 0);
         assert_eq!(adaptive.validation_lowering_passes, 0);
         assert_eq!(adaptive.normalization_passes, 1);
-    }
-
-    /// `ROOT_SUPPORT_COST` is a hand-measured byte count of the root-support block that the
-    /// adaptive dedup decision charges globally. The block itself is ordinary generated code
-    /// and has silently drifted away from the constant twice. Re-measure the real emission
-    /// here and fail when the two diverge by more than a tolerance -- the model only needs the
-    /// right order of magnitude, but a 4322-byte constant guarding a block that has grown to
-    /// (say) 6 KB flips the "strict size win" decision for marginal generations.
-    #[test]
-    fn root_support_cost_matches_the_emitted_root_block() {
-        let tokens = crate::syntax::class::generate_root_trait(false);
-        let file: syn::File =
-            syn::parse2(tokens).expect("the root-support block must parse as a Rust file");
-        let measured = prettyplease::unparse(&file).len() as i64;
-
-        // +-10% of the recorded constant.
-        let tolerance = crate::normalized::ROOT_SUPPORT_COST / 10;
-        assert!(
-            (measured - crate::normalized::ROOT_SUPPORT_COST).abs() <= tolerance,
-            "the emitted root-support block is {measured} bytes but ROOT_SUPPORT_COST is \
-             {} (tolerance +-{tolerance}). The block changed: re-measure the formatted emission \
-             of `syntax::class::generate_root_trait` and update ROOT_SUPPORT_COST in normalized.rs.",
-            crate::normalized::ROOT_SUPPORT_COST,
-        );
     }
 
     #[test]

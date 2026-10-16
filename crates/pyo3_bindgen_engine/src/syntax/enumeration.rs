@@ -721,13 +721,13 @@ impl PyEnum {
             impl #enum_ident {
                 #alias_consts
 
-                pub fn as_py_name(self) -> &'static str {
+                pub fn as_py_name(self) -> &'static ::core::primitive::str {
                     match self {
                         #name_match_arms
                     }
                 }
 
-                pub fn from_py_name(name: &str) -> ::pyo3::PyResult<Self> {
+                pub fn from_py_name(name: &::core::primitive::str) -> ::pyo3::PyResult<Self> {
                     match name {
                         #from_name_match_arms
                         _ => ::std::result::Result::Err(::pyo3::exceptions::PyValueError::new_err(
@@ -955,7 +955,7 @@ impl PyEnum {
 
         Ok(quote::quote! {
             #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-            pub struct #enum_ident(u64);
+            pub struct #enum_ident(::core::primitive::u64);
 
             #[automatically_derived]
             impl #enum_ident {
@@ -963,17 +963,17 @@ impl PyEnum {
                 #alias_consts
 
                 #[doc = #value_doc]
-                pub const fn value(self) -> u64 {
+                pub const fn value(self) -> ::core::primitive::u64 {
                     self.0
                 }
 
                 #[doc = #contains_doc]
-                pub const fn contains(self, other: #enum_ident) -> bool {
+                pub const fn contains(self, other: #enum_ident) -> ::core::primitive::bool {
                     self.0 & other.0 == other.0
                 }
 
                 #[doc = #is_empty_doc]
-                pub const fn is_empty(self) -> bool {
+                pub const fn is_empty(self) -> ::core::primitive::bool {
                     self.0 == 0
                 }
 
@@ -1015,6 +1015,27 @@ impl PyEnum {
             }
 
             #[automatically_derived]
+            impl ::core::ops::BitOrAssign for #enum_ident {
+                fn bitor_assign(&mut self, rhs: Self) {
+                    self.0 |= rhs.0;
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::BitAndAssign for #enum_ident {
+                fn bitand_assign(&mut self, rhs: Self) {
+                    self.0 &= rhs.0;
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::BitXorAssign for #enum_ident {
+                fn bitxor_assign(&mut self, rhs: Self) {
+                    self.0 ^= rhs.0;
+                }
+            }
+
+            #[automatically_derived]
             impl<'py> ::pyo3::FromPyObject<'_, 'py> for #enum_ident {
                 type Error = ::pyo3::PyErr;
 
@@ -1037,7 +1058,9 @@ impl PyEnum {
                         obj.as_any(),
                         ::pyo3::intern!(py, "value"),
                     )?;
-                    let value = ::pyo3::types::PyAnyMethods::extract::<u64>(&value_attr)?;
+                    let value = ::pyo3::types::PyAnyMethods::extract::<::core::primitive::u64>(
+                        &value_attr,
+                    )?;
                     ::std::result::Result::Ok(Self(value))
                 }
             }

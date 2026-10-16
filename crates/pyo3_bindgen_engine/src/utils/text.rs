@@ -1,24 +1,3 @@
-/// Byte length of `docstring` after [`format_docstring`] -- the size it actually occupies
-/// once emitted (whitespace / backtick / tilde runs collapsed).
-pub fn formatted_docstring_len(docstring: &str) -> usize {
-    let mut formatted = docstring.to_owned();
-    format_docstring(&mut formatted);
-    formatted.len()
-}
-
-/// Emitted byte length of an optional member docstring under `cfg`: the
-/// [`formatted_docstring_len`] when documentation generation is enabled, else `0` (the flat
-/// model omits the `#[doc]` entirely). The deduplication cost model must weigh the bytes
-/// actually emitted -- not the raw introspected docstring -- or it would over-credit the
-/// saving from dropping a documented member and could *enlarge* a docstring-heavy or
-/// docs-disabled build instead of shrinking it.
-pub fn emitted_docstring_len(cfg: &crate::Config, docstring: Option<&str>) -> i64 {
-    if !cfg.generate_docs {
-        return 0;
-    }
-    docstring.map_or(0, |doc| formatted_docstring_len(doc) as i64)
-}
-
 /// Sanitize and format the given docstring.
 pub fn format_docstring(docstring: &mut String) {
     // Remove leading and trailing whitespace for each line

@@ -301,7 +301,10 @@ fn imported_enum_alias_annotations_survive_capture_only_with_alias_identity_opt_
         "{source}"
     );
     assert!(source.contains("HashSet<PublicMode>"), "{source}");
-    assert!(source.contains("HashMap<PublicMode, i64>"), "{source}");
+    assert!(
+        source.contains("HashMap<PublicMode, ::core::primitive::i64>"),
+        "{source}"
+    );
 
     let without_alias_identity = capture_imported_alias(enum_options());
     let runtime = without_alias_identity

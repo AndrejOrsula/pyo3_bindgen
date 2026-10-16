@@ -13,6 +13,7 @@ use crate::{
 };
 use itertools::Itertools;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeMap;
 
 /// The source kind that has already crossed its acquisition and validation boundary.
 ///
@@ -538,13 +539,6 @@ pub(crate) fn required_live_parent_paths(modules: &[Module]) -> Vec<Path> {
     paths
 }
 
-/// The fixed generation-global cost charged by the adaptive live hierarchy decision.
-///
-/// The root trait, marker trait, and dotted-path resolver are emitted once whenever at least one
-/// live inheritance component is deduplicated. Keep the measured cost with the normalization
-/// policy that owns the decision rather than with the orchestration layer.
-pub(crate) const ROOT_SUPPORT_COST: i64 = 4322;
-
 /// Inputs crossing from source acquisition into the private normalization phase.
 ///
 /// The input owns ordinary Rust model values and report facts only. Interpreter handles, wire
@@ -560,15 +554,16 @@ pub(crate) struct NormalizationInput {
     pub(crate) live_parents: Vec<Module>,
 }
 
-/// One immutable normalized candidate. Planning and emission borrow this result but cannot mutate
-/// the graph or change the candidate's configuration.
+/// The single immutable result of normalization. Planning and emission borrow this result but
+/// cannot mutate the graph or change its configuration.
 #[derive(Debug)]
-pub(crate) struct NormalizedCandidate {
+pub(crate) struct Normalized {
     graph: NormalizedGraph,
     config: Config,
+    model: &'static str,
 }
 
-impl NormalizedCandidate {
+impl Normalized {
     pub(crate) const fn graph(&self) -> &NormalizedGraph {
         &self.graph
     }
@@ -576,44 +571,20 @@ impl NormalizedCandidate {
     pub(crate) const fn config(&self) -> &Config {
         &self.config
     }
-}
 
-/// Immutable results of one normalization pass.
-///
-/// Live generation may return the adaptive deduplicated candidate and its preserved historical
-/// flat candidate. External IR and live runs without an eligible deduplication pass return only
-/// the primary candidate. Planning is deliberately downstream so a planning/emission failure in
-/// either live candidate can still be handled by the adaptive selector.
-#[derive(Debug)]
-pub(crate) struct NormalizedCandidates {
-    primary: NormalizedCandidate,
-    flat: Option<NormalizedCandidate>,
-    module_tree_clones: usize,
-}
-
-impl NormalizedCandidates {
-    pub(crate) const fn primary(&self) -> &NormalizedCandidate {
-        &self.primary
-    }
-
-    pub(crate) const fn flat(&self) -> Option<&NormalizedCandidate> {
-        self.flat.as_ref()
-    }
-
-    /// Exact number of full module-tree clones performed to preserve adaptive candidates.
-    pub(crate) const fn module_tree_clones(&self) -> usize {
-        self.module_tree_clones
+    pub(crate) const fn model(&self) -> &'static str {
+        self.model
     }
 }
 
-/// Canonicalize source-model inputs and construct the immutable adaptive candidates.
+/// Canonicalize source-model inputs and construct the immutable normalized graph.
 ///
 /// Live parents cross this boundary as ordinary acquired domain values, so normalization is a
 /// callback-free deterministic transform. External IR creates its synthetic parents locally.
 pub(crate) fn normalize(
     input: NormalizationInput,
     budget: &crate::resource::BudgetTracker,
-) -> Result<NormalizedCandidates> {
+) -> Result<Normalized> {
     let NormalizationInput {
         acquisition,
         config,
@@ -683,15 +654,6 @@ pub(crate) fn normalize(
         acquisition
     };
 
-    // Preserve the canonical flat model before the adaptive live pass mutates class hierarchies.
-    // The exact formatted bytes are still compared downstream after both candidates are planned
-    // and emitted.
-    let preserve_flat = source == SourceKind::Live
-        && config.deduplicate_inherited_members
-        && config.generate_classes;
-    let flat_modules = preserve_flat.then(|| modules.clone());
-    let module_tree_clones = usize::from(preserve_flat);
-
     let mut primary_modules = modules;
     if source == SourceKind::ExternalIr {
         expand_ir_base_closures(&mut primary_modules)?;
@@ -702,43 +664,24 @@ pub(crate) fn normalize(
     let used_live_dedup =
         source == SourceKind::Live && has_any_dedup_participant(&primary_modules, &config);
     let primary_graph = build_graph(
-        acquisition.clone(),
+        acquisition,
         primary_modules,
-        input_hashes.clone(),
-        dependency_diagnostics.clone(),
+        input_hashes,
+        dependency_diagnostics,
         budget,
     )?;
-    let primary = NormalizedCandidate {
-        graph: primary_graph,
-        config: config.clone(),
-    };
-
-    let flat = if used_live_dedup {
-        let mut flat_config = config;
-        flat_config.deduplicate_inherited_members = false;
-        let flat_modules = flat_modules.ok_or_else(|| {
-            crate::PyBindgenError::CodegenError(
-                "live deduplication selected without a preserved flat candidate".to_owned(),
-            )
-        })?;
-        Some(NormalizedCandidate {
-            graph: build_graph(
-                acquisition,
-                flat_modules,
-                input_hashes,
-                dependency_diagnostics,
-                budget,
-            )?,
-            config: flat_config,
-        })
+    let model = if used_live_dedup {
+        "deduplicated"
+    } else if source == SourceKind::Live && !config.deduplicate_inherited_members {
+        "flat"
     } else {
-        None
+        "single"
     };
 
-    Ok(NormalizedCandidates {
-        primary,
-        flat,
-        module_tree_clones,
+    Ok(Normalized {
+        graph: primary_graph,
+        config,
+        model,
     })
 }
 
@@ -1061,83 +1004,42 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
         }
     }
     collect_direct(modules, &mut direct);
-
-    fn merge(mut sequences: Vec<Vec<Path>>, class: &Path) -> Result<Vec<Path>> {
-        let mut result = Vec::new();
-        loop {
-            sequences.retain(|sequence| !sequence.is_empty());
-            if sequences.is_empty() {
-                return Ok(result);
-            }
-            let head = sequences
-                .iter()
-                .map(|sequence| &sequence[0])
-                .find(|candidate| {
-                    !sequences
-                        .iter()
-                        .any(|sequence| sequence[1..].contains(candidate))
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    crate::PyBindgenError::CodegenError(format!(
-                        "class hierarchy for '{class}' has no consistent Python C3 method resolution order"
-                    ))
-                })?;
-            for sequence in &mut sequences {
-                if sequence.first() == Some(&head) {
-                    sequence.remove(0);
-                }
-            }
-            result.push(head);
-        }
+    let mut path_by_string = BTreeMap::new();
+    let mut direct_by_string = BTreeMap::new();
+    for (class, bases) in direct {
+        let class_string = class.to_py();
+        path_by_string.insert(class_string.clone(), class);
+        direct_by_string.insert(class_string, bases.iter().map(Path::to_py).collect());
     }
-
-    fn linearize_all(direct: &HashMap<Path, Vec<Path>>) -> Result<HashMap<Path, Vec<Path>>> {
-        let mut memo: HashMap<Path, Vec<Path>> = HashMap::default();
-        for root in direct.keys() {
-            if memo.contains_key(root) {
-                continue;
-            }
-            let mut stack = vec![(root.clone(), false)];
-            while let Some((class, expanded)) = stack.pop() {
-                if memo.contains_key(&class) {
-                    continue;
-                }
-                let bases = direct.get(&class).cloned().unwrap_or_default();
-                if !expanded {
-                    stack.push((class, true));
-                    for base in bases.iter().rev() {
-                        if !memo.contains_key(base) {
-                            stack.push((base.clone(), false));
-                        }
-                    }
-                    continue;
-                }
-                let mut sequences = bases
-                    .iter()
-                    .map(|base| {
-                        memo.get(base).cloned().ok_or_else(|| {
-                            crate::PyBindgenError::CodegenError(format!(
-                                "base '{base}' of class '{class}' was not linearized"
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if !bases.is_empty() {
-                    sequences.push(bases);
-                }
-                let mut mro = vec![class.clone()];
-                mro.extend(merge(sequences, &class)?);
-                memo.insert(class, mro);
+    let memo = crate::hierarchy::c3_linearizations(&direct_by_string, None).map_err(|error| {
+        use crate::hierarchy::C3Error;
+        match error {
+            C3Error::Inconsistent { class } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' has no consistent Python C3 method resolution order"
+            )),
+            C3Error::Cycle { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' contains an inheritance cycle through '{base}'"
+            )),
+            C3Error::DuplicateBase { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' lists base '{base}' more than once"
+            )),
+            C3Error::MissingBase { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "base '{base}' of class '{class}' was not found in the class graph"
+            )),
+            C3Error::WorkLimitExceeded { .. } | C3Error::RetainedBytesLimitExceeded { .. } => {
+                unreachable!("unlimited C3 computation cannot exceed a configured limit")
             }
         }
-        Ok(memo)
-    }
+    })?;
 
-    fn apply(modules: &mut [Module], memo: &HashMap<Path, Vec<Path>>) -> Result<()> {
+    fn apply(
+        modules: &mut [Module],
+        memo: &BTreeMap<String, Vec<String>>,
+        path_by_string: &BTreeMap<String, Path>,
+    ) -> Result<()> {
         for module in modules.iter_mut() {
             for class in module.classes.iter_mut() {
-                let mut mro = memo.get(&class.name).cloned().ok_or_else(|| {
+                let mut mro = memo.get(&class.name.to_py()).cloned().ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
                         "class '{}' has no computed method resolution order",
                         class.name
@@ -1146,19 +1048,28 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
                 if !mro.is_empty() {
                     mro.remove(0);
                 }
-                class.base_classes = mro;
+                class.base_classes = mro
+                    .iter()
+                    .map(|path| {
+                        path_by_string.get(path).cloned().ok_or_else(|| {
+                            crate::PyBindgenError::CodegenError(format!(
+                                "base '{path}' is missing from the canonical class graph"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
             }
-            apply(&mut module.submodules, memo)?;
+            apply(&mut module.submodules, memo, path_by_string)?;
         }
         Ok(())
     }
 
-    let memo = linearize_all(&direct)?;
-    apply(modules, &memo)
+    apply(modules, &memo, &path_by_string)
 }
 
-/// Reconcile live captured hierarchies with the generated class set and decide which connected
-/// inheritance components can use the compact object model without increasing output size.
+/// Reconcile live captured hierarchies with the generated class set. Every connected component
+/// with an emitted base edge uses the object model so each descendant retains its ancestor trait
+/// bounds, independent of estimated output savings.
 fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
     let mut class_paths: HashSet<Path> = HashSet::default();
     fn collect(modules: &[Module], traverse_submodules: bool, out: &mut HashSet<Path>) {
@@ -1182,9 +1093,6 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
 
     struct ClassStat {
         path: Path,
-        saving: i64,
-        own: usize,
-        ancestors: usize,
         bases: Vec<Path>,
     }
     let mut stats = Vec::<ClassStat>::new();
@@ -1196,15 +1104,18 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
     ) {
         for module in modules.iter_mut() {
             for class in module.classes.iter_mut() {
-                let (dropped_units, saving) =
-                    class.filter_bases_report_droppable(class_paths, config);
-                stats.push(ClassStat {
-                    path: class.name.clone(),
-                    saving,
-                    own: class.forwarder_units() - dropped_units,
-                    ancestors: class.ancestor_count(),
-                    bases: class.base_class_paths().to_vec(),
-                });
+                if crate::syntax::naming::rust_ident(
+                    class.name.name(),
+                    crate::syntax::naming::SymbolKind::Class,
+                )
+                .is_some()
+                {
+                    class.filter_bases(class_paths);
+                    stats.push(ClassStat {
+                        path: class.name.clone(),
+                        bases: class.base_class_paths().to_vec(),
+                    });
+                }
             }
             if config.traverse_submodules {
                 gather(&mut module.submodules, class_paths, config, stats);
@@ -1264,37 +1175,21 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
         .map(|index| find(&mut parent, index))
         .collect();
 
-    let mut totals: HashMap<usize, (i64, usize, usize, usize)> = HashMap::default();
-    for (index, stat) in stats.iter().enumerate() {
-        let entry = totals.entry(roots[index]).or_default();
-        entry.0 += stat.saving;
-        entry.1 += stat.own;
-        entry.2 += stat.ancestors;
-        entry.3 += 1;
-    }
-
-    const COST_PER_OWN: i64 = 140;
-    const COST_PER_ANCESTOR: i64 = 415;
-    const COST_PER_CLASS: i64 = 30;
-    let component_net: HashMap<usize, i64> = totals
+    let required_components: HashSet<usize> = stats
         .iter()
-        .map(|(&root, &(saving, own, ancestors, count))| {
-            let cost = COST_PER_OWN * own as i64
-                + COST_PER_ANCESTOR * ancestors as i64
-                + COST_PER_CLASS * count as i64;
-            (root, saving - cost)
-        })
-        .collect();
-    let total_beneficial: i64 = component_net.values().copied().filter(|net| *net > 0).sum();
-    let enable_dedup = total_beneficial > ROOT_SUPPORT_COST;
-    let dedup_component: HashMap<usize, bool> = component_net
-        .iter()
-        .map(|(&root, &net)| (root, enable_dedup && net > 0))
+        .enumerate()
+        .filter(|(_, stat)| !stat.bases.is_empty())
+        .map(|(index, _)| roots[index])
         .collect();
     let decision: HashMap<Path, bool> = stats
         .iter()
         .enumerate()
-        .map(|(index, stat)| (stat.path.clone(), dedup_component[&roots[index]]))
+        .map(|(index, stat)| {
+            (
+                stat.path.clone(),
+                required_components.contains(&roots[index]),
+            )
+        })
         .collect();
 
     fn apply(

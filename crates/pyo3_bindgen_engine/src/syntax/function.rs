@@ -173,26 +173,6 @@ impl Function {
         }
     }
 
-    /// Rough byte size this method contributes when re-emitted as a trait method under the
-    /// flat model: a fixed base for the signature and body plus its docstring, which
-    /// dominates the variance (a documented method is many times larger than a trivial
-    /// one). The deduplication cost model sums this over the members a subclass would
-    /// otherwise redeclare, so a hierarchy of heavily-documented methods correctly reads
-    /// as a large saving while a handful of trivial accessors does not.
-    pub(crate) fn estimated_flat_size(&self, cfg: &Config) -> i64 {
-        // A method emits nothing under the flat model when class-method generation is
-        // disabled, so deduplicating it saves nothing.
-        if !cfg.generate_functions {
-            return 0;
-        }
-        const BASE: i64 = 200;
-        // Each parameter widens the signature and adds body preprocessing (tuple/dict
-        // packing) -- material for wide APIs like `argparse`'s `add_argument`.
-        const PER_PARAM: i64 = 90;
-        BASE + PER_PARAM * self.parameters.len() as i64
-            + crate::utils::text::emitted_docstring_len(cfg, self.docstring.as_deref())
-    }
-
     fn unwrap_overload_declaration<'py>(
         py: pyo3::Python<'py>,
         declaration: &pyo3::Bound<'py, pyo3::types::PyAny>,
@@ -374,6 +354,20 @@ impl Function {
 
         let inspect = crate::runtime_sentinels::inspect_module(py)?;
         let signature_chain = Self::signature_annotation_chain(&inspect, function, false);
+        facts.record_callable_annotation_scope(
+            name.to_py(),
+            signature_chain
+                .as_deref()
+                .and_then(Self::signature_annotation_scope),
+            facts
+                .nested_classes_enabled()
+                .then(|| {
+                    signature_chain
+                        .as_deref()
+                        .and_then(Self::signature_annotation_owner)
+                })
+                .flatten(),
+        );
 
         // Method kind is descriptor metadata, independent of whether Python can expose a
         // call signature. Resolve it first so a signature-less C descriptor still emits
@@ -546,18 +540,8 @@ impl Function {
                         let source_path = name.to_py();
                         let annotation_module = signature_chain
                             .as_deref()
-                            .and_then(Self::signature_annotation_globals);
-                        let annotation_module = if let Some(globals) = annotation_module {
-                            match globals.get_item(pyo3::intern!(py, "__name__"))? {
-                                Some(module_name) => {
-                                    let module_name = module_name.extract::<String>()?;
-                                    Some(Path::from_live_module(&module_name)?.to_py())
-                                }
-                                None => None,
-                            }
-                        } else {
-                            None
-                        };
+                            .and_then(Self::signature_annotation_scope)
+                            .map(|module| module.to_py());
                         let source_module = annotation_module.unwrap_or_else(|| match &typ {
                             FunctionType::Method { class_path, .. } => {
                                 class_path.to_py().rsplit_once('.').map_or_else(
@@ -1507,6 +1491,44 @@ impl Function {
         signature_chain: &[Bound<'py, pyo3::types::PyAny>],
     ) -> Option<Bound<'py, PyDict>> {
         signature_chain.last().and_then(Self::callable_globals)
+    }
+
+    pub(crate) fn signature_annotation_scope(
+        signature_chain: &[Bound<'_, pyo3::types::PyAny>],
+    ) -> Option<Path> {
+        let globals = Self::signature_annotation_globals(signature_chain)?;
+        let module_name = globals
+            .get_item(pyo3::intern!(globals.py(), "__name__"))
+            .ok()??
+            .extract::<String>()
+            .ok()?;
+        Path::from_live_module(&module_name).ok()
+    }
+
+    /// Class whose trusted terminal callable declares the annotation namespace.
+    /// Module callables and local functions do not produce a class owner.
+    pub(crate) fn signature_annotation_owner(
+        signature_chain: &[Bound<'_, pyo3::types::PyAny>],
+    ) -> Option<Path> {
+        let callable = signature_chain.last()?;
+        let qualname = callable
+            .getattr(pyo3::intern!(callable.py(), "__qualname__"))
+            .ok()?
+            .extract::<String>()
+            .ok()?;
+        if qualname.contains("<locals>") {
+            return None;
+        }
+        let (class_name, _) = qualname.rsplit_once('.')?;
+        let globals = Self::signature_annotation_globals(signature_chain)?;
+        let module_name = globals
+            .get_item(pyo3::intern!(globals.py(), "__name__"))
+            .ok()??
+            .extract::<String>()
+            .ok()?;
+        let module = Path::from_live_module(&module_name).ok()?;
+        let class_path = Path::from_live_module(class_name).ok()?;
+        Some(module.concat(&class_path))
     }
 
     /// Whether calling the callable, or an ordinary wrapper in its `__wrapped__`
@@ -3158,6 +3180,17 @@ impl Function {
         } else {
             return_annotation.into_rs_owned_observed(local_types)
         };
+        let sized_receiver = matches!(
+            self.typ,
+            FunctionType::Method {
+                typ: MethodType::InstanceMethod | MethodType::Callable,
+                ..
+            }
+        ) && param_types
+            .iter()
+            .any(super::common::function_definition::lowered_type_is_impl_trait);
+        let receiver_bound =
+            sized_receiver.then(|| quote::quote!(where Self: ::core::marker::Sized));
         let fn_contract = match &self.typ {
             FunctionType::Method {
                 typ: MethodType::InstanceMethod,
@@ -3168,7 +3201,7 @@ impl Function {
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                         #(#param_idents: #param_types),*
-                    ) -> ::pyo3::PyResult<#return_type>
+                    ) -> ::pyo3::PyResult<#return_type> #receiver_bound
                 }
             }
             FunctionType::Method {
@@ -3181,7 +3214,7 @@ impl Function {
                         &self,
                         py: ::pyo3::marker::Python<'py>,
                         #(#param_idents: #param_types),*
-                    ) -> ::pyo3::PyResult<#return_type>
+                    ) -> ::pyo3::PyResult<#return_type> #receiver_bound
                 }
             }
             FunctionType::Method {
@@ -3304,7 +3337,7 @@ impl Function {
                 let n_args_fixed = positional_args_idents.len();
                 quote::quote! {
                     {
-                        let mut __internal__args = Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
+                        let mut __internal__args = ::std::vec::Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
                         __internal__args.extend([#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*]);
                         __internal__args.extend(::pyo3::types::PyTupleMethods::iter(#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
                         ::pyo3::types::PyTuple::new(
@@ -3408,7 +3441,7 @@ impl Function {
         {
             if has_keyword_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher, #positional_args, Some(&#keyword_args))
+                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher, #positional_args, ::core::option::Option::Some(&#keyword_args))
                 }
             } else if has_positional_args {
                 quote::quote! {
@@ -3423,7 +3456,7 @@ impl Function {
             let method_name = self.name.name().as_py();
             if has_keyword_args {
                 quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args, Some(&#keyword_args))
+                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args, ::core::option::Option::Some(&#keyword_args))
                 }
             } else if has_positional_args {
                 quote::quote! {

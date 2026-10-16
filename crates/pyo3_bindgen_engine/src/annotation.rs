@@ -1,9 +1,42 @@
-//! Python-free observations retained independently of the legacy generation model.
+//! Acquisition observations retained independently of the legacy generation model.
 //!
-//! These values describe acquisition, not a second type resolver. They never participate
-//! in imported-module serialization, model equality, or adaptive byte selection.
+//! Parsed values describe acquisition, not a second type resolver. An operation-local
+//! strong Python reference may pin a live type solely to compare identity across separately
+//! acquired roots; it is cleared after graph reconciliation and never reread for metadata.
+//! Neither it nor its comparison result enters imported-module serialization, model equality,
+//! or adaptive byte selection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct LiveTypeIdentity(Arc<pyo3::Py<pyo3::types::PyAny>>);
+
+impl std::fmt::Debug for LiveTypeIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LiveTypeIdentity")
+    }
+}
+
+impl PartialEq for LiveTypeIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+    }
+}
+
+impl Eq for LiveTypeIdentity {}
+
+impl PartialOrd for LiveTypeIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LiveTypeIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.0.as_ptr() as usize).cmp(&(other.0.as_ptr() as usize))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(crate) enum CallableKind {
@@ -101,6 +134,41 @@ pub(crate) enum AnnotationObservation {
 pub(crate) enum AsyncRole {
     Callable,
     Getter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PropertyAccessor {
+    Getter,
+    Setter,
+}
+
+/// Annotation-scope fact retained from trusted live signature inspection.
+///
+/// Missing facts are represented by the surrounding `Option`; `Unproven` means
+/// inspection found a signature but could not authorize its globals as a namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RetainedAnnotationScope {
+    Unproven,
+    Module(crate::planning::Path),
+}
+
+impl RetainedAnnotationScope {
+    fn from_scope(scope: Option<crate::planning::Path>) -> Self {
+        scope.map_or(Self::Unproven, Self::Module)
+    }
+
+    pub(crate) fn module(&self) -> Option<&crate::planning::Path> {
+        match self {
+            Self::Unproven => None,
+            Self::Module(path) => Some(path),
+        }
+    }
+
+    pub(crate) fn module_or_builtins(&self) -> crate::planning::Path {
+        self.module()
+            .cloned()
+            .unwrap_or_else(|| crate::planning::Path::from_py("builtins"))
+    }
 }
 
 /// Opt-in facts for one recognized async callable. Kept out of legacy model identity.
@@ -288,6 +356,22 @@ pub(crate) struct AnnotationFacts {
     capture: Option<CaptureFacts>,
     #[serde(skip)]
     selection: Option<crate::selection::acquisition::LiveSelectionFacts>,
+    /// Canonical class paths observed on distinct live Python type objects. These
+    /// operation-local facts prevent another acquired root from resolving a hidden
+    /// object to an emitted class that only shares its path.
+    #[serde(skip)]
+    ambiguous_live_paths: BTreeSet<crate::planning::Path>,
+    /// Per-observed-class identity contributions. Recovery transfers only the retained
+    /// class contribution, so discarded child siblings cannot poison the graph-wide
+    /// collision set. Strong references never enter the model or serialized facts.
+    #[serde(skip)]
+    live_class_identities: BTreeMap<
+        crate::planning::Path,
+        BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
+    >,
+    /// Incremental union across observer contributions; only recovery removals rebuild it.
+    #[serde(skip)]
+    live_identity_index: BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
     member_owners: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_callables")]
     callables: BTreeMap<CallableKey, CallableObservations>,
@@ -317,6 +401,16 @@ pub(crate) struct AnnotationFacts {
     /// Opt-in async facts never enter the serialized legacy model.
     #[serde(skip)]
     async_callables: BTreeMap<(String, AsyncRole), AsyncCallableFact>,
+    /// Trusted signature globals used for live annotation lowering. Observation only.
+    #[serde(skip)]
+    callable_annotation_scopes: BTreeMap<String, RetainedAnnotationScope>,
+    #[serde(skip)]
+    callable_annotation_owners: BTreeMap<String, Option<crate::planning::Path>>,
+    /// Getter and setter signatures can come from different declaring modules.
+    #[serde(skip)]
+    property_annotation_scopes: BTreeMap<(String, PropertyAccessor), RetainedAnnotationScope>,
+    #[serde(skip)]
+    property_annotation_owners: BTreeMap<(String, PropertyAccessor), Option<crate::planning::Path>>,
     #[serde(skip)]
     async_normalization: bool,
     /// Whether async dependency edges use canonical identities for imported enums.
@@ -326,6 +420,11 @@ pub(crate) struct AnnotationFacts {
     #[serde(skip)]
     nested_classes_enabled: bool,
     class_fields: BTreeMap<String, ClassFieldObservation>,
+    /// Actual `__module__` observed on the MRO class that declared each field.
+    /// Canonical class paths flatten module and qualified-name components, so this
+    /// sidecar cannot be reconstructed reliably from `ClassFieldObservation`.
+    #[serde(skip)]
+    class_field_modules: BTreeMap<String, RetainedAnnotationScope>,
     class_failures: BTreeMap<String, Vec<ClassAnnotationFailure>>,
     type_declarations: BTreeMap<String, TypeDeclaration>,
 }
@@ -889,7 +988,7 @@ impl AnnotationFacts {
     }
 
     pub(crate) const fn captures_ownership(&self) -> bool {
-        self.capture_ownership
+        self.capture_ownership || self.nested_classes_enabled
     }
 
     pub(crate) fn new_scope(&self) -> Self {
@@ -923,8 +1022,208 @@ impl AnnotationFacts {
         }
     }
 
+    pub(crate) fn record_live_class_identity(
+        &mut self,
+        observer: crate::planning::Path,
+        path: crate::planning::Path,
+        typ: &pyo3::Bound<'_, pyo3::types::PyAny>,
+    ) {
+        let identity = LiveTypeIdentity(Arc::new(typ.clone().unbind()));
+        let is_new = {
+            let identities = self
+                .live_class_identities
+                .entry(observer)
+                .or_default()
+                .entry(path.clone())
+                .or_default();
+            identities.insert(identity.clone())
+        };
+        if is_new {
+            self.index_live_identity(path, identity);
+        }
+    }
+
+    fn index_live_identity(&mut self, path: crate::planning::Path, identity: LiveTypeIdentity) {
+        let identities = self.live_identity_index.entry(path.clone()).or_default();
+        identities.insert(identity);
+        if identities.len() > 1 {
+            self.ambiguous_live_paths.insert(path);
+        }
+    }
+
+    fn merge_live_class_evidence(
+        &mut self,
+        observer: crate::planning::Path,
+        evidence: BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
+    ) {
+        for (path, identities) in evidence {
+            for identity in identities {
+                let is_new = {
+                    let retained = self
+                        .live_class_identities
+                        .entry(observer.clone())
+                        .or_default()
+                        .entry(path.clone())
+                        .or_default();
+                    retained.insert(identity.clone())
+                };
+                if is_new {
+                    self.index_live_identity(path.clone(), identity);
+                }
+            }
+        }
+    }
+
+    fn rebuild_live_identity_index(&mut self) {
+        self.ambiguous_live_paths.clear();
+        self.live_identity_index.clear();
+        let entries = self
+            .live_class_identities
+            .values()
+            .flat_map(|evidence| {
+                evidence.iter().flat_map(|(path, identities)| {
+                    identities
+                        .iter()
+                        .cloned()
+                        .map(|identity| (path.clone(), identity))
+                })
+            })
+            .collect::<Vec<_>>();
+        for (path, identity) in entries {
+            self.index_live_identity(path, identity);
+        }
+    }
+
+    fn transfer_live_class_evidence(&mut self, source: &mut Self, original: &str, target: &str) {
+        if let Some(evidence) = source
+            .live_class_identities
+            .remove(&crate::planning::Path::from_py(original))
+        {
+            self.merge_live_class_evidence(crate::planning::Path::from_py(target), evidence);
+            source.rebuild_live_identity_index();
+        }
+    }
+
+    pub(crate) fn ambiguous_live_paths(&self) -> &BTreeSet<crate::planning::Path> {
+        &self.ambiguous_live_paths
+    }
+
+    pub(crate) fn clear_live_class_identities(&mut self) {
+        self.live_class_identities.clear();
+        self.live_identity_index.clear();
+    }
+
+    pub(crate) fn sanitize_ambiguous_live_sidecars(&mut self) {
+        let ambiguous = &self.ambiguous_live_paths;
+        self.member_owners.retain(|_, owner| {
+            let Some((owner_class, _)) = owner.rsplit_once('.') else {
+                return true;
+            };
+            !ambiguous.contains(&crate::planning::Path::from_py(owner_class))
+        });
+        for owner in self.callable_annotation_owners.values_mut() {
+            if owner.as_ref().is_some_and(|path| ambiguous.contains(path)) {
+                *owner = None;
+            }
+        }
+        for owner in self.property_annotation_owners.values_mut() {
+            if owner.as_ref().is_some_and(|path| ambiguous.contains(path)) {
+                *owner = None;
+            }
+        }
+        if let Some(selection) = self.selection.as_mut() {
+            let mut incomplete = Vec::new();
+            for (class, hierarchy) in &mut selection.hierarchies {
+                let mut affected = ambiguous.contains(class);
+                hierarchy.direct_bases.retain(|path| {
+                    if ambiguous.contains(path) {
+                        affected = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                hierarchy.mro.retain(|path| {
+                    if ambiguous.contains(path) {
+                        affected = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                hierarchy.owners.retain(|_, path| {
+                    if ambiguous.contains(path) {
+                        affected = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if affected {
+                    incomplete.push(class.clone());
+                }
+            }
+            for class in incomplete {
+                selection.mark_hierarchy_incomplete(class);
+            }
+        }
+    }
+
     pub(crate) fn member_owner(&self, path: &str) -> Option<&str> {
         self.member_owners.get(path).map(String::as_str)
+    }
+
+    pub(crate) fn record_callable_annotation_scope(
+        &mut self,
+        path: String,
+        scope: Option<crate::planning::Path>,
+        owner: Option<crate::planning::Path>,
+    ) {
+        self.callable_annotation_scopes
+            .insert(path.clone(), RetainedAnnotationScope::from_scope(scope));
+        self.callable_annotation_owners.insert(path, owner);
+    }
+
+    pub(crate) fn callable_annotation_scope(&self, path: &str) -> Option<&RetainedAnnotationScope> {
+        self.callable_annotation_scopes.get(path)
+    }
+
+    pub(crate) fn callable_annotation_owner(&self, path: &str) -> Option<&crate::planning::Path> {
+        self.callable_annotation_owners
+            .get(path)
+            .and_then(Option::as_ref)
+    }
+
+    pub(crate) fn record_property_annotation_scope(
+        &mut self,
+        path: String,
+        accessor: PropertyAccessor,
+        scope: Option<crate::planning::Path>,
+        owner: Option<crate::planning::Path>,
+    ) {
+        let key = (path, accessor);
+        self.property_annotation_scopes
+            .insert(key.clone(), RetainedAnnotationScope::from_scope(scope));
+        self.property_annotation_owners.insert(key, owner);
+    }
+
+    pub(crate) fn property_annotation_scope(
+        &self,
+        path: &str,
+        accessor: PropertyAccessor,
+    ) -> Option<&RetainedAnnotationScope> {
+        self.property_annotation_scopes
+            .get(&(path.to_owned(), accessor))
+    }
+
+    pub(crate) fn property_annotation_owner(
+        &self,
+        path: &str,
+        accessor: PropertyAccessor,
+    ) -> Option<&crate::planning::Path> {
+        self.property_annotation_owners
+            .get(&(path.to_owned(), accessor))
+            .and_then(Option::as_ref)
     }
 
     pub(crate) fn get_callable(
@@ -1150,6 +1449,18 @@ impl AnnotationFacts {
         self.type_declarations.get(path)
     }
 
+    pub(crate) fn verified_nested_annotation_owner(
+        &self,
+        path: &crate::planning::Path,
+    ) -> Option<crate::planning::Path> {
+        (self.nested_classes_enabled
+            && self
+                .type_declarations
+                .get(&path.to_py())
+                .is_some_and(|declaration| declaration.kind == TypeDeclarationKind::Nominal))
+        .then(|| path.clone())
+    }
+
     pub(crate) fn callable_count(&self) -> usize {
         self.callables.len()
     }
@@ -1170,16 +1481,28 @@ impl AnnotationFacts {
                 .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default)
                 .extend(other);
         }
+        for (observer, evidence) in other.live_class_identities {
+            self.merge_live_class_evidence(observer, evidence);
+        }
         self.member_owners.extend(other.member_owners);
         self.callables.extend(other.callables);
         self.properties.extend(other.properties);
         self.ir_properties.extend(other.ir_properties);
         self.ir_callables.extend(other.ir_callables);
         self.class_fields.extend(other.class_fields);
+        self.class_field_modules.extend(other.class_field_modules);
         self.class_failures.extend(other.class_failures);
         self.type_declarations.extend(other.type_declarations);
         self.overload_callables.extend(other.overload_callables);
         self.async_callables.extend(other.async_callables);
+        self.callable_annotation_scopes
+            .extend(other.callable_annotation_scopes);
+        self.callable_annotation_owners
+            .extend(other.callable_annotation_owners);
+        self.property_annotation_scopes
+            .extend(other.property_annotation_scopes);
+        self.property_annotation_owners
+            .extend(other.property_annotation_owners);
         self.async_normalization |= other.async_normalization;
         self.enum_alias_identity |= other.enum_alias_identity;
         self.overload_emission_groups
@@ -1206,21 +1529,51 @@ impl AnnotationFacts {
         self.class_fields.insert(path, observation);
     }
 
+    pub(crate) fn record_class_field_module(
+        &mut self,
+        path: String,
+        module: Option<crate::planning::Path>,
+    ) {
+        self.class_field_modules
+            .insert(path, RetainedAnnotationScope::from_scope(module));
+    }
+
+    pub(crate) fn class_field_module(&self, path: &str) -> Option<&RetainedAnnotationScope> {
+        self.class_field_modules.get(path)
+    }
+
     pub(crate) fn class_annotation_failure(
         &mut self,
         class: String,
         owner: String,
         issue: ClassAnnotationIssue,
     ) {
-        self.class_failures
-            .entry(class)
-            .or_default()
-            .push(ClassAnnotationFailure { owner, issue });
+        let failure = ClassAnnotationFailure { owner, issue };
+        let failures = self.class_failures.entry(class).or_default();
+        if issue != ClassAnnotationIssue::HierarchyUnavailable || !failures.contains(&failure) {
+            failures.push(failure);
+        }
     }
 
     pub(crate) fn recover_property(&mut self, source: &mut Self, original: &str, target: &str) {
         if let Some(observations) = source.properties.remove(original) {
             self.properties.insert(target.to_owned(), observations);
+            for accessor in [PropertyAccessor::Getter, PropertyAccessor::Setter] {
+                if let Some(scope) = source
+                    .property_annotation_scopes
+                    .remove(&(original.to_owned(), accessor))
+                {
+                    self.property_annotation_scopes
+                        .insert((target.to_owned(), accessor), scope);
+                }
+                if let Some(owner) = source
+                    .property_annotation_owners
+                    .remove(&(original.to_owned(), accessor))
+                {
+                    self.property_annotation_owners
+                        .insert((target.to_owned(), accessor), owner);
+                }
+            }
             self.recover_async_member(source, original, target, false);
             self.recover_capture(source, original, target, false);
             self.recover_selection(source, original, target, false);
@@ -1234,6 +1587,7 @@ impl AnnotationFacts {
         target: &str,
     ) {
         if let Some(declaration) = source.type_declarations.remove(original) {
+            self.transfer_live_class_evidence(source, original, target);
             self.type_declarations
                 .insert(target.to_owned(), declaration);
             self.recover_capture(source, original, target, false);
@@ -1244,6 +1598,7 @@ impl AnnotationFacts {
     /// Recovery changes the bound class name without rewriting legacy member paths.
     /// Key its observations by the new owner while retaining each acquired source path.
     pub(crate) fn recover_class(&mut self, source: &mut Self, original: &str, target: &str) {
+        self.transfer_live_class_evidence(source, original, target);
         let prefix = format!("{original}.");
         let callables = source
             .callables
@@ -1301,6 +1656,13 @@ impl AnnotationFacts {
             target,
         );
         transfer(
+            &mut source.class_field_modules,
+            &mut self.class_field_modules,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
             &mut source.class_failures,
             &mut self.class_failures,
             original,
@@ -1314,6 +1676,46 @@ impl AnnotationFacts {
             &prefix,
             target,
         );
+        transfer(
+            &mut source.callable_annotation_scopes,
+            &mut self.callable_annotation_scopes,
+            original,
+            &prefix,
+            target,
+        );
+        transfer(
+            &mut source.callable_annotation_owners,
+            &mut self.callable_annotation_owners,
+            original,
+            &prefix,
+            target,
+        );
+        let property_scope_keys = source
+            .property_annotation_scopes
+            .keys()
+            .filter(|(path, _)| path == original || path.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        for (path, accessor) in property_scope_keys {
+            if let Some(scope) = source
+                .property_annotation_scopes
+                .remove(&(path.clone(), accessor))
+            {
+                self.property_annotation_scopes.insert(
+                    (format!("{target}{}", &path[original.len()..]), accessor),
+                    scope,
+                );
+            }
+            if let Some(owner) = source
+                .property_annotation_owners
+                .remove(&(path.clone(), accessor))
+            {
+                self.property_annotation_owners.insert(
+                    (format!("{target}{}", &path[original.len()..]), accessor),
+                    owner,
+                );
+            }
+        }
         self.recover_capture(source, original, target, true);
         self.recover_selection(source, original, target, true);
         self.recover_async_member(source, original, target, true);
@@ -1338,6 +1740,14 @@ impl AnnotationFacts {
                 self.recover_selection(source, &original.path, &target_key.path, false);
                 self.callables.insert(target_key, observations);
             }
+        }
+        if let Some(scope) = source.callable_annotation_scopes.remove(original) {
+            self.callable_annotation_scopes
+                .insert(target.to_owned(), scope);
+        }
+        if let Some(owner) = source.callable_annotation_owners.remove(original) {
+            self.callable_annotation_owners
+                .insert(target.to_owned(), owner);
         }
         self.recover_async_member(source, original, target, false);
     }
@@ -1530,5 +1940,148 @@ mod selection_tests {
                 .enum_headers
                 .contains(&Path::from_py("pkg.bound.Mode"))
         );
+    }
+
+    #[test]
+    fn property_recovery_rebinds_each_accessor_scope_and_untrusted_state() {
+        let mut destination = AnnotationFacts::default();
+        let mut source = AnnotationFacts::default();
+        source.insert_property(
+            "pkg.sub.value".to_owned(),
+            PropertyObservations::new("pkg.sub.value".to_owned()),
+        );
+        source.record_property_annotation_scope(
+            "pkg.sub.value".to_owned(),
+            PropertyAccessor::Getter,
+            Some(Path::from_py("pkg.a")),
+            Some(Path::from_py("pkg.Owner")),
+        );
+        source.record_property_annotation_scope(
+            "pkg.sub.value".to_owned(),
+            PropertyAccessor::Setter,
+            None,
+            None,
+        );
+
+        destination.recover_property(&mut source, "pkg.sub.value", "pkg.value");
+
+        assert_eq!(
+            destination.property_annotation_scope("pkg.value", PropertyAccessor::Getter),
+            Some(&RetainedAnnotationScope::Module(Path::from_py("pkg.a")))
+        );
+        assert_eq!(
+            destination.property_annotation_scope("pkg.value", PropertyAccessor::Setter),
+            Some(&RetainedAnnotationScope::Unproven),
+            "a recorded untrusted scope must not become an absent scope"
+        );
+        assert_eq!(
+            destination
+                .property_annotation_owners
+                .get(&("pkg.value".to_owned(), PropertyAccessor::Getter)),
+            Some(&Some(Path::from_py("pkg.Owner"))),
+        );
+        assert_eq!(
+            destination
+                .property_annotation_owners
+                .get(&("pkg.value".to_owned(), PropertyAccessor::Setter)),
+            Some(&None),
+            "a recorded unproven owner must remain distinct from an absent accessor",
+        );
+        assert!(
+            source
+                .property_annotation_scope("pkg.sub.value", PropertyAccessor::Getter)
+                .is_none()
+        );
+        assert!(
+            source
+                .property_annotation_scope("pkg.sub.value", PropertyAccessor::Setter)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn class_recovery_rebinds_only_retained_field_module_facts() {
+        let mut destination = AnnotationFacts::default();
+        let mut source = AnnotationFacts::default();
+        source.record_class_field_module(
+            "pkg.shadowed.Widget.value".to_owned(),
+            Some(Path::from_py("pkg")),
+        );
+        source.record_class_field_module(
+            "pkg.shadowed.Other.value".to_owned(),
+            Some(Path::from_py("pkg.shadowed")),
+        );
+
+        destination.recover_class(&mut source, "pkg.shadowed.Widget", "pkg.Widget");
+
+        assert_eq!(
+            destination
+                .class_field_module("pkg.Widget.value")
+                .and_then(RetainedAnnotationScope::module),
+            Some(&Path::from_py("pkg")),
+        );
+        assert!(destination.class_field_module("pkg.Other.value").is_none());
+        assert!(
+            source
+                .class_field_module("pkg.shadowed.Widget.value")
+                .is_none()
+        );
+        assert!(
+            source
+                .class_field_module("pkg.shadowed.Other.value")
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_identity_tests {
+    use super::*;
+
+    #[test]
+    fn identity_pins_are_clone_safe_private_and_clearable() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AnnotationFacts>();
+        pyo3::Python::initialize();
+
+        let mut facts = pyo3::Python::attach(|py| {
+            let mut facts = AnnotationFacts::default();
+            let int_type = py.get_type::<pyo3::types::PyInt>();
+            facts.record_live_class_identity(
+                crate::planning::Path::from_py("builtins.int"),
+                crate::planning::Path::from_py("builtins.int"),
+                int_type.as_any(),
+            );
+            facts
+        });
+
+        // The strong pin is Arc-cloned, so this remains safe after detaching from Python.
+        let cloned = facts.clone();
+        assert_eq!(cloned.live_class_identities.len(), 1);
+        let serialized = serde_json::to_value(&cloned).expect("facts should serialize");
+        assert!(serialized.get("live_class_identities").is_none());
+        assert!(serialized.get("ambiguous_live_paths").is_none());
+        assert!(!format!("{cloned:?}").contains("0x"));
+
+        facts.clear_live_class_identities();
+        assert!(facts.live_class_identities.is_empty());
+        drop(cloned);
+        drop(facts);
+    }
+
+    #[test]
+    fn duplicate_hierarchy_failures_are_deduplicated_without_merging_distinct_owners() {
+        let mut facts = AnnotationFacts::default();
+        for owner in ["pkg.Base", "pkg.Base", "pkg.Hidden"] {
+            facts.class_annotation_failure(
+                "pkg.Derived".to_owned(),
+                owner.to_owned(),
+                ClassAnnotationIssue::HierarchyUnavailable,
+            );
+        }
+        let failures = facts.class_failures("pkg.Derived");
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].owner, "pkg.Base");
+        assert_eq!(failures[1].owner, "pkg.Hidden");
     }
 }

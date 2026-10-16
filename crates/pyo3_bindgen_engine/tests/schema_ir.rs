@@ -294,12 +294,14 @@ fn unqualified_shadowable_ir_annotations_prefer_generated_local_types() {
     );
     let typing_list = signature("typing_list");
     assert!(
-        typing_list.contains("p_value: &[i64]") && typing_list.contains("PyResult<Vec<i64>>"),
+        typing_list.contains("p_value: &[::core::primitive::i64]")
+            && typing_list.contains("PyResult<::std::vec::Vec<::core::primitive::i64>>"),
         "qualified typing.List must remain the standard list alias:\n{typing_list}",
     );
     let typing_annotated = signature("typing_annotated");
     assert!(
-        typing_annotated.contains("p_value: i64") && typing_annotated.contains("PyResult<i64>"),
+        typing_annotated.contains("p_value: ::core::primitive::i64")
+            && typing_annotated.contains("PyResult<::core::primitive::i64>"),
         "qualified typing.Annotated must unwrap to its standard payload:\n{typing_annotated}",
     );
 }
@@ -562,7 +564,10 @@ fn standard_module_aliases_preserve_member_semantics_through_prefixes() {
     );
     assert!(
         tokens.contains("struct PyCollection < T")
-            && tokens.matches("PyCollection < i64 >").count() >= 2,
+            && tokens
+                .matches("PyCollection < :: core :: primitive :: i64 >")
+                .count()
+                >= 2,
         "Collection members behind module aliases must reserve and use root support: {tokens}",
     );
 }
@@ -3546,7 +3551,7 @@ fn user_pycollection_type_and_generated_wrapper_do_not_alias() {
         "the local user class must remain a non-generic return type: {source}"
     );
     assert!(
-        source.contains("PyResult<super::PyCollection<i64>>"),
+        source.contains("PyResult<super::PyCollection<::core::primitive::i64>>"),
         "Collection[int] must still use the generated generic wrapper: {source}"
     );
     assert_ir_source_compiles(&source, "user_and_generated_pycollection");
@@ -5254,7 +5259,7 @@ fn setter_type_is_honored() {
         .to_string();
 
     assert!(
-        tokens.contains("p_value : & str"),
+        tokens.contains("p_value : & :: core :: primitive :: str"),
         "the setter parameter must use `setter_type` (`str`), not the getter type: {tokens}"
     );
 }
@@ -5853,21 +5858,35 @@ fn bytes_are_hashable_dict_and_set_external_ir_round_trip() {
         &source[start..end]
     };
 
+    let compact_signature = |name| {
+        signature(name)
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",>", ">")
+    };
     assert!(
-        signature("take_dict").contains("p_values: &::std::collections::HashMap<Vec<u8>, i64>"),
+        compact_signature("take_dict").contains(
+            "p_values:&::std::collections::HashMap<::std::vec::Vec<::core::primitive::u8>,::core::primitive::i64>",
+        ),
         "bytes dict parameters must use HashMap<Vec<u8>, i64>: {source}"
     );
     assert!(
-        signature("take_set").contains("p_values: &::std::collections::HashSet<Vec<u8>>"),
+        compact_signature("take_set").contains(
+            "p_values:&::std::collections::HashSet<::std::vec::Vec<::core::primitive::u8>>",
+        ),
         "bytes set parameters must use HashSet<Vec<u8>>: {source}"
     );
     assert!(
-        signature("get_dict")
-            .contains("-> ::pyo3::PyResult<::std::collections::HashMap<Vec<u8>, i64>>"),
+        compact_signature("get_dict")
+            .contains(
+                "->::pyo3::PyResult<::std::collections::HashMap<::std::vec::Vec<::core::primitive::u8>,::core::primitive::i64>>",
+            ),
         "bytes dict returns must use HashMap<Vec<u8>, i64>: {source}"
     );
     assert!(
-        signature("get_set").contains("-> ::pyo3::PyResult<::std::collections::HashSet<Vec<u8>>>"),
+        compact_signature("get_set").contains(
+            "->::pyo3::PyResult<::std::collections::HashSet<::std::vec::Vec<::core::primitive::u8>>>"
+        ),
         "bytes set returns must use HashSet<Vec<u8>>: {source}"
     );
 
@@ -6032,7 +6051,9 @@ fn nested_variadic_tuple_keeps_python_tuple_shape() {
         "nested tuple[X, ...] must remain a Python tuple handle: {tokens}"
     );
     assert!(
-        !tokens.contains("Vec < Vec < i64 > >") && !tokens.contains("& [Vec < i64 >]"),
+        !tokens.contains(
+            ":: std :: vec :: Vec < :: std :: vec :: Vec < :: core :: primitive :: i64 > >"
+        ) && !tokens.contains("& [:: std :: vec :: Vec < :: core :: primitive :: i64 >]"),
         "nested tuple[X, ...] must not lower to Vec/list and change Python shape: {tokens}"
     );
 }

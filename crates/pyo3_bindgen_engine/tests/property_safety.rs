@@ -35,6 +35,20 @@ fn malformed_property_setter_signature_falls_back_to_unknown_annotation() {
         generated.contains("p_value: impl ::pyo3::IntoPyObject<'py>"),
         "missing unknown-annotation setter fallback:\n{generated}"
     );
+    let setter_signature = generated
+        .split("fn set_value<'py>(")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_else(|| panic!("missing generic setter trait declaration:\n{generated}"));
+    assert!(
+        setter_signature
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("where Self: ::core::marker::Sized"),
+        "a generic setter must restrict its trait receiver to sized implementers:\n\
+         {setter_signature}"
+    );
 }
 
 #[test]
@@ -109,7 +123,8 @@ fn reentrant_module_dir_stdlib_poison_does_not_corrupt_function_signature() {
     );
 
     assert!(
-        source.contains("p_value: i64") && source.contains("PyResult<i64>"),
+        source.contains("p_value: ::core::primitive::i64")
+            && source.contains("PyResult<::core::primitive::i64>"),
         "module.__dir__ stdlib poison corrupted the later function signature:\n{source}",
     );
 }
@@ -267,7 +282,7 @@ fn wrapped_and_async_property_getters_use_the_exposed_callable_semantics() {
         );
     }
     assert!(
-        signature("normal_value").contains("PyResult<i64>"),
+        signature("normal_value").contains("PyResult<::core::primitive::i64>"),
         "an ordinary synchronous property remains typed:\n{methods}",
     );
 }
@@ -513,7 +528,7 @@ fn async_property_accessors_use_callable_object_semantics() {
         .and_then(|rest| rest.split(';').next())
         .unwrap_or_else(|| panic!("missing sync callable-object getter:\n{methods}"));
     assert!(
-        sync_callable_getter.contains("PyResult<i64>")
+        sync_callable_getter.contains("PyResult<::core::primitive::i64>")
             && methods.contains("fn set_sync_callable_value<'py>("),
         "sync callable-object accessors must remain typed and mutable:\n{methods}",
     );
@@ -526,7 +541,7 @@ fn async_property_accessors_use_callable_object_semantics() {
     assert!(
         methods.contains("fn set_spoofed_sync_value<'py>(")
             && if modern_callable_signature_lookup {
-                spoofed_sync_getter.contains("PyResult<i64>")
+                spoofed_sync_getter.contains("PyResult<::core::primitive::i64>")
             } else {
                 spoofed_sync_getter.contains("PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>>")
             },
@@ -751,7 +766,7 @@ fn property_callable_descriptors_and_func_spoofs_follow_runtime_binding() {
          provenance stays untyped:\n{methods}",
     );
     assert!(
-        getter("spoofed_func").contains("PyResult<i64>")
+        getter("spoofed_func").contains("PyResult<::core::primitive::i64>")
             && methods.contains("fn set_spoofed_func<'py>("),
         "writable __func__ spoofing must not affect a plain sync function:\n{methods}",
     );
@@ -1283,8 +1298,14 @@ fn pep649_annotations_preserve_shape_and_types_with_string_introspection() {
         );
     }
     assert!(
-        lazy_methods.matches("PyResult<i64>").count() >= 2
-            && lazy_methods.matches("p_value: i64").count() >= 2,
+        lazy_methods
+            .matches("PyResult<::core::primitive::i64>")
+            .count()
+            >= 2
+            && lazy_methods
+                .matches("p_value: ::core::primitive::i64")
+                .count()
+                >= 2,
         "Annotated[int, ...] class/property types must remain exact:\n{lazy_methods}",
     );
     let lazy_function = source
@@ -1293,7 +1314,7 @@ fn pep649_annotations_preserve_shape_and_types_with_string_introspection() {
         .and_then(|rest| rest.split('{').next())
         .expect("lazy_function signature must be generated");
     assert!(
-        lazy_function.contains("p_value: i64")
+        lazy_function.contains("p_value: ::core::primitive::i64")
             && lazy_function.contains("PyResult<::std::string::String>"),
         "deferred function annotations must retain exact parameter/return types:\n\
          {lazy_function}",
@@ -1629,7 +1650,8 @@ mod tests {{
         PlainInitVarAnnotation, PlainInitVarAnnotationMethods, PlainMethods, ShadowedFields,
         ShadowedFieldsMethods, Slotted, SlottedMethods, PseudoAnnotatedMethod,
         PseudoAnnotatedMethodMethods, PseudoAnnotatedProperty,
-        PseudoAnnotatedPropertyMethods, WriteOnly, WriteOnlyMethods,
+        PseudoAnnotatedPropertyMethods, RuntimeMethodBaseMethods,
+        RuntimePropertyBaseMethods, WriteOnly, WriteOnlyMethods,
     }};
     use pyo3::types::PyAnyMethods;
 
@@ -1865,9 +1887,8 @@ fn live_class_annotations_generate_typed_runtime_fields_safely() {
         .and_then(|rest| rest.split("impl DerivedCallableFieldsMethods").next())
         .expect("DerivedCallableFieldsMethods trait must be generated");
     assert!(
-        derived_callable_field_methods.contains("fn callback<'py>(")
-            && derived_callable_field_methods.contains("fn set_callback<'py>("),
-        "an inherited callable-valued field must remain a property on a flat subclass:\n\
+        derived_callable_field_methods.contains(": CallableFieldsMethods {"),
+        "an inherited callable-valued field must remain available through the base trait:\n\
          {derived_callable_field_methods}"
     );
     let overridden_callable_methods = source
@@ -1885,7 +1906,6 @@ fn live_class_annotations_generate_typed_runtime_fields_safely() {
         ("AnnotatedMethod", "method"),
         ("ClassVarAnnotatedMethod", "work"),
         ("ClassVarMethodOverride", "inherited_work"),
-        ("PseudoAnnotatedMethod", "inherited_runtime"),
     ] {
         let methods = source
             .split(&format!("pub trait {class_name}Methods"))
@@ -1898,16 +1918,47 @@ fn live_class_annotations_generate_typed_runtime_fields_safely() {
             "a runtime method was suppressed or converted into an annotated field:\n{methods}"
         );
     }
+    let pseudo_annotated_method_methods = source
+        .split("pub trait PseudoAnnotatedMethodMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl PseudoAnnotatedMethodMethods").next())
+        .expect("PseudoAnnotatedMethodMethods trait must be generated");
+    assert!(
+        pseudo_annotated_method_methods.contains(": RuntimeMethodBaseMethods {"),
+        "a pseudo annotation must preserve the inherited runtime method through its base trait:\n\
+         {pseudo_annotated_method_methods}"
+    );
+    let runtime_method_base_methods = source
+        .split("pub trait RuntimeMethodBaseMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl RuntimeMethodBaseMethods").next())
+        .expect("RuntimeMethodBaseMethods trait must be generated");
+    assert!(
+        runtime_method_base_methods.contains("fn inherited_runtime<'py>(")
+            && !runtime_method_base_methods.contains("fn set_inherited_runtime<'py>("),
+        "the declaring base trait must retain the inherited runtime method:\n\
+         {runtime_method_base_methods}"
+    );
     let pseudo_annotated_property_methods = source
         .split("pub trait PseudoAnnotatedPropertyMethods")
         .nth(1)
         .and_then(|rest| rest.split("impl PseudoAnnotatedPropertyMethods").next())
         .expect("PseudoAnnotatedPropertyMethods trait must be generated");
     assert!(
-        pseudo_annotated_property_methods.contains("fn inherited_property<'py>(")
-            && !pseudo_annotated_property_methods.contains("fn set_inherited_property<'py>("),
-        "a nearer pseudo annotation must not hide an inherited runtime property:\n\
+        pseudo_annotated_property_methods.contains(": RuntimePropertyBaseMethods {"),
+        "a nearer pseudo annotation must preserve the inherited runtime property through its base trait:\n\
          {pseudo_annotated_property_methods}"
+    );
+    let runtime_property_base_methods = source
+        .split("pub trait RuntimePropertyBaseMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl RuntimePropertyBaseMethods").next())
+        .expect("RuntimePropertyBaseMethods trait must be generated");
+    assert!(
+        runtime_property_base_methods.contains("fn inherited_property<'py>(")
+            && !runtime_property_base_methods.contains("fn set_inherited_property<'py>("),
+        "the declaring base trait must retain the inherited runtime property:\n\
+         {runtime_property_base_methods}"
     );
     let pseudo_field_methods = source
         .split("pub trait PseudoFieldsMethods")
@@ -2020,6 +2071,11 @@ fn live_class_annotations_generate_typed_runtime_fields_safely() {
         .nth(1)
         .and_then(|rest| rest.split("impl DerivedPlainMethods").next())
         .expect("flat DerivedPlainMethods trait must be generated");
+    let flat_derived_callable_methods = flat_source
+        .split("pub trait DerivedCallableFieldsMethods")
+        .nth(1)
+        .and_then(|rest| rest.split("impl DerivedCallableFieldsMethods").next())
+        .expect("flat DerivedCallableFieldsMethods trait must be generated");
     for (class_name, member_name) in [
         ("PseudoAnnotatedMethod", "inherited_runtime"),
         ("PseudoAnnotatedProperty", "inherited_property"),
@@ -2039,6 +2095,12 @@ fn live_class_annotations_generate_typed_runtime_fields_safely() {
         flat_derived_methods.contains("fn value<'py>(")
             && flat_derived_methods.contains("fn set_value<'py>("),
         "flat subclasses must retain inherited annotation-only fields:\n{flat_derived_methods}"
+    );
+    assert!(
+        flat_derived_callable_methods.contains("fn callback<'py>(")
+            && flat_derived_callable_methods.contains("fn set_callback<'py>("),
+        "flat subclasses must retain inherited callable-valued annotation fields:\n\
+         {flat_derived_callable_methods}"
     );
     assert!(
         source.contains("fn broken<'py>("),

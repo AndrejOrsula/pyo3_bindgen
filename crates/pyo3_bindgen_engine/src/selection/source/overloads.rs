@@ -525,11 +525,7 @@ mod tests {
             &BudgetTracker::new(GenerationBudget::default()),
         )
         .unwrap();
-        (
-            inventory,
-            normalized.primary().graph().modules().to_vec(),
-            cfg,
-        )
+        (inventory, normalized.graph().modules().to_vec(), cfg)
     }
 
     #[test]

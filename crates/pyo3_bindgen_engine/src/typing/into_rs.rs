@@ -77,6 +77,9 @@ pub(crate) struct TypeDecision {
 #[derive(Debug, Clone)]
 pub(crate) struct LoweredType {
     pub(crate) tokens: proc_macro2::TokenStream,
+    /// The selected argument form is anonymous `impl Trait`, carried from the
+    /// lowering branch that chose it rather than inferred from rendered tokens.
+    pub(crate) argument_impl_trait: bool,
     #[allow(dead_code)]
     pub(crate) decision: TypeDecision,
 }
@@ -142,6 +145,7 @@ impl Type {
         };
         LoweredType {
             tokens: borrowed_type.clone(),
+            argument_impl_trait: false,
             decision: TypeDecision {
                 input,
                 owned,
@@ -201,6 +205,7 @@ impl Type {
         };
         LoweredType {
             tokens: Rc::into_inner(selected).unwrap_or_else(|| unreachable!()),
+            argument_impl_trait: borrowed && output.argument_impl_trait,
             decision,
         }
     }
@@ -224,8 +229,11 @@ impl Type {
             Self::Other(..) => self.map_type(local_types),
 
             // Primitives
-            Self::PyBool => OutputType::new_identical(quote!(bool)),
-            Self::PyBytes => OutputType::new(quote!(Vec<u8>), quote!(&[u8])),
+            Self::PyBool => OutputType::new_identical(quote!(::core::primitive::bool)),
+            Self::PyBytes => OutputType::new(
+                quote!(::std::vec::Vec<::core::primitive::u8>),
+                quote!(&[::core::primitive::u8]),
+            ),
             // `&[u8]: IntoPyObject` always builds an immutable `PyBytes`, so lowering
             // `bytearray` to the same `Vec<u8>`/`&[u8]` shape as `bytes` would silently
             // forward a Python `bytearray` parameter as `bytes` instead of a mutable
@@ -236,9 +244,12 @@ impl Type {
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyByteArray>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyByteArray>),
             ),
-            Self::PyFloat => OutputType::new_identical(quote!(f64)),
-            Self::PyInt => OutputType::new_identical(quote!(i64)),
-            Self::PyString => OutputType::new(quote!(::std::string::String), quote!(&str)),
+            Self::PyFloat => OutputType::new_identical(quote!(::core::primitive::f64)),
+            Self::PyInt => OutputType::new_identical(quote!(::core::primitive::i64)),
+            Self::PyString => OutputType::new(
+                quote!(::std::string::String),
+                quote!(&::core::primitive::str),
+            ),
 
             // Enums
             Self::Optional(inner_type) => {
@@ -351,6 +362,7 @@ impl Type {
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyDict>),
                         quote!(impl ::pyo3::types::IntoPyDict<'py>),
                     )
+                    .with_argument_impl_trait()
                     .with_mapping(Mapping::DictionaryHandle {
                         hashable_key,
                         dynamic_value: value_type.contains_py_any,
@@ -376,7 +388,7 @@ impl Type {
                 let resolution = inner_type.resolution;
                 let inner_type = inner_type.owned;
                 OutputType::new_with_dynamic(
-                    quote!(Vec<#inner_type>),
+                    quote!(::std::vec::Vec<#inner_type>),
                     quote!(&[#inner_type]),
                     contains_py_any,
                 )
@@ -411,6 +423,7 @@ impl Type {
             }
             Self::PyTuple(inner_types) => {
                 if inner_types.len() < 2
+                    || inner_types.len() > 12
                     || (inner_types.len() == 2
                         && *inner_types.last().unwrap_or_else(|| unreachable!())
                             == Self::PyEllipsis)
@@ -878,7 +891,7 @@ impl TypeDecision {
                 }
                 if is_var_keyword {
                     quote! {
-                        let #ident = if let Some(#ident) = #ident {
+                        let #ident = if let ::core::option::Option::Some(#ident) = #ident {
                             ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
                         } else {
                             ::pyo3::types::PyDict::new(py)
@@ -902,6 +915,7 @@ struct OutputType {
     owned: Rc<proc_macro2::TokenStream>,
     borrowed: Rc<proc_macro2::TokenStream>,
     contains_py_any: bool,
+    argument_impl_trait: bool,
     resolution: Resolution,
 }
 
@@ -916,6 +930,11 @@ impl OutputType {
         self
     }
 
+    fn with_argument_impl_trait(mut self) -> Self {
+        self.argument_impl_trait = true;
+        self
+    }
+
     fn with_children(mut self, children: Vec<Resolution>) -> Self {
         self.resolution.children = children;
         self
@@ -926,6 +945,7 @@ impl OutputType {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any: false,
+            argument_impl_trait: false,
             resolution: Resolution::default(),
         }
     }
@@ -935,6 +955,7 @@ impl OutputType {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any: true,
+            argument_impl_trait: true,
             resolution: Resolution {
                 mapping: Mapping::Dynamic,
                 reference: None,
@@ -952,6 +973,7 @@ impl OutputType {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
             contains_py_any,
+            argument_impl_trait: false,
             resolution: Resolution::default(),
         }
     }
@@ -962,6 +984,7 @@ impl OutputType {
             owned: output_type.clone(),
             borrowed: output_type,
             contains_py_any: false,
+            argument_impl_trait: false,
             resolution: Resolution::default(),
         }
     }
@@ -975,6 +998,7 @@ impl OutputType {
             owned: output_type.clone(),
             borrowed: output_type,
             contains_py_any,
+            argument_impl_trait: false,
             resolution: Resolution::default(),
         }
     }
@@ -1456,11 +1480,25 @@ mod decision_tests {
         assert_eq!(tuple.decision.resolution.children.len(), 2);
         assert_eq!(
             tuple.tokens.to_string(),
-            quote!((i64, ::std::string::String)).to_string()
+            quote!((::core::primitive::i64, ::std::string::String)).to_string()
         );
         let short = Type::PyTuple(vec![Type::PyInt]).into_rs_owned_observed(&types);
         assert_eq!(short.decision.resolution.mapping, Mapping::TupleHandle);
         assert_eq!((short.decision.resolution.children).len(), 0);
+        let native_twelve = Type::PyTuple(vec![Type::PyInt; 12]).into_rs_owned_observed(&types);
+        assert_eq!(native_twelve.decision.resolution.mapping, Mapping::Direct);
+        assert_eq!(native_twelve.decision.resolution.children.len(), 12);
+        let opaque_thirteen = Type::PyTuple(vec![Type::PyInt; 13]).into_rs_owned_observed(&types);
+        assert_eq!(
+            opaque_thirteen.decision.resolution.mapping,
+            Mapping::TupleHandle
+        );
+        assert_eq!(opaque_thirteen.decision.resolution.children.len(), 0);
+        let variadic =
+            Type::PyTuple(vec![Type::PyInt, Type::PyEllipsis]).into_rs_owned_observed(&types);
+        assert_eq!(variadic.decision.resolution.mapping, Mapping::TupleHandle);
+        let empty = Type::PyTuple(vec![]).into_rs_owned_observed(&types);
+        assert_eq!(empty.decision.resolution.mapping, Mapping::TupleHandle);
         let set = Type::PySet(Box::new(Type::Other("numpy.ndarray".into())))
             .into_rs_owned_observed(&types);
         assert_eq!(set.decision.resolution.mapping, Mapping::SetHandle);
@@ -1504,7 +1542,7 @@ mod decision_tests {
         assert_eq!(known.decision.resolution.mapping, Mapping::TypedNumpy);
         assert_eq!(
             known.tokens.to_string(),
-            quote!(::pyo3::Bound<'py, ::numpy::PyArray2<f32>>).to_string()
+            quote!(::pyo3::Bound<'py, ::numpy::PyArray2<::core::primitive::f32>>).to_string()
         );
 
         let unknown =

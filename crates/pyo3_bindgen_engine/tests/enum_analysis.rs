@@ -144,12 +144,16 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         "enum_analysis_runtime.PublicMode" | "enum_analysis_owner.Mode"
     ));
     assert_eq!(reference.path(), &[0]);
-    assert!(inherited.mappings()[0].locations().iter().any(|location| {
-        matches!(
-            location.scope(),
-            pyo3_bindgen_engine::analysis::RustScope::TraitImplementation { .. }
-        )
-    }));
+    let location = inherited.mappings()[0]
+        .locations()
+        .iter()
+        .find(|location| location.member() == "inherited_set")
+        .expect("inherited method mapping has an emitted Rust location");
+    assert!(matches!(
+        location.scope(),
+        pyo3_bindgen_engine::analysis::RustScope::Inherent { class, delegate }
+            if class == "Base" && delegate.as_deref() == Some("BaseMethods")
+    ));
 
     let sidecar = output
         .analysis_artifact()

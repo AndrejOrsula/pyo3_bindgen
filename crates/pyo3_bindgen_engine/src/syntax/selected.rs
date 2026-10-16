@@ -29,7 +29,10 @@ struct CacheKey {
     source_member: Path,
     emitting_module: Option<Path>,
     lookup_scope: Option<Path>,
+    declaration_owner: Option<Path>,
     annotation_scope: Option<Path>,
+    setter_annotation_scope: Option<Path>,
+    setter_declaration_owner: Option<Path>,
     dispatch: Option<FunctionType>,
     deduplicated: bool,
     builders: bool,
@@ -46,13 +49,16 @@ impl CacheKey {
         dispatch: Option<FunctionType>,
         async_return_handle: bool,
     ) -> Self {
-        let (emitting_module, lookup_scope) = local_types.namespace_key();
+        let (emitting_module, lookup_scope, declaration_owner) = local_types.namespace_key();
         Self {
             member: member.clone(),
             source_member: source_member.clone(),
             emitting_module,
             lookup_scope,
+            declaration_owner,
+            setter_declaration_owner: None,
             annotation_scope: local_types.annotation_scope().as_deref().cloned(),
+            setter_annotation_scope: None,
             dispatch,
             deduplicated: import_mode.uses_dedup_model(),
             builders,
@@ -200,11 +206,37 @@ impl SelectedMembers {
         }
 
         let scope = self.scopes.get(&member);
-        let scoped_types = scope
-            .filter(|scope| {
-                local_types.annotation_scope().as_deref() != Some(&scope.annotation_scope)
-            })
-            .map(|scope| local_types.scoped_to(scope.annotation_scope.clone()));
+        let signature_scope =
+            annotations.and_then(|facts| facts.callable_annotation_scope(&function.name.to_py()));
+        let annotation_scope = signature_scope
+            .map(crate::annotation::RetainedAnnotationScope::module_or_builtins)
+            .or_else(|| scope.map(|scope| scope.annotation_scope.clone()));
+        let declaration_owner = annotations.and_then(|facts| {
+            facts
+                .callable_annotation_owner(&function.name.to_py())
+                .and_then(|owner| facts.verified_nested_annotation_owner(owner))
+        });
+        let own_declaration = declaration_owner.as_ref().is_some_and(|owner| {
+            bound_owner == Some(owner)
+                && annotation_scope
+                    .as_ref()
+                    .is_some_and(|scope| local_types.has_original_lookup_for(scope))
+        });
+        let scoped_types = annotation_scope.and_then(|scope| {
+            if own_declaration {
+                declaration_owner
+                    .as_ref()
+                    .map(|owner| local_types.with_declaring_class(owner.clone()))
+            } else if let Some(owner) = &declaration_owner {
+                Some(local_types.scoped_to_declaration(scope, owner.clone()))
+            } else if bound_owner.is_some() && signature_scope.is_some() {
+                Some(local_types.scoped_to(scope))
+            } else if local_types.annotation_scope().as_deref() == Some(&scope) {
+                None
+            } else {
+                Some(local_types.scoped_to(scope))
+            }
+        });
         let local_types = scoped_types.as_ref().unwrap_or(local_types);
         let key = CacheKey::new(
             &member,
@@ -299,13 +331,44 @@ impl SelectedMembers {
         }
 
         let scope = self.scopes.get(&member);
+        let getter_owner = annotations.and_then(|facts| {
+            facts
+                .property_annotation_owner(
+                    &member.to_py(),
+                    crate::annotation::PropertyAccessor::Getter,
+                )
+                .and_then(|owner| facts.verified_nested_annotation_owner(owner))
+        });
+        let setter_owner = annotations.and_then(|facts| {
+            facts
+                .property_annotation_owner(
+                    &member.to_py(),
+                    crate::annotation::PropertyAccessor::Setter,
+                )
+                .and_then(|owner| facts.verified_nested_annotation_owner(owner))
+        });
+        let has_accessor_scope = annotations.is_some_and(|facts| {
+            facts
+                .property_annotation_scope(
+                    &member.to_py(),
+                    crate::annotation::PropertyAccessor::Getter,
+                )
+                .is_some()
+                || facts
+                    .property_annotation_scope(
+                        &member.to_py(),
+                        crate::annotation::PropertyAccessor::Setter,
+                    )
+                    .is_some()
+        });
         let scoped_types = scope
             .filter(|scope| {
-                local_types.annotation_scope().as_deref() != Some(&scope.annotation_scope)
+                !has_accessor_scope
+                    && local_types.annotation_scope().as_deref() != Some(&scope.annotation_scope)
             })
             .map(|scope| local_types.scoped_to(scope.annotation_scope.clone()));
         let local_types = scoped_types.as_ref().unwrap_or(local_types);
-        let key = CacheKey::new(
+        let mut key = CacheKey::new(
             &member,
             local_types,
             import_mode,
@@ -314,6 +377,16 @@ impl SelectedMembers {
             None,
             false,
         );
+        key.declaration_owner = getter_owner;
+        key.setter_annotation_scope = annotations
+            .and_then(|facts| {
+                facts.property_annotation_scope(
+                    &member.to_py(),
+                    crate::annotation::PropertyAccessor::Setter,
+                )
+            })
+            .map(crate::annotation::RetainedAnnotationScope::module_or_builtins);
+        key.setter_declaration_owner = setter_owner;
 
         if let Some(cached) = self.properties.borrow().get(&key).cloned() {
             property.plan_module_names(name_allocator);
@@ -334,6 +407,7 @@ impl SelectedMembers {
             &annotation_path.to_py(),
             explicit_none,
         )
+        .with_accessor_scopes(annotations, &member.to_py())
         .with_async_getter_handle(
             async_adapters
                 && annotations.is_some_and(|facts| {

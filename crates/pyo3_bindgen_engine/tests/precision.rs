@@ -531,11 +531,7 @@ fn live_policy_uses_only_the_selected_candidate_and_preserves_overrides() {
             assert_eq!(accepted.assessment().matching_positions(), count);
             assert_eq!(
                 accepted.analyzed().analysis().selected_model(),
-                if !deduplicate || count == 1 {
-                    "single"
-                } else {
-                    "deduplicated"
-                }
+                if !deduplicate { "flat" } else { "deduplicated" }
             );
             let positions = accepted
                 .analyzed()

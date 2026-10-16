@@ -530,11 +530,19 @@ fn main() -> PyResult<()> {
 
 fn exercise(py: Python<'_>, _which: &str) -> PyResult<()> {
     use arbitrary_outer::live::enum_values_owner::{Mode, Signed, StaticMissing, StrictMode, Unsigned};
-    use arbitrary_outer::live::enum_values_runtime::ChildMethods as _;
+    use arbitrary_outer::live::enum_values_runtime::BaseMethods as _;
     use std::collections::{HashMap, HashSet};
 
     let named = Mode::Read | Mode::Write;
     assert_eq!(named.value(), 3);
+    let mut assigned = Mode::Read;
+    assigned |= Mode::Write;
+    assert_eq!(assigned, named);
+    assigned &= Mode::Read;
+    assert_eq!(assigned, Mode::Read);
+    assigned ^= Mode::Write;
+    assert_eq!(assigned, named);
+    assert_eq!(Mode::from_py(&assigned.into_py(py)?)?.value(), 3);
     assert_eq!(Mode::ReadAlias, Mode::Read);
     let actual = named.into_py(py)?;
     assert!(actual.is_instance(py.import("enum_values_owner")?.getattr("Mode")?.as_any())?);
@@ -595,6 +603,14 @@ fn exercise(py: Python<'_>, _which: &str) -> PyResult<()> {
 fn exercise_replay(py: Python<'_>) -> PyResult<()> {
     use arbitrary_outer::replay::enum_values_owner::{Mode, Signed, Unsigned};
     let named = Mode::Read | Mode::Write;
+    let mut assigned = Mode::Read;
+    assigned |= Mode::Write;
+    assert_eq!(assigned, named);
+    assigned &= Mode::Read;
+    assert_eq!(assigned, Mode::Read);
+    assigned ^= Mode::Write;
+    assert_eq!(assigned, named);
+    assert_eq!(Mode::from_py(&assigned.into_py(py)?)?.value(), 3);
     assert_eq!(Mode::from_py(&named.into_py(py)?)?.value(), 3);
     assert_eq!(Mode::ReadAlias, Mode::Read);
     assert!(Mode::from_value(8).into_py(py).is_ok());
@@ -607,7 +623,7 @@ fn exercise_replay(py: Python<'_>) -> PyResult<()> {
 
 fn exercise_selected(py: Python<'_>) -> PyResult<()> {
     use arbitrary_outer::selected::enum_values_owner::Mode;
-    use arbitrary_outer::selected::enum_values_runtime::ChildMethods as _;
+    use arbitrary_outer::selected::enum_values_runtime::BaseMethods as _;
     use std::collections::HashMap;
     let values = std::collections::HashSet::from([Mode::Read, Mode::Write]);
     assert_eq!(

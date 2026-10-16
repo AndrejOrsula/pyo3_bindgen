@@ -98,7 +98,7 @@ typed partial publication (exit class 3).
 
 - Stable fields use allowlisted source kinds, candidates, target kinds, outcomes, durability values,
   and operation codes.
-- One generation summary, at most two candidate records, one record per requested delivery, and
+- One generation summary, one selected-model record, one record per requested delivery, and
   aggregate discovery counts are emitted. No stable per-module/import series exists.
 - Raw filesystem/lock/staging paths, module origins, adapter Rust type names, PIDs, thread IDs, and
   exception strings are excluded from the stable catalog. Existing human diagnostics and debug-only
