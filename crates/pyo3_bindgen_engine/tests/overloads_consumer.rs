@@ -381,7 +381,7 @@ fn consumer_main(
     inherited_text: &str,
 ) -> String {
     format!(
-        r###"
+        r##"
 mod unrelated_outer {{ include!("bindings.rs"); }}
 use pyo3::prelude::*;
 
@@ -457,7 +457,7 @@ class C(A, B): pass
         Ok(())
     }})
 }}
-"###
+"##
     )
 }
 

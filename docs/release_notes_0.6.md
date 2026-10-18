@@ -93,6 +93,14 @@ handles because PyO3 0.29.2 has no native tuple conversion for that arity. Arity
 handle mapping. Oversized tuple elements and lengths are opaque to the generated
 signature. Inspect the handle explicitly when an application needs those checks.
 
+Generated callables declare `<'py>` only when a parameter or result type also borrows the
+interpreter lifetime; otherwise they take `Python<'_>`. Both spellings declare the same
+late-bound lifetime, so call sites are unaffected and semantic manifest comparison treats
+the two as equal. `#[automatically_derived]` now marks only trait implementations, as Rust
+reserves it for them. The module's lint allowance also covers `missing_docs`, Clippy
+restriction lints, and rustdoc lints, so consumers with strict lint policies compile the
+generated module unchanged.
+
 Generated method traits remain dyn-compatible when they contain members with argument-position
 `impl Trait`; those members add `where Self: Sized` and cannot be called through `dyn`. Methods
 with concrete argument types or lifetime-only generics remain callable through `dyn`. The shared

@@ -215,8 +215,7 @@ fn duplicate_class_dir_names_are_emitted_once() {
     assert_eq!(
         duplicate_methods.matches("fn value").count(),
         1,
-        "duplicate class __dir__ names must emit one member: {}",
-        generated_code
+        "duplicate class __dir__ names must emit one member: {generated_code}"
     );
 }
 

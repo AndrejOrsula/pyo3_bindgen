@@ -30,7 +30,7 @@ pub struct CliArgs {
     /// Map explicitly declared Python None to checked Rust unit
     explicit_none: bool,
     #[arg(long)]
-    /// Lower supported NumPy dtype and fixed-rank annotations when the numpy feature is enabled
+    /// Lower supported `NumPy` dtype and fixed-rank annotations when the numpy feature is enabled
     typed_numpy: bool,
     #[arg(long)]
     /// Lower supported finite Literal and scalar-union annotations
@@ -205,7 +205,7 @@ pub struct Args {
     /// Name of the Python module for which to generate the bindings
     pub module_names: Vec<String>,
     #[arg(long, conflicts_with = "module_names")]
-    /// Path to a JSON SchemaIr file to drive generation instead of live introspection
+    /// Path to a JSON `SchemaIr` file to drive generation instead of live introspection
     pub ir: Option<std::path::PathBuf>,
     #[arg(short, long, conflicts_with = "output_dir")]
     /// Name of the output file to which to write the bindings [default: STDOUT]
@@ -287,7 +287,7 @@ impl Args {
             cfg.traverse_submodules = false;
         }
         if !self.blocklist_names.is_empty() {
-            cfg.blocklist_names = self.blocklist_names.clone();
+            cfg.blocklist_names.clone_from(&self.blocklist_names);
         }
         if self.no_deduplicate_inherited_members {
             cfg.deduplicate_inherited_members = false;

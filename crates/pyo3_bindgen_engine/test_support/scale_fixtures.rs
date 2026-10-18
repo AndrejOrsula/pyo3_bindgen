@@ -1,6 +1,7 @@
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
 };
+use std::fmt::Write as FmtWrite;
 
 pub(super) fn empty_module(name: impl Into<String>) -> ModuleIr {
     ModuleIr {
@@ -81,14 +82,19 @@ pub(super) fn incremental_codegen(count: usize) -> Codegen {
 }
 
 pub(super) fn adaptive_source(methods: usize) -> String {
-    let methods = (0..methods)
-        .map(|index| {
-            format!(
-                "    def method_{index}(self, value: int, text: str) -> int:\n\
-                 \x20       \"\"\"Substantial inherited method for adaptive sizing.\"\"\"\n\
-                 \x20       return value\n"
-            )
-        })
-        .collect::<String>();
-    format!("class Base:\n{methods}\nclass Derived(Base):\n    pass\n")
+    let mut source = String::from("class Base:\n");
+    for index in 0..methods {
+        if index > 0 {
+            source.push('\n');
+        }
+        write!(
+            source,
+            "    def method_{index}(self, value: int, text: str) -> int:\n\
+             \x20       \"\"\"Substantial inherited method for adaptive sizing.\"\"\"\n\
+             \x20       return value\n"
+        )
+        .expect("writing into a String cannot fail");
+    }
+    source.push_str("\nclass Derived(Base):\n    pass\n");
+    source
 }

@@ -21,6 +21,6 @@ fn main() {
         let python_pi = math::pi(py).unwrap();
         let rust_pi = std::f64::consts::PI;
         assert_eq!(python_pi, rust_pi);
-        println!("Python Pi: {}", python_pi);
-    })
+        println!("Python Pi: {python_pi}");
+    });
 }

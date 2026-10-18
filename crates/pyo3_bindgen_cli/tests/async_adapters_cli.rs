@@ -6,6 +6,8 @@ use owned_temp::TempDir;
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
 
+type MetadataMutation = Box<dyn Fn(&mut Value)>;
+
 const EXTENSION: &str = "pyo3_bindgen.async";
 
 fn publication_exit() -> i32 {
@@ -257,20 +259,21 @@ fn requested_async_metadata_rejects_invalid_and_schema_mismatched_extensions() {
     let directory = directory();
     let envelope = capture(&directory);
 
-    for (name, mutate) in [
+    let mutations: [(&str, MetadataMutation); 2] = [
         (
             "invalid",
             Box::new(|metadata: &mut Value| {
                 metadata["callables"][0]["role"] = json!("property");
-            }) as Box<dyn Fn(&mut Value)>,
+            }),
         ),
         (
             "mismatch",
             Box::new(|metadata: &mut Value| {
                 metadata["schema"]["sha256"] = json!("0".repeat(64));
-            }) as Box<dyn Fn(&mut Value)>,
+            }),
         ),
-    ] {
+    ];
+    for (name, mutate) in mutations {
         let mut malformed = envelope.clone();
         mutate(&mut malformed["extensions"][EXTENSION]);
         fs::write(
@@ -315,14 +318,14 @@ fn async_opt_in_does_not_invent_awaited_returns_for_overload_signatures() {
     let directory = directory();
     fs::write(
         directory.join("sample.py"),
-        r#"from typing import overload
+        "from typing import overload
 @overload
 async def convert(value: int) -> str: ...
 @overload
 async def convert(value: str) -> int: ...
 async def convert(value: object) -> object:
     return value
-"#,
+",
     )
     .unwrap();
     let bytes = command(&directory)

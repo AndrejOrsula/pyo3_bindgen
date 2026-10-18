@@ -245,23 +245,27 @@ pub(super) enum SourceProjectionError {
     Resource(SelectionResourceError),
 }
 
-impl SourceSelectionError {
-    pub(super) fn into_generation(self) -> crate::PyBindgenError {
-        match self {
-            Self::Resource(error) => error.into_generation(),
-            Self::Kernel(SelectionError::Resource(error)) => error.into_generation(),
-            error => crate::PyBindgenError::CodegenError(format!("selected source: {error:?}")),
+impl From<SourceSelectionError> for crate::PyBindgenError {
+    fn from(error: SourceSelectionError) -> Self {
+        match error {
+            SourceSelectionError::Resource(error)
+            | SourceSelectionError::Kernel(SelectionError::Resource(error)) => {
+                error.into_generation()
+            }
+            error => Self::CodegenError(format!("selected source: {error:?}")),
         }
     }
 }
 
-impl SourceProjectionError {
-    pub(super) fn into_generation(self) -> crate::PyBindgenError {
-        match self {
-            Self::Resource(error) => error.into_generation(),
-            Self::InvalidGraph(SelectionError::Resource(error)) => error.into_generation(),
-            error @ Self::InvalidGraph(_) => {
-                crate::PyBindgenError::CodegenError(format!("selected projection: {error:?}"))
+impl From<SourceProjectionError> for crate::PyBindgenError {
+    fn from(error: SourceProjectionError) -> Self {
+        match error {
+            SourceProjectionError::Resource(error)
+            | SourceProjectionError::InvalidGraph(SelectionError::Resource(error)) => {
+                error.into_generation()
+            }
+            error @ SourceProjectionError::InvalidGraph(_) => {
+                Self::CodegenError(format!("selected projection: {error:?}"))
             }
         }
     }
@@ -549,7 +553,7 @@ impl SourceInventory {
                     direct_members
                         .get(owner)
                         .and_then(|members| members.get(&member_name).cloned())
-                        .map(|path| (owner.clone(), path.clone()))
+                        .map(|path| (owner.clone(), path))
                 }) else {
                     continue;
                 };
@@ -662,7 +666,7 @@ impl SourceInventory {
             .map_err(SourceProjectionError::Resource)?;
         meter.exit().map_err(SourceProjectionError::Resource)?;
         Ok(SourceProjection {
-            inventory: SourceInventory {
+            inventory: Self {
                 declarations,
                 aliases,
                 live,
@@ -985,7 +989,7 @@ fn required_shadow_edges_metered(
         .charge(direct_members.len())
         .map_err(SourceSelectionError::Resource)?;
     let mut required = BTreeSet::new();
-    for (class_path, class) in declarations.iter() {
+    for (class_path, class) in declarations {
         meter.visit().map_err(SourceSelectionError::Resource)?;
         if class.kind != DeclarationKind::Class {
             continue;
@@ -1070,7 +1074,10 @@ fn graph_from_declarations_metered(
 
 /// Resolve only the requested spelling. Enumerating a module's aliases would be infinite
 /// for a valid self re-export such as `pkg.loop = pkg`.
-#[allow(clippy::too_many_arguments)] // Keep source and candidate dependencies explicit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep source and candidate dependencies explicit"
+)]
 fn project_alias(
     declarations: &mut BTreeMap<Path, Declaration>,
     path: &Path,
@@ -1242,7 +1249,9 @@ fn project_alias(
             .as_ref()
             .and_then(|owner| declarations.get(owner))
             .is_some_and(|owner| owner.kind == DeclarationKind::Class);
-    let mut availability = if matches!(resolved, Ok(None))
+    let mut availability = if original_disabled {
+        Availability::Disabled
+    } else if matches!(resolved, Ok(None))
         && target.availability == Availability::Enabled
         && !member_lookup
     {
@@ -1250,9 +1259,6 @@ fn project_alias(
     } else {
         target.availability
     };
-    if original_disabled {
-        availability = Availability::Disabled;
-    }
     for (lookup, export, rewritten) in steps.into_iter().rev() {
         meter.charge(3)?;
         let export_owner = declarations
@@ -1410,10 +1416,7 @@ struct AliasSpec {
     canonical_origin: Option<Path>,
 }
 
-fn collect_classes<'a>(
-    module: &'a ModuleIr,
-    classes: &mut BTreeMap<String, &'a crate::schema::ClassIr>,
-) {
+fn collect_classes<'a>(module: &'a ModuleIr, classes: &mut BTreeMap<String, &'a ClassIr>) {
     for class in &module.classes {
         classes.insert(class.name.clone(), class);
     }
@@ -1428,7 +1431,7 @@ impl Capture {
         schema: &crate::schema::SchemaIr,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<(), SelectionResourceError> {
-        let mut classes = BTreeMap::<String, &crate::schema::ClassIr>::new();
+        let mut classes = BTreeMap::<String, &ClassIr>::new();
         for module in &schema.modules {
             collect_classes(module, &mut classes);
         }
@@ -1890,11 +1893,11 @@ fn function_kind(kind: &FunctionKindIr) -> CallableKind {
     match kind {
         FunctionKindIr::Function => CallableKind::Function,
         FunctionKindIr::Closure => CallableKind::Closure,
-        FunctionKindIr::Method { method_type } => method_kind(method_type),
+        FunctionKindIr::Method { method_type } => method_kind(*method_type),
     }
 }
 
-fn method_kind(kind: &MethodKindIr) -> CallableKind {
+fn method_kind(kind: MethodKindIr) -> CallableKind {
     match kind {
         MethodKindIr::Instance => CallableKind::Instance,
         MethodKindIr::Class => CallableKind::Class,
@@ -1961,7 +1964,10 @@ fn direct_class_members_metered(
         {
             continue;
         }
-        let owner = declaration.owner.clone().unwrap_or_else(|| unreachable!());
+        let owner = declaration
+            .owner
+            .clone()
+            .expect("the guard above skips declarations without an owner");
         members.entry(owner).or_default().insert(
             declaration.path.name().as_py().to_owned(),
             declaration.path.clone(),
@@ -3186,7 +3192,7 @@ mod tests {
             })
             .cloned()
             .expect("colliding direct alias route");
-        let mut declarations = inventory.declarations.clone();
+        let mut declarations = inventory.declarations;
         let import_mode =
             ImportMode::Static(modules.iter().map(|module| module.name.clone()).collect());
         let mut meter = SelectionMeter::unbounded();

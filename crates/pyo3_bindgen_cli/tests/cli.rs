@@ -424,7 +424,7 @@ def ready():
         fs::create_dir_all(&python_dir).unwrap();
         fs::write(
             python_dir.join("enum_object_values.py"),
-            r#"
+            "
 from enum import Enum
 
 class Token:
@@ -433,7 +433,7 @@ class Token:
 class Choice(Enum):
     PRIMARY = Token()
     ALIAS = PRIMARY
-"#,
+",
         )
         .unwrap();
 
@@ -1692,14 +1692,14 @@ def ready():
         fs::create_dir_all(&python_dir).unwrap();
         fs::write(
             python_dir.join("warnmod.py"),
-            r#"
+            "
 from enum import Flag
 
 class Permission(Flag):
     # A negative member cannot be mirrored as the u64 flag newtype, so this class keeps
     # the owning wrapper and emits the `enum_flag_fallback` warning.
     ALL = -1
-"#,
+",
         )
         .unwrap();
         let report = temp_dir.join("warning_report.json");
@@ -1744,7 +1744,7 @@ class Permission(Flag):
         fs::create_dir_all(&package_dir).unwrap();
         fs::write(
             package_dir.join("__init__.py"),
-            r#"
+            "
 from . import child
 
 def visible():
@@ -1755,15 +1755,15 @@ def _secret():
 
 def blocked():
     pass
-"#,
+",
         )
         .unwrap();
         fs::write(
             package_dir.join("child.py"),
-            r#"
+            "
 def child_visible():
     pass
-"#,
+",
         )
         .unwrap();
         let default_output = temp_dir.join("default.rs");
@@ -1910,14 +1910,14 @@ def child_visible():
         fs::create_dir_all(&python_dir).unwrap();
         fs::write(
             python_dir.join("budgetmod.py"),
-            r#"
+            "
 from enum import Flag
 
 class Permission(Flag):
     # A negative member cannot be mirrored as the u64 flag newtype, so this class keeps
     # the owning wrapper and emits the `enum_flag_fallback` warning.
     ALL = -1
-"#,
+",
         )
         .unwrap();
 
@@ -1941,7 +1941,7 @@ class Permission(Flag):
 
     // --- --ir end-to-end tests ---
 
-    /// Minimal valid SchemaIr JSON: one module ("mymod") with one class ("mymod.MyClass")
+    /// Minimal valid `SchemaIr` JSON: one module ("mymod") with one class ("mymod.MyClass")
     /// and one free function ("mymod.greet").  Written to a temp file and fed to the CLI
     /// via `--ir`; no live Python introspection required.
     fn minimal_ir_json() -> String {

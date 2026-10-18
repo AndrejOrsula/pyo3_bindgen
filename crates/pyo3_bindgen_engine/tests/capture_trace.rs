@@ -55,20 +55,17 @@ fn capture_lifecycle_reports_only_its_successful_terminal_boundary() {
                 .capture()
         });
         let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-        match expected {
-            Some(code) => {
-                assert_eq!(result.unwrap_err().code(), code);
-                assert_eq!(log.matches("capture failed").count(), 1, "{log}");
-                assert!(log.contains(code), "{log}");
-                assert!(!log.contains("capture completed"), "{log}");
-            }
-            None => {
-                let output = result.unwrap();
-                assert_eq!(log.matches("capture completed").count(), 1, "{log}");
-                assert!(!log.contains("capture failed"), "{log}");
-                assert!(log.contains(output.raw_sha256()), "{log}");
-                assert!(log.contains(output.manifest().schema_sha256()), "{log}");
-            }
+        if let Some(code) = expected {
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(log.matches("capture failed").count(), 1, "{log}");
+            assert!(log.contains(code), "{log}");
+            assert!(!log.contains("capture completed"), "{log}");
+        } else {
+            let output = result.unwrap();
+            assert_eq!(log.matches("capture completed").count(), 1, "{log}");
+            assert!(!log.contains("capture failed"), "{log}");
+            assert!(log.contains(output.raw_sha256()), "{log}");
+            assert!(log.contains(output.manifest().schema_sha256()), "{log}");
         }
         assert!(!log.contains("generation completed"), "{log}");
         assert!(!log.contains("private_provenance_SENTINEL"), "{log}");

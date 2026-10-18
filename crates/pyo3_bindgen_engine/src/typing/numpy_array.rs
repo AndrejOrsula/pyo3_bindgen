@@ -1,4 +1,4 @@
-//! Static planning and Rust type emission for typed NumPy array annotations.
+//! Static planning and Rust type emission for typed `NumPy` array annotations.
 //!
 //! This module deliberately has no dependency on Python or on annotation acquisition. The
 //! caller is responsible for supplying a normalized annotation spelling and for preserving local
@@ -16,7 +16,7 @@ pub(crate) enum TypePosition {
     Borrowed,
 }
 
-/// A statically known NumPy element type.
+/// A statically known `NumPy` element type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Scalar {
     Bool,
@@ -74,7 +74,7 @@ impl TypedArrayPlan {
     }
 }
 
-/// Resolve a normalized static NumPy annotation, or explain why it must use the existing
+/// Resolve a normalized static `NumPy` annotation, or explain why it must use the existing
 /// fallback. This parser intentionally recognizes only the fully qualified canonical spelling;
 /// namespace and alias normalization belongs to the acquisition/integration layer.
 pub(crate) fn plan_static(
@@ -241,11 +241,7 @@ fn split_top_level(source: &str) -> Option<Vec<&str>> {
         return None;
     }
     let tail = source[start..].trim();
-    if tail.is_empty() {
-        if parts.is_empty() {
-            return Some(parts);
-        }
-    } else {
+    if !tail.is_empty() {
         parts.push(tail);
     }
     Some(parts)

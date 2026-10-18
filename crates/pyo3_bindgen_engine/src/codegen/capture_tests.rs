@@ -133,7 +133,7 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
 fn capture_hierarchy_iterator_failure_cannot_claim_complete_discovery() {
     let codegen = capture_codegen(config())
         .module_from_str(
-            indoc::indoc! {r#"
+            indoc::indoc! {"
         class _Broken(tuple):
             def __iter__(self):
                 yield from tuple.__iter__(self)
@@ -147,7 +147,7 @@ fn capture_hierarchy_iterator_failure_cannot_claim_complete_discovery() {
         class Item(metaclass=Meta):
             __annotations__ = {}
         del Meta
-    "#},
+    "},
             "capture_broken_hierarchy",
         )
         .unwrap();
@@ -176,7 +176,7 @@ fn capture_public_metadata_is_selected_bounded_and_restores_sentinels() {
                 let original = metadata.getattr("version")?;
                 let inspect = py.import("inspect")?;
                 let signature = inspect.getattr("signature")?;
-                let fixture = pyo3::types::PyModule::from_code(
+                let fixture = PyModule::from_code(
                     py,
                     pyo3::ffi::c_str!(
                         r#"
@@ -261,12 +261,12 @@ fn capture_acquisition_records_omitted_nested_members() {
     let cfg = config();
     let codegen = capture_codegen(cfg.clone())
         .module_from_str(
-            indoc::indoc! {r#"
+            indoc::indoc! {"
                 class Outer:
                     def __init__(self): pass
                     class Inner:
                         def __init__(self): pass
-            "#},
+            "},
             "capture_nested_omission",
         )
         .unwrap();
@@ -303,7 +303,7 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
             crate::live_operation::LivePolicy::from_config(&cfg),
             |_| {
                 Python::attach(|py| {
-                    let fixture = pyo3::types::PyModule::from_code(
+                    let fixture = PyModule::from_code(
                         py,
                         &std::ffi::CString::new(include_str!(
                             "../../tests/fixtures/capture/preparation.py"
@@ -318,8 +318,8 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
                     let values = context.call_method0("__enter__")?;
                     let module = values
                         .get_item(0)?
-                        .cast_into::<pyo3::types::PyModule>()
-                        .map_err(pyo3::PyErr::from)?;
+                        .cast_into::<PyModule>()
+                        .map_err(PyErr::from)?;
                     let dependency = values.get_item(1)?;
                     let signature = values.get_item(2)?;
                     let result =
@@ -641,7 +641,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
     assert_eq!(projected.schema, repeat.schema);
     assert_eq!(projected.losses, repeat.losses);
     let replay = Codegen::new(cfg)
-        .with_generation_options(crate::GenerationOptions::new().with_call_builders(true))
+        .with_generation_options(GenerationOptions::new().with_call_builders(true))
         .modules_from_ir(projected.schema)
         .unwrap()
         .generate_artifact_with_report()
@@ -723,7 +723,7 @@ fn capture_graph_keeps_alias_chains_and_synthetic_parents() {
     let modules = schema
         .modules
         .iter()
-        .map(|module| crate::syntax::Module::from_ir_in_schema(&cfg, module, &shared, &mut facts))
+        .map(|module| Module::from_ir_in_schema(&cfg, module, &shared, &mut facts))
         .collect::<Result<Vec<_>>>()
         .unwrap();
     let captured = project(&modules, &facts, &cfg).unwrap();
@@ -794,7 +794,7 @@ fn capture_graph_refuses_cyclic_and_ambiguous_aliases() {
         }))
         .unwrap();
         let cfg = Config::default();
-        let mut module = crate::syntax::Module::from_ir(&cfg, &schema.modules[0]).unwrap();
+        let mut module = Module::from_ir(&cfg, &schema.modules[0]).unwrap();
         module.imports = imports
             .into_iter()
             .map(|(origin, target)| Import::new(Path::from_py(origin), Path::from_py(target)))
@@ -838,7 +838,7 @@ fn capture_graph_refuses_malformed_missing_edges_before_repair() {
         }))
         .unwrap();
         let cfg = Config::default();
-        let mut module = crate::syntax::Module::from_ir(&cfg, &schema.modules[0]).unwrap();
+        let mut module = Module::from_ir(&cfg, &schema.modules[0]).unwrap();
         module
             .imports
             .push(Import::new(Path::from_py(origin), Path::from_py(target)));
@@ -859,7 +859,7 @@ fn capture_metadata_observes_overloads_accessors_and_nested_aliases() {
     let cfg = config();
     let codegen = capture_codegen(cfg.clone())
         .module_from_str(
-            indoc::indoc! {r#"
+            indoc::indoc! {"
             import typing as _typing
             @_typing.overload
             def choose(value: int) -> int: ...
@@ -884,19 +884,16 @@ fn capture_metadata_observes_overloads_accessors_and_nested_aliases() {
                 return inside
             nested = _factory()
             def plain(value: int) -> int: return value
-        "#},
+        "},
             "capture_metadata",
         )
         .unwrap();
     let facts = codegen.annotation_facts.capture().unwrap();
     let observation = |name: &str, member| {
-        facts
-            .observations
-            .get(&CaptureKey {
-                path: format!("capture_metadata.{name}"),
-                member,
-            })
-            .unwrap()
+        &facts.observations[&CaptureKey {
+            path: format!("capture_metadata.{name}"),
+            member,
+        }]
     };
     for (name, member) in [
         ("choose", CaptureMember::Callable),
@@ -1003,7 +1000,7 @@ fn capture_metadata_follows_recovered_exports_and_discards_failed_children() {
         crate::live_operation::LivePolicy::from_config(&cfg),
         |_| {
             Python::attach(|py| {
-                let fixture = pyo3::types::PyModule::from_code(
+                let fixture = PyModule::from_code(
                     py,
                     &std::ffi::CString::new(include_str!(
                         "../../tests/fixtures/capture/acquisition.py"
@@ -1015,111 +1012,111 @@ fn capture_metadata_follows_recovered_exports_and_discards_failed_children() {
                 let context = fixture.getattr("package")?.call0()?;
                 let module = context
                     .call_method0("__enter__")?
-                    .cast_into::<pyo3::types::PyModule>()
-                    .map_err(pyo3::PyErr::from)?;
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
-                        let facts = codegen.annotation_facts.capture().unwrap();
-                        for (path, member) in [
-                            ("wrapped", CaptureMember::Definition),
-                            ("wrapped.echo", CaptureMember::Callable),
-                            ("wrapped.value", CaptureMember::Getter),
-                            ("wrapped.value", CaptureMember::Setter),
-                            ("function", CaptureMember::Callable),
-                            ("enumeration", CaptureMember::Definition),
-                        ] {
-                            let key = CaptureKey {
-                                path: format!("capture_recovery.{path}"),
-                                member,
-                            };
-                            assert_eq!(
-                                facts.observations[&key].ownership,
-                                QualifiedOwnership::FitsBinding
-                            );
-                        }
-                        assert!(facts.observations.keys().all(
-                            |key| !key.path.contains(".broken.")
+                    .cast_into::<PyModule>()
+                    .map_err(PyErr::from)?;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
+                    let facts = codegen.annotation_facts.capture().unwrap();
+                    for (path, member) in [
+                        ("wrapped", CaptureMember::Definition),
+                        ("wrapped.echo", CaptureMember::Callable),
+                        ("wrapped.value", CaptureMember::Getter),
+                        ("wrapped.value", CaptureMember::Setter),
+                        ("function", CaptureMember::Callable),
+                        ("enumeration", CaptureMember::Definition),
+                    ] {
+                        let key = CaptureKey {
+                            path: format!("capture_recovery.{path}"),
+                            member,
+                        };
+                        assert_eq!(
+                            facts.observations[&key].ownership,
+                            QualifiedOwnership::FitsBinding
+                        );
+                    }
+                    assert!(
+                        facts
+                            .observations
+                            .keys()
+                            .all(|key| !key.path.contains(".broken.")
                                 && !key.path.contains(".Unrecovered")
                                 && !key.path.contains(".unrecovered")
-                                && !key.path.contains(".Holder")
-                        ));
-                        assert!(
-                            codegen.modules[0]
-                                .diagnostics
-                                .iter()
-                                .any(|diagnostic| diagnostic.code.as_str()
-                                    == "discovery_submodule_failed")
-                        );
-                        let projected =
-                            project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
-                        assert!(!projected.discovery.complete);
-                        for (code, path) in [
-                            ("discovery_submodule_failed", "capture_recovery.broken"),
-                            ("discovery_submodule_truncated", "capture_recovery.wrapped"),
-                        ] {
-                            assert!(projected.discovery.observations.iter().any(|event| {
-                                event.code == code && event.path.as_deref() == Some(path)
-                            }));
-                        }
-                        let recovered = projected.schema.modules[0]
-                            .classes
+                                && !key.path.contains(".Holder"))
+                    );
+                    assert!(
+                        codegen.modules[0]
+                            .diagnostics
                             .iter()
-                            .find(|class| class.name == "capture_recovery.wrapped")
-                            .unwrap();
-                        assert!(
-                            recovered
-                                .methods
-                                .iter()
-                                .any(|method| method.name == "capture_recovery.wrapped.echo")
-                        );
-                        assert!(
-                            recovered
-                                .properties
-                                .iter()
-                                .any(|property| property.name == "capture_recovery.wrapped.value")
-                        );
-                        // The recovered callable's unqualified Token belongs to
-                        // its original module, whose other definitions were omitted.
-                        // A different Token in the destination must not capture it.
-                        let function = projected.schema.modules[0]
-                            .functions
-                            .iter()
-                            .find(|function| function.name == "capture_recovery.function")
-                            .unwrap();
-                        assert_eq!(function.params[0].annotation, "typing.Any");
-                        assert_eq!(function.return_type, "typing.Any");
-                        assert!(projected.losses.contains(&Loss {
-                            symbol: "capture_recovery.function".into(),
-                            position: Position::Return,
-                            reason: LossReason::AnnotationNotRepresentable
+                            .any(|diagnostic| diagnostic.code.as_str()
+                                == "discovery_submodule_failed")
+                    );
+                    let projected =
+                        project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+                    assert!(!projected.discovery.complete);
+                    for (code, path) in [
+                        ("discovery_submodule_failed", "capture_recovery.broken"),
+                        ("discovery_submodule_truncated", "capture_recovery.wrapped"),
+                    ] {
+                        assert!(projected.discovery.observations.iter().any(|event| {
+                            event.code == code && event.path.as_deref() == Some(path)
                         }));
-                        let replay = Codegen::new(cfg.clone())
-                            .with_generation_options(
-                                crate::GenerationOptions::new().with_call_builders(true),
-                            )
-                            .modules_from_ir(projected.schema)
-                            .unwrap()
-                            .generate_artifact_with_report()
-                            .unwrap();
-                        let mut consumer =
-                            bounded_consumer::OwnedTempDir::allocate("capture_recovery").unwrap();
-                        std::fs::create_dir(consumer.path().join("src")).unwrap();
-                        for (name, source) in [
-                            ("replay.rs", replay.artifact.contents()),
-                            (
-                                "acquisition.py",
-                                include_str!("../../tests/fixtures/capture/acquisition.py"),
-                            ),
-                            (
-                                "main.rs",
-                                include_str!("../../tests/fixtures/capture/recovery_consumer.rs"),
-                            ),
-                        ] {
-                            std::fs::write(consumer.path().join("src").join(name), source).unwrap();
-                        }
-                        run_capture_consumer(&mut consumer, "capture-recovery-consumer-ok");
+                    }
+                    let recovered = projected.schema.modules[0]
+                        .classes
+                        .iter()
+                        .find(|class| class.name == "capture_recovery.wrapped")
+                        .unwrap();
+                    assert!(
+                        recovered
+                            .methods
+                            .iter()
+                            .any(|method| method.name == "capture_recovery.wrapped.echo")
+                    );
+                    assert!(
+                        recovered
+                            .properties
+                            .iter()
+                            .any(|property| property.name == "capture_recovery.wrapped.value")
+                    );
+                    // The recovered callable's unqualified Token belongs to
+                    // its original module, whose other definitions were omitted.
+                    // A different Token in the destination must not capture it.
+                    let function = projected.schema.modules[0]
+                        .functions
+                        .iter()
+                        .find(|function| function.name == "capture_recovery.function")
+                        .unwrap();
+                    assert_eq!(function.params[0].annotation, "typing.Any");
+                    assert_eq!(function.return_type, "typing.Any");
+                    assert!(projected.losses.contains(&Loss {
+                        symbol: "capture_recovery.function".into(),
+                        position: Position::Return,
+                        reason: LossReason::AnnotationNotRepresentable
                     }));
+                    let replay = Codegen::new(cfg.clone())
+                        .with_generation_options(GenerationOptions::new().with_call_builders(true))
+                        .modules_from_ir(projected.schema)
+                        .unwrap()
+                        .generate_artifact_with_report()
+                        .unwrap();
+                    let mut consumer =
+                        bounded_consumer::OwnedTempDir::allocate("capture_recovery").unwrap();
+                    std::fs::create_dir(consumer.path().join("src")).unwrap();
+                    for (name, source) in [
+                        ("replay.rs", replay.artifact.contents()),
+                        (
+                            "acquisition.py",
+                            include_str!("../../tests/fixtures/capture/acquisition.py"),
+                        ),
+                        (
+                            "main.rs",
+                            include_str!("../../tests/fixtures/capture/recovery_consumer.rs"),
+                        ),
+                    ] {
+                        std::fs::write(consumer.path().join("src").join(name), source).unwrap();
+                    }
+                    run_capture_consumer(&mut consumer, "capture-recovery-consumer-ok");
+                }));
                 context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
                 if let Err(panic) = result {
                     std::panic::resume_unwind(panic);
@@ -1152,7 +1149,7 @@ fn capture_functions_match_independently_authored_ir_and_live_bytes() {
         serde_json::to_vec(&repeated.schema).unwrap()
     );
     for builders in [false, true] {
-        let options = crate::GenerationOptions::new().with_call_builders(builders);
+        let options = GenerationOptions::new().with_call_builders(builders);
         // The source-text entry point embeds source. Compare imported live mode,
         // which shares replay's requirement that the runtime module be available.
         let live = Codegen::new(cfg.clone())
@@ -1410,7 +1407,7 @@ fn capture_replay_runs_in_both_consumer_editions() {
     use std::fs;
     let mut consumer = bounded_consumer::OwnedTempDir::allocate("capture_replay").unwrap();
     fs::create_dir(consumer.path().join("src")).unwrap();
-    let options = crate::GenerationOptions::new().with_call_builders(true);
+    let options = GenerationOptions::new().with_call_builders(true);
     for (tag, source) in [
         ("functions", FUNCTIONS),
         ("hierarchy", HIERARCHY),
@@ -1618,7 +1615,7 @@ fn capture_native_handle_types_cannot_be_shadowed_by_local_classes() {
         .with_analysis()
         .unwrap()
         .module_from_str(
-            indoc::indoc! {r#"
+            indoc::indoc! {"
             import types as _types
             class function:
                 def __init__(self): pass
@@ -1626,7 +1623,7 @@ fn capture_native_handle_types_cannot_be_shadowed_by_local_classes() {
                 def __init__(self): pass
             def handles(callback: _types.FunctionType, namespace: _types.ModuleType):
                 return callback
-        "#},
+        "},
             "capture_handles",
         )
         .unwrap();
@@ -1677,7 +1674,7 @@ fn capture_keeps_an_inherited_member_missing_from_the_captured_owner() {
         deduplicate_inherited_members: false,
         ..config()
     };
-    let codegen = Codegen::new(cfg.clone()).with_analysis().unwrap().module_from_str(indoc::indoc! {r#"
+    let codegen = Codegen::new(cfg.clone()).with_analysis().unwrap().module_from_str(indoc::indoc! {"
         class _Visible(type):
             def __dir__(cls):
                 names = super().__dir__()
@@ -1689,7 +1686,7 @@ fn capture_keeps_an_inherited_member_missing_from_the_captured_owner() {
             def visible_value(self) -> int: return 13
         class Child(Base):
             pass
-    "#}, "capture_hidden_owner").unwrap();
+    "}, "capture_hidden_owner").unwrap();
     let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(captured.losses, []);
     let module = &captured.schema.modules[0];
@@ -1732,11 +1729,6 @@ fn capture_keeps_an_inherited_member_missing_from_the_captured_owner() {
         .unwrap()
         .generate_artifact_with_report()
         .unwrap();
-    assert!(replay.artifact.contents().contains("pub fn visible<'py>"));
-    assert!(
-        replay
-            .artifact
-            .contents()
-            .contains("pub fn visible_value<'py>")
-    );
+    assert!(replay.artifact.contents().contains("pub fn visible("));
+    assert!(replay.artifact.contents().contains("pub fn visible_value("));
 }

@@ -1131,16 +1131,8 @@ mod async_task_tests {
             .unwrap()
             .with_definition(canonical_enum);
         let enum_types = LocalTypes::from_maps(
-            Rc::new(
-                [(Path::from_py("PublicMode"), enum_alias.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-            Rc::new(
-                [(Path::from_py("consumer.PublicMode"), enum_alias)]
-                    .into_iter()
-                    .collect(),
-            ),
+            Rc::new(std::iter::once((Path::from_py("PublicMode"), enum_alias.clone())).collect()),
+            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), enum_alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
@@ -1240,15 +1232,12 @@ mod async_task_tests {
             ])
             .unwrap();
 
-        let parameter = builder
-            .positions
-            .get(&PositionIdentity {
-                symbol: "pkg.call".to_owned(),
-                symbol_kind: SymbolKind::Function,
-                kind: PositionKind::Parameter { ordinal: 0 },
-                signature_ordinal: None,
-            })
-            .unwrap();
+        let parameter = &builder.positions[&PositionIdentity {
+            symbol: "pkg.call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            kind: PositionKind::Parameter { ordinal: 0 },
+            signature_ordinal: None,
+        }];
         assert_eq!(parameter[0].locations.len(), 2);
         assert_eq!(parameter[0].locations[1].member, "call_task");
         assert_eq!(
@@ -1256,27 +1245,21 @@ mod async_task_tests {
             Some("value")
         );
 
-        let raw_return = builder
-            .positions
-            .get(&PositionIdentity {
-                symbol: "pkg.call".to_owned(),
-                symbol_kind: SymbolKind::Function,
-                kind: PositionKind::Return,
-                signature_ordinal: None,
-            })
-            .unwrap();
+        let raw_return = &builder.positions[&PositionIdentity {
+            symbol: "pkg.call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            kind: PositionKind::Return,
+            signature_ordinal: None,
+        }];
         assert_eq!(raw_return[0].locations.len(), 1);
         assert_eq!(raw_return[0].locations[0].member, "call");
 
-        let awaited = builder
-            .positions
-            .get(&PositionIdentity {
-                symbol: "pkg.call".to_owned(),
-                symbol_kind: SymbolKind::Function,
-                kind: PositionKind::AwaitedReturn,
-                signature_ordinal: None,
-            })
-            .unwrap();
+        let awaited = &builder.positions[&PositionIdentity {
+            symbol: "pkg.call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            kind: PositionKind::AwaitedReturn,
+            signature_ordinal: None,
+        }];
         assert_eq!(awaited[0].owned_type, awaited_owned_type);
         assert_eq!(awaited[0].annotation.status, AnnotationStatus::Text);
         assert_eq!(awaited[0].locations[0].member, "call_task");
@@ -1288,15 +1271,12 @@ mod async_task_tests {
         );
         assert_eq!(awaited[0].enum_references[0].symbol, "enum_owner.Mode");
 
-        let explicit_none = builder
-            .positions
-            .get(&PositionIdentity {
-                symbol: "pkg.none_call".to_owned(),
-                symbol_kind: SymbolKind::Function,
-                kind: PositionKind::AwaitedReturn,
-                signature_ordinal: None,
-            })
-            .unwrap();
+        let explicit_none = &builder.positions[&PositionIdentity {
+            symbol: "pkg.none_call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            kind: PositionKind::AwaitedReturn,
+            signature_ordinal: None,
+        }];
         assert_eq!(
             explicit_none[0].annotation.status,
             AnnotationStatus::NoneValue
@@ -1326,7 +1306,7 @@ mod async_task_tests {
             selection: SymbolSelection::new(None, &budget).unwrap(),
         };
         let awaited_type = Type::PyInt;
-        let task = crate::emission::AsyncTaskAnalysisDecision {
+        let task = AsyncTaskAnalysisDecision {
             source: "pkg.call".to_owned(),
             symbol_kind: SymbolKind::Function,
             bound_symbol: "pkg.call".to_owned(),
@@ -1378,7 +1358,7 @@ mod async_task_tests {
         identity.signature_ordinal = Some(1);
         builder.insert(identity, mapping).unwrap();
         let awaited_type = Type::PyString;
-        let task = crate::emission::AsyncTaskAnalysisDecision {
+        let task = AsyncTaskAnalysisDecision {
             source: "pkg.call".to_owned(),
             symbol_kind: SymbolKind::Function,
             bound_symbol: "pkg.call".to_owned(),
@@ -1401,15 +1381,12 @@ mod async_task_tests {
             }],
         };
         builder.async_tasks(&[task]).unwrap();
-        let overload_parameter = builder
-            .positions
-            .get(&PositionIdentity {
-                symbol: "pkg.call".to_owned(),
-                symbol_kind: SymbolKind::Function,
-                kind: PositionKind::Parameter { ordinal: 0 },
-                signature_ordinal: Some(1),
-            })
-            .unwrap();
+        let overload_parameter = &builder.positions[&PositionIdentity {
+            symbol: "pkg.call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            kind: PositionKind::Parameter { ordinal: 0 },
+            signature_ordinal: Some(1),
+        }];
         assert_eq!(overload_parameter[0].locations.len(), 1);
         assert!(builder.positions.contains_key(&PositionIdentity {
             symbol: "pkg.call".to_owned(),

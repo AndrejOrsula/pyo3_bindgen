@@ -97,15 +97,14 @@ impl ChildMonitor {
 
         let reap_deadline = Instant::now() + REAP_TIMEOUT;
         cleanup.status = loop {
-            let wait_result = match self.child.as_mut() {
-                Some(child) => child.try_wait(),
-                None => {
-                    record_child_error(
-                        &mut cleanup.reap_error,
-                        "child ownership disappeared during cleanup",
-                    );
-                    break None;
-                }
+            let wait_result = if let Some(child) = self.child.as_mut() {
+                child.try_wait()
+            } else {
+                record_child_error(
+                    &mut cleanup.reap_error,
+                    "child ownership disappeared during cleanup",
+                );
+                break None;
             };
 
             match wait_result {
@@ -370,11 +369,11 @@ fn run_parent_case() {
 }
 
 fn run_child_case() {
-    pyo3::Python::initialize();
+    Python::initialize();
 
-    let result = pyo3::Python::attach(|py| -> PyResult<ChildRunResult> {
+    let result = Python::attach(|py| -> PyResult<ChildRunResult> {
         let finder = install_reentrant_import_hook(py)?;
-        println!("SENTINEL_CHILD_ENV=python={}", pyo3::Python::version_str());
+        println!("SENTINEL_CHILD_ENV=python={}", Python::version_str());
 
         let first_initialization =
             Codegen::prime_live_runtime(py).map_err(|error| error.to_string());

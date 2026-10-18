@@ -13,7 +13,7 @@ impl BuildInfo {
     pub const fn generator_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
-    /// Exact compatible PyO3 version recorded by the existing manifest resolver.
+    /// Exact compatible `PyO3` version recorded by the existing manifest resolver.
     pub const fn pyo3_version(&self) -> Option<&'static str> {
         option_env!("PYO3_BINDGEN_PYO3_VERSION")
     }
@@ -39,7 +39,7 @@ impl BuildInfo {
     }
 }
 
-/// PyO3's resolved interpreter configuration and target ABI/link configuration.
+/// `PyO3`'s resolved interpreter configuration and target ABI/link configuration.
 ///
 /// A historical executable or library path need not exist on the running machine.
 /// Native discovery records the build interpreter; cross, configuration-file and
@@ -64,11 +64,11 @@ pub struct PythonBuildInfo {
 }
 
 impl PythonBuildInfo {
-    /// Interpreter implementation in PyO3's resolved build configuration.
+    /// Interpreter implementation in `PyO3`'s resolved build configuration.
     pub const fn implementation(&self) -> &'static str {
         self.implementation
     }
-    /// Interpreter major/minor version in PyO3's resolved build configuration.
+    /// Interpreter major/minor version in `PyO3`'s resolved build configuration.
     ///
     /// This can describe the detected build interpreter or a supplied/default
     /// configuration. Use [`Self::target_version`] for the target ABI minimum.
@@ -85,7 +85,7 @@ impl PythonBuildInfo {
     pub const fn target_version(&self) -> (u8, u8) {
         self.target_version
     }
-    /// PyO3's complete target ABI spelling, retained as descriptive metadata.
+    /// `PyO3`'s complete target ABI spelling, retained as descriptive metadata.
     pub const fn target_abi(&self) -> &'static str {
         self.target_abi
     }

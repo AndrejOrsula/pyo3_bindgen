@@ -2,9 +2,12 @@
     clippy::all,
     clippy::nursery,
     clippy::pedantic,
+    clippy::restriction,
+    missing_docs,
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
+    rustdoc::all,
     unused
 )]
 pub mod compatibility_eager {

@@ -39,7 +39,7 @@ fn live_overloads_emit_correlated_entries_in_source_order() {
     let provider_available = live_overload_provider_available();
     let generated = enabled_codegen()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 import typing as _typing
                 try:
                     _provider = _typing.get_overloads
@@ -61,7 +61,7 @@ fn live_overloads_emit_correlated_entries_in_source_order() {
 
                 def choose(value):
                     return value
-            "# },
+            " },
             "overload_live_order",
         )
         .expect("register live module")
@@ -97,7 +97,7 @@ fn classmethod_overloads_bind_receivers_and_keep_self_named_arguments() {
     let provider_available = live_overload_provider_available();
     let generated = enabled_codegen()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 import typing as _typing
                 try:
                     _provider = _typing.get_overloads
@@ -135,7 +135,7 @@ fn classmethod_overloads_bind_receivers_and_keep_self_named_arguments() {
                     @classmethod
                     def parse(klass, cls):
                         return cls
-            "# },
+            " },
             "overload_classmethod_binding",
         )
         .expect("register live module")
@@ -377,7 +377,7 @@ fn external_metadata_unions_disjoint_families_for_emission_and_identity() {
         "sources": [],
         "complete": true,
         "diagnostics": [],
-        "overloads": [beta.clone()]
+        "overloads": [beta]
     });
     let universal_manifest = serde_json::json!({
         "schema_identity": {
@@ -385,7 +385,7 @@ fn external_metadata_unions_disjoint_families_for_emission_and_identity() {
             "sha256": digest,
             "bytes": schema_bytes.len()
         },
-        "groups": [alpha.clone()]
+        "groups": [alpha]
     });
     let extensions = serde_json::json!({
         "pyo3_bindgen.stub": stub_manifest,
@@ -546,7 +546,7 @@ fn mixed_stub_groups_keep_class_kind_unavailable_and_recognized() {
         serde_json::json!({
             "path": path,
             "signatures": [
-                {"parameters": parameters.clone(), "return_type": "int"},
+                {"parameters": parameters, "return_type": "int"},
                 {"parameters": parameters, "return_type": "str"}
             ]
         })

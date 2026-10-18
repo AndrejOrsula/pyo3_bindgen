@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as FmtWrite,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -107,7 +108,7 @@ fn allocate_directory(tag: &str) -> PathBuf {
         ));
         match fs::create_dir(&path) {
             Ok(()) => return path,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!(
                 "failed to allocate exclusive facade consumer directory {}: {error}",
                 path.display()
@@ -175,11 +176,10 @@ pub fn workspace_root(test_name: &str) -> Option<PathBuf> {
         return Some(root.to_path_buf());
     }
 
-    if std::env::var_os(REQUIRE_WORKSPACE_ENV).is_some() {
-        panic!(
-            "{test_name} requires the source workspace, but no workspace manifest was found; packaged-archive runs may omit the workspace only when {REQUIRE_WORKSPACE_ENV} is unset"
-        );
-    }
+    assert!(
+        std::env::var_os(REQUIRE_WORKSPACE_ENV).is_none(),
+        "{test_name} requires the source workspace, but no workspace manifest was found; packaged-archive runs may omit the workspace only when {REQUIRE_WORKSPACE_ENV} is unset"
+    );
 
     eprintln!(
         "SKIP {test_name}: source workspace unavailable (expected for an installed package archive)"
@@ -339,10 +339,12 @@ fn read_report(path: &Path) -> String {
     }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if truncated {
-        text.push_str(&format!(
+        write!(
+            &mut text,
             "\n[diagnostic truncated to {MAX_DIAGNOSTIC_BYTES} bytes; full log: {}]",
             path.display()
-        ));
+        )
+        .expect("writing into a String cannot fail");
     }
     text
 }
@@ -371,32 +373,29 @@ fn make_error(
 /// a direct child that does not exit after a successful kill is reported as uncertain.
 fn terminate_direct_child(mut child: Child) -> (io::Result<()>, io::Result<ExitStatus>) {
     let kill = child.kill();
-    let reap = match &kill {
-        Err(_) => match child.try_wait() {
+    let reap = if kill.is_err() {
+        match child.try_wait() {
             Ok(Some(status)) => Ok(status),
             Ok(None) => Err(io::Error::other(
                 "direct child remained running after kill failed",
             )),
             Err(error) => Err(error),
-        },
-        Ok(()) => {
-            let deadline = Instant::now() + DIRECT_CHILD_REAP_TIMEOUT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(CHILD_POLL_INTERVAL);
-                    }
-                    Ok(None) => {
-                        break Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "direct child did not reap within {DIRECT_CHILD_REAP_TIMEOUT:?}"
-                            ),
-                        ));
-                    }
-                    Err(error) => break Err(error),
+        }
+    } else {
+        let deadline = Instant::now() + DIRECT_CHILD_REAP_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(CHILD_POLL_INTERVAL);
                 }
+                Ok(None) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("direct child did not reap within {DIRECT_CHILD_REAP_TIMEOUT:?}"),
+                    ));
+                }
+                Err(error) => break Err(error),
             }
         }
     };
@@ -549,7 +548,7 @@ fn run_bounded_command(
     }
 }
 
-fn run_timeout_child() {
+fn run_timeout_child() -> ! {
     let role = std::env::var_os(TIMEOUT_CHILD_ROLE_ENV)
         .expect("timeout child role is required for the exact child invocation");
     assert_eq!(
@@ -587,7 +586,6 @@ fn run_timeout_child() {
 pub fn assert_timeout_regression(test_name: &str) {
     if std::env::var_os(TIMEOUT_CHILD_ROLE_ENV).is_some() {
         run_timeout_child();
-        unreachable!("timeout child must sleep until the parent terminates it");
     }
 
     let mut working_directory = ConsumerWorkspace::new("timeout");

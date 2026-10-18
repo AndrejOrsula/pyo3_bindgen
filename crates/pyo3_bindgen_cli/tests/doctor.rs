@@ -54,7 +54,7 @@ fn captures_removed(directory: &TempDir) {
 #[test]
 fn requested_imports_report_runtime_paths_and_keep_module_output_in_captures() {
     let directory = TempDir::create("doctor_import");
-    std::fs::write(
+    fs::write(
         directory.join("doctor_sample.py"),
         "import sys\nprint('module stdout')\nprint('module stderr', file=sys.stderr)\n",
     )

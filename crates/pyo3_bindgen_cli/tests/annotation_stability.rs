@@ -16,12 +16,12 @@ fn opaque_annotations_are_reproducible_across_processes() {
     fs::create_dir_all(&python_dir).unwrap();
     fs::write(
         python_dir.join("opaque_annotations.py"),
-        r#"
+        "
 _opaque = object()
 
 def transform(value: _opaque) -> _opaque:
     return value
-"#,
+",
     )
     .unwrap();
 

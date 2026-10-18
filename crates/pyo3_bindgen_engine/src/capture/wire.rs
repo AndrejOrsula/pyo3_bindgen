@@ -138,42 +138,6 @@ pub(crate) fn finish(
     budget: &BudgetTracker,
     enum_value_entries: &BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
 ) -> Result<CaptureOutput, CaptureFailure> {
-    let assessment = CaptureAssessment {
-        discovery: projection.discovery,
-        losses: projection.losses,
-    };
-    if !options.allow_partial && !assessment.complete() {
-        return Err(CaptureFailure::incomplete(assessment));
-    }
-    let mut schema_sink = Sink::new(false, options.max_bytes, budget);
-    if let Err(inner) = schema_sink.serialize(&projection.schema, false) {
-        return Err(CaptureFailure {
-            inner,
-            assessment: Some(Box::new(assessment)),
-        });
-    }
-    let schema_identity = SchemaIdentity {
-        algorithm: "pyo3_bindgen.schema_ir.serde_json",
-        sha256: format!("{:x}", schema_sink.hash.finalize()),
-        bytes: schema_sink.length,
-    };
-    cfg.blocklist_names.sort();
-    cfg.blocklist_names.dedup();
-    cfg.enum_raw_fallback_paths.sort();
-    cfg.enum_raw_fallback_paths.dedup();
-    let manifest = CaptureManifest {
-        generator_version: env!("CARGO_PKG_VERSION"),
-        effective_features: crate::analysis::effective_features(),
-        runtime,
-        packages,
-        options: CapturePolicy {
-            acquisition: cfg,
-            allow_partial: options.allow_partial,
-        },
-        schema: schema_identity,
-        assessment,
-        provenance: options.provenance,
-    };
     #[derive(Serialize)]
     struct Extensions<'a> {
         #[serde(rename = "pyo3_bindgen.capture")]
@@ -270,10 +234,7 @@ pub(crate) fn finish(
     }
     struct WireEnumValue<'a>(&'a crate::enum_metadata::EnumValue);
     impl Serialize for WireEnumValue<'_> {
-        fn serialize<S: serde::Serializer>(
-            &self,
-            serializer: S,
-        ) -> std::result::Result<S::Ok, S::Error> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             use crate::enum_metadata::EnumValue;
             match self.0 {
                 EnumValue::Integer {
@@ -334,6 +295,42 @@ pub(crate) fn finish(
             }
         }
     }
+    let assessment = CaptureAssessment {
+        discovery: projection.discovery,
+        losses: projection.losses,
+    };
+    if !options.allow_partial && !assessment.complete() {
+        return Err(CaptureFailure::incomplete(assessment));
+    }
+    let mut schema_sink = Sink::new(false, options.max_bytes, budget);
+    if let Err(inner) = schema_sink.serialize(&projection.schema, false) {
+        return Err(CaptureFailure {
+            inner,
+            assessment: Some(Box::new(assessment)),
+        });
+    }
+    let schema_identity = SchemaIdentity {
+        algorithm: "pyo3_bindgen.schema_ir.serde_json",
+        sha256: format!("{:x}", schema_sink.hash.finalize()),
+        bytes: schema_sink.length,
+    };
+    cfg.blocklist_names.sort();
+    cfg.blocklist_names.dedup();
+    cfg.enum_raw_fallback_paths.sort();
+    cfg.enum_raw_fallback_paths.dedup();
+    let manifest = CaptureManifest {
+        generator_version: env!("CARGO_PKG_VERSION"),
+        effective_features: crate::analysis::effective_features(),
+        runtime,
+        packages,
+        options: CapturePolicy {
+            acquisition: cfg,
+            allow_partial: options.allow_partial,
+        },
+        schema: schema_identity,
+        assessment,
+        provenance: options.provenance,
+    };
     let overload_groups = projection.overloads.as_ref().map(|groups| {
         groups
             .iter()

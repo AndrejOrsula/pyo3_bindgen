@@ -1,3 +1,8 @@
+#![allow(
+    unused_qualifications,
+    reason = "identity assertions spell both the facade and engine paths"
+)]
+
 use std::{any::TypeId, path::Path};
 
 use pyo3_bindgen::{Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, SchemaIr};
@@ -18,6 +23,12 @@ macro_rules! assert_engine_reexport {
 
 #[test]
 fn facade_reexports_preserve_public_type_identities() {
+    fn accepts_facade_source<T: pyo3_bindgen::BindingSource>(
+        source: T,
+    ) -> pyo3_bindgen_engine::PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
+        pyo3_bindgen::BindingSource::load(source)
+    }
+
     assert_engine_reexport!(
         pyo3_bindgen::ArtifactDurability,
         pyo3_bindgen_engine::ArtifactDurability
@@ -197,12 +208,6 @@ fn facade_reexports_preserve_public_type_identities() {
             },
         ]
     );
-
-    fn accepts_facade_source<T: pyo3_bindgen::BindingSource>(
-        source: T,
-    ) -> pyo3_bindgen_engine::PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
-        pyo3_bindgen::BindingSource::load(source)
-    }
 
     let source = accepts_facade_source(pyo3_bindgen::SchemaIr { modules: vec![] })
         .expect("SchemaIr should implement the facade BindingSource identity");

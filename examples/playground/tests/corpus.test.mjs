@@ -126,8 +126,8 @@ describe('normal', () => {
     const source = example('orbit');
     const result = generateSource(source, 'orbit');
     assert.match(result.code, /pub mod orbit \{/);
-    assert.match(result.code, /pub fn pyo3_embed_python_source_code</);
-    assert.match(result.code, /pub fn period<'py>\(\s*py: ::pyo3::marker::Python<'py>,\s*p_semi_major_axis: ::core::primitive::f64,/);
+    assert.match(result.code, /pub fn pyo3_embed_python_source_code\(/);
+    assert.match(result.code, /pub fn period\(\s*py: ::pyo3::marker::Python<'_>,\s*p_semi_major_axis: ::core::primitive::f64,/);
     assert.match(result.code, /pub struct Orbit \{/);
     assert.equal(result.report.complete, true);
     assert.equal(result.report.python.implementation, 'CPython');
@@ -149,7 +149,7 @@ describe('normal', () => {
   it('replaces a pasted module when it is pasted again', () => {
     generateSource('X = 1\n', 'scratchpad');
     const result = generateSource('Y: int = 2\ndef f() -> int:\n    return Y\n', 'scratchpad');
-    assert.match(result.code, /pub fn f</);
+    assert.match(result.code, /pub fn f[<(]/);
     assert.doesNotMatch(result.code, /\bX\b/);
   });
 
@@ -269,7 +269,7 @@ class Outer:
       '',
     ].join('\n');
     const result = generateSource(source, 'callable_none_module');
-    assert.match(result.code, /pub fn callback</);
+    assert.match(result.code, /pub fn callback[<(]/);
   });
 
   it('generates a standard-library module', () => {
@@ -332,7 +332,7 @@ describe('interactive example experiments', () => {
       return [name, result.code];
     }));
 
-    assert.match(generated.greeting, /pub fn greet_many</);
+    assert.match(generated.greeting, /pub fn greet_many[<(]/);
     assert.match(generated.greeting, /p_names: &\[::std::string::String\]/);
     assert.match(generated.greeting, /PyResult<::std::vec::Vec<::std::string::String>>/);
 
@@ -342,17 +342,17 @@ describe('interactive example experiments', () => {
     assert.match(generated.shapes, /fn area\b/);
 
     assert.match(generated.palette, /pub enum Colour/);
-    assert.match(generated.palette, /pub fn is_warm</);
+    assert.match(generated.palette, /pub fn is_warm[<(]/);
     assert.match(generated.palette, /colour: &Colour/);
     assert.match(generated.palette, /PyResult<::core::primitive::bool>/);
 
     assert.match(generated.inventory, /pub struct Item/);
     assert.match(generated.inventory, /items: &\[Item\]/);
-    assert.match(generated.inventory, /pub fn affordable</);
+    assert.match(generated.inventory, /pub fn affordable[<(]/);
     assert.match(generated.inventory, /PyResult<::std::vec::Vec<Item>>/);
 
     assert.match(generated.orbit, /pub struct Orbit/);
-    assert.match(generated.orbit, /pub fn low_earth_orbit</);
+    assert.match(generated.orbit, /pub fn low_earth_orbit[<(]/);
     assert.match(generated.orbit, /altitude: ::core::primitive::f64/);
     assert.match(generated.orbit, /PyResult<Orbit>/);
   });
@@ -567,7 +567,7 @@ describe('overview', () => {
   it('keeps annotations that Python cannot evaluate as written', () => {
     const source = 'def f(x: Missing) -> "Other":\n    return x\n\nclass C:\n    y: Undefined\n';
     const result = generateSource(source, 'unresolved');
-    assert.match(result.code, /pub fn f</);
+    assert.match(result.code, /pub fn f[<(]/);
     assert.equal(result.python_api['unresolved.f'].signature, '(x: Missing) -> Other');
     assert.deepEqual(result.python_api['unresolved.C.y'], { kind: 'attribute', type: 'Undefined' });
     // Standard-library modules defer annotations too.

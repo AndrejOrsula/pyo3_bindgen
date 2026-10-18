@@ -144,19 +144,19 @@ fn collect<'py>(
 ) -> PyResult<Result<(EnumClassShape, EnumValueEntry), CollectFailure>> {
     let shape = class_shape(class)?;
     if shape == EnumClassShape::NotEnum {
-        return unsupported(shape, UnsupportedReason::NotEnum);
+        return Ok(unsupported(shape, UnsupportedReason::NotEnum));
     }
     if (requested == RequestedFamily::FlagBits) != matches!(shape, EnumClassShape::Flag(_)) {
-        return unsupported(shape, UnsupportedReason::FamilyClassMismatch);
+        return Ok(unsupported(shape, UnsupportedReason::FamilyClassMismatch));
     }
     if ordered_members.is_empty() {
-        return unsupported(shape, UnsupportedReason::NonPrimitiveValue);
+        return Ok(unsupported(shape, UnsupportedReason::NonPrimitiveValue));
     }
 
-    let boundary = match shape {
-        EnumClassShape::Flag(_) => match flag_boundary(class)? {
-            Ok(boundary) => Some(boundary),
-            Err(reason) => return unsupported(shape, reason),
+    let flag = match shape {
+        EnumClassShape::Flag(class_kind) => match flag_boundary(class)? {
+            Ok(boundary) => Some((class_kind, boundary)),
+            Err(reason) => return Ok(unsupported(shape, reason)),
         },
         EnumClassShape::NotEnum | EnumClassShape::Enum => None,
     };
@@ -170,24 +170,24 @@ fn collect<'py>(
 
     for item in ordered_members {
         if item.name.is_empty() {
-            return unsupported(shape, UnsupportedReason::InvalidMemberName);
+            return Ok(unsupported(shape, UnsupportedReason::InvalidMemberName));
         }
         if !member_names.insert(item.name.as_str()) {
-            return unsupported(shape, UnsupportedReason::InvalidMemberName);
+            return Ok(unsupported(shape, UnsupportedReason::InvalidMemberName));
         }
         let identity = item.member.as_ptr() as usize;
         let value = match requested {
-            RequestedFamily::FlagBits => match exact_unsigned(&item.value)? {
+            RequestedFamily::FlagBits => match exact_unsigned(&item.value) {
                 Some(value) => EnumValue::Integer {
                     negative: false,
                     magnitude: value,
                 },
                 None if item.value.is_exact_instance_of::<PyInt>() => {
-                    return unsupported(shape, UnsupportedReason::IntegerOutOfRange);
+                    return Ok(unsupported(shape, UnsupportedReason::IntegerOutOfRange));
                 }
-                None => return unsupported(shape, UnsupportedReason::NonPrimitiveValue),
+                None => return Ok(unsupported(shape, UnsupportedReason::NonPrimitiveValue)),
             },
-            RequestedFamily::OpenInteger => match exact_integer(&item.value)? {
+            RequestedFamily::OpenInteger => match exact_integer(&item.value) {
                 Some((value, i64_value, u64_value)) => {
                     all_i64 &= i64_value.is_some();
                     all_u64 &= u64_value.is_some();
@@ -195,16 +195,16 @@ fn collect<'py>(
                     value
                 }
                 None if item.value.is_exact_instance_of::<PyInt>() => {
-                    return unsupported(shape, UnsupportedReason::IntegerOutOfRange);
+                    return Ok(unsupported(shape, UnsupportedReason::IntegerOutOfRange));
                 }
-                None => return unsupported(shape, UnsupportedReason::NonPrimitiveValue),
+                None => return Ok(unsupported(shape, UnsupportedReason::NonPrimitiveValue)),
             },
         };
 
         let alias_of =
             if let Some((canonical_name, canonical_value)) = canonical_by_identity.get(&identity) {
                 if canonical_value != &value {
-                    return unsupported(shape, UnsupportedReason::AliasValueMismatch);
+                    return Ok(unsupported(shape, UnsupportedReason::AliasValueMismatch));
                 }
                 Some(canonical_name.clone())
             } else {
@@ -221,10 +221,8 @@ fn collect<'py>(
 
     let (family, storage, support) = match requested {
         RequestedFamily::FlagBits => {
-            let EnumClassShape::Flag(class_kind) = shape else {
-                unreachable!("flag request was checked against shape")
-            };
-            let boundary = boundary.expect("flag shape has a boundary");
+            let (class_kind, boundary) =
+                flag.expect("a flag request was checked against a flag shape");
             let support = if matches!(boundary, FlagBoundary::Conform | FlagBoundary::Eject) {
                 MetadataSupport::UnsupportedBoundary
             } else {
@@ -245,9 +243,9 @@ fn collect<'py>(
             } else if all_u64 {
                 EnumStorage::U64
             } else if any_i64 {
-                return unsupported(shape, UnsupportedReason::MixedIntegerRange);
+                return Ok(unsupported(shape, UnsupportedReason::MixedIntegerRange));
             } else {
-                return unsupported(shape, UnsupportedReason::IntegerOutOfRange);
+                return Ok(unsupported(shape, UnsupportedReason::IntegerOutOfRange));
             };
             (EnumFamily::OpenInteger, storage, MetadataSupport::Supported)
         }
@@ -265,11 +263,8 @@ fn collect<'py>(
     )))
 }
 
-fn unsupported<T>(
-    shape: EnumClassShape,
-    reason: UnsupportedReason,
-) -> PyResult<Result<T, CollectFailure>> {
-    Ok(Err(CollectFailure::Unsupported(shape, reason)))
+fn unsupported<T>(shape: EnumClassShape, reason: UnsupportedReason) -> Result<T, CollectFailure> {
+    Err(CollectFailure::Unsupported(shape, reason))
 }
 
 fn class_shape(class: &Bound<'_, PyType>) -> PyResult<EnumClassShape> {
@@ -330,35 +325,33 @@ fn flag_boundary(class: &Bound<'_, PyType>) -> PyResult<Result<FlagBoundary, Uns
     Ok(Err(UnsupportedReason::InvalidFlagBoundary))
 }
 
-fn exact_unsigned(value: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+fn exact_unsigned(value: &Bound<'_, PyAny>) -> Option<u64> {
     if !value.is_exact_instance_of::<PyInt>() {
-        return Ok(None);
+        return None;
     }
-    Ok(value.extract::<u64>().ok())
+    value.extract::<u64>().ok()
 }
 
 type ExactInteger = (EnumValue, Option<i64>, Option<u64>);
 
-fn exact_integer(value: &Bound<'_, PyAny>) -> PyResult<Option<ExactInteger>> {
+fn exact_integer(value: &Bound<'_, PyAny>) -> Option<ExactInteger> {
     if !value.is_exact_instance_of::<PyInt>() {
-        return Ok(None);
+        return None;
     }
     let i64_value = value.extract::<i64>().ok();
     let u64_value = value.extract::<u64>().ok();
-    let primitive = if let Some(n) = i64_value {
-        EnumValue::Integer {
+    let primitive = i64_value
+        .map(|n| EnumValue::Integer {
             negative: n < 0,
             magnitude: n.unsigned_abs(),
-        }
-    } else if let Some(n) = u64_value {
-        EnumValue::Integer {
-            negative: false,
-            magnitude: n,
-        }
-    } else {
-        return Ok(None);
-    };
-    Ok(Some((primitive, i64_value, u64_value)))
+        })
+        .or_else(|| {
+            u64_value.map(|n| EnumValue::Integer {
+                negative: false,
+                magnitude: n,
+            })
+        })?;
+    Some((primitive, i64_value, u64_value))
 }
 
 fn over_limit(limit: EnumValueLimit, observed: usize, maximum: usize) -> LiveEnumValuesResult {

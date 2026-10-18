@@ -170,17 +170,10 @@ impl SourceInventory {
                 continue;
             }
 
-            let kind_matches_owner = group.kind.as_ref().is_some_and(|kind| {
-                matches!(
-                    (is_class, kind),
-                    (false, FunctionKindIr::Function | FunctionKindIr::Closure)
-                        | (true, FunctionKindIr::Method { .. })
-                )
-            });
-            let callable_kind = if kind_matches_owner {
-                function_kind(group.kind.as_ref().unwrap_or_else(|| unreachable!()))
-            } else {
-                CallableKind::Unknown
+            let (kind_matches_owner, callable_kind) = match (is_class, group.kind.as_ref()) {
+                (false, Some(kind @ (FunctionKindIr::Function | FunctionKindIr::Closure)))
+                | (true, Some(kind @ FunctionKindIr::Method { .. })) => (true, function_kind(kind)),
+                _ => (false, CallableKind::Unknown),
             };
             let declaration_kind = if is_class {
                 DeclarationKind::Method(callable_kind)
@@ -352,11 +345,11 @@ fn module_scope(schema: &crate::SchemaIr, callable_path: &str) -> String {
     let mut selected = None;
     visit(&schema.modules, callable_path, &mut selected);
     selected
-        .unwrap_or(
+        .unwrap_or_else(|| {
             callable_path
                 .rsplit_once('.')
-                .map_or(callable_path, |(parent, _)| parent),
-        )
+                .map_or(callable_path, |(parent, _)| parent)
+        })
         .to_owned()
 }
 
@@ -559,12 +552,7 @@ mod tests {
                 declarations: [
                     (
                         module.clone(),
-                        Declaration::new(
-                            module.clone(),
-                            DeclarationKind::Module,
-                            None,
-                            module.clone(),
-                        ),
+                        Declaration::new(module.clone(), DeclarationKind::Module, None, module),
                     ),
                     (
                         Path::from_py("owner"),

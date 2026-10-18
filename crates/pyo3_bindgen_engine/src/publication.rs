@@ -141,6 +141,7 @@ impl RunFailure {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn with_related(mut self, related: Option<OperationFailure>) -> Self {
         self.related.extend(related);
         self
@@ -260,7 +261,9 @@ impl RunState {
 
     #[doc(hidden)]
     pub fn set_operation_id(&mut self, operation_id: Option<&str>) {
-        self.operation_id = operation_id.unwrap_or("unavailable").to_owned();
+        operation_id
+            .unwrap_or("unavailable")
+            .clone_into(&mut self.operation_id);
     }
 
     #[doc(hidden)]
@@ -465,6 +468,10 @@ impl PublicationSession {
     }
 
     /// Open the snapshotted input as regular text, rejecting final symlinks and FIFOs.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid publication state or a filesystem revalidation failure.
     pub fn open_text_input(&self) -> Result<File, IrArtifactOpenError> {
         let Some(path) = self.paths.ir.as_ref() else {
             return Err(IrArtifactOpenError::Revalidation(
@@ -1501,8 +1508,8 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         GetFileInformationByHandleEx(
             handle,
             FileIdInfo,
-            &mut information as *mut FILE_ID_INFO as _,
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
+            (&raw mut information).cast(),
+            u32::try_from(size_of::<FILE_ID_INFO>()).expect("Win32 structure sizes fit in u32"),
         )
     } != 0
     {
@@ -1546,7 +1553,7 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
             ptr::null_mut(),
             ptr::null_mut(),
             file_system_name.as_mut_ptr(),
-            file_system_name.len() as u32,
+            u32::try_from(file_system_name.len()).expect("the WCHAR buffer length fits in u32"),
         )
     } == 0
     {
@@ -1582,7 +1589,7 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         // `information` is an aligned, writable output structure. The BOOL
         // result is checked before its fields are consumed; this call borrows
         // rather than closes or otherwise takes ownership of the handle.
-        GetFileInformationByHandle(handle, &mut information)
+        GetFileInformationByHandle(handle, &raw mut information)
     } == 0
     {
         return Err(format!(
@@ -1702,7 +1709,6 @@ pub fn conservative_casefold_identity_key(path: &Path) -> Vec<u8> {
         .to_string_lossy()
         .nfd()
         .flat_map(char::to_uppercase)
-        .collect::<String>()
         .nfd()
         .collect::<String>();
     normalized.into_bytes()
@@ -2166,8 +2172,7 @@ impl ArtifactLock {
         let file = open_artifact_lock_inner(&path).map_err(|err| {
             if lock_is_contended(&err) {
                 let process = lock_owner_pid(&path)
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "with unknown owner".to_owned());
+                    .map_or_else(|| "with unknown owner".to_owned(), |pid| pid.to_string());
                 let message = format!(
                     "artifact {} is locked by active process {process} ({})",
                     identity.display(),
@@ -2262,7 +2267,7 @@ fn artifact_lock_path_inner(identity_key: &[u8]) -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn create_artifact_lock_directory(directory: &Path) -> std::io::Result<()> {
+fn create_artifact_lock_directory(directory: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     std::fs::DirBuilder::new()
@@ -2272,7 +2277,7 @@ fn create_artifact_lock_directory(directory: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_artifact_lock_directory(directory: &Path) -> std::io::Result<()> {
+fn create_artifact_lock_directory(directory: &Path) -> io::Result<()> {
     std::fs::create_dir_all(directory)
 }
 
@@ -2283,6 +2288,10 @@ pub fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Share the Result signature with the unsupported-platform implementation"
+)]
 fn artifact_lock_directory() -> Result<PathBuf, String> {
     Ok(PathBuf::from(format!(
         "/tmp/pyo3-bindgen-artifact-locks-{}",
@@ -2406,7 +2415,12 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
         // is a valid writable out-pointer initialized to null. The API's
         // HRESULT is checked before dereferencing the result, and its task
         // memory is freed below before normal control flow returns.
-        SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw_path)
+        SHGetKnownFolderPath(
+            &FOLDERID_LocalAppData,
+            0,
+            ptr::null_mut(),
+            &raw mut raw_path,
+        )
     };
     let result = if status != S_OK {
         Err(format!(
@@ -2612,7 +2626,7 @@ fn output_attempt(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn output_attempt_for_update(
     policy: PublicationPolicy,
     path: &Path,
@@ -2952,13 +2966,13 @@ mod interface_tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let timeout = std::time::Duration::from_secs(10);
+        let timeout = Duration::from_secs(10);
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
                     let kill = child.kill();
@@ -2984,13 +2998,12 @@ mod interface_tests {
             String::from_utf8_lossy(&output.stderr),
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let markers = stdout
+        let marker_count = stdout
             .lines()
             .filter(|line| line.contains("private-lock-directory-child-executed mode="))
-            .collect::<Vec<_>>();
+            .count();
         assert_eq!(
-            markers.len(),
-            1,
+            marker_count, 1,
             "private lock-directory child must execute exactly once: {stdout}"
         );
     }
@@ -3398,7 +3411,7 @@ mod interface_tests {
                 // The parent asserts plain-text `key=value` substrings; ANSI styling would split
                 // them, and the default depends on ambient `NO_COLOR`/`FORCE_COLOR`.
                 .with_ansi(false)
-                .with_writer(std::io::stderr)
+                .with_writer(io::stderr)
                 .finish();
             let _subscriber = tracing::subscriber::set_default(subscriber);
             let directory = test_directory();
@@ -3470,7 +3483,7 @@ mod interface_tests {
         let session = plan.acquire().unwrap();
         let mut opened = session.open_ir().unwrap();
         let mut contents = String::new();
-        std::io::Read::read_to_string(&mut opened, &mut contents).unwrap();
+        io::Read::read_to_string(&mut opened, &mut contents).unwrap();
         assert_eq!(contents, "{\"modules\":[]}");
         let session_targets = session.targets();
         assert_eq!(session_targets.ir().unwrap().requested_path(), ir_path);

@@ -65,6 +65,11 @@ impl PrecisionPolicy {
 
     /// Replace the nonempty reason set. Intentional `Any` may be selected explicitly;
     /// direct mappings and structural results are not precision reasons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the set is empty or contains a reason that is not a fallback or
+    /// `explicit_any` reason.
     pub fn with_reasons(
         mut self,
         reasons: impl IntoIterator<Item = Reason>,
@@ -119,6 +124,10 @@ impl PrecisionPolicy {
     /// Replace the nonempty filter set: exact canonical member paths, `prefix.*`
     /// descendants, or `*`. Every explicit filter must match an emitted source symbol.
     /// Rust names and bound/re-export aliases are not canonical source identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the filter set is empty or contains an invalid filter.
     pub fn with_symbols<I, S>(
         mut self,
         symbols: I,
@@ -418,24 +427,21 @@ impl PrecisionFailure {
     /// Scoped explanations when generation succeeded but precision was rejected.
     pub fn analysis(&self) -> Option<&GenerationAnalysis> {
         match &self.inner {
-            FailureData::Generation(_) => None,
-            FailureData::Configuration(_) => None,
+            FailureData::Generation(_) | FailureData::Configuration(_) => None,
             FailureData::Policy(value) => Some(&value.analysis),
         }
     }
     /// Counts computed before a policy rejection.
     pub fn assessment(&self) -> Option<&PrecisionAssessment> {
         match &self.inner {
-            FailureData::Generation(_) => None,
-            FailureData::Configuration(_) => None,
+            FailureData::Generation(_) | FailureData::Configuration(_) => None,
             FailureData::Policy(value) => Some(&value.assessment),
         }
     }
     /// Sorted explicit filters matching no emitted canonical source symbol.
     pub fn unmatched_symbols(&self) -> &[String] {
         match &self.inner {
-            FailureData::Generation(_) => &[],
-            FailureData::Configuration(_) => &[],
+            FailureData::Generation(_) | FailureData::Configuration(_) => &[],
             FailureData::Policy(value) => &value.unmatched,
         }
     }
@@ -465,9 +471,7 @@ impl std::fmt::Display for PrecisionFailure {
 impl std::error::Error for PrecisionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.inner {
-            FailureData::Generation(value) => {
-                Some(value.error() as &(dyn std::error::Error + 'static))
-            }
+            FailureData::Generation(value) => Some(value.error()),
             FailureData::Configuration(value) => Some(&value.error),
             FailureData::Policy(_) => None,
         }

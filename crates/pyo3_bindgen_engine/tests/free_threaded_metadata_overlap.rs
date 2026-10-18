@@ -96,15 +96,14 @@ impl ChildMonitor {
 
         let reap_deadline = Instant::now() + REAP_TIMEOUT;
         cleanup.status = loop {
-            let wait_result = match self.child.as_mut() {
-                Some(child) => child.try_wait(),
-                None => {
-                    record_child_error(
-                        &mut cleanup.reap_error,
-                        "child ownership disappeared during cleanup",
-                    );
-                    break None;
-                }
+            let wait_result = if let Some(child) = self.child.as_mut() {
+                child.try_wait()
+            } else {
+                record_child_error(
+                    &mut cleanup.reap_error,
+                    "child ownership disappeared during cleanup",
+                );
+                break None;
             };
 
             match wait_result {
@@ -782,7 +781,7 @@ fn run_iteration(iteration: usize, expected: &ExpectedMetadata) -> Result<(), St
         .module_from_str("value = 1", &module_name)
         .map_err(|error| format!("metadata setup failed: {error}"))?;
     let metadata_source = format!(
-        r#"import {} as _overlap_control
+        "import {} as _overlap_control
 import sys as _overlap_sys
 _overlap_control.{}.set()
 print('suppressed-stdout-{}')
@@ -791,7 +790,7 @@ _overlap_control.{}.set()
 if not _overlap_control.{}.wait(5.0):
     raise RuntimeError('overlap suppression release timed out')
 value = 1
-"#,
+",
         events.control_module,
         events.suppression_started,
         iteration,
@@ -818,7 +817,6 @@ value = 1
     let mut suppression_rx = None;
     if failures.is_empty() {
         let (suppression_tx, receiver) = mpsc::channel();
-        let suppression_module_name = suppression_module_name.clone();
         let suppression_source = metadata_source;
         let suppression_thread_config = overlap_config(true, true);
         suppression_thread = Some(thread::spawn(move || {

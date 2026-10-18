@@ -10,6 +10,7 @@ use quote::{format_ident, quote};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     rc::Rc,
 };
 
@@ -118,11 +119,11 @@ impl HelperRegistry {
     }
 
     pub(crate) fn ident_for(&self, plan: Plan) -> syn::Ident {
-        let key = plan.canonical_key().to_owned();
-        if let Some((ident, _)) = self.helpers.borrow().get(&key) {
+        if let Some((ident, _)) = self.helpers.borrow().get(plan.canonical_key()) {
             return ident.clone();
         }
         let ident = self.names.borrow_mut().allocate("Pyo3BindgenLiteralUnion");
+        let key = plan.canonical_key().to_owned();
         self.helpers.borrow_mut().insert(key, (ident.clone(), plan));
         ident
     }
@@ -281,29 +282,17 @@ impl Plan {
 /// dynamic mapping and report the returned explanation.
 pub(crate) fn plan(input: NormalizedAnnotation) -> Result<Plan, FallbackReason> {
     let mut broad = BTreeSet::new();
-    let mut literal_sets = BTreeSet::new();
+    let mut literals = BTreeSet::new();
     for branch in input.branches {
         match branch {
             NormalizedBranch::Broad(scalar) => {
                 broad.insert(scalar);
             }
             NormalizedBranch::Literals(values) => {
-                let values = values
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                if !values.is_empty() {
-                    literal_sets.insert(values);
-                }
+                literals.extend(values);
             }
         }
     }
-    let literals = literal_sets
-        .iter()
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
     if broad.is_empty() && literals.is_empty() {
         return Err(FallbackReason::Empty);
     }
@@ -612,8 +601,8 @@ fn parse_python_string(source: &str) -> Result<String, FallbackReason> {
             '0'..='7' => {
                 let mut digits = String::from(escaped);
                 for _ in 0..2 {
-                    if chars.peek().is_some_and(|next| matches!(next, '0'..='7')) {
-                        digits.push(chars.next().unwrap());
+                    if let Some(digit) = chars.next_if(|next| matches!(next, '0'..='7')) {
+                        digits.push(digit);
                     } else {
                         break;
                     }
@@ -632,15 +621,14 @@ fn parse_hex_escape(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     digits: usize,
 ) -> Result<char, FallbackReason> {
-    let mut value = String::with_capacity(digits);
+    let mut value = 0u32;
     for _ in 0..digits {
         let character = chars.next().ok_or(FallbackReason::UnsupportedSyntax)?;
-        if !character.is_ascii_hexdigit() {
-            return Err(FallbackReason::UnsupportedSyntax);
-        }
-        value.push(character);
+        let digit = character
+            .to_digit(16)
+            .ok_or(FallbackReason::UnsupportedSyntax)?;
+        value = (value << 4) | digit;
     }
-    let value = u32::from_str_radix(&value, 16).map_err(|_| FallbackReason::UnsupportedSyntax)?;
     char::from_u32(value).ok_or(FallbackReason::UnsupportedSyntax)
 }
 
@@ -764,11 +752,14 @@ fn canonical_key(branches: &[PlannedBranch]) -> String {
                 for value in values {
                     match value {
                         ScalarValue::Bool(value) => {
-                            key.push_str(if *value { "b1;" } else { "b0;" })
+                            key.push_str(if *value { "b1;" } else { "b0;" });
                         }
-                        ScalarValue::Int(value) => key.push_str(&format!("i{value};")),
+                        ScalarValue::Int(value) => {
+                            write!(key, "i{value};").expect("writing to a String cannot fail");
+                        }
                         ScalarValue::Str(value) => {
-                            key.push_str(&format!("s{}:{value};", value.len()));
+                            write!(key, "s{}:{value};", value.len())
+                                .expect("writing to a String cannot fail");
                         }
                     }
                 }
@@ -952,7 +943,7 @@ mod tests {
             ])]
         );
         assert_eq!(
-            parse_static(r#"Literal['\q']"#),
+            parse_static(r"Literal['\q']"),
             Err(FallbackReason::UnsupportedSyntax)
         );
     }

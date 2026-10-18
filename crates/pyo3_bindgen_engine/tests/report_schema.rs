@@ -4,7 +4,7 @@ use pyo3_bindgen_engine::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-fn keys(value: &serde_json::Value) -> BTreeSet<&str> {
+fn keys(value: &Value) -> BTreeSet<&str> {
     value
         .as_object()
         .expect("schema object")
@@ -73,7 +73,7 @@ fn checked_report_schema_tracks_the_serialized_dto() {
             .contains("unavailable")
     );
     assert_eq!(
-        serde_json::to_value(pyo3_bindgen_engine::GenerationReport::empty()).unwrap()["complete"],
+        serde_json::to_value(GenerationReport::empty()).unwrap()["complete"],
         false
     );
 }

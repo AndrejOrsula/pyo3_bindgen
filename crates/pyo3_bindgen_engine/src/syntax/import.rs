@@ -74,15 +74,15 @@ impl ImportType {
         let is_package_reexport = target
             .root()
             .is_some_and(|root_module| origin.starts_with(&root_module));
-        let is_submodule_reexport = is_package_reexport
-            && target
-                .parent()
-                .is_some_and(|parent_module| origin.starts_with(&parent_module));
-        match (is_package_reexport, is_submodule_reexport) {
-            (false, false) => Self::ExternalImport,
-            (true, false) => Self::PackageReexport,
-            (true, true) => Self::SubmoduleReexport,
-            _ => unreachable!(),
+        if !is_package_reexport {
+            Self::ExternalImport
+        } else if target
+            .parent()
+            .is_some_and(|parent_module| origin.starts_with(&parent_module))
+        {
+            Self::SubmoduleReexport
+        } else {
+            Self::PackageReexport
         }
     }
 }

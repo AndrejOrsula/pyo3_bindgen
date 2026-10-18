@@ -2,6 +2,7 @@ use pyo3_bindgen_engine::{
     Codegen, Config, GenerationOptions, SchemaIr,
     analysis::{AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason},
 };
+use std::fmt::Write as _;
 
 fn codegen() -> Codegen {
     let schema: SchemaIr = serde_json::from_str(
@@ -432,8 +433,8 @@ fn nested_reasons_and_multiple_container_causes_count_once_per_position() {
             .analysis()
             .positions()
             .iter()
-            .flat_map(|position| position.mappings())
-            .flat_map(|mapping| mapping.components())
+            .flat_map(pyo3_bindgen_engine::analysis::TypePosition::mappings)
+            .flat_map(pyo3_bindgen_engine::analysis::PositionMapping::components)
             .any(|component| component.owned_reasons().len() == 2)
     );
 }
@@ -481,8 +482,8 @@ fn aliases_and_inherited_forwarders_do_not_inflate_policy_counts() {
                     .analysis()
                     .positions()
                     .iter()
-                    .flat_map(|position| position.mappings())
-                .flat_map(|mapping| mapping.locations())
+                    .flat_map(pyo3_bindgen_engine::analysis::TypePosition::mappings)
+                .flat_map(pyo3_bindgen_engine::analysis::PositionMapping::locations)
                 .any(|location| matches!(location.scope(), pyo3_bindgen_engine::analysis::RustScope::Inherent { class, delegate: Some(_) } if class == "Child"))
             );
         }
@@ -500,7 +501,10 @@ fn aliases_and_inherited_forwarders_do_not_inflate_policy_counts() {
 #[test]
 fn live_policy_uses_only_the_selected_candidate_and_preserves_overrides() {
     for count in [1, 40] {
-        let methods = (0..count).map(|index| format!("    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1\n")).collect::<String>();
+        let methods = (0..count).fold(String::new(), |mut methods, index| {
+            writeln!(methods, "    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1").unwrap();
+            methods
+        });
         let source = format!(
             "class Base:\n{methods}\nclass Child(Base): pass\nclass Override(Base):\n    def method_0(self, value: int, text: str) -> int: return value\n"
         );
@@ -531,7 +535,7 @@ fn live_policy_uses_only_the_selected_candidate_and_preserves_overrides() {
             assert_eq!(accepted.assessment().matching_positions(), count);
             assert_eq!(
                 accepted.analyzed().analysis().selected_model(),
-                if !deduplicate { "flat" } else { "deduplicated" }
+                if deduplicate { "deduplicated" } else { "flat" }
             );
             let positions = accepted
                 .analyzed()

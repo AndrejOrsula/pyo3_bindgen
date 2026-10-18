@@ -65,27 +65,25 @@ impl ExternalIrState {
         &self.schema
     }
 
-    pub(crate) fn resources(&self) -> Result<crate::resource::StructuralResources> {
+    pub(crate) fn resources(&self) -> crate::resource::StructuralResources {
         Self::schema_resources(&self.schema)
     }
 
     pub(crate) fn resources_with_nested(
         &self,
         nested_owners: Option<&crate::nested_metadata::NestedOwnerValidation>,
-    ) -> Result<crate::resource::StructuralResources> {
+    ) -> crate::resource::StructuralResources {
         Self::schema_resources_with_nested(&self.schema, nested_owners)
     }
 
-    pub(crate) fn schema_resources(
-        schema: &SchemaIr,
-    ) -> Result<crate::resource::StructuralResources> {
+    pub(crate) fn schema_resources(schema: &SchemaIr) -> crate::resource::StructuralResources {
         Self::schema_resources_with_nested(schema, None)
     }
 
     pub(crate) fn schema_resources_with_nested(
         schema: &SchemaIr,
         nested_owners: Option<&crate::nested_metadata::NestedOwnerValidation>,
-    ) -> Result<crate::resource::StructuralResources> {
+    ) -> crate::resource::StructuralResources {
         fn annotation_shape(annotation: &str) -> (usize, usize) {
             let mut nodes = 1;
             let mut depth = 1usize;
@@ -275,7 +273,7 @@ impl ExternalIrState {
             );
         }
         resources.recursion_depth = resources.recursion_depth.max(inheritance_depth(&classes));
-        Ok(resources)
+        resources
     }
 
     /// Validate and lower the complete accumulated graph exactly once at terminal generation.
@@ -343,6 +341,69 @@ impl ExternalIrState {
         enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
         observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
+        fn collect_scopes(
+            modules: &[crate::schema::ModuleIr],
+            scopes: &mut HashMap<(String, crate::async_metadata::AsyncRole), String>,
+        ) {
+            for module in modules {
+                for function in &module.functions {
+                    scopes.insert(
+                        (
+                            if function.name.contains('.') {
+                                function.name.clone()
+                            } else {
+                                format!("{}.{}", module.name, function.name)
+                            },
+                            crate::async_metadata::AsyncRole::Callable,
+                        ),
+                        module.name.clone(),
+                    );
+                }
+                for property in &module.properties {
+                    scopes.insert(
+                        (
+                            if property.name.contains('.') {
+                                property.name.clone()
+                            } else {
+                                format!("{}.{}", module.name, property.name)
+                            },
+                            crate::async_metadata::AsyncRole::Getter,
+                        ),
+                        module.name.clone(),
+                    );
+                }
+                for class in &module.classes {
+                    for method in &class.methods {
+                        scopes.insert(
+                            (
+                                if method.name.contains('.') {
+                                    method.name.clone()
+                                } else {
+                                    format!("{}.{}", class.name, method.name)
+                                },
+                                crate::async_metadata::AsyncRole::Callable,
+                            ),
+                            module.name.clone(),
+                        );
+                    }
+                    for property in &class.properties {
+                        scopes.insert(
+                            (
+                                if property.name.contains('.') {
+                                    property.name.clone()
+                                } else {
+                                    format!("{}.{}", class.name, property.name)
+                                },
+                                crate::async_metadata::AsyncRole::Getter,
+                            ),
+                            module.name.clone(),
+                        );
+                    }
+                }
+                collect_scopes(&module.submodules, scopes);
+            }
+        }
+
         let validated = crate::schema_validation::validate_schema_with_enum_values(
             &self.schema,
             cfg,
@@ -365,68 +426,6 @@ impl ExternalIrState {
         if options.async_adapters() {
             if let Some(async_metadata) = async_metadata {
                 let mut module_scopes = HashMap::default();
-                fn collect_scopes(
-                    modules: &[crate::schema::ModuleIr],
-                    scopes: &mut HashMap<(String, crate::async_metadata::AsyncRole), String>,
-                ) {
-                    for module in modules {
-                        for function in &module.functions {
-                            scopes.insert(
-                                (
-                                    if function.name.contains('.') {
-                                        function.name.clone()
-                                    } else {
-                                        format!("{}.{}", module.name, function.name)
-                                    },
-                                    crate::async_metadata::AsyncRole::Callable,
-                                ),
-                                module.name.clone(),
-                            );
-                        }
-                        for property in &module.properties {
-                            scopes.insert(
-                                (
-                                    if property.name.contains('.') {
-                                        property.name.clone()
-                                    } else {
-                                        format!("{}.{}", module.name, property.name)
-                                    },
-                                    crate::async_metadata::AsyncRole::Getter,
-                                ),
-                                module.name.clone(),
-                            );
-                        }
-                        for class in &module.classes {
-                            for method in &class.methods {
-                                scopes.insert(
-                                    (
-                                        if method.name.contains('.') {
-                                            method.name.clone()
-                                        } else {
-                                            format!("{}.{}", class.name, method.name)
-                                        },
-                                        crate::async_metadata::AsyncRole::Callable,
-                                    ),
-                                    module.name.clone(),
-                                );
-                            }
-                            for property in &class.properties {
-                                scopes.insert(
-                                    (
-                                        if property.name.contains('.') {
-                                            property.name.clone()
-                                        } else {
-                                            format!("{}.{}", class.name, property.name)
-                                        },
-                                        crate::async_metadata::AsyncRole::Getter,
-                                    ),
-                                    module.name.clone(),
-                                );
-                            }
-                        }
-                        collect_scopes(&module.submodules, scopes);
-                    }
-                }
                 collect_scopes(&self.schema.modules, &mut module_scopes);
                 for record in &async_metadata.callables {
                     let role = match record.role {

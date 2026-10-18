@@ -56,7 +56,7 @@ struct CaptureArgs {
     /// Omit Python docstrings from the captured schema
     #[arg(long)]
     no_docstrings: bool,
-    /// Retain supported typed NumPy annotation facts during acquisition
+    /// Retain supported typed `NumPy` annotation facts during acquisition
     #[arg(long)]
     typed_numpy: bool,
     /// Retain bounded Literal and scalar-union facts during acquisition

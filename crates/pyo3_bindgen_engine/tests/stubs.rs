@@ -1,5 +1,7 @@
 #![cfg(feature = "stubs")]
 
+use std::fmt::Write as _;
+
 use jsonschema::Registry;
 use pyo3_bindgen_engine::{
     Codegen, FunctionKindIr, MethodKindIr, ParameterKindIr, SchemaIr, StubFailure, StubLimits,
@@ -92,7 +94,7 @@ fn declarations_preserve_binding_shapes_defaults_properties_exports_and_public_c
         .find(|item| item.name == "static_safe.answer")
         .unwrap();
     assert_eq!(answer.kind, FunctionKindIr::Function);
-    assert_eq!(answer.params, [] as [pyo3_bindgen_engine::ParameterIr; 0]);
+    assert_eq!(answer.params, []);
     assert_eq!(answer.return_type, "int");
 
     let convert = root
@@ -363,7 +365,7 @@ fn class_method_property_collisions_are_omitted_from_partial_ir() {
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_method_property_collision").unwrap();
     fs::write(
         temp.path().join("collisions.pyi"),
-        r##"from typing import overload
+        "from typing import overload
 
 class PropertyThenMethod:
     @property
@@ -392,7 +394,7 @@ class Supported:
     def lookup(self, value: int) -> int: ...
     @overload
     def lookup(self, value: str) -> str: ...
-"##,
+",
     )
     .unwrap();
     let options = StubOptions::new(profile(3, 12, "linux"))
@@ -678,7 +680,7 @@ fn standalone_module_and_class_properties_keep_owner_qualified_ir_paths() {
     assert_eq!(lowered.properties[0].name, "property_paths.value");
     assert_eq!(lowered.properties[0].py_type, "int");
     assert_eq!(lowered.functions[0].params[0].annotation, "int");
-    assert_eq!(lowered.imports, [] as [pyo3_bindgen_engine::ImportIr; 0]);
+    assert_eq!(lowered.imports, []);
     assert_eq!(lowered.classes.len(), 1);
     assert_eq!(lowered.classes[0].properties.len(), 1);
     assert_eq!(lowered.classes[0].properties[0].name, "value");
@@ -913,7 +915,7 @@ fn overload_groups_colliding_with_noncallables_are_omitted_from_metadata() {
         partial
             .overloads()
             .iter()
-            .map(|group| group.path())
+            .map(pyo3_bindgen_engine::StubOverload::path)
             .collect::<Vec<_>>(),
         ["collisions.free"]
     );
@@ -1169,7 +1171,7 @@ fn malformed_method_receivers_are_diagnosed_and_omitted() {
     .unwrap();
     assert!(!partial.complete());
     let class = &module(partial.schema(), "bad_receivers").classes[0];
-    assert_eq!(class.methods, [] as [pyo3_bindgen_engine::FunctionIr; 0]);
+    assert_eq!(class.methods, []);
     assert_eq!(
         partial
             .diagnostics()
@@ -1402,9 +1404,10 @@ fn adversarial_alias_accessors_guards_and_diagnostic_budgets_fail_closed() {
             .any(|item| item.code() == "unknown_condition")
     );
 
-    let unsupported = (0..40)
-        .map(|index| format!("if FEATURE_{index}:\n    pass\n"))
-        .collect::<String>();
+    let unsupported = (0..40).fold(String::new(), |mut unsupported, index| {
+        writeln!(unsupported, "if FEATURE_{index}:\n    pass").unwrap();
+        unsupported
+    });
     fs::write(root.join("diagnostics.pyi"), &unsupported).unwrap();
     assert!(matches!(
         produce_stubs(
@@ -1435,10 +1438,7 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
     )
     .unwrap();
     let user_id = module(aliases.schema(), "user_id");
-    assert_eq!(
-        user_id.properties,
-        [] as [pyo3_bindgen_engine::PropertyIr; 0]
-    );
+    assert_eq!(user_id.properties, []);
     assert_eq!(user_id.functions[0].params[0].annotation, "int");
     assert_eq!(user_id.functions[0].return_type, "int");
 
@@ -1461,10 +1461,7 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
             .iter()
             .any(|item| item.code() == "ambiguous_alias")
     );
-    assert_eq!(
-        module(shadowed.schema(), "shadowed").imports,
-        [] as [pyo3_bindgen_engine::ImportIr; 0]
-    );
+    assert_eq!(module(shadowed.schema(), "shadowed").imports, []);
 
     fs::write(
         root.join("alias_import_collision.pyi"),
@@ -1485,7 +1482,7 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
     }));
     assert_eq!(
         module(collision.schema(), "alias_import_collision").imports,
-        [] as [pyo3_bindgen_engine::ImportIr; 0]
+        []
     );
 
     fs::write(
@@ -1592,7 +1589,7 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
     );
     assert_eq!(
         module(duplicate_function.schema(), "duplicate_function").functions,
-        [] as [pyo3_bindgen_engine::FunctionIr; 0]
+        []
     );
 }
 
@@ -1625,11 +1622,13 @@ fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
     let source_budget = 4_096;
     let mut source = String::from("type T0 = int\n");
     for index in 1..=14 {
-        source.push_str(&format!(
-            "type T{index} = tuple[T{}, T{}]\n",
+        writeln!(
+            source,
+            "type T{index} = tuple[T{}, T{}]",
             index - 1,
             index - 1
-        ));
+        )
+        .unwrap();
     }
     source.push_str("def expand(value: T14) -> T14: ...\n");
     assert!(source.len() < source_budget);
@@ -1771,7 +1770,7 @@ fn absolute_package_import_probes_child_modules_and_propagates_candidate_errors(
         output
             .sources()
             .iter()
-            .map(|source| source.path())
+            .map(pyo3_bindgen_engine::StubSource::path)
             .collect::<Vec<_>>(),
         ["app/__init__.pyi", "pkg/__init__.pyi", "pkg/child.pyi"]
     );
@@ -1794,7 +1793,7 @@ fn absolute_package_import_probes_child_modules_and_propagates_candidate_errors(
         missing_child
             .sources()
             .iter()
-            .map(|source| source.path())
+            .map(pyo3_bindgen_engine::StubSource::path)
             .collect::<Vec<_>>(),
         ["app/__init__.pyi", "pkg/__init__.pyi"]
     );
@@ -1862,14 +1861,14 @@ fn class_imports_do_not_change_module_imports_or_module_annotations() {
         .iter()
         .find(|item| item.name == "pkg.f")
         .unwrap();
-    assert_eq!(pkg.imports, [] as [pyo3_bindgen_engine::ImportIr; 0]);
+    assert_eq!(pkg.imports, []);
     assert_eq!(function.params[0].annotation, "Item");
     assert_eq!(function.return_type, "Item");
     assert_eq!(
         output
             .sources()
             .iter()
-            .map(|source| source.path())
+            .map(pyo3_bindgen_engine::StubSource::path)
             .collect::<Vec<_>>(),
         ["pkg/__init__.pyi"]
     );

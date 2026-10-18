@@ -184,7 +184,7 @@ fn selected_semantic_terminal_enforces_the_inclusive_model_boundary() {
             Err(PyBindgenError::ResourceLimitExceeded(error))
                 if error.kind == ResourceKind::ModelNodes =>
             {
-                below = middle
+                below = middle;
             }
             Err(error) => panic!("unexpected boundary error: {error}"),
         }
@@ -241,7 +241,7 @@ fn manifest_uses_qualified_selected_wrappers_and_exact_alias_exports() {
             && entry
                 .signature
                 .as_deref()
-                .is_some_and(|value| value.contains("'py"))
+                .is_some_and(|value| value.contains("Python < '_ >"))
     }));
 }
 

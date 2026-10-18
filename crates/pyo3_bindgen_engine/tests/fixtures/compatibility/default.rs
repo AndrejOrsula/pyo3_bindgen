@@ -2,9 +2,12 @@
     clippy::all,
     clippy::nursery,
     clippy::pedantic,
+    clippy::restriction,
+    missing_docs,
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
+    rustdoc::all,
     unused
 )]
 pub mod compatibility_default {
@@ -16,8 +19,8 @@ pub mod compatibility_default {
     pub const PYO3_BINDGEN_INPUT_HASH: &str = "fnv1a64:abb05f31f05ab4d3";
     /// Embed the Python source code of the module into the Python interpreter
     /// in order to enable the use of the generated Rust bindings.
-    pub fn pyo3_embed_python_source_code<'py>(
-        py: ::pyo3::marker::Python<'py>,
+    pub fn pyo3_embed_python_source_code(
+        py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
         pyo3::types::PyAnyMethods::set_item(
             &pyo3::types::PyAnyMethods::getattr(
@@ -35,8 +38,8 @@ pub mod compatibility_default {
             )?,
         )
     }
-    pub fn echo<'py>(
-        py: ::pyo3::marker::Python<'py>,
+    pub fn echo(
+        py: ::pyo3::marker::Python<'_>,
         p_value: ::core::primitive::i64,
     ) -> ::pyo3::PyResult<::core::primitive::i64> {
         ::std::result::Result::Ok(

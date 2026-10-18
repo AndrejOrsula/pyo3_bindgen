@@ -36,21 +36,25 @@ impl Default for ComparisonOptions {
 
 impl ComparisonOptions {
     /// Lower the inclusive per-input byte bound; values above the default are clamped.
+    #[must_use]
     pub fn with_max_input_bytes(mut self, limit: usize) -> Self {
         self.max_input_bytes = limit.min(MAX_BYTES);
         self
     }
     /// Lower the per-input JSON node bound (including object keys).
+    #[must_use]
     pub fn with_max_nodes(mut self, limit: usize) -> Self {
         self.max_nodes = limit.min(1_000_000);
         self
     }
     /// Lower the maximum number of retained changes.
+    #[must_use]
     pub fn with_max_changes(mut self, limit: usize) -> Self {
         self.max_changes = limit.min(100_000);
         self
     }
     /// Lower the inclusive encoded-output cap, including its final newline.
+    #[must_use]
     pub fn with_max_output_bytes(mut self, limit: usize) -> Self {
         self.max_output_bytes = limit.min(MAX_BYTES);
         self
@@ -99,6 +103,10 @@ pub struct Manifest {
 
 impl Manifest {
     /// Read a closed semantic-manifest document with duplicate-key, shape and identity checks.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid input, incompatible policies, or bounded output failure.
     pub fn from_slice(bytes: &[u8], options: &ComparisonOptions) -> Result<Self, ComparisonError> {
         reader::read(bytes, options).map(|value| Self { value })
     }
@@ -237,6 +245,10 @@ impl Comparison {
     }
 
     /// Closed comparison JSON, with a final newline and an inclusive byte cap.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid input, incompatible policies, or bounded output failure.
     pub fn json(&self, policy: FailurePolicy) -> Result<TextArtifact, ComparisonError> {
         #[derive(Serialize)]
         struct Document<'a> {
@@ -265,6 +277,10 @@ impl Comparison {
     }
 
     /// Human text escapes document-controlled paths and values onto single lines.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid input, incompatible policies, or bounded output failure.
     pub fn human(&self, policy: FailurePolicy) -> Result<TextArtifact, ComparisonError> {
         let mut sink = BoundedWriter::new(self.max_output_bytes);
         writeln!(
@@ -307,6 +323,10 @@ impl Comparison {
 }
 
 /// Compare equal-policy manifests, rejecting explicitly incomplete or incompatible inputs.
+///
+/// # Errors
+///
+/// The error reports invalid input, incompatible policies, or bounded output failure.
 pub fn compare(
     old: &Manifest,
     new: &Manifest,

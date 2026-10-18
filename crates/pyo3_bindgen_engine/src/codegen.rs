@@ -99,7 +99,7 @@ impl GenerationOptions {
         self.explicit_none
     }
 
-    /// Enable static dtype/rank lowering for supported NumPy array annotations.
+    /// Enable static dtype/rank lowering for supported `NumPy` array annotations.
     ///
     /// This option uses the generator's existing `numpy` feature. With that feature
     /// disabled, generation retains the ordinary untyped fallback.
@@ -109,7 +109,7 @@ impl GenerationOptions {
         self
     }
 
-    /// Whether supported, statically annotated NumPy arrays use typed handles.
+    /// Whether supported, statically annotated `NumPy` arrays use typed handles.
     pub const fn typed_numpy(&self) -> bool {
         self.typed_numpy
     }
@@ -327,7 +327,7 @@ pub struct Codegen {
     /// Requested live enum members examined across all source modules, including unsupported
     /// groups, so a later group can be rejected before its member values are read.
     enum_value_members_acquired: usize,
-    /// Correlated signatures retained by the static stub producer, outside legacy SchemaIr.
+    /// Correlated signatures retained by the static stub producer, outside legacy `SchemaIr`.
     #[cfg(feature = "stubs")]
     stub_overloads: Option<Vec<crate::stub::StubOverload>>,
     /// Exact bounded transport facts when an adapter can prove them.
@@ -564,15 +564,6 @@ impl Codegen {
         modules: &mut [Module],
         facts: &mut crate::annotation::AnnotationFacts,
     ) {
-        let ambiguous = facts
-            .ambiguous_live_paths()
-            .iter()
-            .cloned()
-            .collect::<rustc_hash::FxHashSet<_>>();
-        if ambiguous.is_empty() {
-            facts.clear_live_class_identities();
-            return;
-        }
         fn apply(
             modules: &mut [Module],
             ambiguous: &rustc_hash::FxHashSet<Path>,
@@ -590,6 +581,15 @@ impl Codegen {
                 }
                 apply(&mut module.submodules, ambiguous, facts);
             }
+        }
+        let ambiguous = facts
+            .ambiguous_live_paths()
+            .iter()
+            .cloned()
+            .collect::<rustc_hash::FxHashSet<_>>();
+        if ambiguous.is_empty() {
+            facts.clear_live_class_identities();
+            return;
         }
         apply(modules, &ambiguous, facts);
         facts.sanitize_ambiguous_live_sidecars();
@@ -674,6 +674,10 @@ impl Codegen {
     /// pass. A late call fails instead of repeating Python inspection. Strict
     /// capture is the default; use explicit partial policy to retain a valid subset
     /// with known losses. Existing generation terminals remain available.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn with_capture(mut self, options: crate::capture::CaptureOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -743,6 +747,10 @@ impl Codegen {
     /// Imports/metadata callbacks execute trusted Python under the ordinary
     /// main-interpreter contract. Resource tracking starts here, after registration;
     /// callbacks are cooperative and cannot be preempted. No files are written.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn capture(
         mut self,
     ) -> std::result::Result<crate::capture::CaptureOutput, crate::capture::CaptureFailure> {
@@ -870,6 +878,10 @@ impl Codegen {
     /// uses the existing hierarchy reader without changing the generated class model.
     /// Default adaptive live acquisition already observes owners; external IR needs no
     /// additional acquisition. A late call fails instead of silently repeating Python.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn with_analysis(mut self) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -886,6 +898,10 @@ impl Codegen {
     /// option retains ownership facts in that pass; late activation fails instead
     /// of repeating inspection. External IR remains execution-free. All generation
     /// terminals honor selection; the semantic terminal also returns its manifest.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn with_selection(mut self, options: crate::selection::SelectionOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -893,7 +909,7 @@ impl Codegen {
             ));
         }
         self.annotation_facts.enable_selection();
-        self.selection_request = Some(std::sync::Arc::new(options.into_request()));
+        self.selection_request = Some(std::sync::Arc::new(options.into()));
         Ok(self)
     }
 
@@ -925,6 +941,10 @@ impl Codegen {
     /// [`Self::module`]. First use validates stable stdlib anchor provenance before any
     /// identities become the restoration baseline; an already-replaced anchor is rejected and
     /// leaves the runtime unprimed.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn prime_live_runtime(py: Python<'_>) -> Result<()> {
         crate::live_operation::prime(py)
     }
@@ -934,15 +954,19 @@ impl Codegen {
     /// Call [`Self::prime_live_runtime`] before importing or executing the target module. This
     /// method rejects an unprimed interpreter, and priming itself rejects replaced stdlib anchors,
     /// so target mutations cannot silently become the sentinel baseline.
-    pub fn module(mut self, module: &pyo3::Bound<pyo3::types::PyModule>) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    pub fn module(mut self, module: &Bound<'_, PyModule>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         self.record_source_provenance("live:preloaded_module");
         let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
-        crate::live_operation::with_preloaded(module, policy, |session| {
+        crate::live_operation::with_preloaded(module, policy, |_| {
             let mut observations = Vec::new();
             let mut remaining_members =
                 crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
-            let parsed = session.inspect_module_with_enum_values(
+            let parsed = crate::live_operation::LiveSession::inspect_module_with_enum_values(
                 &self.cfg,
                 module,
                 None,
@@ -959,6 +983,10 @@ impl Codegen {
     }
 
     /// Add a Python module by its name to the list of modules for which to generate bindings.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn module_name(mut self, module_name: &str) -> Result<Self> {
         let span = tracing::info_span!(
             "pyo3_bindgen.source.load",
@@ -1002,6 +1030,10 @@ impl Codegen {
     /// For convenience, you can call `module_name::pyo3_embed_python_source_code()` that is automatically
     /// generated in the Rust bindings. This function must be called before attempting to use any functions
     /// of classes from the module.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
         let span = tracing::info_span!(
             "pyo3_bindgen.source.load",
@@ -1043,10 +1075,11 @@ impl Codegen {
     /// Add multiple caller-created Python modules.
     ///
     /// As with [`Self::module`], prime the runtime before importing or executing any target.
-    pub fn modules<'py>(
-        mut self,
-        modules: impl AsRef<[pyo3::Bound<'py, pyo3::types::PyModule>]>,
-    ) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    pub fn modules<'py>(mut self, modules: impl AsRef<[Bound<'py, PyModule>]>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         let modules = modules.as_ref();
         self.modules.reserve(modules.len());
@@ -1057,6 +1090,10 @@ impl Codegen {
     }
 
     /// Add multiple Python modules by their names to the list of modules for which to generate bindings.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn module_names<'a>(mut self, module_names: impl AsRef<[&'a str]>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         let module_names = module_names.as_ref();
@@ -1074,13 +1111,21 @@ impl Codegen {
     /// The caller-supplied module order is preserved verbatim. This path performs no
     /// Python interpreter initialization, attachment, import, or introspection. Raw schemas are
     /// accumulated here; schema validation and lowering occur once at [`Self::generate`] or
-    /// [`Self::build`]. The engine crate itself still uses PyO3 types and build configuration.
+    /// [`Self::build`]. The engine crate itself still uses `PyO3` types and build configuration.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn modules_from_ir(self, schema: SchemaIr) -> Result<Self> {
         self.register_external_ir(schema, None)
     }
 
     /// Register a statically acquired stub result while retaining its producer completeness,
     /// source identities, and diagnostics in ordinary generation provenance.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     #[cfg(feature = "stubs")]
     pub fn modules_from_stub(self, output: crate::StubOutput) -> Result<Self> {
         let (schema, diagnostics, complete, sources, overloads) = output.into_codegen_parts();
@@ -1111,14 +1156,14 @@ impl Codegen {
             let path = diagnostic.path().unwrap_or("static_stub");
             codegen
                 .dependency_diagnostics
-                .push(crate::report::DomainDiagnostic::warning(
+                .push(DomainDiagnostic::warning(
                     diagnostic.code().to_owned(),
                     path,
                     format!("{}{}", diagnostic.message(), location),
                 ));
         }
         if !complete {
-            codegen.dependency_diagnostics.push(crate::report::DomainDiagnostic::warning(
+            codegen.dependency_diagnostics.push(DomainDiagnostic::warning(
                 "stub_source_incomplete",
                 "pyo3_bindgen.stub",
                 "static stub producer reported an incomplete source representation; generation of the supplied IR remains separate",
@@ -1189,6 +1234,10 @@ impl Codegen {
     }
 
     /// Add a single module from a pre-built external schema ([`crate::ModuleIr`]).
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn module_from_ir(self, module_ir: crate::schema::ModuleIr) -> Result<Self> {
         self.modules_from_ir(SchemaIr {
             modules: vec![module_ir],
@@ -1203,6 +1252,10 @@ impl Codegen {
     /// adapter does not declare its mode until [`BindingSource::load`] returns, generic
     /// acquisition is accepted only while this `Codegen` has no registered source. Use the
     /// mode-specific registration methods for additional inputs of an established mode.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn source<S: BindingSource>(self, source: S) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -1246,6 +1299,10 @@ impl Codegen {
 
     /// Add modules from either a live source (module names) or a pre-built external
     /// schema, via the compatibility [`SchemaSource`] discriminator.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn schema_source(self, source: SchemaSource) -> Result<Self> {
         match source {
             SchemaSource::Live(names) => {
@@ -1257,6 +1314,10 @@ impl Codegen {
     }
 
     /// Generate the Rust FFI bindings for all modules added to the engine.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate(self) -> Result<proc_macro2::TokenStream> {
         // The report is dropped wholesale here (this is also the `import_python!` path),
         // so do not pay for the token-stream hash nobody will read.
@@ -1268,6 +1329,10 @@ impl Codegen {
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_with_report(self) -> Result<GeneratedBindings> {
         let policy = EmissionPolicy::new(true);
         Ok(self
@@ -1277,6 +1342,10 @@ impl Codegen {
 
     /// Generate one canonical artifact and its report without requiring callers to re-render the
     /// selected token candidate. The report's output list is empty until a caller delivers it.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_report(self) -> Result<GeneratedArtifact> {
         self.generate_artifact_with_report_detailed()
             .map_err(|failure| failure.error)
@@ -1286,12 +1355,20 @@ impl Codegen {
     ///
     /// Requires [`Self::with_selection`] before source registration. Does not publish
     /// files. Missing/disabled roots and dependencies fail without a successful artifact.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_selection(self) -> Result<crate::selection::SelectedArtifact> {
         self.generate_artifact_with_selection_detailed()
             .map_err(|failure| failure.error)
     }
 
     /// Generate a semantic result while retaining established operation correlation on failure.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_selection_detailed(
         self,
     ) -> std::result::Result<crate::selection::SelectedArtifact, GeneratedArtifactFailure> {
@@ -1342,6 +1419,10 @@ impl Codegen {
     /// Requires selection before registration. Producer assessments remain separate from
     /// graph completeness. All serialization and precision checks precede returning this
     /// immutable bundle; no files are written.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_selection_output(
         self,
         options: crate::selection::SelectionOutputOptions,
@@ -1437,6 +1518,10 @@ impl Codegen {
     }
 
     /// Generate one canonical artifact while preserving report correlation on failure.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_report_detailed(
         self,
     ) -> std::result::Result<GeneratedArtifact, GeneratedArtifactFailure> {
@@ -1460,12 +1545,20 @@ impl Codegen {
     /// Uses already-acquired observations without additional Python reads. The ordinary
     /// report retains its shape and uses the analysis operation identity. Analysis runs
     /// within the terminal generation budget; no artifact is published by this method.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_analysis(self) -> Result<crate::analysis::AnalyzedArtifact> {
         self.generate_artifact_with_analysis_detailed()
             .map_err(|failure| failure.error)
     }
 
     /// Generate observed analysis while preserving the established correlation on failure.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_analysis_detailed(
         self,
     ) -> std::result::Result<crate::analysis::AnalyzedArtifact, GeneratedArtifactFailure> {
@@ -1500,6 +1593,10 @@ impl Codegen {
     /// Selection uses canonical source symbols and never changes generated Rust or Python
     /// acquisition. Strict completeness precedes precision. A rejection returns the report,
     /// assessment and explanations without a publishable artifact. No files are written.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_precision(
         self,
         precision: crate::analysis::PrecisionPolicy,
@@ -1552,6 +1649,10 @@ impl Codegen {
     /// Optional precision rejection precedes serialization. Both use the existing operation
     /// budget and finish before warnings or successful completion. Delivery options do not
     /// alter the corresponding analysis/precision operation identity. No files are written.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_analysis_output(
         self,
         options: crate::analysis::AnalysisOutputOptions,
@@ -1719,7 +1820,7 @@ impl Codegen {
                 };
                 budget.check_structure(
                     ResourcePhase::Validation,
-                    state.resources_with_nested(nested_owner_validation.as_ref())?,
+                    state.resources_with_nested(nested_owner_validation.as_ref()),
                 )?;
                 budget.checkpoint_wall(ResourcePhase::Validation)?;
                 budget.checkpoint_peak_rss_delta(ResourcePhase::Validation)?;
@@ -1740,7 +1841,7 @@ impl Codegen {
                     } else {
                         crate::MetadataStatus::SchemaMismatch
                     };
-                    let enum_values_status = if metadata.matches_schema(state.schema()) {
+                    let enum_values_status = if matches_schema {
                         metadata.status(crate::MetadataFamily::EnumValues)
                     } else {
                         crate::MetadataStatus::SchemaMismatch
@@ -1771,7 +1872,7 @@ impl Codegen {
                             ),
                         ));
                     }
-                    if metadata.matches_schema(state.schema()) {
+                    if matches_schema {
                         if let Some(facts) = metadata.enum_facts() {
                             for entry in &facts.entries {
                                 let enabled = match &entry.family {
@@ -1827,7 +1928,7 @@ impl Codegen {
                         async_metadata_facts = metadata.async_facts().cloned();
                     }
                     let nested_enabled = self.generation_options.nested_classes();
-                    let nested_status = if metadata.matches_schema(state.schema()) {
+                    let nested_status = if matches_schema {
                         metadata.status(crate::MetadataFamily::NestedClasses)
                     } else {
                         crate::MetadataStatus::SchemaMismatch
@@ -1903,7 +2004,7 @@ impl Codegen {
                             )
                         })?;
                     let metadata_total = state
-                        .resources()?
+                        .resources()
                         .model_nodes
                         .checked_add(metadata_nodes)
                         .ok_or_else(|| {
@@ -1924,7 +2025,7 @@ impl Codegen {
                     budget.check_whole_resource(
                         crate::ResourceKind::RecursionDepth,
                         ResourcePhase::Validation,
-                        state.resources()?.recursion_depth.max(overload_depth) as u128,
+                        state.resources().recursion_depth.max(overload_depth) as u128,
                     )?;
                     if status == crate::MetadataStatus::Recognized {
                         if let Some(overloads) = &merged_overloads {
@@ -1998,7 +2099,7 @@ impl Codegen {
                     }
                 } else if derived_nested_owner_nodes > 0 {
                     let model_nodes = state
-                        .resources()?
+                        .resources()
                         .model_nodes
                         .checked_add(derived_nested_owner_nodes)
                         .ok_or_else(|| {
@@ -2034,7 +2135,7 @@ impl Codegen {
                                 },
                             )?;
                         let total_nodes = state
-                            .resources()?
+                            .resources()
                             .model_nodes
                             .checked_add(overload_nodes)
                             .ok_or_else(|| {
@@ -2050,7 +2151,7 @@ impl Codegen {
                         budget.check_whole_resource(
                             crate::ResourceKind::RecursionDepth,
                             ResourcePhase::Validation,
-                            state.resources()?.recursion_depth.max(overload_depth) as u128,
+                            state.resources().recursion_depth.max(overload_depth) as u128,
                         )?;
                         let unresolved =
                             resolved.iter().filter(|group| group.kind.is_none()).count();
@@ -2158,7 +2259,7 @@ impl Codegen {
 
         if self.modules.is_empty() {
             let error = PyBindgenError::CodegenError(
-                "There are no modules for which to generate bindings".to_string(),
+                "There are no modules for which to generate bindings".to_owned(),
             );
             tracing::error!(
                 operation_id = "unavailable",
@@ -2296,7 +2397,7 @@ impl Codegen {
                 crate::operation::OperationId::for_graph_with_selection(
                     normalized.graph(),
                     &config,
-                    policy.precision().map(|value| value.as_ref()),
+                    policy.precision().map(AsRef::as_ref),
                     policy.generation_options(),
                     request,
                     &budget,
@@ -2313,7 +2414,7 @@ impl Codegen {
             crate::operation::OperationId::for_graph_with_analysis(
                 normalized.graph(),
                 &config,
-                policy.precision().map(|value| value.as_ref()),
+                policy.precision().map(AsRef::as_ref),
                 policy.generation_options(),
                 &budget,
                 policy.enum_values(),
@@ -2325,7 +2426,7 @@ impl Codegen {
             *operation_id_out = Some(operation_id.as_str().to_owned());
         }
         span.record("operation_id", operation_id.as_str());
-        let mut resources = normalized.graph().resources()?;
+        let mut resources = normalized.graph().resources();
         let enum_value_nodes = enum_value_entries
             .values()
             .try_fold(0usize, |total, entry| {
@@ -2428,7 +2529,7 @@ impl Codegen {
                     operation_id.as_str(),
                     emitted.selected_model,
                     source_kind.is_external_ir(),
-                    policy.precision().map(|value| value.as_ref()),
+                    policy.precision().map(AsRef::as_ref),
                     &budget,
                 )?;
                 if let Some(precision) = policy.precision() {
@@ -2461,7 +2562,7 @@ impl Codegen {
                     if let Some(kind) = rejection {
                         let failure = PrecisionFailure::policy(
                             kind,
-                            emitted.generated.report.clone(),
+                            emitted.generated.report,
                             projected.analysis,
                             assessment,
                             projected.unmatched_symbols,
@@ -2494,7 +2595,7 @@ impl Codegen {
                         Err(SerializationFailure::Generation(error)) => return Err(error),
                         Err(SerializationFailure::ByteLimit(error)) => {
                             let work = emitted.work();
-                            let generated = crate::GeneratedArtifact {
+                            let generated = GeneratedArtifact {
                                 artifact: emitted.artifact,
                                 report: emitted.generated.report,
                                 work,
@@ -2607,6 +2708,10 @@ impl Codegen {
     }
 
     /// Generate the Rust FFI bindings and atomically write their canonical formatting.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn build(self, output_path: impl AsRef<std::path::Path>) -> Result<()> {
         self.build_with_report(output_path)?;
         Ok(())
@@ -2614,6 +2719,10 @@ impl Codegen {
 
     /// Generate the Rust FFI bindings, atomically write their canonical formatting,
     /// and report the exact bytes written to the caller-provided path.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn build_with_report(
         self,
         output_path: impl AsRef<std::path::Path>,
@@ -2628,6 +2737,10 @@ impl Codegen {
     /// synchronized under the publication locks. Directory-sync failure is an error; unsupported
     /// directory sync keeps the same compatibility behavior as [`Self::build`]. This operation
     /// does not skip generation or claim that Cargo will skip recompiling the consumer.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn build_if_changed(
         self,
         output_path: impl AsRef<std::path::Path>,
@@ -2637,6 +2750,10 @@ impl Codegen {
     }
 
     /// Generate and deliver bindings conditionally, retaining both the report and update kind.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn build_if_changed_with_report(
         self,
         output_path: impl AsRef<std::path::Path>,
@@ -2785,6 +2902,7 @@ mod tests {
         AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
         ClassAnnotationIssue, PropertyTypeOrigin, UninspectedReason,
     };
+    use std::fmt::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn annotation_fixture_config() -> Config {
@@ -2809,21 +2927,22 @@ mod tests {
 
     #[test]
     fn annotation_origins_do_not_change_required_inheritance_models_or_hashes() {
-        let methods = (0..40)
-            .map(|index| {
-                format!(
-                    "    def method_{index}(self, value: int, text: str) -> int:\n\
-                     \x20       \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n\
-                     \x20       return value\n"
-                )
-            })
-            .collect::<String>();
+        let mut methods = String::new();
+        for index in 0..40 {
+            write!(
+                methods,
+                "    def method_{index}(self, value: int, text: str) -> int:\n\
+                 \x20       \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n\
+                 \x20       return value\n"
+            )
+            .unwrap();
+        }
         let source = format!("class Base:\n{methods}\nclass Child(Base):\n    pass\n");
         let codegen = Codegen::new(annotation_fixture_config())
             .module_from_str(&source, "annotation_candidates")
             .unwrap();
         let normalize = |annotations| {
-            crate::normalized::normalize(
+            normalize(
                 NormalizationInput {
                     acquisition: AcquisitionFacts::live(vec!["test".to_owned()])
                         .with_annotations(annotations),
@@ -2857,7 +2976,7 @@ mod tests {
         };
         crate::live_operation::with_session(crate::live_operation::LivePolicy::from_config(&config), |_| {
             Python::attach(|py| {
-                let fixture = pyo3::types::PyModule::from_code(
+                let fixture = PyModule::from_code(
                     py,
                     &std::ffi::CString::new(indoc::indoc! {r#"
                         import contextlib
@@ -2898,7 +3017,7 @@ mod tests {
                     pyo3::ffi::c_str!("annotation_recovery_setup"),
                 )?;
                 let context = fixture.getattr("package")?.call0()?;
-                let package = context.call_method0("__enter__")?.cast_into::<pyo3::types::PyModule>().map_err(pyo3::PyErr::from)?;
+                let package = context.call_method0("__enter__")?.cast_into::<PyModule>().map_err(PyErr::from)?;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let earlier = Codegen::new(config.clone()).module_name("annotation_recovery.shadowed").unwrap();
                     fixture.getattr("replace_unrecovered_definition").unwrap().call0().unwrap();
@@ -2920,7 +3039,7 @@ mod tests {
                     }
                     assert!(!format!("{:?}", codegen.annotation_facts).contains("annotation_recovery.broken.observed"));
                     let emitted = codegen.clone().generate_with_report_unemitted(EmissionPolicy::new(false), None).unwrap();
-                    super::decision_tests::assert_emitted_positions(&emitted);
+                    decision_tests::assert_emitted_positions(&emitted);
                     let analyzed = codegen.clone().generate_artifact_with_analysis().unwrap();
                     let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &crate::analysis::PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
                     assert_eq!(protocol.mappings()[0].bound_symbol(), "annotation_recovery.protocol");
@@ -3265,7 +3384,7 @@ mod tests {
     fn callable_annotation_origins_follow_receiver_removal_renames_and_replacements() {
         let codegen = Codegen::new(annotation_fixture_config())
             .module_from_str(
-                indoc::indoc! {r#"
+                indoc::indoc! {"
                     def renamed(self: int, _: str, __unknown_self__: int = 1):
                         pass
 
@@ -3282,7 +3401,7 @@ mod tests {
                         @staticmethod
                         def ordinary(self: int):
                             pass
-                "#},
+                "},
                 "annotation_bindings",
             )
             .unwrap();
@@ -3340,6 +3459,8 @@ mod tests {
 
     #[test]
     fn callable_annotation_origins_preserve_ir_spelling_before_lowering() {
+        fn pure_owned<T: Send + Sync + 'static>() {}
+
         let mut codegen = Codegen::new(annotation_fixture_config())
             .modules_from_ir(
                 serde_json::from_str(include_str!("../tests/fixtures/compatibility/schema.json"))
@@ -3388,7 +3509,6 @@ mod tests {
             .callable("compatibility.Base.__init__", CallableKind::Method);
         assert_eq!(constructor.parameters[0].python_name, "self");
         assert_eq!(constructor.bindings[0].original, Some(1));
-        fn pure_owned<T: Send + Sync + 'static>() {}
         pure_owned::<crate::annotation::AnnotationFacts>();
     }
 
@@ -3473,9 +3593,9 @@ mod tests {
         let config = annotation_fixture_config();
         crate::live_operation::with_session(
             crate::live_operation::LivePolicy::from_config(&config),
-            |session| {
+            |_| {
                 Python::attach(|py| {
-                    let fixture = pyo3::types::PyModule::from_code(
+                    let fixture = PyModule::from_code(
                         py,
                         &std::ffi::CString::new(indoc::indoc! {r#"
                         import types
@@ -3493,25 +3613,34 @@ mod tests {
                     )?;
                     let bad = fixture
                         .getattr("bad")?
-                        .cast_into::<pyo3::types::PyModule>()
-                        .map_err(pyo3::PyErr::from)?;
+                        .cast_into::<PyModule>()
+                        .map_err(PyErr::from)?;
                     let mut facts = crate::annotation::AnnotationFacts::default();
-                    let error = session
-                        .inspect_module(&config, &bad, None, &mut facts)
-                        .unwrap_err();
+                    let error = crate::live_operation::LiveSession::inspect_module(
+                        &config,
+                        &bad,
+                        None,
+                        &mut facts,
+                    )
+                    .unwrap_err();
                     assert!(
                         error
                             .to_string()
                             .contains("module documentation unavailable")
                     );
                     assert_eq!(facts, crate::annotation::AnnotationFacts::default());
-                    let good = pyo3::types::PyModule::from_code(
+                    let good = PyModule::from_code(
                         py,
                         pyo3::ffi::c_str!("def kept(value: int) -> int: return value"),
                         pyo3::ffi::c_str!("annotation_kept.py"),
                         pyo3::ffi::c_str!("annotation_kept"),
                     )?;
-                    session.inspect_module(&config, &good, None, &mut facts)?;
+                    crate::live_operation::LiveSession::inspect_module(
+                        &config,
+                        &good,
+                        None,
+                        &mut facts,
+                    )?;
                     assert_eq!(facts.callable_count(), 1);
                     assert_eq!(
                         facts
@@ -3529,7 +3658,7 @@ mod tests {
     #[test]
     fn execution_accounting_counts_terminal_work_exactly() {
         let external = Codegen::default()
-            .modules_from_ir(crate::SchemaIr {
+            .modules_from_ir(SchemaIr {
                 modules: vec![crate::ModuleIr {
                     name: "accounting_external".to_owned(),
                     docstring: None,
@@ -3552,15 +3681,16 @@ mod tests {
         assert_eq!(external.validation_lowering_passes, 1);
         assert_eq!(external.normalization_passes, 1);
 
-        let methods = (0..20)
-            .map(|index| {
-                format!(
-                    "    def method_{index}(self, value: int, text: str) -> int:\n\
-                     \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
-                     \x20       return value\n"
-                )
-            })
-            .collect::<String>();
+        let mut methods = String::new();
+        for index in 0..20 {
+            write!(
+                methods,
+                "    def method_{index}(self, value: int, text: str) -> int:\n\
+                 \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
+                 \x20       return value\n"
+            )
+            .unwrap();
+        }
         let source = format!("class Base:\n{methods}\nclass Derived(Base):\n    pass\n");
         let adaptive = Codegen::default()
             .module_from_str(&source, "accounting_live")
@@ -3589,15 +3719,16 @@ mod tests {
                 .with_writer(std::io::stderr)
                 .finish();
             let _subscriber = tracing::subscriber::set_default(subscriber);
-            let methods = (0..20)
-                .map(|index| {
-                    format!(
-                        "    def method_{index}(self, value: int, text: str) -> int:\n\
-                         \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
-                         \x20       ...\n"
-                    )
-                })
-                .collect::<String>();
+            let mut methods = String::new();
+            for index in 0..20 {
+                write!(
+                    methods,
+                    "    def method_{index}(self, value: int, text: str) -> int:\n\
+                     \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
+                     \x20       ...\n"
+                )
+                .unwrap();
+            }
             let source = format!(
                 "def pyo3_embed_python_source_code():\n\
                  \x20   pass\n\n\
@@ -3647,7 +3778,7 @@ mod tests {
 
     #[test]
     fn empty_external_import_origin_is_an_error_instead_of_a_panic() {
-        pyo3::Python::initialize();
+        Python::initialize();
         let mut module = Module::empty_local(Path::from_py("empty_import_origin"));
         module.imports.push(crate::syntax::Import::new(
             Path::default(),
@@ -3710,7 +3841,7 @@ mod tests {
                 .finish();
             let _subscriber = tracing::subscriber::set_default(subscriber);
             Codegen::default()
-                .modules_from_ir(crate::SchemaIr {
+                .modules_from_ir(SchemaIr {
                     modules: vec![crate::ModuleIr {
                         name: "selection_summary".to_owned(),
                         docstring: None,

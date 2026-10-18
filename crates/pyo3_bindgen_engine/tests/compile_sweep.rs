@@ -21,6 +21,7 @@
 //! stacking peak rustc memory.
 
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::fmt::Write as _;
 use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -47,7 +48,7 @@ const fn target(module: &'static str) -> Target {
 
 /// Standard-library targets that are generated without submodule traversal.
 ///
-/// Empirically verified to generate AND compile on CPython 3.10. `builtins` is included: it
+/// Empirically verified to generate AND compile on `CPython` 3.10. `builtins` is included: it
 /// emits a `pub struct str` newtype that shadows the primitive, and the module-scoped
 /// provenance consts now qualify their type as `&::core::primitive::str` to compile through it.
 const STDLIB_FLAT: &[&str] = &[
@@ -197,9 +198,10 @@ fn sanitize(module: &str) -> String {
 /// exactly once instead of once per batch. Overridable so CI can place it on the runner's
 /// temp volume and `scripts/compile-sweep.sh` can keep it warm between runs.
 fn sweep_target_dir() -> std::path::PathBuf {
-    std::env::var_os("PYO3_BINDGEN_SWEEP_TARGET_DIR")
-        .map(Into::into)
-        .unwrap_or_else(|| std::env::temp_dir().join("pyo3_bindgen_compile_sweep_target"))
+    std::env::var_os("PYO3_BINDGEN_SWEEP_TARGET_DIR").map_or_else(
+        || std::env::temp_dir().join("pyo3_bindgen_compile_sweep_target"),
+        Into::into,
+    )
 }
 
 /// Write `units` as sibling files plus a `lib.rs` that `#[path]`-mounts each one, then run
@@ -245,7 +247,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         fs::write(crate_dir.join("src").join(&file), source).unwrap();
         // NOTE: never build this list by globbing `src/*.rs` -- that self-includes `lib.rs`
         // and yields `error: circular modules`.
-        lib.push_str(&format!("#[path = \"{file}\"] pub mod unit_{name};\n"));
+        writeln!(lib, "#[path = \"{file}\"] pub mod unit_{name};").unwrap();
     }
     fs::write(crate_dir.join("src/lib.rs"), lib).unwrap();
 

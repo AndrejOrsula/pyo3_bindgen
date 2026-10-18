@@ -104,9 +104,7 @@ fn comparison_reader_does_not_initialize_python() {
         assert!(
             output.status.success()
                 && stdout.contains("test comparison_reader_does_not_initialize_python ... ok"),
-            "isolated comparison reader failed: {}{}",
-            stdout,
-            stderr
+            "isolated comparison reader failed: {stdout}{stderr}"
         );
     } else {
         let manifest = read(&fixture());
@@ -409,7 +407,7 @@ fn policy_and_explicit_incompleteness_reject_before_changes() {
             "features" => new["effective_features"] = json!(["numpy"]),
             "acquisition" => new["acquisition"]["complete"] = false.into(),
             _ => {
-                new["producer"] = json!({"status":"recognized","source_complete":true,"representation_complete":false,"schema_sha256":"a".repeat(64)})
+                new["producer"] = json!({"status":"recognized","source_complete":true,"representation_complete":false,"schema_sha256":"a".repeat(64)});
             }
         }
         let error = comparison::compare(&read(&old), &read(&new), &ComparisonOptions::default())

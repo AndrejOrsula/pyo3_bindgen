@@ -26,9 +26,8 @@ pub fn format_docstring(docstring: &mut String) {
     // If the docstring has multiple lines, make sure it is properly formatted
     if docstring.contains('\n') {
         // Make sure the first line is not empty
-        while docstring.starts_with('\n') {
-            docstring.remove(0);
-        }
+        let leading_newlines = docstring.bytes().take_while(|&byte| byte == b'\n').count();
+        docstring.replace_range(..leading_newlines, "");
         // Make sure it ends with a single newline
         if docstring.ends_with('\n') {
             while docstring.ends_with("\n\n") {

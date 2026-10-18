@@ -53,7 +53,7 @@ pub struct ModuleIr {
     pub properties: Vec<PropertyIr>,
     /// Nested submodules.
     #[serde(default)]
-    pub submodules: Vec<ModuleIr>,
+    pub submodules: Vec<Self>,
     /// Optional prelude re-export identifiers. Entries must be non-empty,
     /// non-dotted, and unique. When prelude generation is enabled, each entry must
     /// resolve to an enabled direct member of this module, including an emitted

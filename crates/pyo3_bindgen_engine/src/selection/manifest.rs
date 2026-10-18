@@ -757,7 +757,7 @@ fn collect_items(
                 &function.attrs,
             )),
             syn::Item::Struct(item_struct) => {
-                output.push(item_struct_surface(module_path, item_struct))
+                output.push(item_struct_surface(module_path, item_struct));
             }
             syn::Item::Enum(item_enum) => output.push(item_enum_surface(module_path, item_enum)),
             syn::Item::Trait(item_trait) => {
@@ -793,7 +793,7 @@ fn collect_items(
                 collect_impl_item(module_path, item_impl, output, meter)?;
             }
             syn::Item::Const(item_const) => {
-                output.push(item_const_surface(module_path, item_const))
+                output.push(item_const_surface(module_path, item_const));
             }
             syn::Item::Static(item_static) => output.push(AstItem {
                 module: module_path.join("::"),
@@ -951,14 +951,14 @@ fn collect_trait_item(
                 &function.attrs,
             );
             item.path = format!("{trait_path}::{}", function.sig.ident);
-            item.kind = "trait_fn".to_owned();
+            "trait_fn".clone_into(&mut item.kind);
             item.exposure = vec![format!("trait {trait_path}")];
             output.push(item);
         }
         syn::TraitItem::Const(item_const) => {
             let mut item = trait_const_surface(module_path, item_const);
             item.path = format!("{trait_path}::{}", item_const.ident);
-            item.kind = "trait_const".to_owned();
+            "trait_const".clone_into(&mut item.kind);
             item.exposure = vec![format!("trait {trait_path}")];
             output.push(item);
         }
@@ -1083,10 +1083,10 @@ fn collect_impl_item(
                     qualified(module_path, ""),
                     item_const.ident
                 );
-                value.kind = "impl_const".to_owned();
+                "impl_const".clone_into(&mut value.kind);
                 value.exposure = vec![impl_label.clone()];
                 value.impl_self = Some(self_type.clone());
-                value.impl_trait = trait_path.clone();
+                value.impl_trait.clone_from(&trait_path);
                 output.push(value);
             }
             syn::ImplItem::Type(item_type) => output.push(AstItem {
@@ -1518,8 +1518,7 @@ fn collect_properties(
                 &observed
                     .rust_module
                     .as_deref()
-                    .map(Path::from_rs)
-                    .unwrap_or_else(|| module.module.clone()),
+                    .map_or_else(|| module.module.clone(), Path::from_rs),
                 &signature.ident.to_string(),
                 &observed.locations,
                 items,
@@ -1566,11 +1565,7 @@ fn collect_callables(
                 continue;
             };
             meter.node()?;
-            let annotation_kind = match kind {
-                CallableKind::Function => crate::annotation::CallableKind::Function,
-                CallableKind::Method => crate::annotation::CallableKind::Method,
-                CallableKind::Closure => crate::annotation::CallableKind::Closure,
-            };
+            let annotation_kind = kind;
             let path = signature.member.to_py();
             let observation = if facts.retain_ir_selection {
                 facts.get_emitted_callable(observed, annotation_kind)
@@ -1594,8 +1589,7 @@ fn collect_callables(
                 &observed
                     .rust_module
                     .as_deref()
-                    .map(Path::from_rs)
-                    .unwrap_or_else(|| module.module.clone()),
+                    .map_or_else(|| module.module.clone(), Path::from_rs),
                 &signature.ident.to_string(),
                 &observed.locations,
                 items,
@@ -1614,16 +1608,8 @@ fn collect_callables(
                 }),
                 exposures: Vec::new(),
             });
-            for value in rust_paths {
-                if !entry.rust_paths.contains(&value) {
-                    entry.rust_paths.push(value);
-                }
-            }
-            for value in exposures {
-                if !entry.exposures.contains(&value) {
-                    entry.exposures.push(value);
-                }
-            }
+            entry.rust_paths.extend(rust_paths);
+            entry.exposures.extend(exposures);
             if entry.source_member.is_none() {
                 entry.source_member = observation.map(|value| {
                     crate::analysis::canonical_member(facts, observed, &value.source_member).0
@@ -1995,9 +1981,9 @@ fn source_callable_kind(
         let Some(declaration) = source.inventory.declaration(name) else {
             continue;
         };
-        let kind = match declaration.kind {
-            DeclarationKind::Function(kind) | DeclarationKind::Method(kind) => kind,
-            _ => continue,
+        let (DeclarationKind::Function(kind) | DeclarationKind::Method(kind)) = declaration.kind
+        else {
+            continue;
         };
         return Ok(match kind {
             SourceCallableKind::Function => "function",
@@ -2216,10 +2202,10 @@ mod tests {
         });
         let mut meter = ManifestMeter::new(&budget);
         let file = syn::parse_file(
-            r#"
+            "
             pub fn value<'py>(py: ::pyo3::Python<'py>, x: i32) -> i32 { if x == 1 { 2 } else { 3 } }
             pub const ANSWER: i32 = 42;
-            "#,
+            ",
         )
         .unwrap();
         let mut items = Vec::new();
@@ -2237,7 +2223,7 @@ mod tests {
     #[test]
     fn ast_contract_retains_where_clauses_unsafety_and_associated_type_bounds() {
         let file = syn::parse_file(
-            r#"
+            "
             pub struct Wrapper<T> where T: Copy { value: T }
             pub enum Choice<T> where T: Clone { Value(T) }
             pub type Alias<T> where T: Copy = Wrapper<T>;
@@ -2248,7 +2234,7 @@ mod tests {
             unsafe impl<T> Contract<T> for Wrapper<T> where T: Copy + Send {
                 type Value<'a> = &'a T where Self: 'a;
             }
-        "#,
+        ",
         )
         .unwrap();
         let budget = BudgetTracker::new(GenerationBudget {

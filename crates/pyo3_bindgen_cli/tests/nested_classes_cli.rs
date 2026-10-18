@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, time::Duration};
 
 const NESTED: &str = "pyo3_bindgen.nested_classes";
-const SOURCE: &str = r#"
+const SOURCE: &str = "
 class Outer:
     class Inner:
         def add(self, amount: int) -> int:
@@ -27,7 +27,7 @@ class Inherits(Base):
 class Shadows(Base):
     class Child:
         pass
-"#;
+";
 
 fn command(directory: &TempDir) -> assert_cmd::Command {
     let mut command = cargo_bin_cmd!("pyo3_bindgen");
@@ -67,7 +67,8 @@ fn nested_depth_schema(owner_segments: usize) -> SchemaIr {
     let mut path = String::from("nested_depth");
     let classes = (1..=owner_segments)
         .map(|index| {
-            path.push_str(&format!(".Class{index}"));
+            use std::fmt::Write as _;
+            write!(path, ".Class{index}").unwrap();
             json!({"name": path})
         })
         .collect::<Vec<_>>();

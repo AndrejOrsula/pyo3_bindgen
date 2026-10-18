@@ -110,7 +110,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
     .map_err(|_| EnumMetadataError::Invalid("malformed, duplicate-key, or over-limit JSON"))?;
     de.end()
         .map_err(|_| EnumMetadataError::Invalid("trailing JSON data"))?;
-    let root = as_object(root)?;
+    let mut root = as_object(root)?;
     fields(&root, &["schema_identity", "enums"])?;
 
     let identity = as_object(required(&root, "schema_identity")?.clone())?;
@@ -128,7 +128,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
         return invalid("invalid schema SHA-256");
     }
     let ir_enums = enum_index(schema)?;
-    let raw_entries = as_array(required(&root, "enums")?.clone())?;
+    let raw_entries = as_array(take_required(&mut root, "enums")?)?;
     if raw_entries.len() > MAX_ENUMS {
         return invalid("enum count exceeds limit");
     }
@@ -136,7 +136,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
     let mut member_count = 0usize;
     let mut previous: Option<String> = None;
     for raw in raw_entries {
-        let item = as_object(raw)?;
+        let mut item = as_object(raw)?;
         let path = as_str(required(&item, "path")?)?.to_owned();
         if previous.as_deref().is_some_and(|p| p >= path.as_str()) {
             return invalid("enum paths are not strictly sorted");
@@ -189,7 +189,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
             _ => return invalid("invalid enum family"),
         };
         check_ir(&family, storage, ir)?;
-        let raw_members = as_array(required(&item, "members")?.clone())?;
+        let raw_members = as_array(take_required(&mut item, "members")?)?;
         if raw_members.is_empty() {
             return invalid("enum metadata has no members");
         }
@@ -443,8 +443,8 @@ enum Json {
     Bool,
     Number(u64),
     String(String),
-    Array(Vec<Json>),
-    Object(BTreeMap<String, Json>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 #[derive(Default)]
 struct ArrayCounters {
@@ -462,14 +462,11 @@ struct JsonSeed {
     kind: ArrayKind,
     counters: Rc<ArrayCounters>,
 }
-impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
+impl<'de> DeserializeSeed<'de> for JsonSeed {
     type Value = Json;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
         use serde::de::{MapAccess, SeqAccess, Visitor};
         use std::fmt;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("JSON depth limit"));
-        }
         struct V {
             depth: usize,
             kind: ArrayKind,
@@ -560,6 +557,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
                 Ok(Json::Object(v))
             }
         }
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom("JSON depth limit"));
+        }
         d.deserialize_any(V {
             depth: self.depth,
             kind: self.kind,
@@ -568,7 +568,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
     }
 }
 struct KeySeed;
-impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+impl<'de> DeserializeSeed<'de> for KeySeed {
     type Value = String;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
         struct V;
@@ -626,6 +626,10 @@ fn as_u64(v: &Json) -> Result<u64, EnumMetadataError> {
 }
 fn required<'a>(m: &'a BTreeMap<String, Json>, k: &str) -> Result<&'a Json, EnumMetadataError> {
     m.get(k).ok_or(EnumMetadataError::Invalid("missing field"))
+}
+fn take_required(m: &mut BTreeMap<String, Json>, k: &str) -> Result<Json, EnumMetadataError> {
+    m.remove(k)
+        .ok_or(EnumMetadataError::Invalid("missing field"))
 }
 fn fields(m: &BTreeMap<String, Json>, allowed: &[&str]) -> Result<(), EnumMetadataError> {
     if m.keys().any(|k| !allowed.contains(&k.as_str())) {

@@ -266,23 +266,22 @@ impl Graph {
                             meter.visit().map_err(SelectionError::Resource)?;
                             let target = &self.nodes[&edge.target];
                             let extent = match edge.kind {
-                                EdgeKind::ScopeMember => {
-                                    if current.extent == Extent::Structure || !target.enabled {
-                                        continue;
-                                    }
-                                    Extent::Surface
+                                EdgeKind::ScopeMember
+                                    if current.extent == Extent::Structure || !target.enabled =>
+                                {
+                                    continue;
                                 }
+                                EdgeKind::ScopeMember
+                                | EdgeKind::InheritedMember
+                                | EdgeKind::Shadow => Extent::Surface,
                                 EdgeKind::Alias => current.extent,
-                                EdgeKind::Ancestor | EdgeKind::Owner => Extent::Structure,
-                                EdgeKind::InheritedMember => Extent::Surface,
-                                EdgeKind::TypeReference => {
-                                    if types == ReferencedTypes::Dynamic {
-                                        continue;
-                                    }
-                                    Extent::Structure
+                                EdgeKind::TypeReference if types == ReferencedTypes::Dynamic => {
+                                    continue;
                                 }
-                                EdgeKind::Shadow => Extent::Surface,
-                                EdgeKind::Export => Extent::Structure,
+                                EdgeKind::Ancestor
+                                | EdgeKind::Owner
+                                | EdgeKind::TypeReference
+                                | EdgeKind::Export => Extent::Structure,
                             };
                             if !target.enabled {
                                 return Err(SelectionError::DisabledDependency {
@@ -374,12 +373,11 @@ impl Selection {
         meter.charge(1)?;
         let mut current = Visit {
             symbol: symbol.to_owned(),
-            extent: match self.retained.get(symbol) {
-                Some(extent) => *extent,
-                None => {
-                    meter.exit()?;
-                    return Ok(None);
-                }
+            extent: if let Some(extent) = self.retained.get(symbol) {
+                *extent
+            } else {
+                meter.exit()?;
+                return Ok(None);
             },
         };
         let mut chain = Vec::new();

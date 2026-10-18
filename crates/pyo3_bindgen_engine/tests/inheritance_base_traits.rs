@@ -1,6 +1,6 @@
 use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::{fs, process::Command};
+use std::{fmt::Write as _, fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -139,53 +139,43 @@ fn small_hierarchy_preserves_base_trait_bounds_and_flat_opt_out() {
         )
         .unwrap();
     }
-    let modules = sources
-        .iter()
-        .map(|(name, _)| format!("#[path = \"{name}.rs\"] mod {name};\n"))
-        .collect::<String>();
-    let generic_bounds = cases
-        .iter()
-        .filter(|(_, deduplicate, _)| *deduplicate)
-        .map(|(name, _, _)| {
-            format!(
-                "fn base_only_{name}<T: {name}::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.area(py) }}\n"
-            )
-        })
-        .collect::<String>()
-        + "fn base_only_selected_circle<T: selected_circle::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> { value.observed_area(py) }\n";
-    let invocations = cases
-        .iter()
-        .map(|(name, deduplicate, forwarders)| {
-            ["Circle", "Square"]
-                .into_iter()
-                .map(|class| {
-                    let variable = class.to_lowercase();
-                    let trait_name = if *deduplicate {
-                        "ShapeMethods".to_owned()
-                    } else {
-                        format!("{class}Methods")
-                    };
-                    let generic = if *deduplicate {
-                        let expected = if class == "Circle" { 64 } else { 42 };
-                        format!("assert_eq!(base_only_{name}(&{variable}, py)?, {expected}); ")
-                    } else {
-                        String::new()
-                    };
-                    let dot_call = if *deduplicate && !forwarders {
-                        let expected = if class == "Circle" { 64 } else { 42 };
-                        format!("use {name}::inheritance_base_traits::ShapeMethods as _; assert_eq!({variable}.area(py)?, {expected}); ")
-                    } else {
-                        String::new()
-                    };
-                    let expected = if class == "Circle" { 64 } else { 42 };
-                    format!(
-                        "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"{class}\")?; let {variable} = {name}::inheritance_base_traits::{class}::from_py_any(class.call0()?)?; {generic}{dot_call} let value = {name}::inheritance_base_traits::{trait_name}::area(&{variable}, py)?; assert_eq!(value, {expected}); }}\n"
-                    )
-                })
-                .collect::<String>()
-        })
-        .collect::<String>()
-        + "{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"Circle\")?; let circle = selected_circle::inheritance_base_traits::Circle::from_py_any(class.call0()?)?; assert_eq!(base_only_selected_circle(&circle, py)?, 64); }\n";
+    let mut modules = String::new();
+    for (name, _) in &sources {
+        writeln!(modules, "#[path = \"{name}.rs\"] mod {name};").unwrap();
+    }
+    let mut generic_bounds = String::new();
+    for (name, _, _) in cases.iter().filter(|(_, deduplicate, _)| *deduplicate) {
+        writeln!(generic_bounds, "fn base_only_{name}<T: {name}::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.area(py) }}").unwrap();
+    }
+    writeln!(generic_bounds, "fn base_only_selected_circle<T: selected_circle::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.observed_area(py) }}").unwrap();
+    let mut invocations = String::new();
+    for (name, deduplicate, forwarders) in &cases {
+        for class in ["Circle", "Square"] {
+            let variable = class.to_lowercase();
+            let trait_name = if *deduplicate {
+                "ShapeMethods".to_owned()
+            } else {
+                format!("{class}Methods")
+            };
+            let generic = if *deduplicate {
+                let expected = if class == "Circle" { 64 } else { 42 };
+                format!("assert_eq!(base_only_{name}(&{variable}, py)?, {expected}); ")
+            } else {
+                String::new()
+            };
+            let dot_call = if *deduplicate && !forwarders {
+                let expected = if class == "Circle" { 64 } else { 42 };
+                format!(
+                    "use {name}::inheritance_base_traits::ShapeMethods as _; assert_eq!({variable}.area(py)?, {expected}); "
+                )
+            } else {
+                String::new()
+            };
+            let expected = if class == "Circle" { 64 } else { 42 };
+            writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"{class}\")?; let {variable} = {name}::inheritance_base_traits::{class}::from_py_any(class.call0()?)?; {generic}{dot_call} let value = {name}::inheritance_base_traits::{trait_name}::area(&{variable}, py)?; assert_eq!(value, {expected}); }}").unwrap();
+        }
+    }
+    writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"Circle\")?; let circle = selected_circle::inheritance_base_traits::Circle::from_py_any(class.call0()?)?; assert_eq!(base_only_selected_circle(&circle, py)?, 64); }}").unwrap();
     let consumer_source = format!(
         r#"
 use pyo3::{{prelude::*, types::PyModule}};

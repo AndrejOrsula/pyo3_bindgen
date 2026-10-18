@@ -105,12 +105,13 @@ impl fmt::Display for ExternalIrInputError {
 
 impl std::error::Error for ExternalIrInputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Read(error) => Some(error),
-            Self::TooLarge { .. } => None,
-            Self::Parse(error) => Some(error),
-            Self::UnknownField { .. } | Self::InvalidEnvelope { .. } => None,
+        if let Self::Read(error) = self {
+            return Some(error);
         }
+        if let Self::Parse(error) = self {
+            return Some(error);
+        }
+        None
     }
 }
 
@@ -130,12 +131,7 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
     let (schema, compatibility_warnings, capture_metadata, stub_metadata, accepted_envelope) =
         decode_wire_document(&raw_bytes)?;
     let digest = Sha256::digest(&raw_bytes);
-    let mut sha256 = String::with_capacity("sha256:".len() + digest.len() * 2);
-    sha256.push_str("sha256:");
-    for byte in digest {
-        use fmt::Write as _;
-        write!(sha256, "{byte:02x}").expect("writing to a String cannot fail");
-    }
+    let sha256 = format!("sha256:{digest:x}");
 
     Ok(ExternalIrSnapshot {
         schema,
@@ -208,14 +204,16 @@ fn decode_wire_document(
                 .get("pyo3_bindgen.capture")
                 .is_some_and(|raw| has_duplicate_keys(raw).unwrap_or(true))
     });
-    let mut capture_metadata = CaptureMetadata::read(raw_extensions, &schema);
-    if duplicate_extensions || duplicate_capture {
-        capture_metadata = CaptureMetadata::Invalid;
-    }
-    let mut stub_metadata = StubMetadata::read(raw_extensions, &schema);
-    if duplicate_extensions {
-        stub_metadata = StubMetadata::Invalid;
-    }
+    let capture_metadata = if duplicate_extensions || duplicate_capture {
+        CaptureMetadata::Invalid
+    } else {
+        CaptureMetadata::read(raw_extensions, &schema)
+    };
+    let stub_metadata = if duplicate_extensions {
+        StubMetadata::Invalid
+    } else {
+        StubMetadata::read(raw_extensions, &schema)
+    };
     Ok((schema, Vec::new(), capture_metadata, stub_metadata, true))
 }
 
@@ -223,7 +221,7 @@ pub(super) fn has_duplicate_keys(raw: &RawValue) -> Result<bool, serde_json::Err
     serde_json::from_str::<DuplicateKeyValue>(raw.get()).map(|value| value.duplicates)
 }
 
-struct UniqueRawMap {
+pub(super) struct UniqueRawMap {
     fields: BTreeMap<String, Box<RawValue>>,
     duplicates: BTreeSet<String>,
 }
@@ -243,8 +241,14 @@ impl<'de> Deserialize<'de> for UniqueRawMap {
                 let mut fields = BTreeMap::new();
                 let mut duplicates = BTreeSet::new();
                 while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
-                    if fields.insert(key.clone(), value).is_some() {
-                        duplicates.insert(key);
+                    match fields.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            duplicates.insert(entry.key().clone());
+                            entry.insert(value);
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(value);
+                        }
                     }
                 }
                 Ok(UniqueRawMap { fields, duplicates })
@@ -698,8 +702,9 @@ fn ir_open_failure(
     error: IrArtifactOpenError,
 ) -> ExternalIrLoadFailure {
     let (operation_code, diagnostic_code) = match &error {
-        IrArtifactOpenError::NoPath => (OperationCode::InputReadFailed, "ir_read_failed"),
-        IrArtifactOpenError::Read(_) => (OperationCode::InputReadFailed, "ir_read_failed"),
+        IrArtifactOpenError::NoPath | IrArtifactOpenError::Read(_) => {
+            (OperationCode::InputReadFailed, "ir_read_failed")
+        }
         IrArtifactOpenError::Revalidation(_) => (
             OperationCode::ArtifactRevalidationFailed,
             "artifact_revalidation_failed",
@@ -711,10 +716,10 @@ fn ir_open_failure(
         None,
         format!(
             "Failed to read IR file {}: {error}",
-            publication
-                .ir_target()
-                .map(|target| target.requested_path().display().to_string())
-                .unwrap_or_else(|| "<unspecified>".to_owned())
+            publication.ir_target().map_or_else(
+                || "<unspecified>".to_owned(),
+                |target| target.requested_path().display().to_string()
+            )
         ),
     )
 }
@@ -861,7 +866,7 @@ mod tests {
 
     const VALID_IR: &[u8] = b"{\"modules\":[]}\n";
 
-    fn envelope(schema: serde_json::Value) -> Vec<u8> {
+    fn envelope(schema: Value) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "schema": schema,
             "extensions": {},
@@ -966,7 +971,7 @@ mod tests {
             "modules": [{"name": "mymod", "is_package": false}]
         });
         let bare_bytes = serde_json::to_vec(&bare).unwrap();
-        let envelope_bytes = envelope(bare.clone());
+        let envelope_bytes = envelope(bare);
 
         let bare_snapshot = read_external_ir_snapshot(Cursor::new(bare_bytes), usize::MAX).unwrap();
         let envelope_snapshot =

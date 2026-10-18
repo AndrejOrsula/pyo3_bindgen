@@ -53,7 +53,7 @@ impl Serialize for WirePrecisionFallbacks<'_> {
                 position: WirePrecisionPosition {
                     symbol: position.symbol(),
                     symbol_kind: symbol_kind_name(position.symbol_kind()),
-                    kind: position_kind_value(position.kind()),
+                    kind: position.kind().into(),
                 },
                 target: fallback.target(),
                 reason: fallback.reason().code(),
@@ -86,20 +86,20 @@ fn symbol_kind_name(kind: SymbolKind) -> &'static str {
     }
 }
 
-fn position_kind_value(kind: &PositionKind) -> WirePrecisionPositionKind {
-    match kind {
-        PositionKind::Parameter { ordinal } => {
-            WirePrecisionPositionKind::Parameter { ordinal: *ordinal }
+impl From<&PositionKind> for WirePrecisionPositionKind {
+    fn from(kind: &PositionKind) -> Self {
+        match kind {
+            PositionKind::Parameter { ordinal } => Self::Parameter { ordinal: *ordinal },
+            PositionKind::SyntheticParameter { ordinal } => {
+                Self::SyntheticParameter { ordinal: *ordinal }
+            }
+            PositionKind::Return => Self::Return,
+            PositionKind::Getter => Self::Getter,
+            PositionKind::Setter => Self::Setter,
+            PositionKind::SetterResult => Self::SetterResult,
+            PositionKind::AwaitedReturn => Self::AwaitedReturn,
+            PositionKind::TypeAlias => Self::TypeAlias,
         }
-        PositionKind::SyntheticParameter { ordinal } => {
-            WirePrecisionPositionKind::SyntheticParameter { ordinal: *ordinal }
-        }
-        PositionKind::Return => WirePrecisionPositionKind::Return,
-        PositionKind::Getter => WirePrecisionPositionKind::Getter,
-        PositionKind::Setter => WirePrecisionPositionKind::Setter,
-        PositionKind::SetterResult => WirePrecisionPositionKind::SetterResult,
-        PositionKind::AwaitedReturn => WirePrecisionPositionKind::AwaitedReturn,
-        PositionKind::TypeAlias => WirePrecisionPositionKind::TypeAlias,
     }
 }
 
@@ -126,8 +126,7 @@ impl SemanticManifest {
         serialization.map_err(|error| {
             if writer.exceeded {
                 crate::PyBindgenError::CodegenError(format!(
-                    "semantic manifest exceeds the {} byte limit",
-                    limit
+                    "semantic manifest exceeds the {limit} byte limit"
                 ))
             } else {
                 crate::PyBindgenError::CodegenError(format!(

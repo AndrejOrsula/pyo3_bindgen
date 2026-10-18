@@ -1,15 +1,13 @@
 pub(crate) use crate::planning::Path;
 
-use itertools::Itertools;
-
 impl Path {
     /// Resolve an external-IR import against its normalized module set.
     pub(crate) fn import_quote_static(
         &self,
-        known_modules: &rustc_hash::FxHashSet<Path>,
+        known_modules: &rustc_hash::FxHashSet<Self>,
     ) -> proc_macro2::TokenStream {
         // Find the longest prefix that is a known module, then get the rest via getattr()
-        let mut package_path = self.root().unwrap_or_else(|| unreachable!());
+        let mut package_path = self.root().expect("an import path is never empty");
         for i in (1..self.len()).rev() {
             let module_name = Self::from(&self[..i]);
             if known_modules.contains(&module_name) {
@@ -22,20 +20,16 @@ impl Path {
     }
 
     /// Shared, Python-free token emission for pre-resolved import facts.
-    fn import_quote_with_package(&self, package_path: &Path) -> proc_macro2::TokenStream {
+    fn import_quote_with_package(&self, package_path: &Self) -> proc_macro2::TokenStream {
         let remaining_path = self
             .strip_prefix(&package_path[..])
-            .unwrap_or_else(|| unreachable!());
+            .expect("the package path is a prefix of the import path");
 
         let package_path = package_path.to_py();
-        let remaining_path = remaining_path
-            .iter()
-            .map(|ident| ident.as_py().to_owned())
-            .collect_vec();
-
-        remaining_path.into_iter().fold(
+        remaining_path.iter().fold(
             quote::quote! { py.import(::pyo3::intern!(py, #package_path))? },
             |acc, ident| {
+                let ident = ident.as_py();
                 quote::quote! { ::pyo3::types::PyAnyMethods::getattr(#acc.as_any(), ::pyo3::intern!(py, #ident))? }
             },
         )

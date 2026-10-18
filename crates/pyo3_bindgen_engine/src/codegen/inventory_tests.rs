@@ -233,7 +233,7 @@ fn exports_from_rust(items: &[syn::Item]) -> Vec<(String, String)> {
                 let (name, alias) = match item {
                     syn::UseTree::Name(item) => (&item.ident, &item.ident),
                     syn::UseTree::Rename(item) => (&item.ident, &item.rename),
-                    _ => unreachable!(),
+                    _ => panic!("the enclosing arm matches only names and renames"),
                 };
                 let mut relative = prefix.to_vec();
                 relative.push(name.to_string());

@@ -2,6 +2,7 @@ use pyo3_bindgen_engine::{
     Codegen, Config, SchemaIr,
     analysis::{AnnotationStatus, GenerationAnalysis, PositionKind, Reason, TypeOrigin},
 };
+use std::fmt::Write as _;
 
 #[path = "test_support/analysis_syntax.rs"]
 mod analysis_syntax;
@@ -469,7 +470,10 @@ fn container_and_missing_declaration_reasons_follow_selected_branches() {
 
 #[test]
 fn live_inherited_positions_are_canonical_across_deduplicated_and_flat_emission() {
-    let methods = (0..40).map(|index| format!("    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1\n")).collect::<String>();
+    let methods = (0..40).fold(String::new(), |mut methods, index| {
+        writeln!(methods, "    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1").unwrap();
+        methods
+    });
     let source = format!(
         "class Base:\n{methods}\nclass Child(Base):\n    pass\nclass Override(Base):\n    def method_0(self, value: int, text: str) -> int: return value\n"
     );

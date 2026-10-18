@@ -27,6 +27,10 @@ pub struct StubTargetProfile {
 
 impl StubTargetProfile {
     /// Create a target profile from a Python major/minor version and `sys.platform` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version or platform value is invalid.
     pub fn new(
         python_major: u8,
         python_minor: u8,
@@ -554,6 +558,10 @@ impl StubOutput {
     }
 
     /// Serialize the external IR envelope with its associated static-producer extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata exceeds the replay format limits or serialization fails.
     pub fn to_json(&self) -> Result<String, StubFailure> {
         if crate::stub_manifest::check_module_depth(&self.schema).is_err()
             || !self.wire_metadata_valid()
@@ -681,6 +689,10 @@ impl std::io::Write for ByteCounter {
 }
 
 /// Acquire explicit `.pyi` modules, lower supported declarations, and retain diagnostics.
+///
+/// # Errors
+///
+/// Returns an error if acquisition fails or the requested input exceeds its configured limits.
 pub fn produce_stubs(options: StubOptions) -> Result<StubOutput, StubFailure> {
     acquire::produce(options)
 }

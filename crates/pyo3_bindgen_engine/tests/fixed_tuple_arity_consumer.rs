@@ -1,4 +1,4 @@
-//! Consumer regression for PyO3's native tuple conversion arity limit.
+//! Consumer regression for `PyO3`'s native tuple conversion arity limit.
 
 use pyo3_bindgen_engine::{
     Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,

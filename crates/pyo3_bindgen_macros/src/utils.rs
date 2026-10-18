@@ -20,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 /// This function is adapted from the [inline-python](https://crates.io/crates/inline-python) crate
 /// ([source code](https://github.com/fusion-engineering/inline-python/blob/24b04b59c0e7f059bbf319e7227054023b3fba55/macros/src/run.rs#L6-L25)).
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
-pub fn try_load_libpython_symbols() -> pyo3::PyResult<()> {
+pub fn try_load_libpython_symbols() -> PyResult<()> {
     static PRELOAD: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 
     match PRELOAD.get_or_init(preload_libpython_symbols) {
@@ -39,8 +39,8 @@ pub fn try_load_libpython_symbols() -> pyo3::PyResult<()> {
 
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
 fn preload_libpython_symbols() -> Result<(), String> {
-    pyo3::Python::initialize();
-    pyo3::Python::attach(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let get_config_var = py
             .import(pyo3::intern!(py, "sysconfig"))
             .and_then(|module| module.getattr(pyo3::intern!(py, "get_config_var")))
@@ -63,7 +63,7 @@ fn preload_libpython_symbols() -> Result<(), String> {
 
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
 fn config_var_string(
-    get_config_var: &pyo3::Bound<'_, pyo3::types::PyAny>,
+    get_config_var: &Bound<'_, PyAny>,
     name: &str,
 ) -> Result<Option<String>, String> {
     let value = get_config_var

@@ -36,6 +36,11 @@ impl AnalysisRequest {
     }
 
     /// Freeze all four target roles and acquire one ordered engine lock set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outcome if the request is invalid, an artifact path is unsafe, or lock
+    /// acquisition fails.
     pub fn start(self) -> Result<AnalysisSession, AnalysisOutcome> {
         if let Err(failure) = self.base.validate() {
             return Err(self.reject(failure.into()));
@@ -177,9 +182,19 @@ impl AnalysisSession {
             .analysis()
             .map(std::path::Path::to_owned)
     }
+    /// Revalidate all captured artifact identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a captured artifact identity no longer matches its snapshot.
     pub fn revalidate(&self) -> Result<(), String> {
         self.base.revalidate()
     }
+    /// Open the captured input with the engine's identity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a captured artifact identity no longer matches its snapshot.
     pub fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.base.open_ir()
     }
@@ -231,6 +246,10 @@ impl AnalysisSession {
 
     /// Deliver canonical Rust first, using the requested replacement/unchanged policy, then analysis.
     /// Any primary failure prevents sidecar publication; reports remain independently recoverable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or delivery fails.
     pub fn publish_output(
         &mut self,
         output: &AnalysisOutput,
@@ -249,6 +268,11 @@ impl AnalysisSession {
     }
 
     /// Deliver Rust to the supplied writer, then the separately requested analysis file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects output, revalidation fails, or
+    /// writing fails (possibly after writing a prefix).
     pub fn write_stdout<W: Write>(
         &mut self,
         output: &AnalysisOutput,
@@ -266,6 +290,11 @@ impl AnalysisSession {
 
     /// Compare both artifacts; caller acceptance and two current files are required for verification.
     /// Missing/unreadable files retain the existing typed check-error behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects the check or comparing either
+    /// artifact fails.
     pub fn check_output(
         &mut self,
         output: &AnalysisOutput,
@@ -488,6 +517,11 @@ impl AnalysisOutcome {
         }
     }
 
+    /// Convert to the compatibility result, preserving the legacy failure message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the legacy failure message when this outcome did not succeed.
     pub fn into_legacy_result(self) -> Result<(), String> {
         self.into_legacy_outcome().into_legacy_result()
     }

@@ -108,7 +108,7 @@ impl TempDependencyPackage {
             let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("failed to allocate temporary dependency root: {error}"),
             }
         };
@@ -134,7 +134,7 @@ impl Drop for TempDependencyPackage {
     fn drop(&mut self) {
         let mut errors = cleanup_dependency_imports_safely(&self.root, &self.name);
         if let Err(error) = fs::remove_dir_all(&self.root) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != io::ErrorKind::NotFound {
                 errors.push(format!(
                     "removing directory {}: {error}",
                     self.root.display()
@@ -166,7 +166,7 @@ impl PrivateAliasDependencyPackage {
             let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("failed to allocate temporary dependency root: {error}"),
             }
         };
@@ -211,7 +211,7 @@ impl Drop for PrivateAliasDependencyPackage {
     fn drop(&mut self) {
         let mut errors = cleanup_dependency_imports_safely(&self.root, &self.name);
         if let Err(error) = fs::remove_dir_all(&self.root) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != io::ErrorKind::NotFound {
                 errors.push(format!(
                     "removing directory {}: {error}",
                     self.root.display()
@@ -251,7 +251,7 @@ impl HostileDependencyPackage {
             let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("failed to allocate temporary dependency root: {error}"),
             }
         };
@@ -319,8 +319,6 @@ _replace(_builtins, "property", "_pyo3_bindgen_hostile_builtins")
 if _annotationlib is not None:
     _replace(_annotationlib, "get_annotations", "_pyo3_bindgen_hostile_annotationlib")
 {parse_failure_suffix}{cleanup_failure_suffix}"#,
-                parse_failure_suffix = parse_failure_suffix,
-                cleanup_failure_suffix = cleanup_failure_suffix,
             ),
         )
         .unwrap();
@@ -390,7 +388,7 @@ impl Drop for HostileDependencyPackage {
             Err(_) => vec!["Python hostile-fixture cleanup panicked".to_owned()],
         };
         if let Err(error) = fs::remove_dir_all(&self.root) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != io::ErrorKind::NotFound {
                 errors.push(format!(
                     "removing directory {}: {error}",
                     self.root.display()
@@ -439,7 +437,7 @@ impl Drop for OwnedOutputPath {
     fn drop(&mut self) {
         let mut errors = Vec::new();
         if let Err(error) = fs::remove_dir_all(&self.root) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != io::ErrorKind::NotFound {
                 errors.push(format!(
                     "removing directory {}: {error}",
                     self.root.display()
@@ -460,7 +458,7 @@ fn fresh_output_path() -> OwnedOutputPath {
         ));
         match fs::create_dir(&root) {
             Ok(()) => break (root.clone(), root.join("output.rs")),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!("failed to allocate strict completeness output root: {error}"),
         }
     };
@@ -858,10 +856,7 @@ fn private_alias_to_private_module_is_skipped_by_default() {
     let package = PrivateAliasDependencyPackage::new();
     let public_name = format!("{}.public", package.name);
     let private_name = format!("{}._private", package.name);
-    let source = format!(
-        "class Imported:\n    __module__ = {public_name:?}\n",
-        public_name = public_name,
-    );
+    let source = format!("class Imported:\n    __module__ = {public_name:?}\n");
     let generated = Codegen::new(Config::builder().generate_dependencies(true).build())
         .module_from_str(&source, &format!("{}_target", package.name))
         .unwrap()
@@ -892,10 +887,7 @@ fn private_alias_to_private_module_is_allowed_with_include_private() {
     let package = PrivateAliasDependencyPackage::new();
     let public_name = format!("{}.public", package.name);
     let private_name = format!("{}._private", package.name);
-    let source = format!(
-        "class Imported:\n    __module__ = {public_name:?}\n",
-        public_name = public_name,
-    );
+    let source = format!("class Imported:\n    __module__ = {public_name:?}\n");
     let generated = Codegen::new(
         Config::builder()
             .generate_dependencies(true)
@@ -927,10 +919,7 @@ fn malformed_resolved_module_name_is_skipped_without_panicking() {
     let package = PrivateAliasDependencyPackage::new_malformed_name();
     let public_name = format!("{}.public", package.name);
     let malformed_name = format!("{}::malformed", package.name);
-    let source = format!(
-        "class Imported:\n    __module__ = {public_name:?}\n",
-        public_name = public_name,
-    );
+    let source = format!("class Imported:\n    __module__ = {public_name:?}\n");
     let generated = Codegen::new(Config::builder().generate_dependencies(true).build())
         .module_from_str(&source, &format!("{}_target", package.name))
         .unwrap()

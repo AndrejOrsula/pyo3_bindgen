@@ -251,7 +251,7 @@ fn hierarchy_module() -> ModuleIr {
 /// documented pattern, and the exact situation that yielded `E0034` before the
 /// inherent forwarders. Every call must resolve to a single inherent method. The
 /// functions only need to type-check (`cargo check` never runs them).
-const CONSUMER: &str = r#"
+const CONSUMER: &str = "
 pub mod __consumer_probes {
     use super::m;
 
@@ -337,14 +337,14 @@ pub mod __consumer_probes {
         m::Flags::Small < m::Flags::Big
     }
 }
-"#;
+";
 
 /// The trait-only caller pattern: with the inherent forwarders suppressed
 /// (`generate_inherent_forwarders = false`), own and inherited members are reached
 /// only through the `*Methods` traits, so every call names its trait explicitly (UFCS)
 /// and no `E0034` can arise. Constructors, upcasts, and enums are independent of the
 /// forwarders and must still be emitted.
-const NO_FORWARDER_CONSUMER: &str = r#"
+const NO_FORWARDER_CONSUMER: &str = "
 pub mod __consumer_probes {
     use super::m;
 
@@ -384,7 +384,7 @@ pub mod __consumer_probes {
         m::Flags::Small < m::Flags::Big
     }
 }
-"#;
+";
 
 /// Write `source` into a throwaway crate that depends on the pinned pyo3 and run
 /// `cargo check --offline`, asserting it compiles. `tag` disambiguates the temp dir.
@@ -638,6 +638,25 @@ fn external_ir_contract_shapes_lower_as_documented() {
 /// consumer, so a regression to `PySet` fails to build here.
 #[test]
 fn lenient_ir_flag_enum_set_property_lowers_to_typed_hashset() {
+    const FLAGSET_CONSUMER: &str = "
+pub mod __flagset_probe {
+    use super::m;
+    use std::collections::HashSet;
+
+    pub fn roundtrip(h: &m::Holder, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<()> {
+        let current: HashSet<m::Flags> = h.opts(py)?;
+        h.set_opts(py, &current)
+    }
+
+    pub fn build() -> HashSet<m::Flags> {
+        let mut set = HashSet::new();
+        set.insert(m::Flags::A);
+        set.insert(m::Flags::B);
+        set
+    }
+}
+";
+
     let flags = EnumIr {
         name: "m.Flags".to_owned(),
         kind: EnumKindIr::Enum,
@@ -703,8 +722,21 @@ fn lenient_ir_flag_enum_set_property_lowers_to_typed_hashset() {
     // A consumer that reads and writes the property through `HashSet<Flags>` must compile —
     // the exact shape a fixed-size flag array exercises. If the property degraded to
     // `Bound<PySet>`, this fails E0308.
-    const FLAGSET_CONSUMER: &str = r#"
-pub mod __flagset_probe {
+
+    assert_source_compiles(
+        &format!("{generated}\n{FLAGSET_CONSUMER}"),
+        "lenient_flagset",
+    );
+}
+
+/// The same `set[Flags]` lowering promised by `docs/EXTERNAL_IR_LOWERING_CONTRACT.md`, but
+/// reached through STRICT external IR via the per-enum `plain_mirror` opt-in instead of the
+/// blanket `--lenient-ir` escape hatch. A producer that signs off on dropping flag semantics
+/// must get the identical `HashSet<Flags>` property, not a raw `Bound<PySet>`.
+#[test]
+fn strict_plain_mirror_flag_enum_set_property_lowers_to_typed_hashset() {
+    const FLAGSET_CONSUMER: &str = "
+pub mod __strict_flagset_probe {
     use super::m;
     use std::collections::HashSet;
 
@@ -720,19 +752,7 @@ pub mod __flagset_probe {
         set
     }
 }
-"#;
-    assert_source_compiles(
-        &format!("{generated}\n{FLAGSET_CONSUMER}"),
-        "lenient_flagset",
-    );
-}
-
-/// The same `set[Flags]` lowering promised by `docs/EXTERNAL_IR_LOWERING_CONTRACT.md`, but
-/// reached through STRICT external IR via the per-enum `plain_mirror` opt-in instead of the
-/// blanket `--lenient-ir` escape hatch. A producer that signs off on dropping flag semantics
-/// must get the identical `HashSet<Flags>` property, not a raw `Bound<PySet>`.
-#[test]
-fn strict_plain_mirror_flag_enum_set_property_lowers_to_typed_hashset() {
+";
     let flags = EnumIr {
         name: "m.Flags".to_owned(),
         kind: EnumKindIr::Enum,
@@ -795,24 +815,6 @@ fn strict_plain_mirror_flag_enum_set_property_lowers_to_typed_hashset() {
         "a plain_mirror flag-enum set property must lower to HashSet<Flags> under strict IR:\n{generated}"
     );
 
-    const FLAGSET_CONSUMER: &str = r#"
-pub mod __strict_flagset_probe {
-    use super::m;
-    use std::collections::HashSet;
-
-    pub fn roundtrip(h: &m::Holder, py: ::pyo3::marker::Python) -> ::pyo3::PyResult<()> {
-        let current: HashSet<m::Flags> = h.opts(py)?;
-        h.set_opts(py, &current)
-    }
-
-    pub fn build() -> HashSet<m::Flags> {
-        let mut set = HashSet::new();
-        set.insert(m::Flags::A);
-        set.insert(m::Flags::B);
-        set
-    }
-}
-"#;
     assert_source_compiles(
         &format!("{generated}\n{FLAGSET_CONSUMER}"),
         "strict_plain_mirror_flagset",
@@ -920,7 +922,7 @@ fn dict_degraded_module() -> ModuleIr {
 /// argument, and a `HashMap<Enum, V>` literal built from mirror-enum keys. If either the
 /// return (`K: FromPyObjectOwned + Eq + Hash`) or argument (`&K: IntoPyObject + Eq + Hash`)
 /// bound failed to resolve for the generated enum under pyo3 0.29, this fails to compile.
-const DICT_ENUM_CONSUMER: &str = r#"
+const DICT_ENUM_CONSUMER: &str = "
 pub mod __dict_enum_probe {
     use super::m;
     use std::collections::HashMap;
@@ -955,7 +957,7 @@ pub mod __dict_enum_probe {
         map
     }
 }
-"#;
+";
 
 /// `dict[Enum, V]` lowers to the typed `HashMap<Enum, V>` in both argument and return
 /// position (mirroring the shipped `set[Enum]` → `HashSet<Enum>` fix). The typed argument
@@ -1115,7 +1117,7 @@ fn cross_module_diamond_package() -> ModuleIr {
 /// The load-bearing consumer: it imports both ancestor traits from different modules and
 /// calls the inherited method on the concrete receiver. This is the exact `E0034` situation
 /// module-local resolution left unresolved; the global-registry forwarder fixes it.
-const CROSS_MODULE_CONSUMER: &str = r#"
+const CROSS_MODULE_CONSUMER: &str = "
 pub mod __cross_module_probe {
     use super::x;
 
@@ -1127,12 +1129,12 @@ pub mod __cross_module_probe {
         j.dup(py, 1)
     }
 }
-"#;
+";
 
 /// The suppressed-forwarder counterpart: with no inherent forwarders, the inherited
 /// name is reached only through an explicitly named ancestor trait (UFCS), so no `E0034`
 /// can arise and the trait-only object model must still compile.
-const CROSS_MODULE_NO_FORWARDER_CONSUMER: &str = r#"
+const CROSS_MODULE_NO_FORWARDER_CONSUMER: &str = "
 pub mod __cross_module_ufcs_probe {
     use super::x;
 
@@ -1140,7 +1142,7 @@ pub mod __cross_module_ufcs_probe {
         <x::c::J as x::a::AMethods>::dup(j, py, 1)
     }
 }
-"#;
+";
 
 /// Load-bearing oracle: a cross-module diamond compiles for a consumer that
 /// imports BOTH ancestor traits and calls the inherited method on the concrete receiver.
@@ -1196,7 +1198,7 @@ fn external_ir_omitted_direct_base_promotes_visible_grandparent_trait() {
         .generate()
         .expect("visible grandparent promotion must generate")
         .to_string();
-    let consumer = r#"
+    let consumer = "
 pub mod __omitted_base_probe {
     #[allow(unused_imports)]
     use super::pkg::{BaseMethods as _, DerivedMethods};
@@ -1208,7 +1210,7 @@ pub mod __omitted_base_probe {
         value.value(py)
     }
 }
-"#;
+";
 
     assert!(
         !generated.contains("pub mod hidden"),
@@ -1425,7 +1427,7 @@ fn mixed_diamond_package() -> ModuleIr {
     )
 }
 
-const MIXED_CONSUMER: &str = r#"
+const MIXED_CONSUMER: &str = "
 pub mod __mixed_probe {
     use super::y;
 
@@ -1437,7 +1439,7 @@ pub mod __mixed_probe {
         j.dup(py, 1)
     }
 }
-"#;
+";
 
 /// Mixed-diamond regression: one ancestor same-module, one sibling-module. Today the remote
 /// ancestor was invisible, so `bases.len() == 1` silently suppressed the forwarder; a
@@ -1539,7 +1541,7 @@ fn multi_collision_owner_alias_package() -> ModuleIr {
     )
 }
 
-const MULTI_COLLISION_CONSUMER: &str = r#"
+const MULTI_COLLISION_CONSUMER: &str = "
 pub mod __multi_collision_probe {
     use super::x;
 
@@ -1568,9 +1570,9 @@ pub mod __multi_collision_probe {
         c.set_shared_property(py, value)
     }
 }
-"#;
+";
 
-const MULTI_COLLISION_NO_FORWARDER_CONSUMER: &str = r#"
+const MULTI_COLLISION_NO_FORWARDER_CONSUMER: &str = "
 pub mod __multi_collision_ufcs_probe {
     use super::x;
 
@@ -1591,7 +1593,7 @@ pub mod __multi_collision_ufcs_probe {
         <x::c::C as x::a::AMethods>::set_shared_property(c, py, value)
     }
 }
-"#;
+";
 
 #[test]
 fn external_ir_multi_collision_winner_reuses_owner_aliases_and_orders_suppressed_diagnostics() {

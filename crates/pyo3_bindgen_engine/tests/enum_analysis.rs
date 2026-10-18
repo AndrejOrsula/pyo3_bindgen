@@ -7,7 +7,7 @@ use pyo3_bindgen_engine::{
 };
 use serde_json::Value;
 
-const OWNER: &str = r#"import enum as _enum
+const OWNER: &str = "import enum as _enum
 
 class Mode(_enum.IntFlag):
     READ = 1
@@ -25,9 +25,9 @@ class Status(_enum.Enum):
             item._name_ = None
             item._value_ = value
             return item
-"#;
+";
 
-const RUNTIME_BODY: &str = r#"
+const RUNTIME_BODY: &str = "
 from typing import Set
 from enum_analysis_owner import Mode as PublicMode
 from enum_analysis_owner import Status as PublicStatus
@@ -50,7 +50,7 @@ class Base:
 
 class Child(Base):
     pass
-"#;
+";
 
 fn runtime_source() -> String {
     format!(

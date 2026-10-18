@@ -98,7 +98,7 @@ impl TempPackage {
                         path_registered: Cell::new(false),
                     };
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot allocate exclusive Python fixture: {error}"),
             }
         };

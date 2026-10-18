@@ -22,11 +22,13 @@ impl Default for AnalysisOutputOptions {
 impl AnalysisOutputOptions {
     /// Replace the inclusive JSON byte limit, including its final newline.
     /// Zero rejects every nonempty sidecar. This does not limit canonical Rust bytes.
+    #[must_use]
     pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
         self
     }
     /// Enforce this validated policy before serializing or returning artifacts.
+    #[must_use]
     pub fn with_precision(mut self, precision: PrecisionPolicy) -> Self {
         self.precision = Some(precision);
         self

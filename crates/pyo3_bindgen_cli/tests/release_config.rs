@@ -18,8 +18,10 @@ fn bounded_section<'a>(document: &'a str, start: &str, end: &str, name: &str) ->
     document
         .split_once(start)
         .and_then(|(_, remainder)| remainder.split_once(end))
-        .map(|(section, _)| section)
-        .unwrap_or_else(|| panic!("{name} should contain a bounded {start} section"))
+        .map_or_else(
+            || panic!("{name} should contain a bounded {start} section"),
+            |(section, _)| section,
+        )
 }
 
 fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
@@ -47,14 +49,13 @@ fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
 
 fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
     let marker = format!("\n  {name}:");
-    let start = workflow
-        .find(&marker)
-        .map(|index| index + 1)
-        .unwrap_or_else(|| panic!("workflow should contain a top-level {name} job"));
+    let start = workflow.find(&marker).map_or_else(
+        || panic!("workflow should contain a top-level {name} job"),
+        |index| index + 1,
+    );
     let after_header = workflow[start..]
         .find('\n')
-        .map(|index| start + index + 1)
-        .unwrap_or(workflow.len());
+        .map_or(workflow.len(), |index| start + index + 1);
     let remainder = &workflow[after_header..];
     let end = remainder
         .char_indices()
@@ -1199,6 +1200,34 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
             .expect("Rust setup fixture should become executable");
     }
 
+    fn run_block(action: &str, step_name: &str) -> String {
+        let marker = format!("    - name: {step_name}\n");
+        let step = action.split_once(&marker).map_or_else(
+            || panic!("Rust setup action should contain {step_name}"),
+            |(_, remainder)| remainder,
+        );
+        let script = step.split_once("      run: |\n").map_or_else(
+            || panic!("Rust setup {step_name} should contain a run block"),
+            |(_, remainder)| remainder,
+        );
+        let script = script
+            .split_once("\n    - ")
+            .map_or(script, |(script, _)| script);
+        script
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ""
+                } else {
+                    line.strip_prefix("        ").unwrap_or_else(|| {
+                        panic!("Rust setup run block line should be indented: {line:?}")
+                    })
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     let Some(root) = workspace_root() else {
         return;
     };
@@ -1246,34 +1275,6 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         !rust_workflow.contains("uses: dtolnay/rust-toolchain@"),
         "Rust workflow must not bypass the shared Rust setup action"
     );
-
-    fn run_block(action: &str, step_name: &str) -> String {
-        let marker = format!("    - name: {step_name}\n");
-        let step = action
-            .split_once(&marker)
-            .map(|(_, remainder)| remainder)
-            .unwrap_or_else(|| panic!("Rust setup action should contain {step_name}"));
-        let script = step
-            .split_once("      run: |\n")
-            .map(|(_, remainder)| remainder)
-            .unwrap_or_else(|| panic!("Rust setup {step_name} should contain a run block"));
-        let script = script
-            .split_once("\n    - ")
-            .map_or(script, |(script, _)| script);
-        script
-            .lines()
-            .map(|line| {
-                if line.is_empty() {
-                    ""
-                } else {
-                    line.strip_prefix("        ").unwrap_or_else(|| {
-                        panic!("Rust setup run block line should be indented: {line:?}")
-                    })
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
     let bootstrap = run_block(&action, "Prefer rustup-managed Rust proxies");
     let repair = run_block(&action, "Repair missing rustup proxies");
@@ -1952,7 +1953,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "routine pre-commit and cargo-deny jobs must use the hosted Linux runner"
     );
     assert!(
-        rust_workflow.contains(r#"CARGO_TARGET_DIR: ${{ github.workspace }}/target"#),
+        rust_workflow.contains("CARGO_TARGET_DIR: ${{ github.workspace }}/target"),
         "Rust workflow must keep Cargo artifacts under the workspace"
     );
     for job_name in ["cargo", "python-compatibility", "abi3"] {

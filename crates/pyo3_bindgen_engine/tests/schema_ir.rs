@@ -268,11 +268,14 @@ fn unqualified_shadowable_ir_annotations_prefer_generated_local_types() {
     );
     let signature = |name: &str| {
         source
-            .split(&format!("pub fn {name}<'py>("))
+            .split(&format!("pub fn {name}("))
             .nth(1)
+            .or_else(|| source.split(&format!("pub fn {name}<'py>(")).nth(1))
             .and_then(|rest| rest.split('{').next())
-            .map(str::to_owned)
-            .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
+            .map_or_else(
+                || panic!("missing generated function `{name}`:\n{source}"),
+                str::to_owned,
+            )
     };
 
     for (function, local_type) in [
@@ -976,8 +979,9 @@ fn qualified_authored_types_under_standard_roots_remain_custom() {
     );
     let signature = |name: &str| {
         source
-            .split(&format!("pub fn {name}<'py>("))
+            .split(&format!("pub fn {name}("))
             .nth(1)
+            .or_else(|| source.split(&format!("pub fn {name}<'py>(")).nth(1))
             .and_then(|rest| rest.split('{').next())
             .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
     };
@@ -1037,7 +1041,7 @@ fn assert_authored_standard_root_alias(generated: proc_macro2::TokenStream) {
         &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
     );
     let signature = source
-        .split("pub fn echo_alias<'py>(")
+        .split("pub fn echo_alias(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing generated alias function:\n{source}"));
@@ -1750,7 +1754,7 @@ fn malformed_root_module_paths_are_rejected_without_panicking() {
                 .modules_from_ir(SchemaIr {
                     modules: vec![empty_module(malformed, false)],
                 })
-                .and_then(|codegen| codegen.generate())
+                .and_then(Codegen::generate)
         });
 
         match outcome {
@@ -3475,7 +3479,7 @@ fn unknown_method_ir_with_metacls_receiver_is_a_classmethod() {
         "the implicit 'metacls' receiver must be stripped, not forwarded to Python: {tokens}",
     );
     assert!(
-        !tokens.contains("fn make < 'py > (& self"),
+        !tokens.contains("fn make (& self") && !tokens.contains("fn make < 'py > (& self"),
         "a metaclass classmethod is an associated function, not an instance method: {tokens}",
     );
 }
@@ -4353,7 +4357,7 @@ fn empty_constructor_is_rejected() {
 
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "a receiver-binding constructor with no parameters must be rejected, not silently accepted"
@@ -4383,7 +4387,7 @@ fn empty_instance_method_is_rejected() {
 
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "an instance method with no `self` parameter must be rejected, not silently accepted"
@@ -4543,11 +4547,11 @@ fn explicit_static_method_keeps_parameter_named_self() {
         .to_string();
 
     assert!(
-        tokens.contains("pub fn make < 'py > (py : :: pyo3 :: marker :: Python < 'py > , p_self"),
+        tokens.contains("pub fn make (py : :: pyo3 :: marker :: Python < '_ > , p_self"),
         "an explicit static method must keep its legal 'self' parameter: {tokens}"
     );
     assert!(
-        !tokens.contains("fn make < 'py > (& self"),
+        !tokens.contains("fn make (& self") && !tokens.contains("fn make < 'py > (& self"),
         "an explicit static method must not become an instance method: {tokens}"
     );
 }
@@ -4582,11 +4586,11 @@ fn class_method_ir_uses_the_bound_signature_without_a_receiver() {
         .to_string();
 
     assert!(
-        tokens.contains("pub fn build < 'py > (py : :: pyo3 :: marker :: Python < 'py > , p_value"),
+        tokens.contains("pub fn build (py : :: pyo3 :: marker :: Python < '_ > , p_value"),
         "the first declared class-method argument must remain explicit: {tokens}",
     );
     assert!(
-        !tokens.contains("fn build < 'py > (& self"),
+        !tokens.contains("fn build (& self") && !tokens.contains("fn build < 'py > (& self"),
         "class methods are associated functions over an already-bound Python class: {tokens}",
     );
 }
@@ -4626,7 +4630,7 @@ fn class_method_ir_preserves_receiver_shaped_bound_parameters() {
             "bound class-method parameter '{parameter_name}' must remain explicit: {tokens}",
         );
         assert!(
-            !tokens.contains("fn build < 'py > (& self"),
+            !tokens.contains("fn build (& self") && !tokens.contains("fn build < 'py > (& self"),
             "a receiver-shaped bound argument must not turn the class method into an instance method: {tokens}",
         );
     }
@@ -4683,7 +4687,7 @@ fn unknown_method_ir_with_cls_receiver_is_a_classmethod() {
         "the implicit 'cls' receiver must be stripped, not forwarded to Python: {tokens}",
     );
     assert!(
-        !tokens.contains("fn make < 'py > (& self"),
+        !tokens.contains("fn make (& self") && !tokens.contains("fn make < 'py > (& self"),
         "a classmethod is an associated function over an already-bound class: {tokens}",
     );
 }
@@ -4719,7 +4723,7 @@ fn unknown_method_ir_with_self_receiver_is_an_instance_method() {
         .to_string();
 
     assert!(
-        tokens.contains("fn step < 'py > (& self"),
+        tokens.contains("fn step (& self"),
         "a leading 'self' receiver must resolve to an instance method: {tokens}",
     );
 }
@@ -4758,7 +4762,8 @@ fn unknown_method_ir_with_var_positional_self_keeps_explicit_argument() {
         "a non-positional 'self' must remain an explicit variadic argument: {tokens}",
     );
     assert!(
-        !tokens.contains("fn collect_star < 'py > (& self"),
+        !tokens.contains("fn collect_star (& self")
+            && !tokens.contains("fn collect_star < 'py > (& self"),
         "a non-positional 'self' must not infer an instance receiver: {tokens}",
     );
 }
@@ -4797,7 +4802,8 @@ fn unknown_method_ir_with_var_keyword_self_keeps_explicit_argument() {
         "a non-positional 'self' must remain an explicit variadic argument: {tokens}",
     );
     assert!(
-        !tokens.contains("fn collect_kwargs < 'py > (& self"),
+        !tokens.contains("fn collect_kwargs (& self")
+            && !tokens.contains("fn collect_kwargs < 'py > (& self"),
         "a non-positional 'self' must not infer an instance receiver: {tokens}",
     );
 }
@@ -5193,7 +5199,7 @@ fn empty_class_name_is_rejected() {
 
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "an empty class name must be rejected at terminal generation, not panic"
@@ -5225,7 +5231,7 @@ fn empty_enum_name_is_rejected() {
 
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "an empty enum name must be rejected at terminal generation, not panic"
@@ -5266,7 +5272,7 @@ fn setter_type_is_honored() {
 
 /// An `Optional[<in-IR class>]` property must lower per the contract rows
 /// `Optional[T]` -> `Option<T_owned>` / `Option<T_param>` and class-reference -> newtype
-/// (docs/EXTERNAL_IR_LOWERING_CONTRACT.md): the getter returns
+/// (`docs/EXTERNAL_IR_LOWERING_CONTRACT.md)`: the getter returns
 /// `PyResult<Option<A>>` and the setter takes `p_value: Option<A>` — never a degraded
 /// `Bound<PyAny>` and never a dangling reference. Downstream IR emitters
 /// author exactly this shape, and no other test exercises `Optional[Class]` in
@@ -5297,7 +5303,7 @@ fn optional_class_property_lowers_to_option_of_newtype() {
         .to_string();
 
     assert!(
-        tokens.contains("fn parent < 'py > (& self , py : :: pyo3 :: marker :: Python < 'py > ,) -> :: pyo3 :: PyResult < :: std :: option :: Option < A > >"),
+        tokens.contains("fn parent (& self , py : :: pyo3 :: marker :: Python < '_ > ,) -> :: pyo3 :: PyResult < :: std :: option :: Option < A > >"),
         "the getter must return `PyResult<Option<A>>` (Option of the class newtype): {tokens}"
     );
     assert!(
@@ -5499,7 +5505,7 @@ fn bare_module_function_name_is_rejected() {
 
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "a bare module-level function name must be rejected, not panic"
@@ -5649,9 +5655,9 @@ fn external_ir_codegen_contract_is_frozen() {
     );
 }
 
-/// IP-address annotations lower to Rust std-net types, not to the catch-all PyAny.
+/// IP-address annotations lower to Rust std-net types, not to the catch-all `PyAny`.
 /// Pinned because `ipaddress.IPv4Address` / `ipaddress.IPv6Address` used to fall through
-/// to `Other(...)` → `Bound<PyAny>` before the IpV4Addr / IpV6Addr variants were wired.
+/// to `Other(...)` → `Bound<PyAny>` before the `IpV4Addr` / `IpV6Addr` variants were wired.
 ///
 /// Return position (owned/extraction direction) lowers to the shared `::std::net::IpAddr`,
 /// not the family-specific `Ipv4Addr`/`Ipv6Addr` structs: pyo3 0.29 only implements
@@ -5849,12 +5855,13 @@ fn bytes_are_hashable_dict_and_set_external_ir_round_trip() {
     );
     let signature = |name: &str| {
         let start = source
-            .find(&format!("pub fn {name}<'py>"))
+            .find(&format!("pub fn {name}("))
+            .or_else(|| source.find(&format!("pub fn {name}<'py>(")))
             .unwrap_or_else(|| panic!("generated function {name} missing: {source}"));
-        let end = source[start..]
-            .find('{')
-            .map(|offset| start + offset)
-            .unwrap_or_else(|| panic!("generated function {name} has no body: {source}"));
+        let end = source[start..].find('{').map_or_else(
+            || panic!("generated function {name} has no body: {source}"),
+            |offset| start + offset,
+        );
         &source[start..end]
     };
 
@@ -5977,7 +5984,7 @@ fn malformed_dict_annotation_with_one_arg_returns_err() {
     // with unknown types.
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .and_then(|codegen| codegen.generate());
+        .and_then(Codegen::generate);
     assert!(
         result.is_err(),
         "a malformed dict[int] annotation (missing value type) must surface as Err, \
@@ -6734,7 +6741,7 @@ fn disabled_import_cannot_override_authored_annotation_type() {
         &syn::parse2(tokens).expect("generated bindings must remain valid Rust syntax"),
     );
     let signature = source
-        .split("pub fn echo<'py>(")
+        .split("pub fn echo(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing generated function:\n{source}"));
@@ -6781,8 +6788,10 @@ fn ambiguous_disabled_annotation_imports_are_order_independent() {
                 .split(&format!("pub fn {name}<'py>("))
                 .nth(1)
                 .and_then(|rest| rest.split('{').next())
-                .map(str::to_owned)
-                .unwrap_or_else(|| panic!("missing generated function `{name}`:\n{source}"))
+                .map_or_else(
+                    || panic!("missing generated function `{name}`:\n{source}"),
+                    str::to_owned,
+                )
         };
         (signature("unqualified"), signature("qualified"))
     }

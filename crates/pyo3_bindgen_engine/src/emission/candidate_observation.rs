@@ -12,7 +12,7 @@ pub(crate) struct CandidateOutput {
 
 pub(crate) struct CandidateObservation {
     pub(crate) model: &'static str,
-    pub(crate) result: std::result::Result<CandidateOutput, String>,
+    pub(crate) result: Result<CandidateOutput, String>,
 }
 
 thread_local! {

@@ -2,6 +2,7 @@ use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, GenerationBudget, ModuleIr, PyBindgenError,
     ResourceKind, ResourceLimitExceeded, ResourcePhase, SchemaIr,
 };
+use std::fmt::Write as _;
 use std::{path::PathBuf, time::Duration};
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -343,15 +344,10 @@ fn combined_dotted_module_and_annotation_depth_is_bounded_before_lowering() {
 
 #[test]
 fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
-    let methods = (0..20)
-        .map(|index| {
-            format!(
-                "    def method_{index}(self, value: int, text: str) -> int:\n\
-                 \x20       \"\"\"A deliberately substantial inherited method.\"\"\"\n\
-                 \x20       return value\n"
-            )
-        })
-        .collect::<String>();
+    let methods = (0..20).fold(String::new(), |mut methods, index| {
+        writeln!(methods, "    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A deliberately substantial inherited method.\"\"\"\n        return value").unwrap();
+        methods
+    });
     let source = format!(
         "class Base:\n{methods}\n\
          class Derived(Base):\n\

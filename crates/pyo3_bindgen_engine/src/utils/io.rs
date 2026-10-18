@@ -102,12 +102,12 @@ impl PythonOutputLock {
         Ok(owner)
     }
 
-    fn release(&self, owner: &std::thread::ThreadId) {
+    fn release(&self, owner: std::thread::ThreadId) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        debug_assert_eq!(state.owner.as_ref(), Some(owner));
+        debug_assert_eq!(state.owner, Some(owner));
         state.depth -= 1;
         if state.depth == 0 {
             state.owner = None;
@@ -132,7 +132,7 @@ impl PythonOutputPermit {
 
 impl Drop for PythonOutputPermit {
     fn drop(&mut self) {
-        PYTHON_OUTPUT_LOCK.release(&self.owner);
+        PYTHON_OUTPUT_LOCK.release(self.owner);
     }
 }
 
@@ -141,7 +141,7 @@ impl Drop for PythonOutputPermit {
 /// Runtime sentinel readers use the same lock as output redirection so snapshot capture,
 /// temporary stdlib restoration, and process-global stream replacement cannot overlap on
 /// different threads. The lock is reentrant on the current thread.
-pub(crate) fn acquire_python_runtime(py: pyo3::Python<'_>) -> PyResult<PythonOutputPermit> {
+pub(crate) fn acquire_python_runtime(py: Python<'_>) -> PyResult<PythonOutputPermit> {
     let owner = py
         .detach(|| PYTHON_OUTPUT_LOCK.acquire())
         .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
@@ -149,7 +149,7 @@ pub(crate) fn acquire_python_runtime(py: pyo3::Python<'_>) -> PyResult<PythonOut
 }
 
 pub fn with_suppressed_python_output<T>(
-    py: pyo3::Python,
+    py: Python<'_>,
     suppress_stdout: bool,
     suppress_stderr: bool,
     f: impl FnOnce() -> Result<T>,
@@ -224,15 +224,9 @@ pub fn with_suppressed_python_output<T>(
 /// Explicit `finish` reports cleanup errors on normal returns; Drop provides
 /// best-effort cleanup for setup failures and unwinding.
 struct StreamRestoreGuard<'py> {
-    sys: pyo3::Bound<'py, pyo3::types::PyModule>,
-    stdout: Option<(
-        &'py pyo3::Bound<'py, pyo3::types::PyString>,
-        pyo3::Bound<'py, pyo3::types::PyAny>,
-    )>,
-    stderr: Option<(
-        &'py pyo3::Bound<'py, pyo3::types::PyString>,
-        pyo3::Bound<'py, pyo3::types::PyAny>,
-    )>,
+    sys: Bound<'py, PyModule>,
+    stdout: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
+    stderr: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
 }
 
 impl StreamRestoreGuard<'_> {
@@ -414,14 +408,14 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let _permit = PythonOutputPermit::new(owner);
             let state = SysStateGuard::new(py.import("sys").unwrap());
             let hostile = state.install_one_shot_failure("stdout");
 
-            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+            let result: Result<()> = with_suppressed_python_output(py, true, true, || {
                 hostile.setattr("armed", true)?;
                 Ok(())
             });
@@ -448,14 +442,14 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let _permit = PythonOutputPermit::new(owner);
             let state = SysStateGuard::new(py.import("sys").unwrap());
             let hostile = state.install_one_shot_failures(&["stdout", "stderr"]);
 
-            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+            let result: Result<()> = with_suppressed_python_output(py, true, true, || {
                 hostile.setattr("armed", true)?;
                 Ok(())
             });
@@ -489,14 +483,14 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let _permit = PythonOutputPermit::new(owner);
             let state = SysStateGuard::new(py.import("sys").unwrap());
             let hostile = state.install_one_shot_failures(&["stdout", "stderr"]);
 
-            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+            let result: Result<()> = with_suppressed_python_output(py, true, true, || {
                 hostile.setattr("armed", true)?;
                 Err(crate::PyBindgenError::CodegenError(
                     "callback failure sentinel".to_owned(),
@@ -533,14 +527,14 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let _permit = PythonOutputPermit::new(owner);
             let state = SysStateGuard::new(py.import("sys").unwrap());
             let hostile = state.install_one_shot_failure("stdout");
 
-            let result: crate::Result<()> = with_suppressed_python_output(py, true, true, || {
+            let result: Result<()> = with_suppressed_python_output(py, true, true, || {
                 hostile.setattr("armed", true)?;
                 Err(crate::PyBindgenError::CodegenError(
                     "callback failure precedence sentinel".to_owned(),
@@ -586,16 +580,15 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
             let _permit = PythonOutputPermit::new(owner);
             let state = SysStateGuard::new(py.import("sys").unwrap());
             let hostile = state.install_one_shot_failure("stderr");
             hostile.setattr("armed", true).unwrap();
 
-            let result: crate::Result<()> =
-                with_suppressed_python_output(py, true, true, || Ok(()));
+            let result: Result<()> = with_suppressed_python_output(py, true, true, || Ok(()));
 
             let error = result.expect_err("partial setup failure must be returned");
             let error = error.to_string();
@@ -619,8 +612,8 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             // Keep the global ordering invariant used by production callers: never
             // wait for the runtime lock while retaining the interpreter lock, or a
             // current owner that detached before acquiring could be unable to reattach
@@ -677,12 +670,12 @@ class OneShotHostileSys(type(sys)):
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pyo3::Python::initialize();
+        Python::initialize();
 
         let (redirected_tx, redirected_rx) = mpsc::channel();
         let (restore_tx, restore_rx) = mpsc::channel();
         let suppressing_thread = std::thread::spawn(move || {
-            pyo3::Python::attach(|py| {
+            Python::attach(|py| {
                 with_suppressed_python_output(py, true, false, || {
                     let stdout_type = py
                         .import("sys")?
@@ -709,7 +702,7 @@ class OneShotHostileSys(type(sys)):
         let contender_ran = Arc::clone(&ran);
         let (result_tx, result_rx) = mpsc::channel();
         let contending_thread = std::thread::spawn(move || {
-            let result = pyo3::Python::attach(|py| {
+            let result = Python::attach(|py| {
                 with_suppressed_python_output(py, false, false, || {
                     contender_ran.store(true, Ordering::SeqCst);
                     Ok(())

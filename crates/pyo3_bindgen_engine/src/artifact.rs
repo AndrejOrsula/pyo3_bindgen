@@ -231,6 +231,10 @@ impl TextArtifact {
     /// operation does not apply the command-facing Windows policy for namespaces, reserved-device
     /// names, drive-relative paths, or trailing-dot/space components; generic path checks still
     /// apply.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid artifact metadata or a filesystem failure.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         let path = path.as_ref();
         let mut file = open_regular_file(path, false)?;
@@ -262,6 +266,10 @@ impl TextArtifact {
     /// namespaces, reserved DOS device names, drive-relative paths, or trailing-dot/space
     /// components. Generic checks such as a missing final name and embedded NUL code units still
     /// apply. Use the CLI or `Codegen::build` when that stricter policy is required.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid artifact metadata or a filesystem failure.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         write_atomically(path.as_ref(), self.bytes())
     }
@@ -377,6 +385,10 @@ impl RustArtifact {
     /// This direct operation does not apply command-facing Windows policy for namespaces,
     /// reserved-device names, drive-relative paths, or trailing-dot/space components; generic
     /// path checks still apply.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid artifact metadata or a filesystem failure.
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         self.text.check(path)
     }
@@ -388,6 +400,10 @@ impl RustArtifact {
     /// drive-relative paths, or trailing-dot/space components. Generic checks such as a missing
     /// final name and embedded NUL code units still apply; use the CLI or `Codegen::build` for the
     /// stricter policy.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid artifact metadata or a filesystem failure.
     pub fn write(&self, path: impl AsRef<Path>) -> io::Result<()> {
         self.text.write(path)
     }
@@ -483,7 +499,7 @@ fn write_atomically_detailed(
         ));
         match create_staging_file(&temp_path, destination_exists.then_some(path)) {
             Ok(temp_file) => break (temp_path, temp_file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err.into()),
         }
     };
@@ -553,13 +569,14 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
         security_descriptor
             .as_mut()
             .map(|descriptor| SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                    .expect("Win32 structure sizes fit in u32"),
                 lpSecurityDescriptor: descriptor.as_mut_ptr().cast(),
                 bInheritHandle: 0,
             });
     let security_attributes = security_attributes
         .as_mut()
-        .map_or(ptr::null(), |attributes| attributes as *const _);
+        .map_or(ptr::null(), |attributes| ptr::from_ref(attributes));
     let path = windows_path(path)?;
     let handle = unsafe {
         // SAFETY: `windows_path` rejects interior NULs and appends the required
@@ -612,7 +629,7 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             0,
-            &mut bytes_needed,
+            &raw mut bytes_needed,
         )
     };
     let size = size_of::<usize>();
@@ -640,7 +657,7 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
             DACL_SECURITY_INFORMATION,
             descriptor.as_mut_ptr().cast(),
             bytes_needed,
-            &mut bytes_needed,
+            &raw mut bytes_needed,
         )
     };
     if loaded == 0 {
@@ -759,7 +776,7 @@ fn sync_parent_directory(parent: &Path) -> io::Result<()> {
         return Err(io::Error::other("injected parent directory sync failure"));
     }
 
-    std::fs::File::open(parent)?.sync_all()
+    File::open(parent)?.sync_all()
 }
 
 #[cfg(all(test, windows))]
@@ -769,15 +786,8 @@ mod windows_tests {
 
     #[test]
     fn windows_path_rejects_an_interior_nul() {
-        let path = PathBuf::from(OsString::from_wide(&[
-            b'b' as u16,
-            b'e' as u16,
-            0,
-            b'y' as u16,
-            b'o' as u16,
-            b'n' as u16,
-            b'd' as u16,
-        ]));
+        let wide = "be\0yond".encode_utf16().collect::<Vec<_>>();
+        let path = PathBuf::from(OsString::from_wide(&wide));
 
         let error = windows_path(&path).unwrap_err();
 

@@ -1,3 +1,4 @@
+#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
 use clap::{Parser, error::ErrorKind};
 use pyo3_bindgen_cli::{
     CliArgs, ExitClass, OperationCode, init_observability, run_cli_outcome, run_name_plan_detailed,

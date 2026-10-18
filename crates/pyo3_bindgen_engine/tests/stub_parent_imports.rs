@@ -34,7 +34,7 @@ fn dotted_static_import_acquires_existing_parent_package_stubs() {
     let paths = output
         .sources()
         .iter()
-        .map(|source| source.path())
+        .map(pyo3_bindgen_engine::StubSource::path)
         .collect::<Vec<_>>();
     assert_eq!(
         paths,
@@ -93,7 +93,7 @@ fn missing_parent_initializer_is_allowed_for_namespace_packages() {
         output
             .sources()
             .iter()
-            .map(|source| source.path())
+            .map(pyo3_bindgen_engine::StubSource::path)
             .collect::<Vec<_>>(),
         ["host.pyi", "ns/sub.pyi"]
     );
@@ -149,7 +149,7 @@ fn relative_import_resolves_from_a_namespace_package() {
         output
             .sources()
             .iter()
-            .map(|source| source.path())
+            .map(pyo3_bindgen_engine::StubSource::path)
             .collect::<Vec<_>>(),
         ["ns/host.pyi", "ns/sub.pyi"]
     );

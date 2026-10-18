@@ -167,11 +167,8 @@ impl Default for GenerationBudget {
             max_model_nodes: DEFAULT_MAX_MODEL_NODES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_wall_time: DEFAULT_MAX_WALL_TIME,
-            max_peak_rss_delta_bytes: if RSS_MEASUREMENT_SUPPORTED {
-                Some(DEFAULT_MAX_PEAK_RSS_DELTA_BYTES)
-            } else {
-                None
-            },
+            max_peak_rss_delta_bytes: RSS_MEASUREMENT_SUPPORTED
+                .then_some(DEFAULT_MAX_PEAK_RSS_DELTA_BYTES),
         }
     }
 }
@@ -217,7 +214,7 @@ impl BudgetTracker {
         let Some(limit) = self.limit_for(kind) else {
             return Ok(());
         };
-        self.check_value(kind, phase, observed, limit)
+        Self::check_value(kind, phase, observed, limit)
     }
 
     pub(crate) fn check_structure(
@@ -275,7 +272,7 @@ impl BudgetTracker {
             })
         })?;
         let delta = current.saturating_sub(baseline);
-        self.check_value(
+        Self::check_value(
             ResourceKind::PeakRssDeltaBytes,
             phase,
             u128::from(delta),
@@ -288,7 +285,7 @@ impl BudgetTracker {
         phase: ResourcePhase,
         elapsed: Duration,
     ) -> crate::PyBindgenResult<()> {
-        self.check_value(
+        Self::check_value(
             ResourceKind::WallTime,
             phase,
             elapsed.as_nanos(),
@@ -308,7 +305,6 @@ impl BudgetTracker {
     }
 
     fn check_value(
-        &self,
         kind: ResourceKind,
         phase: ResourcePhase,
         observed: u128,
@@ -391,7 +387,7 @@ fn peak_rss_bytes() -> Option<u64> {
     };
 
     let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
         ..PROCESS_MEMORY_COUNTERS::default()
     };
     let status = unsafe {
@@ -400,7 +396,7 @@ fn peak_rss_bytes() -> Option<u64> {
         // aligned writable `PROCESS_MEMORY_COUNTERS` buffer, and `cb` is its
         // exact byte size. The BOOL result is checked before reading the
         // returned peak-working-set field.
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb)
     };
     (status != 0).then(|| u64::try_from(counters.PeakWorkingSetSize).ok())?
 }

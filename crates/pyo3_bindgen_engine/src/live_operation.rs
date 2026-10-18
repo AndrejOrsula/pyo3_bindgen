@@ -77,7 +77,7 @@ enum DependencyResolution<'py> {
 }
 
 struct ResolvedDependency<'py> {
-    module: Bound<'py, pyo3::types::PyModule>,
+    module: Bound<'py, PyModule>,
     module_name: String,
     truncation: Option<String>,
 }
@@ -155,7 +155,7 @@ impl<'py> LiveSession<'py> {
         }
     }
 
-    fn import_module_value(&self, path: &Path) -> Result<Bound<'py, pyo3::types::PyModule>> {
+    fn import_module_value(&self, path: &Path) -> Result<Bound<'py, PyModule>> {
         Ok(self.py.import(path.to_py().as_str())?)
     }
 
@@ -169,7 +169,7 @@ impl<'py> LiveSession<'py> {
         remaining_members: &mut usize,
     ) -> Result<Module> {
         let module = self.import_module_value(path)?;
-        self.inspect_module_with_enum_values(
+        Self::inspect_module_with_enum_values(
             config,
             &module,
             None,
@@ -194,16 +194,19 @@ impl<'py> LiveSession<'py> {
         let module_name = python_c_string(canonical_name.as_str(), "module name")?;
         let file_name =
             python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             self.py,
             source_code.as_c_str(),
             file_name.as_c_str(),
             module_name.as_c_str(),
         )?;
-        self.inspect_module(config, &module, Some(module_path), facts)
+        Self::inspect_module(config, &module, Some(module_path), facts)
     }
 
-    #[allow(clippy::too_many_arguments)] // Keeps per-call observation state explicit at the live boundary.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps per-call observation state explicit at the live boundary"
+    )]
     pub(crate) fn execute_module_with_enum_values(
         &self,
         config: &Config,
@@ -219,13 +222,13 @@ impl<'py> LiveSession<'py> {
         let module_name = python_c_string(canonical_name.as_str(), "module name")?;
         let file_name =
             python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             self.py,
             source_code.as_c_str(),
             file_name.as_c_str(),
             module_name.as_c_str(),
         )?;
-        self.inspect_module_with_enum_values(
+        Self::inspect_module_with_enum_values(
             config,
             &module,
             Some(module_path),
@@ -239,9 +242,8 @@ impl<'py> LiveSession<'py> {
     /// Parse a caller-created module into a Python-free domain value.
     #[cfg(test)]
     pub(crate) fn inspect_module(
-        &self,
         config: &Config,
-        module: &Bound<'py, pyo3::types::PyModule>,
+        module: &Bound<'py, PyModule>,
         expected_path: Option<&Path>,
         facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Module> {
@@ -256,11 +258,9 @@ impl<'py> LiveSession<'py> {
         Module::parse_named(config, module, actual_path, facts)
     }
 
-    #[allow(clippy::too_many_arguments)] // Keeps per-call observation state explicit at the live boundary.
     pub(crate) fn inspect_module_with_enum_values(
-        &self,
         config: &Config,
-        module: &Bound<'py, pyo3::types::PyModule>,
+        module: &Bound<'py, PyModule>,
         expected_path: Option<&Path>,
         facts: &mut crate::annotation::AnnotationFacts,
         options: &crate::GenerationOptions,
@@ -307,8 +307,7 @@ impl<'py> LiveSession<'py> {
             Ok(module) => module,
             Err(error) => {
                 return DependencyResolution::Failed(format!(
-                    "Could not import dependency root '{}': {error}",
-                    root
+                    "Could not import dependency root '{root}': {error}"
                 ));
             }
         };
@@ -317,7 +316,7 @@ impl<'py> LiveSession<'py> {
         for (index, path) in origin.iter().enumerate().skip(1) {
             let is_final = index + 1 == origin.len();
             match last_module.getattr(path.as_py()) {
-                Ok(attr) => match attr.cast_into::<pyo3::types::PyModule>() {
+                Ok(attr) => match attr.cast_into::<PyModule>() {
                     Ok(module) => last_module = module,
                     Err(error) if !is_final => {
                         truncation = Some(format!(
@@ -325,8 +324,7 @@ impl<'py> LiveSession<'py> {
                             path.as_py(),
                             last_module
                                 .name()
-                                .map(|name| name.to_string())
-                                .unwrap_or_else(|_| "<unknown>".to_owned()),
+                                .map_or_else(|_| "<unknown>".to_owned(), |name| name.to_string()),
                         ));
                         break;
                     }
@@ -341,8 +339,7 @@ impl<'py> LiveSession<'py> {
                         path.as_py(),
                         last_module
                             .name()
-                            .map(|name| name.to_string())
-                            .unwrap_or_else(|_| "<unknown>".to_owned()),
+                            .map_or_else(|_| "<unknown>".to_owned(), |name| name.to_string()),
                     ));
                     break;
                 }
@@ -356,13 +353,12 @@ impl<'py> LiveSession<'py> {
         let module_name = match last_module.name() {
             Ok(name) => {
                 let name = name.to_string();
-                if !name.is_empty() {
-                    name
-                } else {
+                if name.is_empty() {
                     return DependencyResolution::Skipped(
                         "Resolved dependency has no module name.".to_owned(),
                     );
                 }
+                name
             }
             Err(error) => {
                 return DependencyResolution::Skipped(format!(
@@ -387,7 +383,7 @@ impl<'py> LiveSession<'py> {
         if !config.is_attr_allowed(
             &Ident::from_py(&module_name),
             &module_origin,
-            &self.py.get_type::<pyo3::types::PyModule>(),
+            &self.py.get_type::<PyModule>(),
         ) {
             return DependencyResolution::Skipped(format!(
                 "Resolved dependency module '{module_name}' was excluded by configuration policy."
@@ -690,7 +686,7 @@ impl<'py> LiveSession<'py> {
         let parent_modules = self.make_parent_modules(&parent_paths)?;
         let paths = crate::normalized::required_import_paths(modules, config);
         let entries = paths.iter().map(|path| {
-            let mut package = path.root().unwrap_or_else(|| unreachable!());
+            let mut package = path.root().expect("a required import path is never empty");
             for index in (1..path.len()).rev() {
                 let candidate = Path::from(&path[..index]);
                 if self.import_module_value(&candidate).is_ok() {
@@ -709,7 +705,7 @@ impl<'py> LiveSession<'py> {
 
 /// Record only bounded ownership shape, never an arbitrary Python spelling.
 pub(crate) fn observe_capture_definition(
-    value: &Bound<'_, pyo3::types::PyAny>,
+    value: &Bound<'_, PyAny>,
     path: &Path,
     class_member: bool,
     facts: &mut crate::annotation::AnnotationFacts,
@@ -747,7 +743,7 @@ fn record_selection_boundary(
 }
 
 fn capture_qualified_ownership(
-    value: &Bound<'_, pyo3::types::PyAny>,
+    value: &Bound<'_, PyAny>,
     path: &Path,
     class_member: bool,
     nested_classes: bool,
@@ -785,7 +781,7 @@ fn capture_qualified_ownership(
 
 /// Additional trusted inspection exists only when capture was enabled before registration.
 pub(crate) fn observe_capture_callable(
-    value: &Bound<'_, pyo3::types::PyAny>,
+    value: &Bound<'_, PyAny>,
     path: &Path,
     class_member: bool,
     member: crate::annotation::CaptureMember,
@@ -795,7 +791,7 @@ pub(crate) fn observe_capture_callable(
 }
 
 pub(crate) fn observe_capture_callable_with_overloads(
-    value: &Bound<'_, pyo3::types::PyAny>,
+    value: &Bound<'_, PyAny>,
     path: &Path,
     class_member: bool,
     member: crate::annotation::CaptureMember,
@@ -868,9 +864,7 @@ pub(crate) fn with_session<T>(
 ) -> Result<T> {
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
-    Python::attach(|py| {
-        LiveSession::new(py, policy).finish(|session| session.prime_runtime(), operation)
-    })
+    Python::attach(|py| LiveSession::new(py, policy).finish(LiveSession::prime_runtime, operation))
 }
 
 /// Run a generation acquisition session and sample report metadata after coordinated cleanup.
@@ -887,7 +881,7 @@ pub(crate) fn with_generation_session<T>(
     Python::initialize();
     Python::attach(|py| {
         let session = LiveSession::new(py, policy);
-        let value = session.finish(|session| session.prime_runtime(), operation)?;
+        let value = session.finish(LiveSession::prime_runtime, operation)?;
         Ok((value, crate::report::python_metadata(py)))
     })
 }
@@ -907,7 +901,7 @@ pub(crate) fn with_attached<T>(
 
 /// Run against a caller-created module only after the caller explicitly primed the runtime.
 pub(crate) fn with_preloaded<'py, T>(
-    module: &Bound<'py, pyo3::types::PyModule>,
+    module: &Bound<'py, PyModule>,
     policy: LivePolicy,
     operation: impl FnOnce(&LiveSession<'py>) -> Result<T>,
 ) -> Result<T> {
@@ -924,7 +918,7 @@ mod tests {
     fn capture_disabled_metadata_performs_no_python_attribute_reads() {
         with_session(LivePolicy::from_config(&Config::default()), |session| {
             let py = session.py;
-            let fixture = pyo3::types::PyModule::from_code(
+            let fixture = PyModule::from_code(
                 py,
                 pyo3::ffi::c_str!("reads = []\nclass Bomb:\n    def __getattribute__(self, name):\n        reads.append(name)\n        raise RuntimeError('must not inspect')\nvalue = Bomb()\n"),
                 pyo3::ffi::c_str!("capture_disabled.py"),
@@ -966,7 +960,7 @@ mod tests {
             let result: Result<()> = with_session(
                 LivePolicy::from_config(&Config::default()),
                 |session| {
-                    let fixture = pyo3::types::PyModule::from_code(
+                    let fixture = PyModule::from_code(
                         session.py,
                         pyo3::ffi::c_str!(
                             "class Broken:\n    def __getattribute__(self, name):\n        if name in ('__module__', '__qualname__'):\n            import inspect, typing\n            inspect.signature = object()\n            typing.get_overloads = lambda value: [object()]\n            raise RuntimeError('private environment detail')\n        return super().__getattribute__(name)\nvalue = Broken()\n"
@@ -1015,7 +1009,7 @@ mod tests {
     fn capture_overloads_use_the_snapshotted_public_function() {
         use crate::annotation::{CaptureKey, CaptureMember, OverloadObservation};
         with_session(LivePolicy::from_config(&Config::default()), |session| {
-            let fixture = pyo3::types::PyModule::from_code(
+            let fixture = PyModule::from_code(
                 session.py,
                 pyo3::ffi::c_str!("import typing\ndef plain(): pass\ntyping.get_overloads = lambda value: [object()]\n"),
                 pyo3::ffi::c_str!("capture_replaced_api.py"),
@@ -1048,7 +1042,7 @@ mod tests {
         Python::attach(|py| {
             if !crate::runtime_sentinels::is_primed(py) {
                 let error = with_preloaded(
-                    &pyo3::types::PyModule::new(py, "unprimed_target").unwrap(),
+                    &PyModule::new(py, "unprimed_target").unwrap(),
                     LivePolicy::from_config(&Config::default()),
                     |_| Ok(()),
                 )

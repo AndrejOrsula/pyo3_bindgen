@@ -5,6 +5,8 @@ use std::{fs, process::Command, time::Duration};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 
 const IR: &str = r#"{"modules":[{"name":"literal_probe","is_package":false,
   "classes":[{"name":"literal_probe.Pyo3BindgenLiteralUnion","methods":[],"properties":[]}],
@@ -119,7 +121,7 @@ fn zero_only_decimal_literals_lower_at_the_external_ir_codegen_seam() {
         "{rust}"
     );
     for name in ["separated", "leading_zero", "negative", "positive"] {
-        assert!(rust.contains(&format!("pub fn {name}<'py>(")), "{rust}");
+        assert!(generated_text::declares_fn(rust, name), "{rust}");
     }
 
     let wire: Value = serde_json::from_slice(generated.sidecar().bytes()).unwrap();

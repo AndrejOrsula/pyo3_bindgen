@@ -13,7 +13,8 @@ pub(crate) mod type_var;
 
 pub(crate) use class::Class;
 pub(crate) use common::{
-    AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, TraitMethod,
+    AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, PyLifetime,
+    TraitMethod, lint_allowance,
 };
 pub(crate) use enumeration::{PyEnum, PyEnumParse};
 pub(crate) use function::{Function, FunctionType, MethodType};

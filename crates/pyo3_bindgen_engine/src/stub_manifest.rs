@@ -820,7 +820,7 @@ mod tests {
         let mut module = schema.modules.remove(0);
         for depth in 1..MAX_MODULE_DEPTH {
             module = ModuleIr {
-                name: format!("pkg.{}.m", depth),
+                name: format!("pkg.{depth}.m"),
                 docstring: None,
                 is_package: true,
                 classes: Vec::new(),

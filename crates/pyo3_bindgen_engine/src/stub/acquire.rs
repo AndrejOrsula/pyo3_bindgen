@@ -20,7 +20,6 @@ use tree_sitter::Node;
 pub(super) struct AcquiredFile {
     pub(super) module: String,
     pub(super) relative_path: String,
-    pub(super) bytes: Vec<u8>,
     pub(super) parsed: ParsedStub,
 }
 
@@ -122,7 +121,7 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
                 options.limits.max_total_bytes
             )));
         }
-        let source = String::from_utf8(bytes.clone())
+        let source = String::from_utf8(bytes)
             .map_err(|_| StubFailure::InvalidUtf8(relative_path.clone()))?;
         let parsed = ParsedStub::parse(
             &relative_path,
@@ -147,7 +146,6 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
             AcquiredFile {
                 module,
                 relative_path,
-                bytes,
                 parsed,
             },
         );
@@ -210,8 +208,8 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
         .into_values()
         .map(|file| StubSource {
             path: file.relative_path,
-            sha256: format!("{:x}", Sha256::digest(&file.bytes)),
-            bytes: file.bytes.len(),
+            sha256: format!("{:x}", Sha256::digest(file.parsed.source.as_bytes())),
+            bytes: file.parsed.source.len(),
         })
         .collect::<Vec<_>>();
     sources.sort_by(|left, right| left.path.cmp(&right.path));
@@ -570,8 +568,7 @@ fn local_imports(
     }
     Ok(imports
         .into_iter()
-        .filter(|name| valid_module_name(name))
-        .filter_map(|name| if name == module { None } else { Some(name) })
+        .filter(|name| name != module && valid_module_name(name))
         .collect())
 }
 
@@ -620,7 +617,8 @@ pub(super) fn resolve_relative_import(module: &str, package: bool, import: &str)
     Some(parts.join("."))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::{StubFailure, checked_roots, find_module, open_regular_at};
     use std::{
@@ -645,7 +643,7 @@ mod tests {
                 ));
                 match fs::create_dir(&path) {
                     Ok(()) => return Self(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create test directory: {error}"),
                 }
             }

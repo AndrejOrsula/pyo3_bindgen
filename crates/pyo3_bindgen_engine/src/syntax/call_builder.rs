@@ -20,7 +20,6 @@ pub(crate) struct CallParameter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct BuilderParameter {
     pub(crate) python_name: String,
     pub(crate) kind: ParameterKind,
@@ -59,7 +58,11 @@ pub(crate) struct BuilderParts {
 
 pub(crate) fn name_stem(ident: &syn::Ident) -> String {
     let name = ident.to_string();
-    name.strip_prefix("r#").unwrap_or(&name).to_owned()
+    if let Some(stripped) = name.strip_prefix("r#") {
+        stripped.to_owned()
+    } else {
+        name
+    }
 }
 
 impl CallShape {
@@ -136,10 +139,7 @@ impl CallShape {
         let required_params = required
             .iter()
             .map(|((ident, typ), _)| quote!(#ident: #typ));
-        let required_args = required
-            .iter()
-            .map(|((ident, _), _)| ident)
-            .collect::<Vec<_>>();
+        let required_args = required.iter().map(|((ident, _), _)| ident);
         let params = quote!(#(#required_params),*);
         let args = quote!(#(#required_args),*);
         let preprocessing = required
@@ -237,10 +237,10 @@ impl CallShape {
             .zip(&self.parameters)
             .find(|(_, parameter)| parameter.kind == ParameterKind::VarPositional)
             .map(|((ident, _), _)| ident);
-        let variadic_prepare = variadic.map(|ident| quote! {
+        let variadic_prepare = variadic.map_or_else(|| quote!(let __pyo3_has_variadic = false;), |ident| quote! {
             let __pyo3_variadic = self.#ident.map(|value| value.cast_into::<::pyo3::types::PyTuple>()).transpose()?;
             let __pyo3_has_variadic = __pyo3_variadic.as_ref().is_some_and(|value| ::pyo3::types::PyTupleMethods::len(value) != 0);
-        }).unwrap_or_else(|| quote!(let __pyo3_has_variadic = false;));
+        });
         let variadic_append = variadic.map(|_| {
             quote! {
                 if let ::std::option::Option::Some(values) = __pyo3_variadic {

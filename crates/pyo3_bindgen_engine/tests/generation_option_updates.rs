@@ -76,9 +76,8 @@ fn final_late_enum_requests_still_fail() {
     ];
 
     for (name, enable) in options {
-        let error = match generate_with_late_option(enable, false) {
-            Ok(_) => panic!("final late {name} request must fail after acquisition"),
-            Err(error) => error,
+        let Err(error) = generate_with_late_option(enable, false) else {
+            panic!("final late {name} request must fail after acquisition");
         };
         let detail = match name {
             "enum_alias_identity" => {
@@ -107,9 +106,8 @@ fn nested_class_timing_remains_sticky_after_disable() {
     .with_generation_options(GenerationOptions::new().with_nested_classes(true))
     .with_generation_options(GenerationOptions::new())
     .generate_artifact_with_report();
-    let error = match result {
-        Ok(_) => panic!("nested class acquisition remains sticky once requested late"),
-        Err(error) => error,
+    let Err(error) = result else {
+        panic!("nested class acquisition remains sticky once requested late");
     };
 
     assert!(

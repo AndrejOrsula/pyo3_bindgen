@@ -1,7 +1,7 @@
 //! Private, Python-free normalized generation domain.
 //!
 //! This is the first phase boundary in the generation pipeline.  Source adapters may use
-//! PyO3 or serde before they reach this module, but the graph itself owns only the already
+//! `PyO3` or serde before they reach this module, but the graph itself owns only the already
 //! lowered generation model and immutable provenance/diagnostic facts.  Token-producing
 //! methods are deliberately kept out of this module; they are consumed by `emission`.
 
@@ -295,7 +295,7 @@ impl Completeness {
 /// Immutable, owned graph passed from source normalization to canonical emission.
 ///
 /// The stored `Module` values are the existing private, Python-free domain values. Their fields
-/// contain paths, names, typing values, hierarchy, and report facts only; PyO3 handles, wire DTOs,
+/// contain paths, names, typing values, hierarchy, and report facts only; `PyO3` handles, wire DTOs,
 /// filesystem paths, and token streams remain outside this interface. Some values
 /// derive `Serialize` solely for deterministic fingerprints; no `SchemaIr` or report
 /// DTO is stored. The wrapper is intentionally narrow so individual
@@ -339,8 +339,8 @@ impl NormalizedGraph {
         hashes
     }
 
-    pub(crate) fn resources(&self) -> Result<crate::resource::StructuralResources> {
-        Ok(structural_resources(&self.modules))
+    pub(crate) fn resources(&self) -> crate::resource::StructuralResources {
+        structural_resources(&self.modules)
     }
 
     /// Normalize a live adapter result into the immutable graph boundary.
@@ -504,7 +504,7 @@ pub(crate) fn required_import_paths(modules: &[Module], config: &Config) -> Vec<
                     module
                         .functions
                         .iter()
-                        .map(|function| function.import_path()),
+                        .map(super::syntax::function::Function::import_path),
                 );
             }
             if config.generate_properties {
@@ -512,7 +512,7 @@ pub(crate) fn required_import_paths(modules: &[Module], config: &Config) -> Vec<
                     module
                         .properties
                         .iter()
-                        .map(|property| property.import_path()),
+                        .map(super::syntax::property::Property::import_path),
                 );
             }
             if config.traverse_submodules {
@@ -791,11 +791,10 @@ fn merge_duplicate_modules(modules: &mut Vec<Module>) {
         let mut index = 0;
         let mut duplicates = Vec::new();
         while index < modules.len() {
-            let name = modules[index].name.clone();
-            let span = modules
+            let name = &modules[index].name;
+            let span = modules[index..]
                 .iter()
-                .skip(index)
-                .take_while(|module| module.name == name)
+                .take_while(|module| &module.name == name)
                 .count();
             if span > 1 {
                 duplicates.push(index..index + span);
@@ -884,9 +883,11 @@ fn merge_modules_ordered(modules: Vec<Module>) -> Result<Vec<Module>> {
     order
         .into_iter()
         .map(|name| {
-            let mut group = groups.remove(&name).unwrap_or_else(|| unreachable!());
+            let mut group = groups
+                .remove(&name)
+                .expect("every ordered name has a group");
             if group.len() == 1 {
-                let mut only = group.pop().unwrap_or_else(|| unreachable!());
+                let mut only = group.pop().expect("the group has exactly one module");
                 only.submodules = merge_modules_ordered(only.submodules)?;
                 if only.is_synthetic_external_ir_parent {
                     let synthetic_input_hash = only.ir_input_hash.clone().ok_or_else(|| {
@@ -994,51 +995,13 @@ fn merged_external_ir_input_hash(module: &Module, node_input_hash: &str) -> Resu
 
 /// Expand external-IR class bases to the full nearest-first C3 ancestor closure.
 fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
-    let mut direct: HashMap<Path, Vec<Path>> = HashMap::default();
-    fn collect_direct(modules: &[Module], direct: &mut HashMap<Path, Vec<Path>>) {
-        for module in modules {
-            for class in &module.classes {
-                direct.insert(class.name.clone(), class.direct_base_classes.clone());
-            }
-            collect_direct(&module.submodules, direct);
-        }
-    }
-    collect_direct(modules, &mut direct);
-    let mut path_by_string = BTreeMap::new();
-    let mut direct_by_string = BTreeMap::new();
-    for (class, bases) in direct {
-        let class_string = class.to_py();
-        path_by_string.insert(class_string.clone(), class);
-        direct_by_string.insert(class_string, bases.iter().map(Path::to_py).collect());
-    }
-    let memo = crate::hierarchy::c3_linearizations(&direct_by_string, None).map_err(|error| {
-        use crate::hierarchy::C3Error;
-        match error {
-            C3Error::Inconsistent { class } => crate::PyBindgenError::CodegenError(format!(
-                "class hierarchy for '{class}' has no consistent Python C3 method resolution order"
-            )),
-            C3Error::Cycle { class, base } => crate::PyBindgenError::CodegenError(format!(
-                "class hierarchy for '{class}' contains an inheritance cycle through '{base}'"
-            )),
-            C3Error::DuplicateBase { class, base } => crate::PyBindgenError::CodegenError(format!(
-                "class hierarchy for '{class}' lists base '{base}' more than once"
-            )),
-            C3Error::MissingBase { class, base } => crate::PyBindgenError::CodegenError(format!(
-                "base '{base}' of class '{class}' was not found in the class graph"
-            )),
-            C3Error::WorkLimitExceeded { .. } | C3Error::RetainedBytesLimitExceeded { .. } => {
-                unreachable!("unlimited C3 computation cannot exceed a configured limit")
-            }
-        }
-    })?;
-
     fn apply(
         modules: &mut [Module],
         memo: &BTreeMap<String, Vec<String>>,
         path_by_string: &BTreeMap<String, Path>,
     ) -> Result<()> {
         for module in modules.iter_mut() {
-            for class in module.classes.iter_mut() {
+            for class in &mut module.classes {
                 let mut mro = memo.get(&class.name.to_py()).cloned().ok_or_else(|| {
                     crate::PyBindgenError::CodegenError(format!(
                         "class '{}' has no computed method resolution order",
@@ -1064,6 +1027,46 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
         Ok(())
     }
 
+    fn collect_direct(modules: &[Module], direct: &mut HashMap<Path, Vec<Path>>) {
+        for module in modules {
+            for class in &module.classes {
+                direct.insert(class.name.clone(), class.direct_base_classes.clone());
+            }
+            collect_direct(&module.submodules, direct);
+        }
+    }
+    let mut direct: HashMap<Path, Vec<Path>> = HashMap::default();
+    collect_direct(modules, &mut direct);
+    let mut path_by_string = BTreeMap::new();
+    let mut direct_by_string = BTreeMap::new();
+    for (class, bases) in direct {
+        let class_string = class.to_py();
+        path_by_string.insert(class_string.clone(), class);
+        direct_by_string.insert(class_string, bases.iter().map(Path::to_py).collect());
+    }
+    let memo = crate::hierarchy::c3_linearizations(&direct_by_string, None).map_err(|error| {
+        use crate::hierarchy::C3Error;
+        match error {
+            C3Error::Inconsistent { class } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' has no consistent Python C3 method resolution order"
+            )),
+            C3Error::Cycle { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' contains an inheritance cycle through '{base}'"
+            )),
+            C3Error::DuplicateBase { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "class hierarchy for '{class}' lists base '{base}' more than once"
+            )),
+            C3Error::MissingBase { class, base } => crate::PyBindgenError::CodegenError(format!(
+                "base '{base}' of class '{class}' was not found in the class graph"
+            )),
+            // Unlimited linearization never reports these; keep them as ordinary errors.
+            error @ (C3Error::WorkLimitExceeded { .. }
+            | C3Error::RetainedBytesLimitExceeded { .. }) => crate::PyBindgenError::CodegenError(
+                format!("unlimited class hierarchy linearization reported {error:?}"),
+            ),
+        }
+    })?;
+
     apply(modules, &memo, &path_by_string)
 }
 
@@ -1071,7 +1074,6 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
 /// with an emitted base edge uses the object model so each descendant retains its ancestor trait
 /// bounds, independent of estimated output savings.
 fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
-    let mut class_paths: HashSet<Path> = HashSet::default();
     fn collect(modules: &[Module], traverse_submodules: bool, out: &mut HashSet<Path>) {
         for module in modules {
             for class in &module.classes {
@@ -1089,13 +1091,12 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
             }
         }
     }
-    collect(modules, config.traverse_submodules, &mut class_paths);
 
     struct ClassStat {
         path: Path,
         bases: Vec<Path>,
     }
-    let mut stats = Vec::<ClassStat>::new();
+
     fn gather(
         modules: &mut [Module],
         class_paths: &HashSet<Path>,
@@ -1103,7 +1104,7 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
         stats: &mut Vec<ClassStat>,
     ) {
         for module in modules.iter_mut() {
-            for class in module.classes.iter_mut() {
+            for class in &mut module.classes {
                 if crate::syntax::naming::rust_ident(
                     class.name.name(),
                     crate::syntax::naming::SymbolKind::Class,
@@ -1122,6 +1123,50 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
             }
         }
     }
+
+    fn find(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            parent[node] = parent[parent[node]];
+            node = parent[node];
+        }
+        node
+    }
+
+    fn apply(
+        modules: &mut [Module],
+        traverse_submodules: bool,
+        decision: &HashMap<Path, bool>,
+        effective_direct_bases: &HashMap<Path, Vec<Path>>,
+    ) {
+        for module in modules.iter_mut() {
+            for class in &mut module.classes {
+                let deduplicate = decision.get(&class.name).copied().unwrap_or(false);
+                if deduplicate {
+                    class.set_effective_direct_bases(
+                        effective_direct_bases
+                            .get(&class.name)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    class.apply_inheritance_dedup();
+                }
+                class.set_dedup_participant(deduplicate);
+            }
+            if traverse_submodules {
+                apply(
+                    &mut module.submodules,
+                    traverse_submodules,
+                    decision,
+                    effective_direct_bases,
+                );
+            }
+        }
+    }
+
+    let mut class_paths: HashSet<Path> = HashSet::default();
+    collect(modules, config.traverse_submodules, &mut class_paths);
+
+    let mut stats = Vec::<ClassStat>::new();
     gather(modules, &class_paths, config, &mut stats);
 
     let ancestor_sets: HashMap<Path, HashSet<Path>> = stats
@@ -1154,13 +1199,6 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
         .map(|(index, stat)| (stat.path.clone(), index))
         .collect();
     let mut parent: Vec<usize> = (0..stats.len()).collect();
-    fn find(parent: &mut [usize], mut node: usize) -> usize {
-        while parent[node] != node {
-            parent[node] = parent[parent[node]];
-            node = parent[node];
-        }
-        node
-    }
     for (index, stat) in stats.iter().enumerate() {
         for base in &stat.bases {
             if let Some(&base_index) = class_indices.get(base) {
@@ -1192,36 +1230,6 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
         })
         .collect();
 
-    fn apply(
-        modules: &mut [Module],
-        traverse_submodules: bool,
-        decision: &HashMap<Path, bool>,
-        effective_direct_bases: &HashMap<Path, Vec<Path>>,
-    ) {
-        for module in modules.iter_mut() {
-            for class in module.classes.iter_mut() {
-                let deduplicate = decision.get(&class.name).copied().unwrap_or(false);
-                if deduplicate {
-                    class.set_effective_direct_bases(
-                        effective_direct_bases
-                            .get(&class.name)
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                    class.apply_inheritance_dedup();
-                }
-                class.set_dedup_participant(deduplicate);
-            }
-            if traverse_submodules {
-                apply(
-                    &mut module.submodules,
-                    traverse_submodules,
-                    decision,
-                    effective_direct_bases,
-                );
-            }
-        }
-    }
     apply(
         modules,
         config.traverse_submodules,
@@ -1819,8 +1827,8 @@ mod tests {
     #[test]
     fn structural_resource_measurements_are_deterministic() {
         let graph = graph(SourceKind::ExternalIr);
-        let first = graph.resources().expect("resource measurement succeeds");
-        let second = graph.resources().expect("resource measurement repeats");
+        let first = graph.resources();
+        let second = graph.resources();
 
         assert_eq!(first, second);
         assert_eq!(first.definitions, 6);

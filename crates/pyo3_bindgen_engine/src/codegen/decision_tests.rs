@@ -4,7 +4,7 @@ use crate::{
     syntax::common::function_definition::{MemberKind, MemberLocation, SignatureResult},
 };
 use quote::{ToTokens, quote};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 fn config() -> Config {
     Config {
@@ -87,9 +87,11 @@ pub(super) fn assert_emitted_positions(emitted: &EmittedBindings) {
         let syn::Type::Path(result) = result.as_ref() else {
             return (parameters, String::new());
         };
-        let Some(result) = result.path.segments.last() else {
-            unreachable!()
-        };
+        let result = result
+            .path
+            .segments
+            .last()
+            .expect("a parsed type path has a segment");
         let syn::PathArguments::AngleBracketed(args) = &result.arguments else {
             return (parameters, String::new());
         };
@@ -216,7 +218,7 @@ pub(super) fn assert_emitted_positions(emitted: &EmittedBindings) {
 
 #[test]
 fn selected_decisions_match_ir_signatures_and_forwarder_suppression() {
-    let schema: crate::SchemaIr = serde_json::from_str(include_str!(
+    let schema: SchemaIr = serde_json::from_str(include_str!(
         "../../tests/fixtures/compatibility/schema.json"
     ))
     .unwrap();
@@ -252,7 +254,7 @@ fn selected_decisions_match_ir_signatures_and_forwarder_suppression() {
 
 #[test]
 fn selected_decisions_keep_inferred_methods_and_omit_disabled_functions() {
-    let mut schema: crate::SchemaIr = serde_json::from_str(include_str!(
+    let mut schema: SchemaIr = serde_json::from_str(include_str!(
         "../../tests/fixtures/compatibility/schema.json"
     ))
     .unwrap();
@@ -369,7 +371,7 @@ class Example:
 
 #[test]
 fn selected_decisions_retain_only_emitted_cross_module_diamond_forwarders() {
-    let schema: crate::SchemaIr = serde_json::from_str(r#"{"modules":[
+    let schema: SchemaIr = serde_json::from_str(r#"{"modules":[
         {"name":"left","is_package":false,"classes":[
             {"name":"left.Value"},
             {"name":"left.A","methods":[{"name":"left.A.shared","kind":{"Method":{"method_type":"Instance"}},"params":[{"name":"self","kind":"PositionalOrKeyword"},{"name":"value","kind":"PositionalOrKeyword","annotation":"Value"}],"return_type":"Value"}]}
@@ -424,7 +426,10 @@ fn selected_decisions_retain_only_emitted_cross_module_diamond_forwarders() {
 
 #[test]
 fn selected_decisions_exclude_the_losing_flat_model_and_ancestor_validation_replays() {
-    let methods = (0..40).map(|index| format!("    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n        return value\n")).collect::<String>();
+    let mut methods = String::new();
+    for index in 0..40 {
+        write!(methods, "    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n        return value\n").unwrap();
+    }
     let source = format!("class Base:\n{methods}\nclass Child(Base):\n    pass\n");
     let codegen = Codegen::new(config())
         .module_from_str(&source, "decision_candidates")

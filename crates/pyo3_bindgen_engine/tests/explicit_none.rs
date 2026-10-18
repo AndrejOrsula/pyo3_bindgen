@@ -6,6 +6,8 @@ use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 
 fn ir() -> Codegen {
     let schema: SchemaIr = serde_json::from_str(
@@ -29,7 +31,8 @@ fn ir() -> Codegen {
 
 fn function_signature<'a>(rust: &'a str, name: &str) -> &'a str {
     let start = rust
-        .find(&format!("pub fn {name}<'py>"))
+        .find(&format!("pub fn {name}("))
+        .or_else(|| rust.find(&format!("pub fn {name}<'py>(")))
         .unwrap_or_else(|| panic!("missing generated function {name}"));
     let end = rust[start..]
         .find("\n    }")
@@ -52,16 +55,16 @@ fn explicit_none_is_opt_in_and_does_not_reinterpret_absence_or_nested_positions(
         .generate_artifact_with_report()
         .unwrap();
     let rust = explicit.artifact.contents();
-    assert!(rust.contains("pub fn explicit<'py>"));
+    assert!(generated_text::declares_fn(rust, "explicit"));
     assert!(rust.contains("p_value: ()"));
     assert!(rust.contains("-> ::pyo3::PyResult<()>"));
     assert!(rust.contains("let p_value = py.None();"));
-    assert!(rust.contains("pub fn absent<'py>"));
-    assert!(!rust.contains("pub fn absent<'py>(py: ::pyo3::marker::Python<'py>, p_value: ())"));
-    assert!(rust.contains("pub fn nested<'py>"));
+    assert!(generated_text::declares_fn(rust, "absent"));
+    assert!(!function_signature(rust, "absent").contains("p_value: ()"));
+    assert!(generated_text::declares_fn(rust, "nested"));
     assert!(!rust.contains("Vec<()>"));
-    assert!(rust.contains("fn value<'py>("));
-    assert!(rust.contains("pub fn set_value<'py>"));
+    assert!(generated_text::declares_fn(rust, "value"));
+    assert!(generated_text::declares_fn(rust, "set_value"));
     assert!(rust.contains("expected Python None for an explicitly declared None property"));
     assert!(function_signature(rust, "set_value").contains("p_value: ()"));
 }
@@ -105,7 +108,7 @@ fn explicit_none_analysis_uses_independent_schema_and_identity() {
     .unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     assert!(validator.is_valid(&document));
-    let mut invalid = document.clone();
+    let mut invalid = document;
     invalid["options"]["type_families"]["explicit_none"] = 0.into();
     assert!(!validator.is_valid(&invalid));
 

@@ -227,7 +227,7 @@ fn function_helper(source: &str, raw_name: &str) -> String {
 
 fn consumer_source(_bindings_source: &str, fetch_task: &str) -> String {
     format!(
-        r###"
+        r##"
 mod arbitrary_outer {{ include!("bindings.rs"); }}
 use pyo3::prelude::*;
 
@@ -418,7 +418,7 @@ other_thread = threading.Thread(target=run_other_loop, daemon=True)
 other_thread.start()
 assert other_ready.wait(5)
 "#;
-"###
+"##
     )
 }
 

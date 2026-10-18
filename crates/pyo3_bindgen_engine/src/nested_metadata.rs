@@ -33,48 +33,27 @@ pub(crate) struct NestedOwnerValidation {
     pub(crate) model_nodes: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum NestedMetadataError {
+    #[error("nested-class metadata exceeds 64 MiB")]
     TooManyBytes,
+    #[error("nested-class metadata exceeds JSON depth 64")]
     JsonTooDeep,
+    #[error("nested-class metadata is not valid closed JSON")]
     InvalidJson,
+    #[error("nested-class metadata does not match the schema class registry")]
     InvalidMetadata,
+    #[error("nested-class metadata schema identity does not match the supplied SchemaIr")]
     SchemaMismatch,
+    #[error("SchemaIr has invalid nested class ownership or class references")]
     InvalidSchema,
+    #[error("nested-class metadata exceeds 100,000 owner records")]
     TooManyRecords,
+    #[error("nested-class ownership validation exceeds 100,000 model nodes")]
     TooManyModelNodes,
+    #[error("nested-class ownership validation exceeds module depth 256")]
     ModuleTooDeep,
 }
-
-impl fmt::Display for NestedMetadataError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyBytes => formatter.write_str("nested-class metadata exceeds 64 MiB"),
-            Self::JsonTooDeep => formatter.write_str("nested-class metadata exceeds JSON depth 64"),
-            Self::InvalidJson => {
-                formatter.write_str("nested-class metadata is not valid closed JSON")
-            }
-            Self::InvalidMetadata => formatter
-                .write_str("nested-class metadata does not match the schema class registry"),
-            Self::SchemaMismatch => formatter.write_str(
-                "nested-class metadata schema identity does not match the supplied SchemaIr",
-            ),
-            Self::InvalidSchema => formatter
-                .write_str("SchemaIr has invalid nested class ownership or class references"),
-            Self::TooManyRecords => {
-                formatter.write_str("nested-class metadata exceeds 100,000 owner records")
-            }
-            Self::TooManyModelNodes => {
-                formatter.write_str("nested-class ownership validation exceeds 100,000 model nodes")
-            }
-            Self::ModuleTooDeep => {
-                formatter.write_str("nested-class ownership validation exceeds module depth 256")
-            }
-        }
-    }
-}
-
-impl std::error::Error for NestedMetadataError {}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -680,8 +659,8 @@ enum UniqueJsonValue {
     Bool(bool),
     Number(Number),
     String(String),
-    Array(Vec<UniqueJsonValue>),
-    Object(BTreeMap<String, UniqueJsonValue>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 
 impl<'de> Deserialize<'de> for UniqueJsonValue {
@@ -776,10 +755,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        EnumIr, EnumKindIr, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr, ModuleIr,
-        ParameterIr, ParameterKindIr,
-    };
+    use crate::{EnumIr, EnumKindIr, FunctionIr, FunctionKindIr, ImportIr, ModuleIr};
     use sha2::{Digest, Sha256};
 
     fn fixture() -> SchemaIr {
@@ -899,7 +875,7 @@ mod tests {
             parse_extension(with_unknown.as_bytes(), &schema),
             Err(NestedMetadataError::InvalidJson)
         );
-        let mut invalid = schema.clone();
+        let mut invalid = schema;
         invalid.modules[0].imports[1].origin = "pkg.missing_definition".into();
         assert_eq!(
             derive_owner_map(&invalid),
@@ -1122,15 +1098,5 @@ mod tests {
             derive_owner_map(&large),
             Err(NestedMetadataError::TooManyModelNodes)
         );
-    }
-
-    #[allow(dead_code)]
-    fn _keep_public_ir_fixtures_typechecked(
-        _: FunctionIr,
-        _: FunctionKindIr,
-        _: MethodKindIr,
-        _: ParameterIr,
-        _: ParameterKindIr,
-    ) {
     }
 }

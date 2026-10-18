@@ -23,6 +23,10 @@ pub struct ExternalIrSourceContext {
 
 impl ExternalIrSourceContext {
     /// Validate transport facts before they can become normalized source identity.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid source context or a source acquisition failure.
     pub fn bounded(
         sha256: impl Into<String>,
         content_bytes: usize,
@@ -102,6 +106,10 @@ pub trait BindingSource {
     /// those facts must enforce their own transport bound and retain the required provenance
     /// before returning the [`SchemaSource`]. The built-in [`SchemaIr`] adapter is execution-free;
     /// a custom adapter may perform arbitrary acquisition before this method returns.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid source context or a source acquisition failure.
     fn load(self) -> PyBindgenResult<SchemaSource>;
 }
 

@@ -74,9 +74,8 @@ fn preloaded_module_contract_child() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         let unprimed = pyo3::types::PyModule::new(py, "unprimed_target").unwrap();
-        let error = match Codegen::default().module(&unprimed) {
-            Ok(_) => panic!("unprimed preloaded module was accepted"),
-            Err(error) => error,
+        let Err(error) = Codegen::default().module(&unprimed) else {
+            panic!("unprimed preloaded module was accepted");
         };
         assert!(error.to_string().contains("prime_live_runtime"));
 

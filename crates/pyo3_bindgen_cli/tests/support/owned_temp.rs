@@ -30,7 +30,7 @@ impl TempDir {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path, std::cell::Cell::new(true)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot allocate {}: {error}", path.display()),
             }
         }

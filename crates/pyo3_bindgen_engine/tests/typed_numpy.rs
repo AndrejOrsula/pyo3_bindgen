@@ -37,8 +37,8 @@ fn codegen() -> Codegen {
 fn embedded_numpy_available() -> bool {
     use pyo3::prelude::*;
 
-    pyo3::Python::initialize();
-    pyo3::Python::attach(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let importlib_util = py.import("importlib.util").unwrap();
         if importlib_util
             .call_method1("find_spec", ("numpy",))
@@ -358,7 +358,7 @@ fn nested_numpy_wrappers_match_evaluated_future_and_ir_lowering() {
         .generate_artifact_with_report()
         .unwrap();
     let future = Codegen::default()
-        .with_generation_options(options.clone())
+        .with_generation_options(options)
         .module_from_str(
             "from __future__ import annotations\nimport numpy as np, typing\ndef optional(value: typing.Optional[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]) -> typing.Optional[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]: return value\ndef nested(value: typing.List[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]) -> typing.List[np.ndarray[typing.Tuple[int, int], np.dtype[np.float32]]]: return value\n",
             "numpy_wrappers",

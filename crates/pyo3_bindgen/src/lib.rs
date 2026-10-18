@@ -15,7 +15,7 @@
 //! `num-complex` feature maps Python `complex` to `num_complex::Complex64`. Because
 //! these names appear in generated code, the consuming crate must declare `numpy =
 //! "0.29"` and/or `num-complex = "0.4"` directly. Complex consumers must also enable
-//! PyO3's `num-complex` feature.
+//! `PyO3`'s `num-complex` feature.
 //!
 //! ## Instructions
 //!
@@ -24,7 +24,7 @@
 //! introspect trusted environments; use reviewed external `SchemaIr` input when code
 //! execution is not acceptable.
 //!
-//! Live APIs support one main CPython interpreter identity for the lifetime of a process. Do not
+//! Live APIs support one main `CPython` interpreter identity for the lifetime of a process. Do not
 //! finalize or reinitialize that interpreter, switch interpreter identities, or use subinterpreters
 //! with live generation. Use a fresh process when interpreter-lifecycle isolation is required.
 //! Multiple callers and threads are supported only while attached to that same interpreter
@@ -136,6 +136,8 @@
 //! ```bash
 //! pyo3_bindgen -m os sys numpy -o bindings.rs
 //! ```
+
+#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
 
 // Public re-export of PyO3 for convenience
 pub use pyo3;

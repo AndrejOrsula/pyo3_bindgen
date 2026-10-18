@@ -83,7 +83,7 @@ pub(crate) fn emit_task_support(module_ident: &Ident) -> TokenStream {
 /// [`emit_task_support`]. `result_conversion` is a `PyResult<OwnedResult>` expression
 /// using locals named `py` and `value`.
 // Keep token fragments and allocated identifiers explicit at the generation boundary.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_task_helper(
     helper_ident: &Ident,
     loop_ident: &Ident,

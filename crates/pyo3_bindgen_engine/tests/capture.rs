@@ -18,8 +18,8 @@ fn config() -> Config {
 fn embedded_numpy_available() -> bool {
     use pyo3::prelude::*;
 
-    pyo3::Python::initialize();
-    pyo3::Python::attach(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let importlib_util = py.import("importlib.util").unwrap();
         if importlib_util
             .call_method1("find_spec", ("numpy",))

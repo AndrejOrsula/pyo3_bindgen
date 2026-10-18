@@ -145,6 +145,26 @@ impl SelectedEmission {
         global: &HashMap<Path, LocalType>,
         types: LocalTypes,
     ) -> crate::Result<LocalTypes> {
+        fn preserve_emitted(
+            selected: &SelectedEmission,
+            known: &mut HashMap<Path, KnownType>,
+            emitted: &HashMap<Path, LocalType>,
+        ) -> crate::Result<()> {
+            for (lookup, emitted) in emitted {
+                selected.charge(1)?;
+                let Some(definition) = &emitted.definition else {
+                    continue;
+                };
+                known.entry(lookup.clone()).or_insert_with(|| KnownType {
+                    definition: definition.clone(),
+                    via_export: emitted.via_export.clone(),
+                    is_enum: emitted.is_enum,
+                    emitted: Some(emitted.clone()),
+                    availability: KnownTypeAvailability::Enabled,
+                });
+            }
+            Ok(())
+        }
         let canonical_enum_identity = types.enum_alias_identity();
         let observed = |spec: &KnownType, emitted: Option<&LocalType>| {
             let mut known = spec.clone();
@@ -169,27 +189,6 @@ impl SelectedEmission {
             }
             known
         };
-        fn preserve_emitted(
-            selected: &SelectedEmission,
-            known: &mut HashMap<Path, KnownType>,
-            emitted: &HashMap<Path, LocalType>,
-        ) -> crate::Result<()> {
-            for (lookup, emitted) in emitted {
-                selected.charge(1)?;
-                let Some(definition) = &emitted.definition else {
-                    continue;
-                };
-                known.entry(lookup.clone()).or_insert_with(|| KnownType {
-                    definition: definition.clone(),
-                    via_export: emitted.via_export.clone(),
-                    is_enum: emitted.is_enum,
-                    emitted: Some(emitted.clone()),
-                    availability: KnownTypeAvailability::Enabled,
-                });
-            }
-            Ok(())
-        }
-
         let mut known_global = HashMap::default();
         let mut known_local = HashMap::default();
         for (lookup, spec) in &self.catalog {
@@ -198,7 +197,8 @@ impl SelectedEmission {
             if lookup.parent().as_ref() == Some(module) {
                 self.charge(1)?;
                 let short = Path::from(lookup.name().clone());
-                known_local.insert(short.clone(), observed(spec, local.get(&short)));
+                let observation = observed(spec, local.get(&short));
+                known_local.insert(short, observation);
             }
             // Imported module descendants have both an unqualified alias spelling and
             // a qualified local spelling. Direct submodule declarations do not.

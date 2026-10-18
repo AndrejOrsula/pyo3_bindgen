@@ -84,6 +84,133 @@ fn index<'a>(values: &'a Value, fields: &[&str]) -> Index<'a> {
 fn path<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("")
 }
+/// A copy of an interface record whose callable signature is in elided form.
+fn elided_signatures(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(signature) = value.get_mut("signature") {
+        *signature = elided_signature(signature);
+    }
+    value
+}
+
+/// A recorded callable signature with its elidable lifetime parameters elided.
+///
+/// A lifetime parameter without bounds that appears exactly once, in a parameter
+/// type, declares the same late-bound lifetime as `'_` there. Rewriting both sides
+/// into this form keeps `fn f<'py>(py: Python<'py>)` and `fn f(py: Python<'_>)` from
+/// being reported as a signature change. Values that are not callable signatures are
+/// returned unchanged.
+fn elided_signature(value: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    let Ok(mut signature) = syn::parse_str::<syn::Signature>(text) else {
+        return value.clone();
+    };
+    let elidable = signature
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Lifetime(param) if param.bounds.is_empty() => {
+                Some(param.lifetime.ident.to_string())
+            }
+            _ => None,
+        })
+        .filter(|name| {
+            let inputs = &signature.inputs;
+            let (output, generics, where_clause) = (
+                &signature.output,
+                &signature.generics.params,
+                &signature.generics.where_clause,
+            );
+            lifetime_uses(&quote::quote!(#inputs), name) == 1
+                && lifetime_uses(&quote::quote!(#output #where_clause), name) == 0
+                // The declaration itself is the only use among the generic parameters.
+                && lifetime_uses(&quote::quote!(#generics), name) == 1
+        })
+        .collect::<BTreeSet<_>>();
+    if elidable.is_empty() {
+        return value.clone();
+    }
+    signature.generics.params = std::mem::take(&mut signature.generics.params)
+        .into_pairs()
+        .filter(|pair| {
+            !matches!(pair.value(), syn::GenericParam::Lifetime(param)
+                if elidable.contains(&param.lifetime.ident.to_string()))
+        })
+        .collect();
+    if signature.generics.params.is_empty() {
+        signature.generics.lt_token = None;
+        signature.generics.gt_token = None;
+    }
+    let inputs = &signature.inputs;
+    let inputs = elide_lifetimes(quote::quote!(#inputs), &elidable);
+    match syn::parse::Parser::parse2(
+        syn::punctuated::Punctuated::<syn::FnArg, syn::Token![,]>::parse_terminated,
+        inputs,
+    ) {
+        Ok(inputs) => {
+            signature.inputs = inputs;
+            Value::String(quote::ToTokens::to_token_stream(&signature).to_string())
+        }
+        Err(_) => value.clone(),
+    }
+}
+
+/// How many times `tokens` mention the lifetime `'name`, at any nesting depth.
+fn lifetime_uses(tokens: &proc_macro2::TokenStream, name: &str) -> usize {
+    let mut uses = 0;
+    let mut tokens = tokens.clone().into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            proc_macro2::TokenTree::Group(group) => uses += lifetime_uses(&group.stream(), name),
+            proc_macro2::TokenTree::Punct(punct)
+                if punct.as_char() == '\''
+                    && matches!(tokens.peek(), Some(proc_macro2::TokenTree::Ident(ident)) if ident == name) =>
+            {
+                uses += 1;
+            }
+            _ => {}
+        }
+    }
+    uses
+}
+
+/// `tokens` with each lifetime named in `names` replaced by `'_`.
+fn elide_lifetimes(
+    tokens: proc_macro2::TokenStream,
+    names: &BTreeSet<String>,
+) -> proc_macro2::TokenStream {
+    let mut output = proc_macro2::TokenStream::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            proc_macro2::TokenTree::Group(group) => {
+                let mut elided = proc_macro2::Group::new(
+                    group.delimiter(),
+                    elide_lifetimes(group.stream(), names),
+                );
+                elided.set_span(group.span());
+                output.extend([proc_macro2::TokenTree::Group(elided)]);
+            }
+            proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '\'' => {
+                output.extend([proc_macro2::TokenTree::Punct(punct)]);
+                if let Some(proc_macro2::TokenTree::Ident(ident)) =
+                    tokens.next_if(|next| matches!(next, proc_macro2::TokenTree::Ident(ident) if names.contains(&ident.to_string())))
+                {
+                    output.extend([proc_macro2::TokenTree::Ident(proc_macro2::Ident::new(
+                        "_",
+                        ident.span(),
+                    ))]);
+                }
+            }
+            token => output.extend([token]),
+        }
+    }
+    output
+}
+
 fn stripped_docs(value: &Value) -> Value {
     match value {
         Value::Array(values) => Value::Array(values.iter().map(stripped_docs).collect()),
@@ -104,19 +231,17 @@ fn sorted_strings(value: &Value) -> Value {
     Value::Array(values)
 }
 fn lost_strings(old: &Value, new: &Value) -> bool {
-    let old: BTreeSet<_> = old
+    let new: rustc_hash::FxHashSet<_> = new
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let new: BTreeSet<_> = new
-        .as_array()
+    old.as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .collect();
-    !old.is_subset(&new)
+        .any(|value| !new.contains(value))
 }
 
 pub(super) fn compare(
@@ -278,13 +403,13 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
         .flatten()
         .map(|item| (reader::interface_key(item), item))
         .collect();
-    for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+    for key in left.keys().chain(right.keys()) {
         match (left.get(key), right.get(key)) {
             (Some(before), Some(after)) => {
                 let name = path(before, "path");
                 let bare_before = stripped_docs(before);
                 let bare_after = stripped_docs(after);
-                if bare_before == bare_after {
+                if elided_signatures(&bare_before) == elided_signatures(&bare_after) {
                     changes.push(
                         name,
                         "documentation",
@@ -305,6 +430,12 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                     "repr",
                     "target",
                 ] {
+                    if field == "signature"
+                        && elided_signature(&bare_before[field])
+                            == elided_signature(&bare_after[field])
+                    {
+                        continue;
+                    }
                     let category = match field {
                         "signature" => "signature",
                         "value" | "variants" | "repr" => "value_or_enum",
@@ -495,7 +626,7 @@ fn parameters(
         .into_iter()
         .flatten()
         .any(|parameter| parameter["kind"] == "VarKeyword");
-    for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+    for key in left.keys().chain(right.keys()) {
         match (left.get(key), right.get(key)) {
             (Some(old), Some(new)) => {
                 for field in if builder {
@@ -808,4 +939,57 @@ fn property(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signature(tokens: proc_macro2::TokenStream) -> Value {
+        Value::String(tokens.to_string())
+    }
+
+    #[test]
+    fn elision_equivalent_signatures_compare_equal() {
+        let named = signature(quote::quote! {
+            fn value<'py>(&self, py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<i64>
+        });
+        let elided = signature(quote::quote! {
+            fn value(&self, py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<i64>
+        });
+        assert_eq!(elided_signature(&named), elided_signature(&elided));
+        assert_eq!(elided_signature(&elided), elided);
+    }
+
+    #[test]
+    fn borrowed_and_bounded_lifetimes_stay_named() {
+        for tokens in [
+            quote::quote! {
+                fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny>
+            },
+            quote::quote! {
+                fn call<'py>(py: Python<'py>, value: impl IntoPyObject<'py>) -> PyResult<()>
+            },
+            quote::quote! {
+                fn get<'py, T>(py: Python<'py>) -> PyResult<T> where T: FromPyObjectOwned<'py>
+            },
+            quote::quote! { fn outlives<'a, 'b: 'a>(value: &'b str) -> &'a str },
+        ] {
+            let value = signature(tokens);
+            assert_eq!(elided_signature(&value), value);
+        }
+        let not_a_signature = Value::String("pub fn keep(value: u64) -> i64".to_owned());
+        assert_eq!(elided_signature(&not_a_signature), not_a_signature);
+    }
+
+    #[test]
+    fn real_signature_changes_remain_distinct_after_elision() {
+        let before = signature(quote::quote! {
+            fn value<'py>(py: Python<'py>, amount: i32) -> PyResult<i64>
+        });
+        let after = signature(quote::quote! {
+            fn value(py: Python<'_>, amount: i64) -> PyResult<i64>
+        });
+        assert_ne!(elided_signature(&before), elided_signature(&after));
+    }
 }

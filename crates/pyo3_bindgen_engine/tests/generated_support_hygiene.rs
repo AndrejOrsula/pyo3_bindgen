@@ -87,7 +87,7 @@ mod nested { include!("bindings.rs"); }
     .unwrap();
 }
 
-const CLOSED_FLAG_COLLISION_SOURCE: &str = r#"
+const CLOSED_FLAG_COLLISION_SOURCE: &str = "
 import enum
 
 class bool: pass
@@ -101,7 +101,7 @@ class Permissions(enum.Flag):
 class Mode(enum.IntFlag):
     A = 1
     B = 2
-"#;
+";
 
 fn generate_closed_flag_collision() -> String {
     let tokens = Codegen::new(Config {

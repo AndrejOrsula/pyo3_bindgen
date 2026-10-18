@@ -115,7 +115,7 @@ fn helpers_by_impl(source: &str) -> BTreeSet<(String, String, String)> {
     found
 }
 
-const CONSUMER: &str = r###"
+const CONSUMER: &str = r##"
 mod generated { include!("bindings.rs"); }
 use pyo3::prelude::*;
 
@@ -183,7 +183,7 @@ class SyncMid(Base):
         Ok(())
     })
 }
-"###;
+"##;
 
 #[test]
 fn cross_module_c3_and_sync_override_select_the_inherited_async_winner() {

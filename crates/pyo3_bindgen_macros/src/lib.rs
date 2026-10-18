@@ -1,5 +1,7 @@
 //! Procedural macros for automatic generation of Rust FFI bindings to Python modules.
 
+#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
+
 mod parser;
 mod utils;
 

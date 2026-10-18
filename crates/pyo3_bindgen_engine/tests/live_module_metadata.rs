@@ -87,7 +87,7 @@ fn builtin_descriptor_without_module_metadata_keeps_its_existing_class_behavior(
 
 #[test]
 fn callable_none_origins_bind_through_the_owner_and_run() {
-    let source = r#"
+    let source = "
 from math import sqrt
 
 def python_function(value: int) -> int:
@@ -108,7 +108,7 @@ c_builtin = str.maketrans
 assert c_builtin.__module__ is None
 
 plain_value = object()
-"#;
+";
     let generated = generate(source, "live_module_metadata")
         .expect("callable None and ordinary missing metadata must be accepted");
 
@@ -154,7 +154,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
-            r#"{generated}
+            "{generated}
 
 #[cfg(test)]
 mod tests {{
@@ -171,7 +171,7 @@ mod tests {{
         }})
     }}
 }}
-"#
+"
         ),
     )
     .unwrap();

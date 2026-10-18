@@ -1,5 +1,5 @@
 use super::{Ident, Path};
-use crate::{Config, Result, report::DomainDiagnostic};
+use crate::{Config, report::DomainDiagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct TypeVar {
@@ -21,7 +21,7 @@ impl TypeVar {
         _cfg: &Config,
         diagnostics: &mut Vec<DomainDiagnostic>,
         decisions: &mut Vec<super::common::function_definition::TypeAliasDecision>,
-    ) -> Result<proc_macro2::TokenStream> {
+    ) -> proc_macro2::TokenStream {
         let typevar_ident: syn::Ident = {
             let name = self.name.name();
             if let Some(ident) = super::naming::rust_ident(name, super::naming::SymbolKind::TypeVar)
@@ -56,7 +56,7 @@ impl TypeVar {
                         self.name
                     ),
                 );
-                return Ok(proc_macro2::TokenStream::new());
+                return proc_macro2::TokenStream::new();
             }
         };
         let rust_type = quote::quote!(::pyo3::types::PyAny);
@@ -65,8 +65,8 @@ impl TypeVar {
             ident: typevar_ident.clone(),
             rust_type: rust_type.clone(),
         });
-        Ok(quote::quote! {
+        quote::quote! {
             pub type #typevar_ident = #rust_type;
-        })
+        }
     }
 }

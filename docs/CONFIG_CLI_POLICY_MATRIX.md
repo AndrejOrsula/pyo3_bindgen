@@ -234,6 +234,10 @@ documentation. Closed-enum growth affects exhaustive matches. Default removal is
 a Python requirement change even when the direct Rust signature stays the same;
 builder requirements also affect Rust. Uncertain effects require review. The
 observable scope excludes function bodies and Python runtime equivalence.
+Callable signatures that differ only by elidable lifetime parameters, such as
+`fn f<'py>(py: Python<'py>)` and `fn f(py: Python<'_>)`, declare the same
+late-bound lifetime and compare equal. A lifetime parameter is elidable when it
+has no bounds and appears exactly once, in a parameter type.
 
 Changing a positional-only parameter to positional-or-keyword broadens Python
 calls compatibly when the old signature has no `**kwargs` parameter. If the old

@@ -12,7 +12,7 @@ fn config() -> Config {
 }
 
 fn safe_source() -> &'static str {
-    r#"
+    "
 async def no_result():
     return 1
 
@@ -23,7 +23,7 @@ class Box:
     @property
     async def value(self) -> int:
         return 42
-"#
+"
 }
 
 fn capture(

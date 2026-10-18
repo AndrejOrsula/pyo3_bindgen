@@ -36,7 +36,7 @@ impl AttributeVariant {
             || attr_type
                 .is_subclass_of::<pyo3::types::PyCFunction>()
                 .unwrap_or(false)
-            || is_builtin_method_descriptor(py, attr)?
+            || is_builtin_method_descriptor(py, attr)
         {
             return Ok(true);
         }
@@ -47,17 +47,15 @@ impl AttributeVariant {
     }
 
     pub(crate) fn determine(
-        py: pyo3::prelude::Python,
-        attr: &pyo3::Bound<pyo3::prelude::PyAny>,
-        attr_type: &pyo3::Bound<pyo3::types::PyType>,
+        py: Python<'_>,
+        attr: &Bound<'_, PyAny>,
+        attr_type: &Bound<'_, pyo3::types::PyType>,
         attr_module: &Path,
         owner_name: &Path,
         consider_import: bool,
     ) -> Result<Self> {
         // Cheapest signals first: C-level subclass-flag checks, no Python-level call.
-        let is_submodule = attr_type
-            .is_subclass_of::<pyo3::types::PyModule>()
-            .unwrap_or(false);
+        let is_submodule = attr_type.is_subclass_of::<PyModule>().unwrap_or(false);
         let is_class = attr_type
             .is_subclass_of::<pyo3::types::PyType>()
             .unwrap_or(false);
@@ -65,7 +63,7 @@ impl AttributeVariant {
             .is_subclass_of::<pyo3::types::PyCFunction>()
             .unwrap_or(false);
         let is_builtin_method_descriptor =
-            !consider_import && is_builtin_method_descriptor(py, attr)?;
+            !consider_import && is_builtin_method_descriptor(py, attr);
 
         // `inspect.isfunction`/`ismethod` are GIL round-trips; evaluate each at most once,
         // and only when the decision actually reaches for it -- a submodule or class is
@@ -155,7 +153,7 @@ impl AttributeVariant {
         py: Python<'_>,
         attr: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        let partial = crate::runtime_sentinels::functools_partial(py)?;
+        let partial = runtime_sentinels::functools_partial(py)?;
         Ok(attr.get_type().as_any().is(&partial))
     }
 
@@ -163,7 +161,7 @@ impl AttributeVariant {
         py: Python<'_>,
         attr: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        let partialmethod = crate::runtime_sentinels::functools_partialmethod(py)?;
+        let partialmethod = runtime_sentinels::functools_partialmethod(py)?;
         Ok(attr.get_type().as_any().is(&partialmethod))
     }
 }
@@ -172,24 +170,23 @@ impl AttributeVariant {
 /// independent `inspect` GIL round-trips, so this avoids both recomputation and -- when the
 /// classification returns before the flag is ever needed -- any evaluation at all.
 fn cached_flag(slot: &mut Option<bool>, compute: impl FnOnce() -> Result<bool>) -> Result<bool> {
-    match slot {
-        Some(value) => Ok(*value),
-        None => {
-            let value = compute()?;
-            *slot = Some(value);
-            Ok(value)
-        }
+    if let Some(value) = slot {
+        Ok(*value)
+    } else {
+        let value = compute()?;
+        *slot = Some(value);
+        Ok(value)
     }
 }
 
-fn is_function(py: Python<'_>, attr: &Bound<PyAny>) -> Result<bool> {
-    Ok(crate::runtime_sentinels::inspect_isfunction(py)?
+fn is_function(py: Python<'_>, attr: &Bound<'_, PyAny>) -> Result<bool> {
+    Ok(runtime_sentinels::inspect_isfunction(py)?
         .call1((attr,))?
         .is_truthy()?)
 }
 
-fn is_method(py: Python<'_>, attr: &Bound<PyAny>) -> Result<bool> {
-    Ok(crate::runtime_sentinels::inspect_ismethod(py)?
+fn is_method(py: Python<'_>, attr: &Bound<'_, PyAny>) -> Result<bool> {
+    Ok(runtime_sentinels::inspect_ismethod(py)?
         .call1((attr,))?
         .is_truthy()?)
 }
@@ -198,9 +195,11 @@ fn is_method(py: Python<'_>, attr: &Bound<PyAny>) -> Result<bool> {
 /// `object.__init__` are descriptors, not `inspect.ismethod`/`inspect.isfunction`
 /// objects. Classify their exact runtime types as methods before they fall through to
 /// properties. The corresponding `types.*DescriptorType` module attributes are
-/// writable, so classify against CPython's canonical type objects.
-fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<PyAny>) -> Result<bool> {
-    Ok(unsafe {
+/// writable, so classify against `CPython`'s canonical type objects.
+fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<'_, PyAny>) -> bool {
+    // SAFETY: `attr` is a live PyO3 `Bound` object, and CPython exposes each of
+    // these canonical descriptor types as a valid type object for subtype checks.
+    unsafe {
         pyo3::ffi::PyObject_TypeCheck(
             attr.as_ptr(),
             std::ptr::addr_of_mut!(pyo3::ffi::PyMethodDescr_Type),
@@ -213,7 +212,7 @@ fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<PyAny>) -> Result<
                 attr.as_ptr(),
                 std::ptr::addr_of_mut!(pyo3::ffi::PyClassMethodDescr_Type),
             ) != 0
-    })
+    }
 }
 
 /// Whether `attr` is a PEP 604 union value (`int | str`), matched by *identity* against the
@@ -222,7 +221,7 @@ fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<PyAny>) -> Result<
 /// `TypeError` (which would silently degrade to `false`); `UnionType` has no subclasses, so
 /// identity equals `isinstance` on every earlier version. A missing `types.UnionType`
 /// (older interpreters) degrades to `false`, exactly as the previous inline code did.
-fn is_union_type(py: Python<'_>, attr: &Bound<PyAny>) -> bool {
+fn is_union_type(py: Python<'_>, attr: &Bound<'_, PyAny>) -> bool {
     runtime_sentinels::optional_attr(py, StdlibModule::Types, "UnionType").is_ok_and(|union_type| {
         union_type.is_some_and(|union_type| attr.get_type().is(&union_type))
     })
@@ -233,7 +232,7 @@ fn is_union_type(py: Python<'_>, attr: &Bound<PyAny>) -> bool {
 /// classified type-like even though it is not a subclass of `type`, so a builtin generic is
 /// treated the same as the equivalent `typing.List[int]`. A missing sentinel degrades to
 /// `false`, as the previous inline code did.
-fn is_generic_alias(py: Python<'_>, attr: &Bound<PyAny>) -> bool {
+fn is_generic_alias(py: Python<'_>, attr: &Bound<'_, PyAny>) -> bool {
     runtime_sentinels::attr(py, StdlibModule::Types, "GenericAlias")
         .is_ok_and(|generic_alias| attr.is_instance(&generic_alias).unwrap_or(false))
 }
@@ -248,10 +247,10 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        pyo3::Python::initialize();
+        Python::initialize();
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
-        let (worker, observation) = pyo3::Python::attach(|py| {
+        let (worker, observation) = Python::attach(|py| {
             let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let functools = py.import(pyo3::intern!(py, "functools")).unwrap();
             let original = functools.getattr("partial").unwrap();
@@ -286,8 +285,8 @@ mod tests {
 
     #[test]
     fn closure_classification_requires_exact_functools_partial_type() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
             let globals = PyDict::new(py);
             py.run(
@@ -329,10 +328,10 @@ mod tests {
 
     #[test]
     fn builtin_descriptor_classification_ignores_mutated_types_sentinels() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
-                crate::runtime_sentinels::prime(py)?;
+                runtime_sentinels::prime(py)?;
                 let types = py.import(pyo3::intern!(py, "types"))?;
                 let names = [
                     "MethodDescriptorType",
@@ -341,12 +340,10 @@ mod tests {
                 ];
                 let _restore = names
                     .iter()
-                    .map(|name| {
-                        crate::runtime_sentinels::TestAttributeRestore::new(py, &types, name)
-                    })
+                    .map(|name| runtime_sentinels::TestAttributeRestore::new(py, &types, name))
                     .collect::<PyResult<Vec<_>>>()?;
                 for name in names {
-                    types.setattr(name, py.get_type::<pyo3::types::PyAny>())?;
+                    types.setattr(name, py.get_type::<PyAny>())?;
                 }
 
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -356,14 +353,14 @@ mod tests {
                 )?;
                 let wrapper = inspect.call_method1(
                     pyo3::intern!(py, "getattr_static"),
-                    (py.get_type::<pyo3::types::PyAny>(), "__init__"),
+                    (py.get_type::<PyAny>(), "__init__"),
                 )?;
                 let class_method = inspect.call_method1(
                     pyo3::intern!(py, "getattr_static"),
-                    (py.get_type::<pyo3::types::PyDict>(), "fromkeys"),
+                    (py.get_type::<PyDict>(), "fromkeys"),
                 )?;
                 let results = [&method, &wrapper, &class_method]
-                    .map(|descriptor| is_builtin_method_descriptor(py, descriptor).unwrap());
+                    .map(|descriptor| is_builtin_method_descriptor(py, descriptor));
 
                 assert!(
                     results.into_iter().all(std::convert::identity),
@@ -377,16 +374,14 @@ mod tests {
 
     #[test]
     fn type_like_classification_ignores_mutated_types_sentinels() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
-                crate::runtime_sentinels::prime(py)?;
+                runtime_sentinels::prime(py)?;
                 let types = py.import(pyo3::intern!(py, "types"))?;
                 let _restore = ["GenericAlias", "UnionType"]
                     .iter()
-                    .map(|name| {
-                        crate::runtime_sentinels::TestAttributeRestore::new(py, &types, name)
-                    })
+                    .map(|name| runtime_sentinels::TestAttributeRestore::new(py, &types, name))
                     .collect::<PyResult<Vec<_>>>()?;
                 let generic_type = types.getattr("GenericAlias").ok().map(Bound::unbind);
                 let union_type = types.getattr("UnionType").ok().map(Bound::unbind);
@@ -408,7 +403,7 @@ mod tests {
                     types.setattr("UnionType", &poison)?;
                 }
 
-                let classified: PyResult<_> = crate::runtime_sentinels::with_restored(py, || {
+                let classified: PyResult<_> = runtime_sentinels::with_restored(py, || {
                     Ok((
                         generic
                             .as_ref()

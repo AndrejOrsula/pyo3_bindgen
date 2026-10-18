@@ -137,7 +137,7 @@ pub(crate) fn conflicts_with_root_trait_method(name: &Ident) -> bool {
     RESERVED_ROOT_TRAIT_METHODS.contains(&name.as_py())
 }
 
-/// Convert a Python enum member into the canonical UpperCamelCase Rust variant.
+/// Convert a Python enum member into the canonical `UpperCamelCase` Rust variant.
 ///
 /// Python identifiers are Unicode (PEP 3131) and so are Rust's, so the word
 /// characters kept here are the Unicode-alphanumeric ones -- the same class

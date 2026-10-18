@@ -58,7 +58,7 @@ fn execute_fixture(source: &str, module_name: &str) {
         |py| {
             let source = CString::new(source).expect("fixture source has no NUL");
             let module_name = CString::new(module_name).expect("fixture name has no NUL");
-            pyo3::types::PyModule::from_code(
+            PyModule::from_code(
                 py,
                 source.as_c_str(),
                 module_name.as_c_str(),

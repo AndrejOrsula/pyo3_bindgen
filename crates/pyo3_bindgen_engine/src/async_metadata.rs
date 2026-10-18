@@ -5,8 +5,10 @@ use serde::{
     Serialize,
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 pub(crate) const SCHEMA_HASH_ALGORITHM: &str = "pyo3_bindgen.schema_ir.serde_json";
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
@@ -46,43 +48,25 @@ impl AsyncMetadata {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum AsyncMetadataError {
+    #[error("async metadata exceeds 64 MiB")]
     TooManyBytes,
+    #[error("async metadata exceeds JSON depth 64")]
     JsonTooDeep,
+    #[error("async metadata is not valid closed JSON")]
     InvalidJson,
+    #[error("async metadata records are invalid or unsorted")]
     InvalidMetadata,
+    #[error("async metadata schema identity does not match the supplied SchemaIr")]
     SchemaMismatch,
+    #[error("SchemaIr has invalid async callable/getter ownership")]
     InvalidSchema,
+    #[error("async metadata exceeds 100,000 callable records")]
     TooManyRecords,
+    #[error("SchemaIr exceeds the 256-level module depth limit")]
     ModuleTooDeep,
 }
-
-impl fmt::Display for AsyncMetadataError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyBytes => formatter.write_str("async metadata exceeds 64 MiB"),
-            Self::JsonTooDeep => formatter.write_str("async metadata exceeds JSON depth 64"),
-            Self::InvalidJson => formatter.write_str("async metadata is not valid closed JSON"),
-            Self::InvalidMetadata => {
-                formatter.write_str("async metadata records are invalid or unsorted")
-            }
-            Self::SchemaMismatch => formatter
-                .write_str("async metadata schema identity does not match the supplied SchemaIr"),
-            Self::InvalidSchema => {
-                formatter.write_str("SchemaIr has invalid async callable/getter ownership")
-            }
-            Self::TooManyRecords => {
-                formatter.write_str("async metadata exceeds 100,000 callable records")
-            }
-            Self::ModuleTooDeep => {
-                formatter.write_str("SchemaIr exceeds the 256-level module depth limit")
-            }
-        }
-    }
-}
-
-impl std::error::Error for AsyncMetadataError {}
 
 /// Parse `extensions["pyo3_bindgen.async"]` and associate it with the exact compact
 /// serialization of `schema`. Absence is owned by the caller.
@@ -351,8 +335,8 @@ enum Json {
     Bool,
     Unsigned(u64),
     String(String),
-    Array(Vec<Json>),
-    Object(BTreeMap<String, Json>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 
 struct JsonSeed {

@@ -52,6 +52,10 @@ impl ProducerAssessment {
 
     /// Supply claims from a capture whose shape and schema association were checked.
     /// The digest is the unprefixed lowercase SHA-256 of the canonical captured schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the digest is not 64 lowercase hexadecimal digits.
     pub fn recognized(
         source_complete: bool,
         representation_complete: bool,
@@ -100,17 +104,20 @@ pub struct SelectionOutputOptions {
 
 impl SelectionOutputOptions {
     /// Include bounded analysis bytes in the same generated bundle.
+    #[must_use]
     pub fn with_analysis(mut self, options: AnalysisOutputOptions) -> Self {
         self.analysis = Some(options);
         self
     }
     /// Enforce this precision policy even without analysis output.
     /// This explicit policy takes precedence over one inside analysis options.
+    #[must_use]
     pub fn with_precision(mut self, policy: PrecisionPolicy) -> Self {
         self.precision = Some(policy);
         self
     }
     /// Carry advisory producer facts without changing graph completeness or generation policy.
+    #[must_use]
     pub fn with_producer(mut self, assessment: ProducerAssessment) -> Self {
         self.producer = assessment;
         self

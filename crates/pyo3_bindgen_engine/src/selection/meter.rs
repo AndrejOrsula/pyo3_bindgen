@@ -36,8 +36,10 @@ impl SelectionResourceError {
             Self::Other(error) => PyBindgenError::CodegenError(error),
         }
     }
+}
 
-    fn from_generation(error: PyBindgenError) -> Self {
+impl From<PyBindgenError> for SelectionResourceError {
+    fn from(error: PyBindgenError) -> Self {
         match error {
             PyBindgenError::ResourceLimitExceeded(error) => Self::Limit(error),
             PyBindgenError::ResourceMeasurementUnavailable(error) => {
@@ -85,7 +87,6 @@ impl<'a> SelectionMeter<'a> {
     }
 
     /// Number of derived model nodes charged so far.
-    #[allow(dead_code)]
     pub(crate) const fn nodes(&self) -> usize {
         self.nodes
     }
@@ -98,7 +99,7 @@ impl<'a> SelectionMeter<'a> {
         if let Some(tracker) = self.tracker {
             tracker
                 .check_whole_resource(ResourceKind::ModelNodes, self.phase, next as u128)
-                .map_err(SelectionResourceError::from_generation)?;
+                .map_err(SelectionResourceError::from)?;
         }
         self.nodes = next;
         Ok(())
@@ -129,10 +130,10 @@ impl<'a> SelectionMeter<'a> {
         };
         tracker
             .checkpoint_wall(self.phase)
-            .map_err(SelectionResourceError::from_generation)?;
+            .map_err(SelectionResourceError::from)?;
         tracker
             .checkpoint_peak_rss_delta(self.phase)
-            .map_err(SelectionResourceError::from_generation)
+            .map_err(SelectionResourceError::from)
     }
 
     /// Entry checkpoint for a metered selection operation.

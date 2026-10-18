@@ -350,7 +350,7 @@ pub(crate) fn emit(
     let emitted = NormalizedPlan::build(
         normalized.graph(),
         normalized.config(),
-        live_import_prefixes.clone(),
+        live_import_prefixes,
     )
     .and_then(|plan| {
         if let Some(request) = &policy.selection {
@@ -456,16 +456,14 @@ fn emit_plan_with_selection(
             policy.generation_options(),
         )
         .with_overload_groups(policy.overload_groups())
-        .with_builder_names(if policy.generation_options().call_builders() {
-            Some(crate::syntax::class::BuilderNames::build(
+        .with_builder_names(policy.generation_options().call_builders().then(|| {
+            crate::syntax::class::BuilderNames::build(
                 cfg,
                 plan.all_classes(),
                 plan.import_mode(),
                 Some(graph.annotations()),
-            )?)
-        } else {
-            None
-        });
+            )
+        }));
         graph
             .modules()
             .iter()
@@ -505,14 +503,10 @@ fn emit_plan_with_selection(
         generation_diagnostics,
         &generation_stats,
     )?;
-    let overload_decisions = if policy.generation_options().overloads() {
-        Some(overload_analysis_decisions(
-            &generation_stats.signatures,
-            graph.annotations(),
-        ))
-    } else {
-        None
-    };
+    let overload_decisions = policy
+        .generation_options()
+        .overloads()
+        .then(|| overload_analysis_decisions(&generation_stats.signatures, graph.annotations()));
     let enum_mappings = (policy.generation_options().flag_enum_values()
         || policy.generation_options().open_enum_values())
     .then(|| generation_stats.enum_mappings.clone());
@@ -710,10 +704,7 @@ fn report_for_tokens(
     }
     diagnostics.append(&mut generation_diagnostics);
     diagnostics.extend(graph.diagnostics().iter().cloned());
-    let diagnostics = diagnostics
-        .into_iter()
-        .map(GenerationDiagnostic::from)
-        .collect::<Vec<_>>();
+    let diagnostics = diagnostics.into_iter().map(GenerationDiagnostic::from);
     // Recursive submodule parsing stores facts on each owning module, while dependency facts
     // are generation-global. Normalize only these additive facts by full origin so report order
     // is independent of tree depth; preserve every pre-existing diagnostic's relative order.
@@ -827,7 +818,7 @@ mod tests {
                             directory,
                         });
                     }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -876,7 +867,7 @@ mod tests {
             Self { child: Some(child) }
         }
 
-        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             self.child
                 .as_mut()
                 .expect("live-emission child ownership must be present")
@@ -968,8 +959,7 @@ mod tests {
                 Ok(None) => {
                     let cleanup = child.kill_and_wait();
                     panic!(
-                        "live-emission child exceeded {:?}; cleanup: {cleanup:?}",
-                        LIVE_EMISSION_CHILD_TIMEOUT
+                        "live-emission child exceeded {LIVE_EMISSION_CHILD_TIMEOUT:?}; cleanup: {cleanup:?}"
                     );
                 }
                 Err(error) => {

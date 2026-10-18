@@ -45,13 +45,29 @@ impl Error for WalletError {
 }
 
 pub trait WalletAccount {
+    /// # Errors
+    ///
+    /// Returns a Python error if reading the owner fails.
     fn owner(&self, py: Python<'_>) -> Result<String, WalletError>;
+    /// # Errors
+    ///
+    /// Returns a Python error if reading the balance fails.
     fn balance(&self, py: Python<'_>) -> Result<i64, WalletError>;
+    /// # Errors
+    ///
+    /// Returns `InvalidAmount` for non-positive amounts or a Python error if depositing fails.
     fn deposit(&self, py: Python<'_>, amount: i64) -> Result<i64, WalletError>;
+    /// # Errors
+    ///
+    /// Returns `InvalidAmount` for non-positive amounts or a Python error if withdrawing fails.
     fn withdraw(&self, py: Python<'_>, amount: i64) -> Result<i64, WalletError>;
 }
 
 impl Wallet {
+    /// # Errors
+    ///
+    /// Returns `EmptyOwner` for a blank owner or a Python error if constructing the wrapped wallet
+    /// or validating its owner fails.
     pub fn new(py: Python<'_>, owner: &str) -> Result<Self, WalletError> {
         let owner = owner.trim();
         if owner.is_empty() {
@@ -66,6 +82,10 @@ impl Wallet {
             .and_then(|inner| Self::from_inner(py, inner, "construction"))
     }
 
+    /// # Errors
+    ///
+    /// Returns a Python error if the object is not a compatible wallet or its owner cannot be
+    /// validated; returns `EmptyOwner` if the owner is blank.
     pub fn from_py_any(py: Python<'_>, object: Bound<'_, PyAny>) -> Result<Self, WalletError> {
         typed_wrapper::Wallet::from_py_any(object)
             .map_err(|source| WalletError::Python {
@@ -89,6 +109,10 @@ impl Wallet {
         Ok(Self { inner })
     }
 
+    /// # Errors
+    ///
+    /// Returns `InvalidAmount` for non-positive amounts or a Python error if the composition or
+    /// returned wallet validation fails.
     pub fn deposit_and_return(
         wallet: &Self,
         py: Python<'_>,
@@ -178,9 +202,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .into_pyobject(py)
             .expect("convert integer")
             .into_any();
-        let error = match Wallet::from_py_any(py, wrong_type) {
-            Ok(_) => panic!("expected wrong Python type to be rejected"),
-            Err(error) => error,
+        let Err(error) = Wallet::from_py_any(py, wrong_type) else {
+            panic!("expected wrong Python type to be rejected")
         };
         match &error {
             WalletError::Python { operation, source } => {

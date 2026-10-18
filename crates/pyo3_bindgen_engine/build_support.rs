@@ -23,13 +23,9 @@ fn parse_version_value(line: &str) -> Option<&str> {
     let requirement = &line[version_start..version_start + version_end];
     let version = requirement.strip_prefix('=')?;
     let mut components = version.split('.');
-    if components.clone().count() == 3
+    (components.clone().count() == 3
         && components.all(|component| {
             !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    {
-        Some(version)
-    } else {
-        None
-    }
+        }))
+    .then_some(version)
 }

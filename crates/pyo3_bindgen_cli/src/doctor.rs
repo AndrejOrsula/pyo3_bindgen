@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    fmt,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -69,19 +70,32 @@ struct EncodedString {
     lossy: bool,
 }
 
-impl EncodedString {
-    fn new(value: &OsStr) -> Self {
+impl From<&OsStr> for EncodedString {
+    fn from(value: &OsStr) -> Self {
         Self {
             value: value.to_string_lossy().into_owned(),
             lossy: value.to_str().is_none(),
         }
     }
+}
 
-    fn from_bytes(value: &[u8]) -> Self {
+impl From<&[u8]> for EncodedString {
+    fn from(value: &[u8]) -> Self {
         Self {
             value: String::from_utf8_lossy(value).into_owned(),
             lossy: std::str::from_utf8(value).is_err(),
         }
+    }
+}
+
+impl fmt::Display for EncodedString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{:?}{}",
+            self.value,
+            if self.lossy { " (lossy)" } else { "" }
+        )
     }
 }
 
@@ -211,7 +225,7 @@ fn path_candidate(name: &'static str) -> PathCandidate {
             } else {
                 std::env::current_dir().ok()?.join(path)
             };
-            Some(EncodedString::new(absolute.as_os_str()))
+            Some(EncodedString::from(absolute.as_os_str()))
         })
     });
     PathCandidate { name, path }
@@ -260,7 +274,7 @@ fn inspect(args: &DoctorArgs) -> DoctorDocument {
         .map(|name| {
             (
                 name,
-                std::env::var_os(name).map(|value| EncodedString::new(&value)),
+                std::env::var_os(name).map(|value| EncodedString::from(value.as_os_str())),
             )
         })
         .collect();
@@ -398,13 +412,13 @@ fn human(document: &DoctorDocument) -> String {
         "Build interpreter path: {:?}",
         document.build.python.executable
     )
-    .unwrap();
+    .expect("writing to a String cannot fail");
     writeln!(
         &mut text,
         "Target Python ABI: {}",
         document.build.python.target_abi
     )
-    .unwrap();
+    .expect("writing to a String cannot fail");
     writeln!(
         &mut text,
         "Linked Python already initialized: {}",
@@ -417,14 +431,14 @@ fn human(document: &DoctorDocument) -> String {
                 "false"
             })
     )
-    .unwrap();
+    .expect("writing to a String cannot fail");
     for (name, value) in &document.environment {
         writeln!(
             &mut text,
             "Environment {name}: {}",
             render_encoded(value.as_ref())
         )
-        .unwrap();
+        .expect("writing to a String cannot fail");
     }
     for candidate in &document.path_python {
         writeln!(
@@ -433,27 +447,28 @@ fn human(document: &DoctorDocument) -> String {
             candidate.name,
             render_encoded(candidate.path.as_ref())
         )
-        .unwrap();
+        .expect("writing to a String cannot fail");
     }
     writeln!(
         &mut text,
         "Python inspection: {}",
         document.inspection.status
     )
-    .unwrap();
+    .expect("writing to a String cannot fail");
     if let Some(runtime) = &document.inspection.runtime {
         writeln!(
             &mut text,
             "Initialized Python: {} {}",
             runtime.implementation, runtime.version
         )
-        .unwrap();
+        .expect("writing to a String cannot fail");
         for (name, value) in [
             ("executable", &runtime.executable),
             ("prefix", &runtime.prefix),
             ("base_prefix", &runtime.base_prefix),
         ] {
-            writeln!(&mut text, "Runtime {name}: {}", render_encoded(Some(value))).unwrap();
+            writeln!(&mut text, "Runtime {name}: {}", render_encoded(Some(value)))
+                .expect("writing to a String cannot fail");
         }
         for path in &runtime.sys_path {
             writeln!(
@@ -461,35 +476,28 @@ fn human(document: &DoctorDocument) -> String {
                 "Runtime sys.path: {}",
                 render_encoded(Some(path))
             )
-            .unwrap();
+            .expect("writing to a String cannot fail");
         }
     }
     for module in &document.inspection.modules {
-        writeln!(&mut text, "Module {:?}: {}", module.name, module.status).unwrap();
+        writeln!(&mut text, "Module {:?}: {}", module.name, module.status)
+            .expect("writing to a String cannot fail");
     }
     for (name, capture) in [
         ("stdout", &document.inspection.stdout),
         ("stderr", &document.inspection.stderr),
     ] {
         if let Some(capture) = capture.as_ref().filter(|capture| !capture.value.is_empty()) {
-            writeln!(&mut text, "Probe {name}: {}", render_encoded(Some(capture))).unwrap();
+            writeln!(&mut text, "Probe {name}: {}", render_encoded(Some(capture)))
+                .expect("writing to a String cannot fail");
         }
     }
-    writeln!(&mut text, "Status: {}", document.status).unwrap();
+    writeln!(&mut text, "Status: {}", document.status).expect("writing to a String cannot fail");
     text
 }
 
 fn render_encoded(value: Option<&EncodedString>) -> String {
-    value.map_or_else(
-        || "unavailable".to_owned(),
-        |value| {
-            format!(
-                "{:?}{}",
-                value.value,
-                if value.lossy { " (lossy)" } else { "" }
-            )
-        },
-    )
+    value.map_or_else(|| "unavailable".to_owned(), ToString::to_string)
 }
 
 /// Process-only doctor dispatch; generation argument types remain unchanged.

@@ -4,6 +4,7 @@ use pyo3_bindgen_engine::{
     capture::{CaptureLossReason, CaptureOptions},
 };
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 fn runtime_overload_provider_available() -> pyo3::PyResult<bool> {
     pyo3::Python::initialize();
@@ -38,7 +39,7 @@ fn config() -> Config {
 }
 
 fn source() -> &'static str {
-    r#"
+    "
 from typing import overload
 
 @overload
@@ -74,7 +75,7 @@ class Box:
     @classmethod
     def build(cls, value):
         return value
-"#
+"
 }
 
 fn capture(
@@ -256,9 +257,11 @@ fn enabling_overloads_after_registration_fails_until_reset_off() {
 fn unrepresentable_live_overload_group_keeps_a_capture_loss() {
     let mut source = String::from("from typing import overload\n");
     for index in 0..65 {
-        source.push_str(&format!(
-            "@overload\ndef many(value: int, marker_{index}: int = 0) -> int: ...\n"
-        ));
+        writeln!(
+            source,
+            "@overload\ndef many(value: int, marker_{index}: int = 0) -> int: ..."
+        )
+        .unwrap();
     }
     source.push_str("def many(value, marker=0): return value\n");
     let partial = Codegen::new(config())
@@ -363,7 +366,6 @@ if hasattr(_typing, "get_overloads"):
 
 #[test]
 fn runtime_builtin_overload_spelling_survives_a_same_module_type_shadow_on_replay() {
-    let provider_available = runtime_overload_provider_available().unwrap();
     fn source(annotation: &str) -> String {
         format!(
             r#"
@@ -401,6 +403,8 @@ if _get_overloads is not None:
 "#
         )
     }
+
+    let provider_available = runtime_overload_provider_available().unwrap();
 
     let capture_source = |annotation: &str| {
         Codegen::new(config())

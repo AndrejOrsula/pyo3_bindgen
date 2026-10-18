@@ -101,7 +101,7 @@ pub struct Config {
     ///
     /// Only applies to the live-introspection path; the external-IR path emits exactly
     /// the members present in the supplied schema.
-    #[builder(default = DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES.iter().map(|&s| s.to_string()).collect())]
+    #[builder(default = DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES.iter().map(|&s| s.to_owned()).collect())]
     pub blocklist_names: Vec<String>,
     /// Flag that determines whether private attributes are considered while parsing the Python code.
     ///
@@ -192,7 +192,7 @@ impl Config {
         &self,
         attr_name: &Ident,
         attr_module: &Path,
-        _attr_type: &pyo3::Bound<pyo3::types::PyType>,
+        _attr_type: &pyo3::Bound<'_, pyo3::types::PyType>,
     ) -> bool {
         self.is_name_allowed(attr_name) && self.is_module_allowed(attr_module)
     }

@@ -1,5 +1,5 @@
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, selection::SelectionOptions};
-use std::{fs, process::Command};
+use std::{fmt::Write as _, fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -71,10 +71,10 @@ fn accessor_types_follow_each_declaring_class_in_full_and_selected_surfaces() {
             .expect("write generated variant");
     }
 
-    let modules = variants
-        .iter()
-        .map(|(name, _)| format!("#[path = \"{name}.rs\"] mod {name};\n"))
-        .collect::<String>();
+    let mut modules = String::new();
+    for (name, _) in &variants {
+        writeln!(modules, "#[path = \"{name}.rs\"] mod {name};").unwrap();
+    }
     let consumer = format!(
         r#"
 use pyo3::{{Python, types::PyAnyMethods}};

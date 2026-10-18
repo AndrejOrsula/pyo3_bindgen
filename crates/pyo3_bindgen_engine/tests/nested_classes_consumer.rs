@@ -349,7 +349,7 @@ fn generated_diff(expected: &str, actual: &str, context: &str) -> Option<String>
         .chars()
         .zip(actual.chars())
         .position(|(left, right)| left != right)
-        .unwrap_or(expected.len().min(actual.len()));
+        .unwrap_or_else(|| expected.len().min(actual.len()));
     let start = mismatch.saturating_sub(160);
     let end = mismatch + 320;
     Some(format!(
@@ -736,7 +736,7 @@ fn companion_namespace_is_allocated_after_ordinary_names() {
 
 #[test]
 fn function_local_class_alias_is_omitted_and_capture_reports_loss() {
-    let source = r#"
+    let source = "
 def make_local():
     class Local:
         def read(self) -> int:
@@ -744,7 +744,7 @@ def make_local():
     return Local
 
 LocalAlias = make_local()
-"#;
+";
     let generated = artifact(
         Codegen::new(config())
             .with_generation_options(options())

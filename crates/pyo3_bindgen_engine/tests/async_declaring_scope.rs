@@ -2,6 +2,7 @@ use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, capture::CaptureOptions,
 };
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::{fs, process::Command, time::Duration};
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -10,7 +11,7 @@ mod bounded_consumer;
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
 
-const BASE: &str = r#"
+const BASE: &str = "
 from __future__ import annotations
 class TokenA: pass
 class_seen = []
@@ -22,13 +23,13 @@ class Base:
     async def class_fetch(cls) -> TokenA:
         class_seen.append(cls.__name__)
         return TokenA()
-"#;
-const DERIVED: &str = r#"
+";
+const DERIVED: &str = "
 from __future__ import annotations
 from async_alias_base_7e21 import Base
 class TokenA: pass
 class Derived(Base): pass
-"#;
+";
 const BASE_NAME: &str = "async_alias_base_7e21";
 const DERIVED_NAME: &str = "async_alias_derived_7e21";
 
@@ -269,9 +270,11 @@ fn inherited_async_declaring_type_runs_selected_unselected_and_replay_consumers(
 fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
     let mut generated = String::new();
     for (namespace, source) in generated_sources {
-        generated.push_str(&format!(
-            "pub mod {namespace} {{ pub mod arbitrary_outer {{\n{source}\n}} }}\n"
-        ));
+        writeln!(
+            generated,
+            "pub mod {namespace} {{ pub mod arbitrary_outer {{\n{source}\n}} }}"
+        )
+        .unwrap();
     }
     let source = RUNTIME_CONSUMER_SOURCE.replace("/* GENERATED MODULES */", &generated);
     let mut directory = bounded_consumer::OwnedTempDir::allocate("async_declaring_scope")
@@ -312,7 +315,7 @@ fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
     );
 }
 
-const RUNTIME_CONSUMER_SOURCE: &str = r###"
+const RUNTIME_CONSUMER_SOURCE: &str = r##"
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods as _;
 use std::ffi::CString;
@@ -471,4 +474,4 @@ fn inherited_async_result_uses_declaring_python_type() -> PyResult<()> {
         Ok(())
     })
 }
-"###;
+"##;

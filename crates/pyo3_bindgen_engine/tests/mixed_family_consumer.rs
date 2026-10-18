@@ -29,7 +29,7 @@ const ROOTS: [&str; 9] = [
     "mixed_family_runtime.literal_only",
 ];
 
-const OWNER: &str = r#"
+const OWNER: &str = "
 import enum as _enum
 
 class Mode(_enum.IntFlag):
@@ -48,7 +48,7 @@ class Signed(_enum.Enum):
             item._name_ = None
             item._value_ = value
             return item
-"#;
+";
 
 const RUNTIME: &str = r#"
 from typing import Dict, Literal, Set

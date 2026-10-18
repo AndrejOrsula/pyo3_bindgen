@@ -45,6 +45,16 @@ pub(crate) enum CallableKind {
     Closure,
 }
 
+impl CallableKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Closure => "closure",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct CallableKey {
     pub(crate) path: String,
@@ -112,7 +122,7 @@ pub(crate) enum AnnotationObservation {
         form: AnnotationForm,
         /// Only text already available without calling arbitrary Python formatting.
         spelling: Option<String>,
-        /// Canonical static NumPy spelling retained only for observed lowering.
+        /// Canonical static `NumPy` spelling retained only for observed lowering.
         #[serde(skip)]
         typed_numpy_spelling: Option<String>,
         /// Canonical literal/union spelling retained only for observed lowering.
@@ -146,17 +156,14 @@ pub(crate) enum PropertyAccessor {
 ///
 /// Missing facts are represented by the surrounding `Option`; `Unproven` means
 /// inspection found a signature but could not authorize its globals as a namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum RetainedAnnotationScope {
+    #[default]
     Unproven,
     Module(crate::planning::Path),
 }
 
 impl RetainedAnnotationScope {
-    fn from_scope(scope: Option<crate::planning::Path>) -> Self {
-        scope.map_or(Self::Unproven, Self::Module)
-    }
-
     pub(crate) fn module(&self) -> Option<&crate::planning::Path> {
         match self {
             Self::Unproven => None,
@@ -168,6 +175,12 @@ impl RetainedAnnotationScope {
         self.module()
             .cloned()
             .unwrap_or_else(|| crate::planning::Path::from_py("builtins"))
+    }
+}
+
+impl From<Option<crate::planning::Path>> for RetainedAnnotationScope {
+    fn from(scope: Option<crate::planning::Path>) -> Self {
+        scope.map_or(Self::Unproven, Self::Module)
     }
 }
 
@@ -389,7 +402,7 @@ pub(crate) struct AnnotationFacts {
     selection_overload_groups: Vec<crate::overload::ResolvedOverloadGroup>,
     #[serde(skip)]
     pub(crate) retain_ir_selection: bool,
-    /// Whether live parsing may retain exact static NumPy generic arguments.
+    /// Whether live parsing may retain exact static `NumPy` generic arguments.
     #[serde(skip)]
     typed_numpy_normalization: bool,
     /// Whether live parsing may retain bounded literal/union facts.
@@ -429,7 +442,7 @@ pub(crate) struct AnnotationFacts {
     type_declarations: BTreeMap<String, TypeDeclaration>,
 }
 
-/// Opt-in operation-identity projection for normalized NumPy annotation metadata.
+/// Opt-in operation-identity projection for normalized `NumPy` annotation metadata.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct TypedNumpyIdentityFact {
     path: String,
@@ -450,7 +463,7 @@ pub(crate) struct LiteralUnionIdentityFact {
 fn serialize_callables<S: serde::Serializer>(
     values: &BTreeMap<CallableKey, CallableObservations>,
     serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
+) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(values.iter())
 }
 
@@ -539,7 +552,6 @@ impl AnnotationFacts {
 
     pub(crate) fn async_source_spelling(observation: &AnnotationObservation) -> Option<String> {
         match observation {
-            AnnotationObservation::Absent => None,
             AnnotationObservation::Declared {
                 form: AnnotationForm::NoneValue,
                 ..
@@ -549,6 +561,7 @@ impl AnnotationFacts {
                 ..
             } => Some(spelling.clone()),
             AnnotationObservation::Declared { .. }
+            | AnnotationObservation::Absent
             | AnnotationObservation::Inferred
             | AnnotationObservation::Unreadable
             | AnnotationObservation::Uninspected(_) => None,
@@ -588,11 +601,7 @@ impl AnnotationFacts {
 
         let mut facts = Vec::new();
         for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
-            let kind = match key.kind {
-                CallableKind::Function => "function",
-                CallableKind::Method => "method",
-                CallableKind::Closure => "closure",
-            };
+            let kind = key.kind.as_str();
             for (index, parameter) in callable.parameters.iter().enumerate() {
                 push(
                     &mut facts,
@@ -609,11 +618,7 @@ impl AnnotationFacts {
             );
         }
         for ((key, ordinal), callable) in &self.overload_callables {
-            let kind = match key.kind {
-                CallableKind::Function => "function",
-                CallableKind::Method => "method",
-                CallableKind::Closure => "closure",
-            };
+            let kind = key.kind.as_str();
             for (index, parameter) in callable.observations.parameters.iter().enumerate() {
                 push(
                     &mut facts,
@@ -674,11 +679,7 @@ impl AnnotationFacts {
 
         let mut facts = Vec::new();
         for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
-            let kind = match key.kind {
-                CallableKind::Function => "function",
-                CallableKind::Method => "method",
-                CallableKind::Closure => "closure",
-            };
+            let kind = key.kind.as_str();
             for (index, parameter) in callable.parameters.iter().enumerate() {
                 push(
                     &mut facts,
@@ -695,11 +696,7 @@ impl AnnotationFacts {
             );
         }
         for ((key, ordinal), callable) in &self.overload_callables {
-            let kind = match key.kind {
-                CallableKind::Function => "function",
-                CallableKind::Method => "method",
-                CallableKind::Closure => "closure",
-            };
+            let kind = key.kind.as_str();
             for (index, parameter) in callable.observations.parameters.iter().enumerate() {
                 push(
                     &mut facts,
@@ -1180,7 +1177,7 @@ impl AnnotationFacts {
         owner: Option<crate::planning::Path>,
     ) {
         self.callable_annotation_scopes
-            .insert(path.clone(), RetainedAnnotationScope::from_scope(scope));
+            .insert(path.clone(), scope.into());
         self.callable_annotation_owners.insert(path, owner);
     }
 
@@ -1203,7 +1200,7 @@ impl AnnotationFacts {
     ) {
         let key = (path, accessor);
         self.property_annotation_scopes
-            .insert(key.clone(), RetainedAnnotationScope::from_scope(scope));
+            .insert(key.clone(), scope.into());
         self.property_annotation_owners.insert(key, owner);
     }
 
@@ -1534,8 +1531,7 @@ impl AnnotationFacts {
         path: String,
         module: Option<crate::planning::Path>,
     ) {
-        self.class_field_modules
-            .insert(path, RetainedAnnotationScope::from_scope(module));
+        self.class_field_modules.insert(path, module.into());
     }
 
     pub(crate) fn class_field_module(&self, path: &str) -> Option<&RetainedAnnotationScope> {
@@ -1598,24 +1594,6 @@ impl AnnotationFacts {
     /// Recovery changes the bound class name without rewriting legacy member paths.
     /// Key its observations by the new owner while retaining each acquired source path.
     pub(crate) fn recover_class(&mut self, source: &mut Self, original: &str, target: &str) {
-        self.transfer_live_class_evidence(source, original, target);
-        let prefix = format!("{original}.");
-        let callables = source
-            .callables
-            .keys()
-            .filter(|key| key.path.starts_with(&prefix))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in callables {
-            if let Some(observations) = source.callables.remove(&key) {
-                let path = format!("{target}{}", &key.path[original.len()..]);
-                let target_key = CallableKey {
-                    path,
-                    kind: key.kind,
-                };
-                self.callables.insert(target_key, observations);
-            }
-        }
         fn transfer<T>(
             source: &mut BTreeMap<String, T>,
             destination: &mut BTreeMap<String, T>,
@@ -1632,6 +1610,24 @@ impl AnnotationFacts {
                 if let Some(value) = source.remove(&path) {
                     destination.insert(format!("{target}{}", &path[original.len()..]), value);
                 }
+            }
+        }
+        self.transfer_live_class_evidence(source, original, target);
+        let prefix = format!("{original}.");
+        let callables = source
+            .callables
+            .keys()
+            .filter(|key| key.path.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in callables {
+            if let Some(observations) = source.callables.remove(&key) {
+                let path = format!("{target}{}", &key.path[original.len()..]);
+                let target_key = CallableKey {
+                    path,
+                    kind: key.kind,
+                };
+                self.callables.insert(target_key, observations);
             }
         }
         transfer(

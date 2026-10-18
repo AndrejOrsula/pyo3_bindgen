@@ -4,7 +4,6 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
-    rc::Rc,
 };
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -188,37 +187,34 @@ enum Json {
     Bool(bool),
     Number(u64),
     String(String),
-    Array(Vec<Json>),
-    Object(BTreeMap<String, Json>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 
-struct JsonSeed {
+struct JsonSeed<'a> {
     depth: usize,
     groups_depth: usize,
     string_limit: usize,
-    signatures: Rc<Cell<usize>>,
+    signatures: &'a Cell<usize>,
 }
 
-impl JsonSeed {
-    fn new(groups_depth: usize) -> Self {
+impl<'a> JsonSeed<'a> {
+    fn new(groups_depth: usize, signatures: &'a Cell<usize>) -> Self {
         Self {
             depth: 0,
             groups_depth,
             string_limit: MAX_ANNOTATION_BYTES,
-            signatures: Rc::new(Cell::new(0)),
+            signatures,
         }
     }
 }
 
-impl<'de> DeserializeSeed<'de> for JsonSeed {
+impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
     type Value = Json;
 
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("overload JSON depth limit"));
-        }
-        struct JsonVisitor(JsonSeed);
-        impl<'de> Visitor<'de> for JsonVisitor {
+        struct JsonVisitor<'a>(JsonSeed<'a>);
+        impl<'de> Visitor<'de> for JsonVisitor<'_> {
             type Value = Json;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("bounded overload JSON")
@@ -263,7 +259,7 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
                     depth: self.0.depth + 1,
                     groups_depth: self.0.groups_depth,
                     string_limit: MAX_ANNOTATION_BYTES,
-                    signatures: self.0.signatures.clone(),
+                    signatures: self.0.signatures,
                 })? {
                     if values.len() == maximum {
                         return Err(serde::de::Error::custom("overload array limit"));
@@ -297,7 +293,7 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
                         depth: self.0.depth + 1,
                         groups_depth: self.0.groups_depth,
                         string_limit,
-                        signatures: self.0.signatures.clone(),
+                        signatures: self.0.signatures,
                     })?;
                     if values.insert(key.clone(), value).is_some() {
                         return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
@@ -305,6 +301,9 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
                 }
                 Ok(Json::Object(values))
             }
+        }
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom("overload JSON depth limit"));
         }
         deserializer.deserialize_any(JsonVisitor(self))
     }
@@ -396,27 +395,31 @@ impl OverloadMetadata {
             if signature.parameters().len() > MAX_PARAMETERS {
                 return Err(OverloadError::Limit("parameters per signature"));
             }
+            // Stub lowering spells kinds with the same serde names as overload JSON.
+            let parameters = signature
+                .parameters()
+                .iter()
+                .map(|parameter| {
+                    let kind = WireParameterKind::deserialize(
+                        serde::de::IntoDeserializer::into_deserializer(parameter.kind()),
+                    )
+                    .map_err(|error: serde::de::value::Error| {
+                        OverloadError::Json(error.to_string())
+                    })?;
+                    Ok((
+                        parameter.name(),
+                        kind,
+                        parameter.annotation(),
+                        parameter.has_default(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, OverloadError>>()?;
             validate_parameter_values(
                 group.path(),
                 index,
                 signature.return_type().len(),
                 signature.parameters().len(),
-                signature.parameters().iter().map(|parameter| {
-                    let kind = match parameter.kind() {
-                        "positional_only" => WireParameterKind::PositionalOnly,
-                        "positional_or_keyword" => WireParameterKind::PositionalOrKeyword,
-                        "var_positional" => WireParameterKind::VarPositional,
-                        "keyword_only" => WireParameterKind::KeywordOnly,
-                        "var_keyword" => WireParameterKind::VarKeyword,
-                        _ => unreachable!("stub lowering emits a known parameter kind"),
-                    };
-                    (
-                        parameter.name(),
-                        kind,
-                        parameter.annotation(),
-                        parameter.has_default(),
-                    )
-                }),
+                parameters.into_iter(),
             )?;
         }
         Ok(())
@@ -429,7 +432,8 @@ impl OverloadMetadata {
         }
 
         let mut deserializer = serde_json::Deserializer::from_str(input);
-        let parsed = JsonSeed::new(0)
+        let signatures = Cell::new(0);
+        let parsed = JsonSeed::new(0, &signatures)
             .deserialize(&mut deserializer)
             .map_err(|error| OverloadError::Json(error.to_string()))?;
         deserializer
@@ -531,7 +535,8 @@ impl OverloadMetadata {
             return Err(OverloadError::InputTooLarge);
         }
         let mut deserializer = serde_json::Deserializer::from_str(input);
-        let parsed = JsonSeed::new(1)
+        let signatures = Cell::new(0);
+        let parsed = JsonSeed::new(1, &signatures)
             .deserialize(&mut deserializer)
             .map_err(|error| OverloadError::Json(error.to_string()))?;
         deserializer
@@ -561,14 +566,15 @@ impl OverloadMetadata {
     pub(crate) fn union(&self, other: &Self) -> Result<Self, OverloadError> {
         let mut groups = BTreeMap::<String, OverloadGroup>::new();
         for group in self.groups.iter().chain(&other.groups) {
-            match groups.get_mut(&group.path) {
-                Some(previous) => {
+            match groups.entry(group.path.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let previous = entry.get_mut();
                     if previous.signatures != group.signatures || previous.kind != group.kind {
                         return Err(OverloadError::ConflictingSources(group.path.clone()));
                     }
                 }
-                None => {
-                    groups.insert(group.path.clone(), group.clone());
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(group.clone());
                 }
             }
         }

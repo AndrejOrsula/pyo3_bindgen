@@ -35,9 +35,8 @@ pub(super) enum PyEnumKind {
     IntFlag,
 }
 
-impl PyEnumKind {
-    /// Map a generic [`crate::schema::EnumKindIr`] to the internal kind.
-    fn from_ir(kind: crate::schema::EnumKindIr) -> Self {
+impl From<crate::schema::EnumKindIr> for PyEnumKind {
+    fn from(kind: crate::schema::EnumKindIr) -> Self {
         use crate::schema::EnumKindIr;
         match kind {
             EnumKindIr::Enum => Self::Enum,
@@ -80,7 +79,6 @@ impl PyEnum {
     /// This is a read-only view of the already captured IR fact.  It deliberately performs no
     /// Python access and has no effect on live enum acquisition (which always leaves the fact
     /// disabled).
-    #[allow(dead_code)]
     pub(crate) const fn is_string_backed(&self) -> bool {
         self.string_backed
     }
@@ -95,7 +93,7 @@ impl PyEnum {
     }
 
     pub(crate) fn classify_with_flag_values(
-        class: &pyo3::Bound<pyo3::types::PyType>,
+        class: &Bound<'_, pyo3::types::PyType>,
         flag_values_enabled: bool,
     ) -> Result<PyEnumParse> {
         let py = class.py();
@@ -129,7 +127,7 @@ impl PyEnum {
     /// that fits `u64`. Any introspection failure (an open/dynamic class whose
     /// `__members__` cannot be read or iterated) counts as "does not fit", so the caller
     /// keeps the owning-wrapper fallback rather than emitting a lossy mirror.
-    fn flag_member_bits_fit_u64(class: &pyo3::Bound<pyo3::types::PyType>) -> bool {
+    fn flag_member_bits_fit_u64(class: &Bound<'_, pyo3::types::PyType>) -> bool {
         let py = class.py();
         let Ok(members) = class
             .getattr(pyo3::intern!(py, "__members__"))
@@ -159,7 +157,7 @@ impl PyEnum {
         any_member
     }
 
-    pub(crate) fn is_open_integer_class(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<bool> {
+    pub(crate) fn is_open_integer_class(class: &Bound<'_, pyo3::types::PyType>) -> Result<bool> {
         let py = class.py();
         let enum_type = runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")?;
         if !class.is_subclass(enum_type.as_any())? {
@@ -180,7 +178,7 @@ impl PyEnum {
     }
 
     pub(crate) fn requested_live_values_family(
-        class: &pyo3::Bound<pyo3::types::PyType>,
+        class: &Bound<'_, pyo3::types::PyType>,
         options: &crate::GenerationOptions,
     ) -> Result<Option<crate::live_enum_values::RequestedFamily>> {
         if options.flag_enum_values() {
@@ -203,7 +201,7 @@ impl PyEnum {
 
     pub(crate) fn parse_with_values(
         cfg: &Config,
-        class: &pyo3::Bound<pyo3::types::PyType>,
+        class: &Bound<'_, pyo3::types::PyType>,
         name: Path,
         requested: Option<crate::live_enum_values::RequestedFamily>,
         remaining_members: &mut usize,
@@ -242,24 +240,23 @@ impl PyEnum {
         // Extract the raw (py_name, canonical_py_name, value_repr) triples, then run
         // the shared (pyo3-free) classification so the IR path stays byte-identical.
         let mut items = Vec::new();
-        let mut canonical_value_reprs: HashMap<
-            String,
-            (String, pyo3::Bound<'_, pyo3::types::PyAny>),
-        > = HashMap::default();
+        let mut canonical_value_reprs: HashMap<String, (String, Bound<'_, PyAny>)> =
+            HashMap::default();
         let mut live_members = Vec::new();
         for item in member_items.try_iter()? {
             let item = item?;
             let item = item
                 .cast_into::<pyo3::types::PyTuple>()
-                .map_err(pyo3::PyErr::from)?;
+                .map_err(PyErr::from)?;
             let py_name = item.get_item(0)?.extract::<String>()?;
             let member = item.get_item(1)?;
             let canonical_py_name = member
                 .getattr(pyo3::intern!(py, "name"))?
                 .extract::<String>()?;
-            let (value_repr, value) = match canonical_value_reprs.get(&canonical_py_name) {
-                Some((value_repr, value)) => (value_repr.clone(), value.clone()),
-                None => {
+            let (value_repr, value) =
+                if let Some((value_repr, value)) = canonical_value_reprs.get(&canonical_py_name) {
+                    (value_repr.clone(), value.clone())
+                } else {
                     let value = member.getattr(pyo3::intern!(py, "value"))?;
                     let value_repr = stable_live_value_repr(&value)?;
                     canonical_value_reprs.insert(
@@ -267,8 +264,7 @@ impl PyEnum {
                         (value_repr.clone(), value.clone()),
                     );
                     (value_repr, value)
-                }
-            };
+                };
             live_members.push(crate::live_enum_values::LiveEnumMember {
                 name: py_name.clone(),
                 member: member.clone().into_any(),
@@ -331,7 +327,7 @@ impl PyEnum {
     /// this constructor then emits the documented plain-mirror lowering.
     pub(crate) fn from_ir(cfg: &Config, ir: &crate::schema::EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
-        let kind = PyEnumKind::from_ir(ir.kind);
+        let kind = ir.kind.into();
 
         let items = ir
             .variants
@@ -451,36 +447,32 @@ impl PyEnum {
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<proc_macro2::TokenStream> {
         let name = self.name.name();
-        let enum_ident: syn::Ident = match super::naming::rust_ident(
-            name,
-            super::naming::SymbolKind::Enum,
-        ) {
-            Some(ident) => {
-                if TryInto::<syn::Ident>::try_into(name).is_err() {
-                    crate::report::warn(
-                        diagnostics,
-                        "enum_invalid_ident_renamed",
-                        self.name.to_py(),
-                        format!(
-                            "Enum '{}' is an invalid Rust ident for an enum name. Renamed to '{ident}'.",
-                            self.name,
-                        ),
-                    );
-                }
-                ident
-            }
-            None => {
+        let enum_ident: syn::Ident = if let Some(ident) =
+            super::naming::rust_ident(name, super::naming::SymbolKind::Enum)
+        {
+            if TryInto::<syn::Ident>::try_into(name).is_err() {
                 crate::report::warn(
                     diagnostics,
-                    "enum_invalid_ident_skipped",
+                    "enum_invalid_ident_renamed",
                     self.name.to_py(),
                     format!(
-                        "Enum '{}' is an invalid Rust ident for an enum name. Renaming failed. Bindings will not be generated.",
-                        self.name
+                        "Enum '{}' is an invalid Rust ident for an enum name. Renamed to '{ident}'.",
+                        self.name,
                     ),
                 );
-                return Ok(proc_macro2::TokenStream::new());
             }
+            ident
+        } else {
+            crate::report::warn(
+                diagnostics,
+                "enum_invalid_ident_skipped",
+                self.name.to_py(),
+                format!(
+                    "Enum '{}' is an invalid Rust ident for an enum name. Renaming failed. Bindings will not be generated.",
+                    self.name
+                ),
+            );
+            return Ok(proc_macro2::TokenStream::new());
         };
         let object_name = self.name.to_py();
         let object_import = import_mode.resolve(&self.name)?;
@@ -717,7 +709,6 @@ impl PyEnum {
                 #variant_defs
             }
 
-            #[automatically_derived]
             impl #enum_ident {
                 #alias_consts
 
@@ -957,7 +948,6 @@ impl PyEnum {
             #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
             pub struct #enum_ident(::core::primitive::u64);
 
-            #[automatically_derived]
             impl #enum_ident {
                 #variant_consts
                 #alias_consts
@@ -1134,7 +1124,7 @@ impl PyEnum {
 
     /// The flag kind of `class`, or [`None`] when it is not a flag class at all.
     /// `IntFlag` is checked before `Flag` because it is a `Flag` subclass.
-    fn classify_flag_enum(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<Option<PyEnumKind>> {
+    fn classify_flag_enum(class: &Bound<'_, pyo3::types::PyType>) -> Result<Option<PyEnumKind>> {
         let py = class.py();
         for (attr, kind) in [("IntFlag", PyEnumKind::IntFlag), ("Flag", PyEnumKind::Flag)] {
             if let Some(flag_type) = runtime_sentinels::optional_attr(py, StdlibModule::Enum, attr)?
@@ -1147,7 +1137,7 @@ impl PyEnum {
         Ok(None)
     }
 
-    fn classify_int_enum(class: &pyo3::Bound<pyo3::types::PyType>) -> Result<PyEnumKind> {
+    fn classify_int_enum(class: &Bound<'_, pyo3::types::PyType>) -> Result<PyEnumKind> {
         let int_enum_type = runtime_sentinels::attr(class.py(), StdlibModule::Enum, "IntEnum")?;
         if class.is_subclass(int_enum_type.as_any())? {
             Ok(PyEnumKind::IntEnum)
@@ -1167,7 +1157,7 @@ fn flag_bits(variants: &[PyEnumVariant]) -> Option<Vec<u64>> {
         .collect()
 }
 
-fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<String> {
+fn stable_live_value_repr(value: &Bound<'_, PyAny>) -> Result<String> {
     if value.is_exact_instance_of::<pyo3::types::PyNone>()
         || value.is_exact_instance_of::<pyo3::types::PyBool>()
         || value.is_exact_instance_of::<pyo3::types::PyInt>()
@@ -1182,9 +1172,7 @@ fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<Str
     }
 
     if value.is_exact_instance_of::<pyo3::types::PyTuple>() {
-        let tuple = value
-            .cast::<pyo3::types::PyTuple>()
-            .map_err(pyo3::PyErr::from)?;
+        let tuple = value.cast::<pyo3::types::PyTuple>().map_err(PyErr::from)?;
         let values = tuple
             .iter()
             .map(|item| stable_live_value_repr(&item))
@@ -1198,7 +1186,7 @@ fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<Str
     if value.is_exact_instance_of::<pyo3::types::PyFrozenSet>() {
         let frozen_set = value
             .cast::<pyo3::types::PyFrozenSet>()
-            .map_err(pyo3::PyErr::from)?;
+            .map_err(PyErr::from)?;
         let mut values = frozen_set
             .iter()
             .map(|item| stable_live_value_repr(&item))
@@ -1214,7 +1202,7 @@ fn stable_live_value_repr(value: &pyo3::Bound<pyo3::types::PyAny>) -> Result<Str
     Ok(format!("<{} instance>", stable_live_type_label(value)))
 }
 
-fn stable_live_type_label(value: &pyo3::Bound<pyo3::types::PyAny>) -> String {
+fn stable_live_type_label(value: &Bound<'_, PyAny>) -> String {
     let value_type = value.get_type();
     let module = stable_type_string_attr(&value_type, "__module__");
     let qualname = stable_type_string_attr(&value_type, "__qualname__");
@@ -1229,7 +1217,7 @@ fn stable_live_type_label(value: &pyo3::Bound<pyo3::types::PyAny>) -> String {
 }
 
 fn stable_type_string_attr(
-    value_type: &pyo3::Bound<pyo3::types::PyType>,
+    value_type: &Bound<'_, pyo3::types::PyType>,
     name: &str,
 ) -> Option<String> {
     value_type

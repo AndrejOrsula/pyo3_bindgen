@@ -7,7 +7,7 @@ use std::{fs, path::Path, process::Command};
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-const LIVE_SOURCE: &str = r#"
+const LIVE_SOURCE: &str = "
 import builtins
 import typing
 
@@ -39,7 +39,7 @@ def keyword_only(value: builtins.int, *, flag: builtins.bool) -> builtins.int:
     return value
 
 def Some(value: builtins.int) -> builtins.int: return value
-"#;
+";
 
 fn ir_function(name: &str, params: &[(&str, &str)], result: &str) -> FunctionIr {
     FunctionIr {

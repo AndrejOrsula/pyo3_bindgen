@@ -255,6 +255,7 @@ impl Drop for RestoreGuard<'_> {
 }
 
 fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
+    const MAX_RESTORE_PASSES: usize = 16;
     let mut first_error = None;
     // Replacing an operation-installed object can synchronously execute its Python
     // finalizer. Keep every displaced value alive until the whole snapshot has been
@@ -266,7 +267,6 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
     // It deliberately does not force a process-wide garbage collection: cyclic objects
     // and runtimes with deferred finalization may run target callbacks later. Live
     // introspection executes trusted in-process code and is not a transactional sandbox.
-    const MAX_RESTORE_PASSES: usize = 16;
     for pass in 1..=MAX_RESTORE_PASSES {
         let mut displaced = Vec::new();
         reassert_states(py, states, &mut displaced, &mut first_error);
@@ -624,6 +624,7 @@ fn module_snapshots(stdlib: &RuntimeStdlib) -> [Option<&ModuleSnapshot>; 10] {
 /// finalizers run. The outer guard remains responsible for restoring the target-visible
 /// dictionaries after parsing.
 fn reassert_all(py: Python<'_>, stdlib: &RuntimeStdlib) -> PyResult<()> {
+    const MAX_CANONICAL_PASSES: usize = 16;
     // Outside `with_restored`, return snapshotted objects without mutating the public
     // stdlib dictionaries. Production helper calls run inside that guard; direct type
     // classification remains side-effect free.
@@ -631,7 +632,6 @@ fn reassert_all(py: Python<'_>, stdlib: &RuntimeStdlib) -> PyResult<()> {
         return Ok(());
     }
 
-    const MAX_CANONICAL_PASSES: usize = 16;
     let mut first_error = None;
     for _ in 0..MAX_CANONICAL_PASSES {
         let mut displaced = Vec::new();
@@ -721,8 +721,8 @@ pub(crate) fn inspect_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 /// parsing failure.
 pub(crate) fn with_restored<T, E>(
     py: Python<'_>,
-    operation: impl FnOnce() -> std::result::Result<T, E>,
-) -> std::result::Result<T, E>
+    operation: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E>
 where
     E: From<PyErr>,
 {
@@ -795,9 +795,9 @@ where
 }
 
 fn resolve_with_restoration<T, E>(
-    operation: std::result::Result<T, E>,
+    operation: Result<T, E>,
     restoration: PyResult<()>,
-) -> std::result::Result<T, E>
+) -> Result<T, E>
 where
     E: From<PyErr>,
 {
@@ -901,8 +901,8 @@ class Bomb:
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn type_classification_propagates_canonicalization_failure() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -970,8 +970,8 @@ class Bomb:
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn discarded_success_value_is_dropped_before_integrity_cleanup() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1048,8 +1048,8 @@ class ResultBomb:
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn nested_guard_cannot_hide_a_latched_integrity_failure() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1109,8 +1109,8 @@ class ResultBomb:
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn outer_guard_propagates_a_swallowed_nested_cleanup_failure() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1164,8 +1164,8 @@ class ResultBomb:
 
     #[test]
     fn optional_module_suppresses_only_exact_absence() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let exact = PyModuleNotFoundError::new_err("annotationlib is absent");
             exact.value(py).setattr("name", "annotationlib").unwrap();
             assert!(is_exact_missing_module(py, &exact, "annotationlib"));
@@ -1180,7 +1180,7 @@ class ResultBomb:
                 "a missing transitive dependency must propagate",
             );
 
-            let runtime = pyo3::exceptions::PyRuntimeError::new_err("broken import hook");
+            let runtime = PyRuntimeError::new_err("broken import hook");
             assert!(
                 !is_exact_missing_module(py, &runtime, "annotationlib"),
                 "unexpected import failures must propagate",
@@ -1190,8 +1190,8 @@ class ResultBomb:
 
     #[test]
     fn restoration_is_unwind_safe() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1227,8 +1227,8 @@ class ResultBomb:
 
     #[test]
     fn cleanup_restores_the_exact_entry_dictionary() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1267,8 +1267,8 @@ class ResultBomb:
 
     #[test]
     fn canonicalization_does_not_invoke_a_non_string_key() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1347,8 +1347,8 @@ key.armed = True
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn canonicalization_reasserts_after_displaced_value_finalizers() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1426,8 +1426,8 @@ class Bomb:
 
     #[test]
     fn cleanup_tolerates_already_missing_keys_and_restores_later_modules() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1464,8 +1464,8 @@ class Bomb:
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn cleanup_reasserts_after_displaced_value_finalizers() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1532,8 +1532,8 @@ builtins.property = Bomb()
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn cleanup_failure_takes_precedence_over_operation_failure() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
@@ -1579,8 +1579,8 @@ builtins.property = Bomb()
     #[cfg(not(any(PyPy, GraalPy)))]
     #[test]
     fn panic_cleanup_reports_non_stabilization_as_unraisable() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;

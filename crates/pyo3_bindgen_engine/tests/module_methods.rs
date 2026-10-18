@@ -1,18 +1,20 @@
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 
 #[test]
 fn module_level_bound_method_generates_function_binding() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 class Counter:
                     def increment(self, value: int) -> int:
                         return value + 1
 
                 counter = Counter()
                 bound_increment = counter.increment
-            "# },
+            " },
             "mod_bindgen_bound_method",
         )
         .unwrap()
@@ -143,14 +145,14 @@ fn external_ir_module_method_is_rejected_at_terminal_validation() {
 fn generated_module_bound_methods_compile_and_run() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 class Counter:
                     def increment(self, value: int) -> int:
                         return value + 1
 
                 counter = Counter()
                 bound_increment = counter.increment
-            "# },
+            " },
             "mod_bindgen_bound_method_runtime",
         )
         .unwrap()
@@ -189,7 +191,7 @@ fn generated_module_bound_methods_compile_and_run() {
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
-            r#"{generated_code}
+            "{generated_code}
 
 #[cfg(test)]
 mod tests {{
@@ -212,7 +214,7 @@ mod tests {{
         }})
     }}
 }}
-"#
+"
         ),
     )
     .unwrap();
@@ -247,7 +249,7 @@ mod tests {{
 fn partial_callables_use_annotation_source_globals() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from __future__ import annotations
 
                 import functools
@@ -265,7 +267,7 @@ fn partial_callables_use_annotation_source_globals() {
                         return int()
 
                     custom = functools.partialmethod(make_method_custom)
-            "# },
+            " },
             "mod_partial_annotation_globals",
         )
         .expect("partial callables with postponed annotations must be inspectable")
@@ -274,9 +276,7 @@ fn partial_callables_use_annotation_source_globals() {
     let generated_code = prettyplease::unparse(
         &syn::parse2(generated).expect("generated bindings must remain valid Rust"),
     );
-    let partial_signature = generated_code
-        .split("pub fn partial_custom<'py>(")
-        .nth(1)
+    let partial_signature = generated_text::after_fn(&generated_code, "partial_custom")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing generated partial function:\n{generated_code}"));
     assert!(
@@ -602,9 +602,7 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         .nth(1)
         .expect("SignaturelessMethods must be emitted");
     for method in ["instance_call", "update"] {
-        let signature = signatureless_methods
-            .split(&format!("fn {method}<'py>("))
-            .nth(1)
+        let signature = generated_text::after_fn(signatureless_methods, method)
             .and_then(|rest| rest.split(") ->").next())
             .unwrap_or_else(|| panic!("missing signature-less instance method `{method}`"));
         assert!(
@@ -1016,7 +1014,7 @@ mod tests {{
 fn postponed_builtin_shadow_annotations_compile_and_run() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from __future__ import annotations
                 import builtins
 
@@ -1051,12 +1049,12 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
                     @classmethod
                     def echo_class(cls, value: int) -> int:
                         return value
-            "# },
+            " },
             "mod_postponed_shadow",
         )
         .unwrap()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from __future__ import annotations
                 from typing import Any
 
@@ -1065,12 +1063,12 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
 
                 def passthrough(value: Any) -> Any:
                     return value
-            "# },
+            " },
             "mod_postponed_builtin_control",
         )
         .unwrap()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from __future__ import annotations
                 import builtins
 
@@ -1078,7 +1076,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
 
                 def plus_two(value: int) -> int:
                     return value + 2
-            "# },
+            " },
             "mod_postponed_builtin_alias_control",
         )
         .unwrap()
@@ -1086,18 +1084,14 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         .unwrap();
     let generated_code = prettyplease::unparse(&syn::parse2(generated).unwrap());
 
-    let echo_signature = generated_code
-        .split("pub fn echo<'py>(")
-        .nth(1)
+    let echo_signature = generated_text::after_fn(&generated_code, "echo")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing shadowed free-function signature: {generated_code}"));
     assert!(
         echo_signature.contains("p_value: &int") && echo_signature.contains("PyResult<int>"),
         "postponed bare `int` must resolve to the local wrapper: {echo_signature}"
     );
-    let echo_any_signature = generated_code
-        .split("pub fn echo_any<'py>(")
-        .nth(1)
+    let echo_any_signature = generated_text::after_fn(&generated_code, "echo_any")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing shadowed Any signature: {generated_code}"));
     assert!(
@@ -1105,9 +1099,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             && echo_any_signature.contains("PyResult<Any>"),
         "postponed `Any` bound to a local class must not lower as typing.Any: {echo_any_signature}"
     );
-    let echo_annotated_signature = generated_code
-        .split("pub fn echo_annotated<'py>(")
-        .nth(1)
+    let echo_annotated_signature = generated_text::after_fn(&generated_code, "echo_annotated")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing shadowed Annotated signature: {generated_code}"));
     assert!(
@@ -1116,9 +1108,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         "postponed local `Annotated[T]` must not lower as typing.Annotated metadata: \
          {echo_annotated_signature}"
     );
-    let echo_many_signature = generated_code
-        .split("pub fn echo_many<'py>(")
-        .nth(1)
+    let echo_many_signature = generated_text::after_fn(&generated_code, "echo_many")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing nested shadow signature: {generated_code}"));
     assert!(
@@ -1126,9 +1116,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             && echo_many_signature.contains("PyResult<::std::vec::Vec<int>>"),
         "local shadowing must recurse through simple list generics: {echo_many_signature}"
     );
-    let control_signature = generated_code
-        .split("pub fn plus_one<'py>(")
-        .nth(1)
+    let control_signature = generated_text::after_fn(&generated_code, "plus_one")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing builtin control signature: {generated_code}"));
     assert!(
@@ -1136,9 +1124,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             && control_signature.contains("PyResult<::core::primitive::i64>"),
         "ordinary postponed `int` must remain the genuine builtin: {control_signature}"
     );
-    let typing_any_control_signature = generated_code
-        .split("pub fn passthrough<'py>(")
-        .nth(1)
+    let typing_any_control_signature = generated_text::after_fn(&generated_code, "passthrough")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing typing.Any control signature: {generated_code}"));
     assert!(
@@ -1146,9 +1132,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             && typing_any_control_signature.contains("Bound<'py, ::pyo3::types::PyAny>"),
         "genuine typing.Any must remain untyped: {typing_any_control_signature}"
     );
-    let alias_control_signature = generated_code
-        .split("pub fn plus_two<'py>(")
-        .nth(1)
+    let alias_control_signature = generated_text::after_fn(&generated_code, "plus_two")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing builtin-alias control signature: {generated_code}"));
     assert!(

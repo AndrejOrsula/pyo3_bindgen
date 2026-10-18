@@ -190,7 +190,7 @@ pub(crate) fn project_with_diagnostics(
 
 #[cfg(test)]
 // Keep each independent metering input visible at this test-only projection seam.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn project_metered(
     modules: &[Module],
     facts: &AnnotationFacts,
@@ -224,7 +224,7 @@ pub(crate) fn project_metered(
 
 // Keep the existing capture projection inputs explicit: they represent independent
 // opt-ins and bounded sidecars, and are assembled at the Codegen boundary.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn project_metered_with_nested(
     modules: &[Module],
     facts: &AnnotationFacts,
@@ -477,7 +477,7 @@ pub(crate) fn project_metered_with_nested(
     // A collection of individually plausible declarations is not yet valid IR.
     budget.check_structure(
         ResourcePhase::Validation,
-        crate::external_ir::ExternalIrState::schema_resources(&schema)?,
+        crate::external_ir::ExternalIrState::schema_resources(&schema),
     )?;
     checkpoint(budget)?;
     // Rich enum semantics are valid only with matching supported side facts and an explicit
@@ -694,7 +694,11 @@ impl Projector<'_> {
             };
             let metadata_position = async_position(*source_role);
             let metadata_site = (fact.source_path.clone(), metadata_role);
-            if !self.async_metadata_sites.contains(&metadata_site) {
+            if !self
+                .async_metadata_sites
+                .iter()
+                .any(|site| site == &metadata_site)
+            {
                 self.reserve_metadata(1)?;
                 self.async_metadata_sites.insert(metadata_site);
             }
@@ -792,7 +796,7 @@ impl Projector<'_> {
         let safe = |annotation: String| {
             (annotation.len() <= crate::async_metadata::MAX_ANNOTATION_BYTES).then_some(annotation)
         };
-        match &fact.observation {
+        let (outcome, parse_facts) = match &fact.observation {
             AnnotationObservation::Absent => {
                 return Ok(AsyncAnnotationResult::Available(None));
             }
@@ -802,7 +806,11 @@ impl Projector<'_> {
             } => {
                 return Ok(AsyncAnnotationResult::Available(Some("None".to_owned())));
             }
-            AnnotationObservation::Declared { .. } => {}
+            AnnotationObservation::Declared {
+                outcome,
+                parse_facts,
+                ..
+            } => (outcome, parse_facts),
             AnnotationObservation::Inferred
             | AnnotationObservation::Unreadable
             | AnnotationObservation::Uninspected(_) => {
@@ -810,7 +818,7 @@ impl Projector<'_> {
                     LossReason::AnnotationUnavailable,
                 ));
             }
-        }
+        };
 
         if self.facts.literal_union_normalization() {
             if let Some(spelling) = AnnotationFacts::literal_union_spelling(&fact.observation) {
@@ -840,14 +848,6 @@ impl Projector<'_> {
             }
         }
 
-        let AnnotationObservation::Declared {
-            outcome,
-            parse_facts,
-            ..
-        } = &fact.observation
-        else {
-            unreachable!("declared observation was checked above")
-        };
         if *outcome != AnnotationOutcome::Parsed {
             return Ok(AsyncAnnotationResult::Unavailable(
                 LossReason::AnnotationUnavailable,
@@ -1295,7 +1295,7 @@ impl Projector<'_> {
             reason,
         };
         self.tick()?;
-        if !self.losses.contains(&loss) {
+        if !self.losses.iter().any(|existing| existing == &loss) {
             self.reserve(1)?;
             self.losses.insert(loss);
         }
@@ -1326,7 +1326,11 @@ impl Projector<'_> {
             crate::annotation::AsyncRole::Getter => crate::async_metadata::AsyncRole::Getter,
         };
         let metadata_site = (path.clone(), metadata_role);
-        if !self.async_metadata_sites.contains(&metadata_site) {
+        if !self
+            .async_metadata_sites
+            .iter()
+            .any(|site| site == &metadata_site)
+        {
             self.reserve_metadata(1)?;
             self.async_metadata_sites.insert(metadata_site);
         }
@@ -1734,8 +1738,8 @@ impl Projector<'_> {
     }
 
     fn enumeration(&mut self, py_enum: &PyEnum) -> Result<Option<EnumIr>> {
-        self.reserve(1 + py_enum.variants.len() + py_enum.aliases.len())?;
         use super::enumeration::PyEnumKind;
+        self.reserve(1 + py_enum.variants.len() + py_enum.aliases.len())?;
         let name = py_enum.name.to_py();
         let entry = self.enum_value_entries.get(&name).filter(|entry| {
             entry.path == name
@@ -1766,19 +1770,20 @@ impl Projector<'_> {
                 PyEnumKind::Enum => EnumKindIr::Enum,
                 PyEnumKind::IntEnum => EnumKindIr::IntEnum,
                 PyEnumKind::StrEnum => EnumKindIr::StrEnum,
+                // Recognized flag metadata selects the flag family above, so a flag class
+                // reaches this arm only without usable metadata.
                 PyEnumKind::Flag | PyEnumKind::IntFlag => {
-                    if entry.is_none() {
-                        self.loss(&name, Position::Definition, LossReason::FlagEnum)?;
-                        return Ok(None);
-                    }
-                    unreachable!("recognized flag metadata selects the flag family")
+                    self.loss(&name, Position::Definition, LossReason::FlagEnum)?;
+                    return Ok(None);
                 }
             },
         };
         let (is_flag, is_open) = match entry.map(|entry| &entry.family) {
             Some(crate::enum_metadata::EnumFamily::FlagBits { .. }) => (true, false),
-            Some(crate::enum_metadata::EnumFamily::OpenInteger) => (false, true),
-            Some(crate::enum_metadata::EnumFamily::OpenString) => (false, true),
+            Some(
+                crate::enum_metadata::EnumFamily::OpenInteger
+                | crate::enum_metadata::EnumFamily::OpenString,
+            ) => (false, true),
             None => (false, false),
         };
         if entry.is_none() && self.enum_value_observations.contains_key(&name) {
@@ -1825,8 +1830,8 @@ impl Projector<'_> {
         symbol: &str,
         position: Position,
     ) -> Result<String> {
-        self.tick()?;
         use AnnotationObservation as Observation;
+        self.tick()?;
         if self.facts.literal_union_normalization() {
             if let Some(observation) = observation {
                 if let Some(spelling) = AnnotationFacts::literal_union_spelling(observation) {
@@ -1905,13 +1910,14 @@ impl Projector<'_> {
         if let Some(reason) = reason {
             self.loss(symbol, position.clone(), reason)?;
         }
-        Ok(match self.annotation_text(typ, module, symbol)? {
-            Some(annotation) => annotation,
-            None => {
+        Ok(
+            if let Some(annotation) = self.annotation_text(typ, module, symbol)? {
+                annotation
+            } else {
                 self.loss(symbol, position, LossReason::AnnotationNotRepresentable)?;
                 "typing.Any".to_owned()
-            }
-        })
+            },
+        )
     }
 
     fn annotation_text(
@@ -2014,10 +2020,10 @@ fn property_annotation_modules(
         .class_field_module(path)
         .map(|scope| scope.module_or_builtins().to_py());
     let accessor_module = |accessor| {
-        facts
-            .property_annotation_scope(path, accessor)
-            .map(|scope| scope.module_or_builtins().to_py())
-            .unwrap_or_else(|| runtime_module.to_owned())
+        facts.property_annotation_scope(path, accessor).map_or_else(
+            || runtime_module.to_owned(),
+            |scope| scope.module_or_builtins().to_py(),
+        )
     };
     let getter_module = match getter_origin {
         PropertyTypeOrigin::ClassDeclaration => declaration_module
@@ -2295,7 +2301,7 @@ mod async_projection_tests {
         assert_eq!(records[0].awaited_return, None);
         assert_eq!(losses.len(), 0);
 
-        let declared = crate::syntax::function::Function::ir_annotation_observation(
+        let declared = Function::ir_annotation_observation(
             "builtins.int",
             &Type::PyInt,
             false,

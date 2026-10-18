@@ -211,10 +211,10 @@ fn retain_schema_valid_overloads(
     let mut callables = BTreeMap::new();
     let mut pending = schema.modules.iter().collect::<Vec<_>>();
     while let Some(module) = pending.pop() {
-        modules.insert(module.name.clone());
+        modules.insert(module.name.as_str());
         noncallables.insert(module.name.clone());
         for class in &module.classes {
-            classes.insert(class.name.clone());
+            classes.insert(class.name.as_str());
             noncallables.insert(class.name.clone());
             for property in &class.properties {
                 noncallables.insert(format!("{}.{}", class.name, property.name));
@@ -417,13 +417,11 @@ fn materialize_inherited_special_methods(
             let empty_types = BTreeSet::new();
             let local_types = class_modules.get(ancestor_module).unwrap_or(&empty_types);
             let empty_roots = BTreeSet::new();
-            let canonical_roots = ancestor_facts
-                .map(|facts| &facts.canonical_roots)
-                .unwrap_or(&empty_roots);
+            let canonical_roots =
+                ancestor_facts.map_or(&empty_roots, |facts| &facts.canonical_roots);
             let empty_imports = BTreeSet::new();
-            let canonical_imports = ancestor_facts
-                .map(|facts| &facts.canonical_imports)
-                .unwrap_or(&empty_imports);
+            let canonical_imports =
+                ancestor_facts.map_or(&empty_imports, |facts| &facts.canonical_imports);
             for (member, function) in own_methods.get(ancestor).into_iter().flatten() {
                 expansion.charge_work(1)?;
                 if decided.contains(member) {
@@ -464,7 +462,7 @@ fn materialize_inherited_special_methods(
                     )),
                 }
             }
-            for (path, group) in own_overloads.iter() {
+            for (path, group) in &own_overloads {
                 expansion.charge_work(1)?;
                 let Some(member) = path
                     .strip_prefix(ancestor)
@@ -593,7 +591,7 @@ fn qualify_inherited_function(
             })),
     )?;
     let mut copied = function.clone();
-    copied.name = path.to_owned();
+    path.clone_into(&mut copied.name);
     for parameter in &mut copied.params {
         if !parameter.annotation.is_ascii()
             || has_unsupported_annotation_metadata(&parameter.annotation)
@@ -650,7 +648,7 @@ fn qualify_inherited_overload(
         }));
     budget.charge_bytes(copied_bytes)?;
     let mut copied = group.clone();
-    copied.path = path.to_owned();
+    path.clone_into(&mut copied.path);
     for signature in &mut copied.signatures {
         if !signature.return_type.is_ascii()
             || has_unsupported_annotation_metadata(&signature.return_type)
@@ -1048,15 +1046,19 @@ impl ModuleContext<'_> {
                         );
                         continue;
                     }
-                    self.lower_declaration(statement, owner)?;
+                    self.lower_declaration(statement, owner);
                 }
-                "import_from_statement" | "import_statement" | "future_import_statement" => {}
-                "expression_statement" if syntax::text(statement, self.source).trim() == "..." => {}
+                "import_from_statement"
+                | "import_statement"
+                | "future_import_statement"
+                | "pass_statement"
+                | "comment" => {}
                 "expression_statement" => {
-                    self.lower_assignment(statement, owner, exports)?;
+                    if syntax::text(statement, self.source).trim() != "..." {
+                        self.lower_assignment(statement, owner, exports);
+                    }
                 }
-                "type_alias_statement" => self.lower_type_alias(statement, owner)?,
-                "pass_statement" | "comment" => {}
+                "type_alias_statement" => self.lower_type_alias(statement),
                 _ => self.unsupported(
                     statement,
                     "unsupported_statement",
@@ -1107,45 +1109,43 @@ impl ModuleContext<'_> {
         Ok(())
     }
 
-    fn lower_declaration(
-        &mut self,
-        wrapper: Node<'_>,
-        owner: Option<&str>,
-    ) -> Result<(), StubFailure> {
+    fn lower_declaration(&mut self, wrapper: Node<'_>, owner: Option<&str>) {
         let Some(declaration) = syntax::declaration(wrapper) else {
             self.unsupported(
                 wrapper,
                 "unsupported_declaration",
                 "declaration node is missing",
             );
-            return Ok(());
+            return;
         };
         match declaration.kind() {
-            "class_definition" if owner.is_none() => self.lower_class(wrapper, declaration),
+            "class_definition" if owner.is_none() => {
+                self.lower_class(wrapper, declaration);
+            }
             "class_definition" => {
                 self.unsupported(
                     wrapper,
                     "nested_class",
                     "nested classes are not represented",
                 );
-                Ok(())
             }
-            "function_definition" => self.lower_function(wrapper, declaration, owner),
+            "function_definition" => {
+                self.lower_function(wrapper, declaration, owner);
+            }
             _ => {
                 self.unsupported(
                     wrapper,
                     "unsupported_declaration",
                     "unsupported declaration is omitted",
                 );
-                Ok(())
             }
         }
     }
 
-    fn lower_class(&mut self, wrapper: Node<'_>, declaration: Node<'_>) -> Result<(), StubFailure> {
+    fn lower_class(&mut self, wrapper: Node<'_>, declaration: Node<'_>) {
         let Some(name_node) = syntax::field(declaration, "name") else {
             self.unsupported(declaration, "invalid_class", "class name is missing");
-            return Ok(());
+            return;
         };
         let name = syntax::text(name_node, self.source).to_owned();
         if syntax::field(declaration, "type_parameters").is_some() {
@@ -1387,7 +1387,11 @@ impl ModuleContext<'_> {
                             declared_members.insert(name.clone());
                             noncallable_members.insert(name);
                         }
-                        self.unsupported(item, "nested_class", "nested classes are not represented")
+                        self.unsupported(
+                            item,
+                            "nested_class",
+                            "nested classes are not represented",
+                        );
                     }
                     _ => {
                         opaque_members = true;
@@ -1491,15 +1495,9 @@ impl ModuleContext<'_> {
         } else {
             self.module.classes.push(class_ir);
         }
-        Ok(())
     }
 
-    fn lower_function(
-        &mut self,
-        wrapper: Node<'_>,
-        function: Node<'_>,
-        owner: Option<&str>,
-    ) -> Result<(), StubFailure> {
+    fn lower_function(&mut self, wrapper: Node<'_>, function: Node<'_>, owner: Option<&str>) {
         let (decorators, unsupported) = self.parse_decorators(wrapper);
         if unsupported {
             self.unsupported(
@@ -1507,7 +1505,7 @@ impl ModuleContext<'_> {
                 "unsupported_decorator",
                 "unsupported decorator semantics are omitted",
             );
-            return Ok(());
+            return;
         }
         if decorators.overload {
             if let Some(ir) = self.parse_function(function, owner, None) {
@@ -1516,7 +1514,7 @@ impl ModuleContext<'_> {
                     .or_default()
                     .push(ir);
             }
-            return Ok(());
+            return;
         }
         if decorators.property || decorators.setter.is_some() {
             self.unsupported(
@@ -1524,7 +1522,7 @@ impl ModuleContext<'_> {
                 "orphan_property",
                 "property methods require a class owner",
             );
-            return Ok(());
+            return;
         }
         if let Some(ir) = self.parse_function(
             function,
@@ -1553,7 +1551,6 @@ impl ModuleContext<'_> {
                 self.module.functions.push(ir);
             }
         }
-        Ok(())
     }
 
     fn parse_function(
@@ -1583,9 +1580,10 @@ impl ModuleContext<'_> {
         }
         let name = syntax::field(function, "name")?;
         let short_name = syntax::text(name, self.source);
-        let full_name = owner
-            .map(|owner| format!("{owner}.{short_name}"))
-            .unwrap_or_else(|| format!("{}.{}", self.module_name, short_name));
+        let full_name = owner.map_or_else(
+            || format!("{}.{}", self.module_name, short_name),
+            |owner| format!("{owner}.{short_name}"),
+        );
         let kind = match owner {
             None => FunctionKindIr::Function,
             Some(_) => FunctionKindIr::Method {
@@ -1607,8 +1605,7 @@ impl ModuleContext<'_> {
                     let has_positional_receiver = parameters.first().is_some_and(|parameter| {
                         matches!(
                             parameter.kind,
-                            crate::ParameterKindIr::PositionalOnly
-                                | crate::ParameterKindIr::PositionalOrKeyword
+                            ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword
                         )
                     });
                     if !has_positional_receiver {
@@ -1632,8 +1629,7 @@ impl ModuleContext<'_> {
                     };
                     if !matches!(
                         receiver.kind,
-                        crate::ParameterKindIr::PositionalOnly
-                            | crate::ParameterKindIr::PositionalOrKeyword
+                        ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword
                     ) {
                         self.unsupported(
                             function,
@@ -1643,7 +1639,7 @@ impl ModuleContext<'_> {
                         return None;
                     }
                     if !matches!(receiver.name.as_str(), "self" | "cls") {
-                        receiver.name = "self".to_owned();
+                        "self".clone_into(&mut receiver.name);
                     }
                 }
                 MethodKindIr::Static | MethodKindIr::Unknown => {}
@@ -1679,7 +1675,6 @@ impl ModuleContext<'_> {
             let keyword_only = after_var_positional || star.is_some_and(|star| index > star);
             let positional_only = slash.is_some_and(|slash| index < slash);
             let (name, annotation, has_default, kind) = match child.kind() {
-                "keyword_separator" | "positional_separator" => continue,
                 "typed_default_parameter" => {
                     let Some(name) = syntax::field(child, "name") else {
                         continue;
@@ -1687,14 +1682,13 @@ impl ModuleContext<'_> {
                     let Some(ty) = syntax::field(child, "type") else {
                         continue;
                     };
-                    let mut kind = if keyword_only {
+                    let kind = if positional_only {
+                        ParameterKindIr::PositionalOnly
+                    } else if keyword_only {
                         ParameterKindIr::KeywordOnly
                     } else {
                         ParameterKindIr::PositionalOrKeyword
                     };
-                    if positional_only {
-                        kind = ParameterKindIr::PositionalOnly;
-                    }
                     (
                         syntax::text(name, self.source).to_owned(),
                         {
@@ -1781,7 +1775,7 @@ impl ModuleContext<'_> {
                 .trim_start_matches('@');
             match raw {
                 "overload" | "typing.overload" | "typing_extensions.overload" => {
-                    result.overload = true
+                    result.overload = true;
                 }
                 "classmethod" | "builtins.classmethod" => result.class_method = true,
                 "staticmethod" | "builtins.staticmethod" => result.static_method = true,
@@ -1924,19 +1918,19 @@ impl ModuleContext<'_> {
         statement: Node<'_>,
         owner: Option<&str>,
         exports: &mut Option<Vec<String>>,
-    ) -> Result<(), StubFailure> {
+    ) {
         let assignment = syntax::named_children(statement)
             .into_iter()
             .find(|node| node.kind() == "assignment");
         let Some(assignment) = assignment else {
-            return Ok(());
+            return;
         };
         if owner.is_none()
             && syntax::field(assignment, "type").is_some_and(|annotation| {
                 syntax::text(annotation, self.source).contains("TypeAlias")
             })
         {
-            return Ok(());
+            return;
         }
         let Some(left) = syntax::field(assignment, "left") else {
             self.unsupported(
@@ -1944,7 +1938,7 @@ impl ModuleContext<'_> {
                 "unsupported_assignment",
                 "assignment target is unsupported",
             );
-            return Ok(());
+            return;
         };
         let name = syntax::text(left, self.source).trim();
         if name == "__all__" && owner.is_none() {
@@ -1956,7 +1950,7 @@ impl ModuleContext<'_> {
                     "__all__ is not a literal string sequence",
                 ),
             }
-            return Ok(());
+            return;
         }
         if owner.is_none() {
             if let Some(ty) = syntax::field(assignment, "type") {
@@ -1984,14 +1978,9 @@ impl ModuleContext<'_> {
                 "class assignment is omitted",
             );
         }
-        Ok(())
     }
 
-    fn lower_type_alias(
-        &mut self,
-        statement: Node<'_>,
-        owner: Option<&str>,
-    ) -> Result<(), StubFailure> {
+    fn lower_type_alias(&mut self, statement: Node<'_>) {
         let lhs = syntax::named_children(statement).into_iter().next();
         let rhs = syntax::named_children(statement).into_iter().last();
         match (lhs, rhs) {
@@ -2006,8 +1995,6 @@ impl ModuleContext<'_> {
                 "type alias declaration is incomplete",
             ),
         }
-        let _ = owner;
-        Ok(())
     }
 
     fn finish_overloads(&mut self, groups: BTreeMap<String, Vec<FunctionIr>>) {
@@ -2075,21 +2062,18 @@ impl ModuleContext<'_> {
                         break;
                     };
                     work_remaining = work_after_scan;
-                    match replace_identifier_bounded(
+                    if let Some(next) = replace_identifier_bounded(
                         &resolved,
                         alias,
                         target,
                         resolved.len().saturating_add(remaining),
                     ) {
-                        Some(next) => {
-                            remaining =
-                                remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
-                            resolved = next;
-                        }
-                        None => {
-                            exceeded = true;
-                            break;
-                        }
+                        remaining =
+                            remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
+                        resolved = next;
+                    } else {
+                        exceeded = true;
+                        break;
                     }
                 }
             }
@@ -2109,21 +2093,17 @@ impl ModuleContext<'_> {
                     break;
                 };
                 work_remaining = work_after_scan;
-                match replace_identifier_bounded(
+                if let Some(next) = replace_identifier_bounded(
                     &resolved,
                     alias,
                     target,
                     resolved.len().saturating_add(remaining),
                 ) {
-                    Some(next) => {
-                        remaining =
-                            remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
-                        resolved = next;
-                    }
-                    None => {
-                        exceeded = true;
-                        break;
-                    }
+                    remaining = remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
+                    resolved = next;
+                } else {
+                    exceeded = true;
+                    break;
                 }
             }
         }
@@ -2138,16 +2118,16 @@ impl ModuleContext<'_> {
     }
 
     fn resolve_typed_annotation(&mut self, node: Node<'_>, owner: Option<&str>) -> String {
-        let spelling = match syntax::decode_annotation_checked(node, self.source) {
-            Some(spelling) => spelling,
-            None => {
-                self.unsupported(
-                    node,
-                    "unsupported_annotation_string",
-                    "quoted annotation uses an unsupported string prefix or escape",
-                );
-                syntax::text(node, self.source).trim().to_owned()
-            }
+        let spelling = if let Some(spelling) = syntax::decode_annotation_checked(node, self.source)
+        {
+            spelling
+        } else {
+            self.unsupported(
+                node,
+                "unsupported_annotation_string",
+                "quoted annotation uses an unsupported string prefix or escape",
+            );
+            syntax::text(node, self.source).trim().to_owned()
         };
         self.resolve_annotation(spelling, owner)
     }
@@ -2155,8 +2135,7 @@ impl ModuleContext<'_> {
     fn note_typing_loss(&mut self, node: Node<'_>, annotation: &str) {
         let head = annotation
             .split_once('[')
-            .map(|(head, _)| head.trim())
-            .unwrap_or(annotation.trim());
+            .map_or_else(|| annotation.trim(), |(head, _)| head.trim());
         if matches!(head.rsplit('.').next(), Some("Literal" | "Annotated")) {
             self.unsupported(
                 node,
@@ -2223,7 +2202,6 @@ fn accessor_parameter_kinds(function: Node<'_>, source: &str) -> Option<Vec<Para
         let keyword_only = after_var_positional || star.is_some_and(|star| index > star);
         let positional_only = slash.is_some_and(|slash| index < slash);
         let kind = match child.kind() {
-            "keyword_separator" | "positional_separator" => continue,
             "typed_default_parameter" | "default_parameter" | "identifier" => {
                 if keyword_only {
                     ParameterKindIr::KeywordOnly
@@ -2357,12 +2335,11 @@ fn collect_module_aliases(
             continue;
         }
         if node.kind() == "type_alias_statement" {
-            let children = syntax::named_children(node);
-            if children.len() >= 2 {
+            if let [name, .., value] = syntax::named_children(node)[..] {
                 insert_type_alias(
                     aliases,
-                    syntax::text(children[0], source),
-                    syntax::text(*children.last().unwrap(), source),
+                    syntax::text(name, source),
+                    syntax::text(value, source),
                     diagnostics,
                     path,
                     node,
@@ -2637,7 +2614,6 @@ fn collect_module_import_bindings(
             "import_from_statement" | "import_statement" => {
                 bindings.extend(imported_binding_names(node, source));
             }
-            "decorated_definition" | "class_definition" | "function_definition" => {}
             _ => {}
         }
     }
@@ -2659,8 +2635,7 @@ fn imported_binding_names(node: Node<'_>, source: &str) -> BTreeSet<String> {
             "aliased_import" => {
                 let name = syntax::field(child, "alias")
                     .or_else(|| syntax::field(child, "name"))
-                    .map(|name| syntax::text(name, source))
-                    .unwrap_or("");
+                    .map_or("", |name| syntax::text(name, source));
                 if !name.is_empty() {
                     let binding = if node.kind() == "import_statement"
                         && syntax::field(child, "alias").is_none()
@@ -2729,9 +2704,7 @@ fn collect_imports(
                     Some(column),
                 ));
             }
-            let from = module_node
-                .map(|node| syntax::text(node, source).trim())
-                .unwrap_or("");
+            let from = module_node.map_or("", |node| syntax::text(node, source).trim());
             if matches!(
                 from,
                 "typing"
@@ -2745,11 +2718,9 @@ fn collect_imports(
                 for child in imported_names.iter().copied() {
                     if child.kind() == "aliased_import" {
                         let name = syntax::field(child, "name")
-                            .map(|name| syntax::text(name, source))
-                            .unwrap_or("");
+                            .map_or("", |name| syntax::text(name, source));
                         let alias = syntax::field(child, "alias")
-                            .map(|alias| syntax::text(alias, source))
-                            .unwrap_or(name);
+                            .map_or(name, |alias| syntax::text(alias, source));
                         if is_identifier(name) && is_identifier(alias) {
                             // Preserve the identity of renamed typing imports. Expanding
                             // `DynamicAny` to bare `Any` would let a same-module class named
@@ -2772,11 +2743,9 @@ fn collect_imports(
                 for child in imported_names.iter().copied() {
                     if child.kind() == "aliased_import" {
                         let name = syntax::field(child, "name")
-                            .map(|name| syntax::text(name, source))
-                            .unwrap_or("");
+                            .map_or("", |name| syntax::text(name, source));
                         let alias = syntax::field(child, "alias")
-                            .map(|alias| syntax::text(alias, source))
-                            .unwrap_or(name);
+                            .map_or(name, |alias| syntax::text(alias, source));
                         insert_import_alias(
                             imports,
                             alias,
@@ -2803,11 +2772,9 @@ fn collect_imports(
                 for child in imported_names.iter().copied() {
                     if child.kind() == "aliased_import" {
                         let name = syntax::field(child, "name")
-                            .map(|name| syntax::text(name, source))
-                            .unwrap_or("");
+                            .map_or("", |name| syntax::text(name, source));
                         let alias = syntax::field(child, "alias")
-                            .map(|alias| syntax::text(alias, source))
-                            .unwrap_or(name);
+                            .map_or(name, |alias| syntax::text(alias, source));
                         insert_import_alias(
                             imports,
                             alias,
@@ -2843,12 +2810,12 @@ fn collect_imports(
         } else if node.kind() == "import_statement" {
             for child in syntax::named_children(node) {
                 if child.kind() == "aliased_import" {
-                    let name = syntax::field(child, "name")
-                        .map(|name| syntax::text(name, source))
-                        .unwrap_or("");
-                    let alias = syntax::field(child, "alias")
-                        .map(|alias| syntax::text(alias, source))
-                        .unwrap_or_else(|| name.split('.').next().unwrap_or(name));
+                    let name =
+                        syntax::field(child, "name").map_or("", |name| syntax::text(name, source));
+                    let alias = syntax::field(child, "alias").map_or_else(
+                        || name.split('.').next().unwrap_or(name),
+                        |alias| syntax::text(alias, source),
+                    );
                     insert_import_alias(imports, alias, name, diagnostics, path, child);
                     module_aliases.insert(alias.to_owned());
                 } else if child.kind() == "dotted_name" {
@@ -2914,43 +2881,49 @@ fn insert_import_alias(
 }
 
 fn alias_cycles(graph: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NodeColor {
+        Visiting,
+        Visited,
+    }
+
     let mut cycles = Vec::new();
-    let mut colors = BTreeMap::<String, u8>::new();
+    let mut colors = BTreeMap::<&str, NodeColor>::new();
     for start in graph.keys() {
-        if colors.get(start).copied().unwrap_or_default() != 0 {
+        if colors.contains_key(start.as_str()) {
             continue;
         }
-        colors.insert(start.clone(), 1);
-        let mut stack = vec![(start.clone(), 0usize)];
-        while let Some((current, edge_index)) = stack.last().cloned() {
-            let edges = graph.get(&current).map(Vec::as_slice).unwrap_or(&[]);
+        colors.insert(start.as_str(), NodeColor::Visiting);
+        let mut stack = vec![(start.as_str(), 0usize)];
+        while let Some(&(current, edge_index)) = stack.last() {
+            let edges = graph.get(current).map_or(&[][..], Vec::as_slice);
             if edge_index >= edges.len() {
-                colors.insert(current, 2);
+                colors.insert(current, NodeColor::Visited);
                 stack.pop();
                 continue;
             }
-            let next = edges[edge_index].clone();
+            let next = edges[edge_index].as_str();
             if let Some((_, next_edge_index)) = stack.last_mut() {
                 *next_edge_index += 1;
             }
-            match colors.get(&next).copied().unwrap_or_default() {
-                0 if graph.contains_key(&next) => {
-                    colors.insert(next.clone(), 1);
+            match colors.get(next).copied() {
+                None if graph.contains_key(next) => {
+                    colors.insert(next, NodeColor::Visiting);
                     stack.push((next, 0));
                 }
-                1 => {
+                Some(NodeColor::Visiting) => {
                     let cycle_start = stack
                         .iter()
-                        .position(|(name, _)| name == &next)
+                        .position(|(name, _)| *name == next)
                         .unwrap_or(0);
                     let mut cycle = stack[cycle_start..]
                         .iter()
-                        .map(|(name, _)| name.clone())
+                        .map(|(name, _)| (*name).to_owned())
                         .collect::<Vec<_>>();
-                    cycle.push(next);
+                    cycle.push(next.to_owned());
                     cycles.push(cycle);
                 }
-                _ => {}
+                Some(NodeColor::Visited) | None => {}
             }
         }
     }
@@ -3133,9 +3106,8 @@ fn evaluate_guard(node: Node<'_>, source: &str, profile: &StubTargetProfile) -> 
         "boolean_operator" => {
             let left = evaluate_guard(syntax::field(node, "left")?, source, profile)?;
             let right = evaluate_guard(syntax::field(node, "right")?, source, profile)?;
-            let operator = syntax::field(node, "operator")
-                .map(|node| syntax::text(node, source))
-                .unwrap_or("");
+            let operator =
+                syntax::field(node, "operator").map_or("", |node| syntax::text(node, source));
             match operator {
                 "and" => Some(left && right),
                 "or" => Some(left || right),

@@ -24,7 +24,7 @@ fn temp_dir(test_name: &str) -> PathBuf {
         ));
         match std::fs::create_dir(&path) {
             Ok(()) => return path,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!("cannot create exclusive artifact fixture: {error}"),
         }
     }
@@ -385,7 +385,7 @@ fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
             information,
             ptr::null_mut(),
             0,
-            &mut bytes_needed,
+            &raw mut bytes_needed,
         )
     };
     assert!(
@@ -403,7 +403,7 @@ fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
             information,
             descriptor.as_mut_ptr().cast(),
             bytes_needed,
-            &mut bytes_needed,
+            &raw mut bytes_needed,
         )
     };
     assert_ne!(
@@ -431,8 +431,8 @@ fn file_owner_sid(path: &Path) -> Vec<u32> {
         // pointers are valid writable locals for this synchronous call.
         GetSecurityDescriptorOwner(
             descriptor.as_mut_ptr().cast(),
-            &mut owner,
-            &mut owner_defaulted,
+            &raw mut owner,
+            &raw mut owner_defaulted,
         )
     };
     assert_ne!(
@@ -486,9 +486,9 @@ fn file_dacl(path: &Path) -> FileDacl {
         // pointers are valid writable locals for this synchronous call.
         GetSecurityDescriptorDacl(
             descriptor.as_mut_ptr().cast(),
-            &mut dacl_present,
-            &mut dacl,
-            &mut dacl_defaulted,
+            &raw mut dacl_present,
+            &raw mut dacl,
+            &raw mut dacl_defaulted,
         )
     };
     assert_ne!(
@@ -505,7 +505,11 @@ fn file_dacl(path: &Path) -> FileDacl {
     let control_queried = unsafe {
         // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
         // pointers are valid writable locals for this synchronous call.
-        GetSecurityDescriptorControl(descriptor.as_mut_ptr().cast(), &mut control, &mut revision)
+        GetSecurityDescriptorControl(
+            descriptor.as_mut_ptr().cast(),
+            &raw mut control,
+            &raw mut revision,
+        )
     };
     assert_ne!(
         control_queried,
@@ -520,12 +524,12 @@ fn file_dacl(path: &Path) -> FileDacl {
         (*dacl).AceCount
     };
     let mut aces = Vec::with_capacity(ace_count as usize);
-    for index in 0..ace_count as u32 {
+    for index in 0..u32::from(ace_count) {
         let mut ace = ptr::null_mut();
         let found = unsafe {
             // SAFETY: `dacl` is the live ACL returned above, `index` is bounded
             // by its ACE count, and `ace` is a valid output pointer.
-            GetAce(dacl, index, &mut ace)
+            GetAce(dacl, index, &raw mut ace)
         };
         assert_ne!(
             found,
@@ -635,7 +639,7 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
     let descriptor_initialized = unsafe {
         // SAFETY: `descriptor` is a writable security-descriptor value and the
         // revision is the documented SECURITY_DESCRIPTOR_REVISION value.
-        InitializeSecurityDescriptor((&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(), 1)
+        InitializeSecurityDescriptor((&raw mut descriptor).cast(), 1)
     };
     assert_ne!(
         descriptor_initialized,
@@ -646,12 +650,7 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
     let dacl_set = unsafe {
         // SAFETY: `descriptor` and `acl` remain live for this synchronous call;
         // the explicit DACL is present and not defaulted.
-        SetSecurityDescriptorDacl(
-            (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
-            1,
-            acl,
-            0,
-        )
+        SetSecurityDescriptorDacl((&raw mut descriptor).cast(), 1, acl, 0)
     };
     assert_ne!(
         dacl_set,
@@ -667,7 +666,7 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
         SetFileSecurityW(
             encoded.as_ptr(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+            (&raw mut descriptor).cast(),
         )
     };
     assert_ne!(
@@ -744,7 +743,7 @@ struct OwnedUncArtifactDirectory {
 
 #[cfg(windows)]
 impl OwnedUncArtifactDirectory {
-    fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &Path {
         &self.path
     }
 }

@@ -132,6 +132,47 @@ jobs:
         uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov@0.8.6
+      - name: stable | Reclaim completed build artifacts before coverage
+        if: ${{ matrix.toolchain == 'stable' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          workspace_input="${GITHUB_WORKSPACE:?}"
+          expected_target="${workspace_input}/target"
+          configured_target="${CARGO_TARGET_DIR:?}"
+          [[ "${configured_target}" == "${expected_target}" ]] || {
+            printf 'refusing unexpected CARGO_TARGET_DIR: %s (expected %s)\n' \
+              "${configured_target}" "${expected_target}" >&2
+            exit 1
+          }
+          [[ "${workspace_input}" == /* ]] || {
+            printf 'GITHUB_WORKSPACE must be absolute: %s\n' "${workspace_input}" >&2
+            exit 1
+          }
+          workspace="$(realpath -e -- "${workspace_input}")"
+          [[ ! -L "${expected_target}" && -d "${expected_target}" ]] || {
+            printf 'refusing missing or symlinked target directory: %s\n' "${expected_target}" >&2
+            exit 1
+          }
+          target_dir="$(realpath -e -- "${expected_target}")"
+          [[ "${target_dir}" == "${workspace}/target" && "$(dirname -- "${target_dir}")" == "${workspace}" ]] || {
+            printf 'refusing target directory outside workspace: %s\n' "${target_dir}" >&2
+            exit 1
+          }
+          [[ -d "${target_dir}/debug" && ! -L "${target_dir}/debug" ]] || {
+            printf 'expected completed build artifacts missing: %s/debug\n' "${target_dir}" >&2
+            exit 1
+          }
+
+          export CARGO_TARGET_DIR="${target_dir}"
+          df -h -- "${workspace}"
+          rm -rf -- "${target_dir}"
+          [[ ! -e "${target_dir}" && ! -L "${target_dir}" ]] || {
+            printf 'target cleanup left artifacts at %s\n' "${target_dir}" >&2
+            exit 1
+          }
+          df -h -- "${workspace}"
       - name: stable | Generate coverage
         if: ${{ matrix.toolchain == 'stable' }}
         run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info

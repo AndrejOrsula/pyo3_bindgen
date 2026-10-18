@@ -351,7 +351,7 @@ fn live_hierarchy_is_default_and_flat_remains_an_explicit_opt_out() {
                 assert_selected_matches_winner(&adaptive, &observations, "deduplicated");
                 assert_eq!(adaptive.canonical_renders, 1);
                 assert_eq!(adaptive.module_tree_clones, 0);
-                super::semantic_tests::assert_manifest_artifact(&adaptive);
+                semantic_tests::assert_manifest_artifact(&adaptive);
                 let semantic = adaptive.semantic.as_ref().unwrap();
                 assert_eq!(semantic.selected_model, "deduplicated");
                 let has_supertrait_contract = semantic.interfaces.iter().any(|item| {
@@ -383,7 +383,7 @@ fn live_hierarchy_is_default_and_flat_remains_an_explicit_opt_out() {
                 assert_eq!(explicit_flat.selected_model, "flat");
                 assert_eq!(explicit_flat.canonical_renders, 1);
                 assert_eq!(explicit_flat.module_tree_clones, 0);
-                super::semantic_tests::assert_manifest_artifact(&explicit_flat);
+                semantic_tests::assert_manifest_artifact(&explicit_flat);
 
                 for edition in ["2021", "2024"] {
                     let label = format!(

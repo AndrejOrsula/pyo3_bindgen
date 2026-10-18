@@ -82,13 +82,12 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
             "SKIPPED: gymnasium not installed — \
              set {REQUIRE_GYMNASIUM_ENV}=1 in CI to turn this into a hard failure"
         );
-        if std::env::var(REQUIRE_GYMNASIUM_ENV).is_ok() {
-            panic!(
-                "{REQUIRE_GYMNASIUM_ENV} is set but the Python `gymnasium` package is not \
-                 importable; install it (e.g. `pip install gymnasium`) before running this test \
-                 suite"
-            );
-        }
+        assert!(
+            std::env::var(REQUIRE_GYMNASIUM_ENV).is_err(),
+            "{REQUIRE_GYMNASIUM_ENV} is set but the Python `gymnasium` package is not \
+             importable; install it (e.g. `pip install gymnasium`) before running this test \
+             suite"
+        );
         return;
     }
 

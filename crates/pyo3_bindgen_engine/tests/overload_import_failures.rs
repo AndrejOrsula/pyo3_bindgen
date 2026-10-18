@@ -10,28 +10,24 @@ const CHILD_RESULT_PREFIX: &str = "OVERLOAD_IMPORT_FAILURE_CHILD_RESULT=";
 
 #[test]
 fn overload_import_failures_are_classified_through_live_capture_in_children() {
-    let case = match std::env::var(CHILD_CASE_ENV) {
-        Ok(case) => case,
-        Err(_) => {
-            let child_test =
-                "overload_import_failures_are_classified_through_live_capture_in_children";
-            for case in ["missing", "nested"] {
-                let output = Command::new(std::env::current_exe().expect("test executable path"))
-                    .args(["--exact", child_test, "--nocapture"])
-                    .env(CHILD_CASE_ENV, case)
-                    .output()
-                    .expect("start isolated overload capture process");
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let marker = format!("{CHILD_RESULT_PREFIX}{case}");
-                assert!(
-                    output.status.success() && stdout.matches(&marker).count() == 1,
-                    "isolated {case} capture did not complete its assertions\nstatus={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                    output.status,
-                );
-            }
-            return;
+    let Ok(case) = std::env::var(CHILD_CASE_ENV) else {
+        let child_test = "overload_import_failures_are_classified_through_live_capture_in_children";
+        for case in ["missing", "nested"] {
+            let output = Command::new(std::env::current_exe().expect("test executable path"))
+                .args(["--exact", child_test, "--nocapture"])
+                .env(CHILD_CASE_ENV, case)
+                .output()
+                .expect("start isolated overload capture process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let marker = format!("{CHILD_RESULT_PREFIX}{case}");
+            assert!(
+                output.status.success() && stdout.matches(&marker).count() == 1,
+                "isolated {case} capture did not complete its assertions\nstatus={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
         }
+        return;
     };
     assert!(matches!(case.as_str(), "missing" | "nested"));
     pyo3::Python::initialize();

@@ -1,6 +1,7 @@
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationOptions, SchemaIr, analysis::AnalysisOutputOptions,
 };
+use std::fmt::Write as _;
 use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -191,9 +192,14 @@ fn helper_storage_and_method_counts_grow_linearly_with_optional_parameters() {
 #[test]
 fn deduplicated_builder_output_budgets_include_all_builder_bytes() {
     let _fixture = python_fixture::isolate();
-    let methods = (0..40)
-        .map(|index| format!("    def method_{index}(self, value: int = 1) -> int: return value\n"))
-        .collect::<String>();
+    let methods = (0..40).fold(String::new(), |mut methods, index| {
+        writeln!(
+            methods,
+            "    def method_{index}(self, value: int = 1) -> int: return value"
+        )
+        .unwrap();
+        methods
+    });
     let source =
         format!("class Base:\n{methods}\nclass Child(Base): pass\nclass Other(Base): pass\n");
     let generate = |deduplicate, limit| {

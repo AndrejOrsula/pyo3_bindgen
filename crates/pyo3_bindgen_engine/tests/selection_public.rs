@@ -45,8 +45,7 @@ fn public_selection_returns_bound_manifest_without_initializing_python() {
         output.generated().report.operation_id.as_deref()
     );
     assert!(output.manifest().complete());
-    let document: serde_json::Value =
-        serde_json::from_slice(output.manifest_artifact().bytes()).unwrap();
+    let document: Value = serde_json::from_slice(output.manifest_artifact().bytes()).unwrap();
     validate_manifest(&document);
     assert_eq!(
         output.manifest().rust_sha256(),
@@ -201,7 +200,7 @@ fn roots_and_activation_fail_explicitly_without_publishing() {
             .generate_artifact_with_selection_detailed()
             .unwrap_err();
         assert!(error.to_string().contains("select"), "{error}");
-        assert_eq!((error.report().outputs).len(), 0)
+        assert_eq!((error.report().outputs).len(), 0);
     }
     let error = Codegen::new(Config::builder().generate_functions(false).build())
         .with_selection(SelectionOptions::new(["selected.keep"]))

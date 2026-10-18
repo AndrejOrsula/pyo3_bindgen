@@ -100,7 +100,7 @@ fn explicit_none_emits_analysis_and_keeps_stdout_rust_only() {
         ])
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
-    assert_eq!(result.get_output().stdout, [] as [u8; 0]);
+    assert_eq!(result.get_output().stdout, Vec::<u8>::new());
     let rust = fs::read(directory.join("bindings.rs")).unwrap();
     let rust = String::from_utf8(rust).unwrap();
     assert!(rust.contains("PyResult<()>"));

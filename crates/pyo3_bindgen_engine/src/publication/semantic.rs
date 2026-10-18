@@ -171,6 +171,10 @@ impl SemanticPublicationAttempt {
 impl PublicationPlan {
     /// Freeze IR/Rust/report/semantic and optional analysis identities together for CLI-policy delivery.
     /// The existing codegen policy permits only its single Rust output.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a publication policy, identity, or filesystem validation failure.
     pub fn snapshot_with_semantic(
         policy: PublicationPolicy,
         ir: Option<&Path>,
@@ -192,6 +196,10 @@ impl PublicationPlan {
 impl PublicationSession {
     /// Check the sidecar under all session locks and identity checks.
     /// Retain a verified receipt only when current bytes also satisfy caller policy.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a publication policy, identity, or filesystem validation failure.
     pub fn check_semantic(
         &self,
         artifact: &TextArtifact,

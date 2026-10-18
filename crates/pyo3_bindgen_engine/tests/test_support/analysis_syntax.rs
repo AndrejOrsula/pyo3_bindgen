@@ -159,7 +159,7 @@ fn walk(
                 );
             }
             syn::Item::Use(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
-                uses(&item.tree, module, &[], exports)
+                uses(&item.tree, module, &[], exports);
             }
             _ => {}
         }

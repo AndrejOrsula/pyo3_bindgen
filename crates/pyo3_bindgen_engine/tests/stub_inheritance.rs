@@ -1,5 +1,7 @@
 #![cfg(feature = "stubs")]
 
+use std::fmt::Write as _;
+
 #[cfg(not(any(PyPy, GraalPy)))]
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{
@@ -299,7 +301,7 @@ fn inherited_signature_expansion_obeys_the_total_byte_limit() {
     let mut source =
         String::from("class Base:\n    @staticmethod\n    def large(value: str) -> str: ...\n");
     for index in 0..24 {
-        source.push_str(&format!("class Child{index}(Base): ...\n"));
+        writeln!(source, "class Child{index}(Base): ...").unwrap();
     }
     fs::write(temp.path().join("limited.pyi"), &source).unwrap();
 

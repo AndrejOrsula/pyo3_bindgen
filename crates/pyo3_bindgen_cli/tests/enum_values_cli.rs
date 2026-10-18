@@ -40,12 +40,12 @@ class Label(str, enum.Enum):
     START = "start"
     START_ALIAS = "start"
 "#;
-const API_SOURCE: &str = r#"from __future__ import annotations
+const API_SOURCE: &str = "from __future__ import annotations
 from enum_values_owner import Bits as PublicBits
 
 def echo_set(values: set[PublicBits]) -> set[PublicBits]:
     return values
-"#;
+";
 
 #[derive(Deserialize)]
 struct CaptureEnvelope {

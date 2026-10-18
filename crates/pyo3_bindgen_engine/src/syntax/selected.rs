@@ -150,15 +150,13 @@ impl SelectedMembers {
         name_allocator: &mut super::naming::NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportMode,
-    ) -> Result<()> {
+    ) {
         // Name allocation is deliberately replayed even when the lowered result is
         // cached or the member is omitted.  The allocator's full reservation state
         // must remain identical to an unselected generation. Omitted members keep
         // their naming diagnostics; cache hits discard this replay's diagnostics
         // and use the cached complete set exactly once.
-        function
-            .allocate_names(name_allocator, diagnostics, import_mode)
-            .map(|_| ())
+        let _ = function.allocate_names(name_allocator, diagnostics, import_mode);
     }
 
     fn empty_function(function: &Function) -> FunctionImplementation {
@@ -177,7 +175,7 @@ impl SelectedMembers {
     }
 
     /// Generate or replay one selected function.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn function(
         &self,
         function: &Function,
@@ -201,7 +199,7 @@ impl SelectedMembers {
             _ => function.name.clone(),
         };
         if !self.retains(&member) {
-            Self::replay_function_names(function, name_allocator, diagnostics, import_mode)?;
+            Self::replay_function_names(function, name_allocator, diagnostics, import_mode);
             return Ok(Self::empty_function(function));
         }
 
@@ -249,7 +247,7 @@ impl SelectedMembers {
         );
 
         if let Some(cached) = self.functions.borrow().get(&key).cloned() {
-            Self::replay_function_names(function, name_allocator, &mut Vec::new(), import_mode)?;
+            Self::replay_function_names(function, name_allocator, &mut Vec::new(), import_mode);
             diagnostics.extend(cached.diagnostics);
             return Ok(cached.implementation);
         }
@@ -461,7 +459,7 @@ mod tests {
             "selected_test.original.C.value",
             FunctionType::Method {
                 class_path: original.clone(),
-                typ: super::super::MethodType::InstanceMethod,
+                typ: MethodType::InstanceMethod,
             },
         );
         let selected = SelectedMembers::new(BTreeSet::from([member.clone()]));
@@ -489,7 +487,7 @@ mod tests {
             function.typ,
             FunctionType::Method {
                 class_path: original,
-                typ: super::super::MethodType::InstanceMethod
+                typ: MethodType::InstanceMethod
             }
         );
     }
@@ -530,7 +528,7 @@ mod tests {
     fn retained_function_cache_replays_warning_and_tokens_once() {
         let function = function("selected_test.Self", FunctionType::Function);
         let path = function.name.clone();
-        let selected = SelectedMembers::new(BTreeSet::from([path.clone()]));
+        let selected = SelectedMembers::new(BTreeSet::from([path]));
         let cfg = Config::default();
         let mode = ImportMode::Static(rustc_hash::FxHashSet::default());
 

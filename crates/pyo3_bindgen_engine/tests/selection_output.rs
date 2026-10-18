@@ -157,10 +157,8 @@ fn short_ir_callables_keep_each_owner_and_inherited_parameter_observations() {
         {"name":"short_calls.B","methods":[{"name":"keep","kind":{"Method":{"method_type":"Instance"}},"params":[{"name":"self","kind":"PositionalOrKeyword"},{"name":"value","kind":"PositionalOrKeyword","annotation":"str"},{"name":"extra","kind":"KeywordOnly","annotation":"str"}],"return_type":"str"}]},
         {"name":"short_calls.Child","base_classes":["short_calls.A"]}
     ]}]})).unwrap();
-    let output = pyo3_bindgen_engine::Codegen::default()
-        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
-            "short_calls",
-        ]))
+    let output = Codegen::default()
+        .with_selection(SelectionOptions::new(["short_calls"]))
         .unwrap()
         .with_generation_options(
             pyo3_bindgen_engine::GenerationOptions::default().with_call_builders(true),
@@ -168,11 +166,10 @@ fn short_ir_callables_keep_each_owner_and_inherited_parameter_observations() {
         .modules_from_ir(schema)
         .unwrap()
         .generate_artifact_with_selection_output(
-            pyo3_bindgen_engine::selection::SelectionOutputOptions::default()
-                .with_analysis(pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default()),
+            SelectionOutputOptions::default().with_analysis(AnalysisOutputOptions::default()),
         )
         .unwrap();
-    let manifest: serde_json::Value =
+    let manifest: Value =
         serde_json::from_slice(output.selected().manifest_artifact().bytes()).unwrap();
     for (name, count, default) in [
         ("short_calls.A.keep", 2, true),

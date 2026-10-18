@@ -172,7 +172,7 @@ fn live_nested_class_module_metadata_errors_are_not_swallowed() {
         let result = Codegen::new(config.clone())
             .with_generation_options(GenerationOptions::new().with_nested_classes(true))
             .module_from_str(&source, &module_name)
-            .map_or_else(Err, |codegen| codegen.generate_with_report());
+            .map_or_else(Err, Codegen::generate_with_report);
 
         match result {
             Err(error) if error.to_string().contains(message) => {}

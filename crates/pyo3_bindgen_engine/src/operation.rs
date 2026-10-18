@@ -409,7 +409,7 @@ mod tests {
         transport_bytes: Option<usize>,
         transport_byte_limit: Option<usize>,
         provenance: &'a [String],
-        config: crate::Config,
+        config: Config,
     }
 
     #[derive(serde::Serialize)]
@@ -437,7 +437,7 @@ mod tests {
         generation_options: Option<HistoricalGenerationIdentity>,
     }
 
-    fn historical_seed<'a>(graph: &'a NormalizedGraph, config: &crate::Config) -> MirrorSeed<'a> {
+    fn historical_seed<'a>(graph: &'a NormalizedGraph, config: &Config) -> MirrorSeed<'a> {
         let mut config = config.clone();
         config.enum_raw_fallback_paths.sort();
         config.enum_raw_fallback_paths.dedup();
@@ -484,7 +484,7 @@ mod tests {
 
     fn mirror_analysis_identity(
         graph: &NormalizedGraph,
-        config: &crate::Config,
+        config: &Config,
         precision: Option<&crate::analysis::PrecisionPolicy>,
         options: &crate::GenerationOptions,
     ) -> String {
@@ -520,7 +520,7 @@ mod tests {
             }],
         };
         let finish = crate::external_ir::ExternalIrState::register(None, schema)
-            .finish(&crate::Config::default())
+            .finish(&Config::default())
             .unwrap();
         let module = finish.modules.into_iter().next().unwrap();
         let mut input_hashes = rustc_hash::FxHashMap::default();
@@ -560,7 +560,7 @@ mod tests {
         let graph = historical_graph();
         OperationId::for_graph_with_analysis(
             &graph,
-            &crate::Config::default(),
+            &Config::default(),
             None,
             options,
             &crate::resource::BudgetTracker::new(crate::GenerationBudget::default()),
@@ -657,7 +657,7 @@ mod tests {
         let value = serde_json::json!({"unicode":"λ\n\"".repeat(100_000), "ordered":[3, 2, 1]});
         let tracker = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
         assert_eq!(
-            super::hash_observations(&value, &tracker).unwrap(),
+            hash_observations(&value, &tracker).unwrap(),
             crate::stable_hash(serde_json::to_vec(&value).unwrap())
         );
         let exhausted = crate::resource::BudgetTracker::new(crate::GenerationBudget {
@@ -665,7 +665,7 @@ mod tests {
             ..crate::GenerationBudget::default()
         });
         assert!(
-            matches!(super::hash_observations(&value, &exhausted), Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == crate::ResourceKind::WallTime && error.phase == crate::ResourcePhase::Normalization)
+            matches!(hash_observations(&value, &exhausted), Err(crate::PyBindgenError::ResourceLimitExceeded(error)) if error.kind == crate::ResourceKind::WallTime && error.phase == crate::ResourcePhase::Normalization)
         );
     }
 
@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn selection_off_identity_matches_the_mirror_seed_for_all_opt_ins() {
         let graph = historical_graph();
-        let config = crate::Config::default();
+        let config = Config::default();
         let precision_zero = crate::analysis::PrecisionPolicy::new(0);
         let precision_one = crate::analysis::PrecisionPolicy::new(1);
         let policies = [

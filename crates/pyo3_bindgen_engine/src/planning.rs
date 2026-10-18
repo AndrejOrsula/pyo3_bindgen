@@ -221,7 +221,7 @@ impl TryFrom<Ident> for syn::Ident {
     fn try_from(value: Ident) -> Result<Self, Self::Error> {
         match value.syn_ident_fast() {
             Some(ident) => Ok(ident),
-            None => syn::parse_str::<syn::Ident>(&value.into_rs()),
+            None => syn::parse_str::<Self>(&value.into_rs()),
         }
     }
 }
@@ -232,7 +232,7 @@ impl TryFrom<&Ident> for syn::Ident {
     fn try_from(value: &Ident) -> Result<Self, Self::Error> {
         match value.syn_ident_fast() {
             Some(ident) => Ok(ident),
-            None => syn::parse_str::<syn::Ident>(value.as_rs()),
+            None => syn::parse_str::<Self>(value.as_rs()),
         }
     }
 }
@@ -246,7 +246,7 @@ impl std::ops::Deref for Ident {
 }
 
 impl std::fmt::Display for Ident {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_py())
     }
 }
@@ -334,7 +334,6 @@ impl Path {
     pub(crate) fn to_rs(&self) -> String {
         std::iter::repeat_n("", usize::from(self.leading_colon))
             .chain(self.segments.iter().map(Ident::as_rs))
-            .collect_vec()
             .join("::")
     }
 
@@ -366,20 +365,10 @@ impl Path {
     }
 
     pub(crate) fn to_py(&self) -> String {
-        self.segments
-            .iter()
-            .map(|ident| {
-                if ident.as_rs() == "super" {
-                    ""
-                } else {
-                    ident.as_py()
-                }
-            })
-            .collect_vec()
-            .join(".")
+        self.to_string()
     }
 
-    pub(crate) fn join(&self, other: &Path) -> Self {
+    pub(crate) fn join(&self, other: &Self) -> Self {
         assert!(
             !other.leading_colon,
             "Leading colon is not allowed in the second path when joining"
@@ -395,7 +384,7 @@ impl Path {
         }
     }
 
-    pub(crate) fn concat(&self, other: &Path) -> Self {
+    pub(crate) fn concat(&self, other: &Self) -> Self {
         assert!(
             !other.leading_colon,
             "Leading colon is not allowed in the second path when concatenating"
@@ -412,7 +401,9 @@ impl Path {
     }
 
     pub(crate) fn name(&self) -> &Ident {
-        self.segments.last().unwrap()
+        self.segments
+            .last()
+            .expect("a path always has at least one segment")
     }
 
     pub(crate) fn root(&self) -> Option<Self> {
@@ -427,26 +418,22 @@ impl Path {
     }
 
     pub(crate) fn parent(&self) -> Option<Self> {
-        if self.segments.len() > 1 {
-            Some(Self {
-                leading_colon: self.leading_colon,
-                segments: self.segments[..self.segments.len() - 1].to_vec(),
-            })
-        } else {
-            None
-        }
+        (self.segments.len() > 1).then(|| Self {
+            leading_colon: self.leading_colon,
+            segments: self.segments[..self.segments.len() - 1].to_vec(),
+        })
     }
 
     /// Define a fully qualified path from self to target.
-    pub(crate) fn relative_to(&self, target: &Path, fully_unambiguous: bool) -> Self {
+    pub(crate) fn relative_to(&self, target: &Self, fully_unambiguous: bool) -> Self {
         if self == target {
             return if fully_unambiguous {
-                Path {
+                Self {
                     leading_colon: false,
                     segments: vec![Ident::from_rs("super"), target.name().clone()],
                 }
             } else {
-                Path {
+                Self {
                     leading_colon: false,
                     segments: vec![Ident::from_rs("self")],
                 }
@@ -460,37 +447,31 @@ impl Path {
             .take_while(|(a, b)| a == b)
             .count();
 
-        let mut relative_segments = if fully_unambiguous {
-            match common_prefix_length {
-                n if n < self.segments.len() => {
-                    std::iter::repeat_n(Ident::from_rs("super"), self.segments.len() - n)
-                        .chain(target.segments.iter().skip(n).cloned())
-                        .collect_vec()
-                }
-                n if n == self.segments.len() => std::iter::once(Ident::from_rs("self"))
-                    .chain(target.segments.iter().skip(n).cloned())
-                    .collect_vec(),
-                _ => unreachable!(),
-            }
+        let mut relative_segments = if common_prefix_length < self.segments.len() {
+            std::iter::repeat_n(
+                Ident::from_rs("super"),
+                self.segments.len() - common_prefix_length,
+            )
+            .chain(target.segments.iter().skip(common_prefix_length).cloned())
+            .collect_vec()
+        } else if fully_unambiguous {
+            std::iter::once(Ident::from_rs("self"))
+                .chain(target.segments.iter().skip(common_prefix_length).cloned())
+                .collect_vec()
         } else {
-            match common_prefix_length {
-                n if n < self.segments.len() => {
-                    std::iter::repeat_n(Ident::from_rs("super"), self.segments.len() - n)
-                        .chain(target.segments.iter().skip(n).cloned())
-                        .collect_vec()
-                }
-                n if n == self.segments.len() => {
-                    target.segments.iter().skip(n).cloned().collect_vec()
-                }
-                _ => unreachable!(),
-            }
+            target
+                .segments
+                .iter()
+                .skip(common_prefix_length)
+                .cloned()
+                .collect_vec()
         };
 
         if fully_unambiguous && relative_segments.last().map(Ident::as_rs) == Some("super") {
             relative_segments.extend([Ident::from_rs("super"), target.name().clone()]);
         }
 
-        Path {
+        Self {
             leading_colon: false,
             segments: relative_segments,
         }
@@ -515,13 +496,13 @@ impl From<&[Ident]> for Path {
     }
 }
 
-impl std::cmp::PartialOrd for Path {
+impl PartialOrd for Path {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl std::cmp::Ord for Path {
+impl Ord for Path {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (self.leading_colon, &self.segments).cmp(&(other.leading_colon, &other.segments))
     }
@@ -533,7 +514,7 @@ impl TryFrom<Path> for syn::Path {
     fn try_from(value: Path) -> Result<Self, Self::Error> {
         match value.syn_path_fast() {
             Some(path) => Ok(path),
-            None => syn::parse_str::<syn::Path>(&value.into_rs()),
+            None => syn::parse_str::<Self>(&value.into_rs()),
         }
     }
 }
@@ -544,7 +525,7 @@ impl TryFrom<&Path> for syn::Path {
     fn try_from(value: &Path) -> Result<Self, Self::Error> {
         match value.syn_path_fast() {
             Some(path) => Ok(path),
-            None => syn::parse_str::<syn::Path>(&value.to_rs()),
+            None => syn::parse_str::<Self>(&value.to_rs()),
         }
     }
 }
@@ -564,8 +545,16 @@ impl std::ops::DerefMut for Path {
 }
 
 impl std::fmt::Display for Path {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}", self.to_py())
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, ident) in self.segments.iter().enumerate() {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            if ident.as_rs() != "super" {
+                f.write_str(ident.as_py())?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -584,15 +573,13 @@ impl ImportPrefixes {
         for (path, package) in entries {
             if path.is_empty() || package.is_empty() || !path.starts_with(&package) {
                 return Err(crate::PyBindgenError::CodegenError(format!(
-                    "invalid import prefix '{}' for object path '{}'",
-                    package, path
+                    "invalid import prefix '{package}' for object path '{path}'"
                 )));
             }
             if let Some(previous) = by_path.insert(path.clone(), package.clone()) {
                 if previous != package {
                     return Err(crate::PyBindgenError::CodegenError(format!(
-                        "conflicting import prefixes '{}' and '{}' for object path '{}'",
-                        previous, package, path
+                        "conflicting import prefixes '{previous}' and '{package}' for object path '{path}'"
                     )));
                 }
             }
@@ -625,21 +612,21 @@ pub(crate) enum Type {
     PyString,
 
     // Enums
-    Optional(Box<Type>),
-    Union(Vec<Type>),
+    Optional(Box<Self>),
+    Union(Vec<Self>),
     PyNone,
 
     // Collections
-    Collection(Box<Type>),
-    FixedArray(Box<Type>, Vec<usize>),
+    Collection(Box<Self>),
+    FixedArray(Box<Self>, Vec<usize>),
     PyDict {
-        key_type: Box<Type>,
-        value_type: Box<Type>,
+        key_type: Box<Self>,
+        value_type: Box<Self>,
     },
-    PyFrozenSet(Box<Type>),
-    PyList(Box<Type>),
-    PySet(Box<Type>),
-    PyTuple(Vec<Type>),
+    PyFrozenSet(Box<Self>),
+    PyList(Box<Self>),
+    PySet(Box<Self>),
+    PyTuple(Vec<Self>),
 
     // Additional types - std
     IpV4Addr,
@@ -670,14 +657,14 @@ pub(crate) enum Type {
     #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
     PyFrame,
     PyFunction {
-        param_types: Vec<Type>,
-        return_annotation: Box<Type>,
+        param_types: Vec<Self>,
+        return_annotation: Box<Self>,
     },
     PyModule,
     #[cfg(not(PyPy))]
     PySuper,
     PyTraceback,
-    #[allow(clippy::enum_variant_names)]
+    #[expect(clippy::enum_variant_names)]
     PyType,
 }
 
@@ -768,14 +755,14 @@ impl Type {
 #[derive(Clone)]
 pub(crate) struct TypeBinding {
     pub(crate) python_path: Path,
-    pub(crate) definition: std::rc::Rc<Path>,
+    pub(crate) definition: Rc<Path>,
     pub(crate) rust_path: Path,
 }
 
 impl TypeBinding {
     pub(crate) fn definition(python_path: Path, rust_path: Path) -> Self {
         Self {
-            definition: std::rc::Rc::new(python_path.clone()),
+            definition: Rc::new(python_path.clone()),
             python_path,
             rust_path,
         }
@@ -788,19 +775,16 @@ impl TypeBinding {
 pub(crate) struct LocalType {
     pub(crate) path: Path,
     /// Generated support is deliberately outside the Python definition namespace.
-    pub(crate) definition: Option<std::rc::Rc<Path>>,
+    pub(crate) definition: Option<Rc<Path>>,
     /// Exact generated re-export used by this Rust path, if it goes through an alias.
-    pub(crate) via_export: Option<std::rc::Rc<Path>>,
+    pub(crate) via_export: Option<Rc<Path>>,
     rust_path: std::cell::OnceCell<syn::Path>,
     pub(crate) is_enum: bool,
 }
 
 impl LocalType {
     /// Validate the emitted path at construction while deferring the common successful parse.
-    pub(crate) fn try_from_path(
-        path: Path,
-        is_enum: bool,
-    ) -> std::result::Result<Self, syn::Error> {
+    pub(crate) fn try_from_path(path: Path, is_enum: bool) -> Result<Self, syn::Error> {
         let rust_path = if path.is_syn_parseable() {
             std::cell::OnceCell::new()
         } else {
@@ -816,12 +800,12 @@ impl LocalType {
         })
     }
 
-    pub(crate) fn with_definition(mut self, definition: std::rc::Rc<Path>) -> Self {
+    pub(crate) fn with_definition(mut self, definition: Rc<Path>) -> Self {
         self.definition = Some(definition);
         self
     }
 
-    pub(crate) fn with_export(mut self, export: std::rc::Rc<Path>) -> Self {
+    pub(crate) fn with_export(mut self, export: Rc<Path>) -> Self {
         self.via_export = Some(export);
         self
     }
@@ -830,7 +814,7 @@ impl LocalType {
         self.rust_path.get_or_init(|| {
             (&self.path)
                 .try_into()
-                .unwrap_or_else(|_| unreachable!("validated by Path::is_syn_parseable"))
+                .expect("validated by Path::is_syn_parseable")
         })
     }
 }
@@ -840,7 +824,6 @@ impl LocalType {
 /// This is kept separate from whether a candidate emits a Rust path.  Selection can therefore
 /// retain the original local identity when a disabled or unsupported header has to lower to a
 /// dynamic handle.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KnownTypeAvailability {
     Enabled,
@@ -849,7 +832,6 @@ pub(crate) enum KnownTypeAvailability {
 }
 
 /// The candidate policy applied after the original namespace lookup is frozen.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectedTypePolicy {
     Include,
@@ -918,22 +900,22 @@ enum SelectionView {
 
 #[derive(Clone, Default)]
 pub(crate) struct LocalTypes {
-    local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
-    global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
+    local_by_python_path: Rc<HashMap<Path, LocalType>>,
+    global_by_python_path: Rc<HashMap<Path, LocalType>>,
     lookup_scope: Option<Path>,
     declaring_class: Option<Path>,
-    annotation_scope: Option<std::rc::Rc<Path>>,
+    annotation_scope: Option<Rc<Path>>,
     /// Stable module identity used by emission caches. `scoped_to` changes annotation and lookup
     /// scope while preserving this original emitting module.
-    emission_scope: Option<std::rc::Rc<Path>>,
-    collection_wrapper: Option<std::rc::Rc<LocalType>>,
+    emission_scope: Option<Rc<Path>>,
+    collection_wrapper: Option<Rc<LocalType>>,
     nested_module_depth: usize,
     selection: Option<Rc<SelectionContext>>,
     selection_view: SelectionView,
     enum_alias_identity: bool,
     #[cfg(feature = "numpy")]
     typed_numpy: bool,
-    literal_union_helpers: Option<std::rc::Rc<crate::typing::literal_union::HelperRegistry>>,
+    literal_union_helpers: Option<Rc<crate::typing::literal_union::HelperRegistry>>,
 }
 
 impl LocalTypes {
@@ -980,11 +962,11 @@ impl LocalTypes {
                 wrapper.path = prefix.concat(&wrapper.path);
                 wrapper.rust_path = std::cell::OnceCell::new();
             }
-            std::rc::Rc::new(wrapper)
+            Rc::new(wrapper)
         });
         Self {
-            local_by_python_path: std::rc::Rc::new(local_by_python_path),
-            global_by_python_path: std::rc::Rc::new(global_by_python_path),
+            local_by_python_path: Rc::new(local_by_python_path),
+            global_by_python_path: Rc::new(global_by_python_path),
             collection_wrapper,
             nested_module_depth: depth,
             ..self.clone()
@@ -992,9 +974,9 @@ impl LocalTypes {
     }
 
     pub(crate) fn from_maps(
-        local_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
-        global_by_python_path: std::rc::Rc<HashMap<Path, LocalType>>,
-        collection_wrapper: Option<std::rc::Rc<LocalType>>,
+        local_by_python_path: Rc<HashMap<Path, LocalType>>,
+        global_by_python_path: Rc<HashMap<Path, LocalType>>,
+        collection_wrapper: Option<Rc<LocalType>>,
     ) -> Self {
         Self {
             local_by_python_path,
@@ -1016,7 +998,7 @@ impl LocalTypes {
 
     pub(crate) fn with_literal_union_helpers(
         mut self,
-        registry: Option<std::rc::Rc<crate::typing::literal_union::HelperRegistry>>,
+        registry: Option<Rc<crate::typing::literal_union::HelperRegistry>>,
     ) -> Self {
         self.literal_union_helpers = registry;
         self
@@ -1063,7 +1045,9 @@ impl LocalTypes {
             let owner_alias = self
                 .declaring_class
                 .as_ref()
-                .filter(|owner| path == &Path::from(owner.name().clone()))
+                .filter(|owner| {
+                    path.len() == 1 && !path.leading_colon && path.name() == owner.name()
+                })
                 .cloned();
             let owner_child = self
                 .declaring_class
@@ -1122,19 +1106,23 @@ impl LocalTypes {
     }
 
     #[cfg(not(feature = "numpy"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "keeps the accessor signature identical across feature sets"
+    )]
     pub(crate) const fn typed_numpy(&self) -> bool {
         false
     }
 
     /// Record this module's annotation scope without changing its local lookup rules.
     pub(crate) fn in_module(mut self, module: Path) -> Self {
-        let module = std::rc::Rc::new(module);
-        self.annotation_scope = Some(std::rc::Rc::clone(&module));
+        let module = Rc::new(module);
+        self.annotation_scope = Some(Rc::clone(&module));
         self.emission_scope = Some(module);
         self
     }
 
-    pub(crate) fn annotation_scope(&self) -> Option<std::rc::Rc<Path>> {
+    pub(crate) fn annotation_scope(&self) -> Option<Rc<Path>> {
         self.annotation_scope.clone()
     }
 
@@ -1158,7 +1146,7 @@ impl LocalTypes {
         known_local: HashMap<Path, KnownType>,
         known_global: HashMap<Path, KnownType>,
         policy: SelectedTypePolicy,
-        retained: std::rc::Rc<BTreeSet<Path>>,
+        retained: Rc<BTreeSet<Path>>,
     ) -> Self {
         self.selection = Some(Rc::new(SelectionContext {
             known_local: Rc::new(known_local),
@@ -1185,8 +1173,8 @@ impl LocalTypes {
 
     fn clone_view(&self) -> Self {
         Self {
-            local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
-            global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
+            local_by_python_path: Rc::clone(&self.local_by_python_path),
+            global_by_python_path: Rc::clone(&self.global_by_python_path),
             lookup_scope: self.lookup_scope.clone(),
             declaring_class: self.declaring_class.clone(),
             annotation_scope: self.annotation_scope.clone(),
@@ -1203,40 +1191,26 @@ impl LocalTypes {
     }
 
     pub(crate) fn get(&self, path: &Path) -> Option<&LocalType> {
-        if let Some(scope) = &self.lookup_scope {
-            let scoped_path = scope.concat(path);
-            self.global_by_python_path
-                .get(&scoped_path)
-                .or_else(|| self.global_by_python_path.get(path))
-                .or_else(|| {
-                    self.declaring_class
-                        .as_ref()
-                        .filter(|owner| path == &Path::from(owner.name().clone()))
-                        .and_then(|owner| self.global_by_python_path.get(owner))
-                })
-                .or_else(|| {
-                    self.declaring_class
-                        .as_ref()
-                        .filter(|_| path.len() == 1)
-                        .and_then(|owner| self.global_by_python_path.get(&owner.concat(path)))
-                })
-        } else {
-            self.local_by_python_path
-                .get(path)
-                .or_else(|| self.global_by_python_path.get(path))
-                .or_else(|| {
-                    self.declaring_class
-                        .as_ref()
-                        .filter(|owner| path == &Path::from(owner.name().clone()))
-                        .and_then(|owner| self.global_by_python_path.get(owner))
-                })
-                .or_else(|| {
-                    self.declaring_class
-                        .as_ref()
-                        .filter(|_| path.len() == 1)
-                        .and_then(|owner| self.global_by_python_path.get(&owner.concat(path)))
-                })
-        }
+        let primary = self.lookup_scope.as_ref().map_or_else(
+            || self.local_by_python_path.get(path),
+            |scope| self.global_by_python_path.get(&scope.concat(path)),
+        );
+        primary
+            .or_else(|| self.global_by_python_path.get(path))
+            .or_else(|| {
+                self.declaring_class
+                    .as_ref()
+                    .filter(|owner| {
+                        path.len() == 1 && !path.leading_colon && path.name() == owner.name()
+                    })
+                    .and_then(|owner| self.global_by_python_path.get(owner))
+            })
+            .or_else(|| {
+                self.declaring_class
+                    .as_ref()
+                    .filter(|_| path.len() == 1)
+                    .and_then(|owner| self.global_by_python_path.get(&owner.concat(path)))
+            })
     }
 
     pub(crate) fn collection_wrapper(&self) -> Option<&LocalType> {
@@ -1271,7 +1245,9 @@ impl LocalTypes {
                 .or_else(|| {
                     self.declaring_class
                         .as_ref()
-                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .filter(|owner| {
+                            path.len() == 1 && !path.leading_colon && path.name() == owner.name()
+                        })
                         .and_then(|owner| selection.known_global.get(owner))
                 })
                 .or_else(|| {
@@ -1289,7 +1265,9 @@ impl LocalTypes {
                 .or_else(|| {
                     self.declaring_class
                         .as_ref()
-                        .filter(|owner| path == &Path::from(owner.name().clone()))
+                        .filter(|owner| {
+                            path.len() == 1 && !path.leading_colon && path.name() == owner.name()
+                        })
                         .and_then(|owner| selection.known_global.get(owner))
                 })
                 .or_else(|| {
@@ -1378,9 +1356,9 @@ impl LocalTypes {
     /// namespace.
     pub(crate) fn scoped_to(&self, scope: Path) -> Self {
         Self {
-            local_by_python_path: std::rc::Rc::clone(&self.local_by_python_path),
-            global_by_python_path: std::rc::Rc::clone(&self.global_by_python_path),
-            annotation_scope: Some(std::rc::Rc::new(scope.clone())),
+            local_by_python_path: Rc::clone(&self.local_by_python_path),
+            global_by_python_path: Rc::clone(&self.global_by_python_path),
+            annotation_scope: Some(Rc::new(scope.clone())),
             lookup_scope: Some(scope),
             declaring_class: None,
             emission_scope: self.emission_scope.clone(),
@@ -1466,8 +1444,7 @@ mod tests {
             Path::from_py("pkg.Widget"),
             LocalType::try_from_path(Path::from_rs("self::pkg::Widget"), true).unwrap(),
         );
-        let local_types =
-            LocalTypes::from_maps(std::rc::Rc::new(local), std::rc::Rc::new(global), None);
+        let local_types = LocalTypes::from_maps(Rc::new(local), Rc::new(global), None);
 
         assert_eq!(
             local_types
@@ -1485,7 +1462,7 @@ mod tests {
             "self :: pkg :: Widget"
         );
 
-        let emitting = local_types.clone().in_module(Path::from_py("root"));
+        let emitting = local_types.in_module(Path::from_py("root"));
         assert_eq!(
             emitting.namespace_key(),
             (Some(Path::from_py("root")), None, None)
@@ -1503,8 +1480,8 @@ mod tests {
     #[test]
     fn bound_lookup_path_qualifies_local_names_but_preserves_qualified_paths() {
         let local_types = LocalTypes::from_maps(
-            std::rc::Rc::new(HashMap::default()),
-            std::rc::Rc::new(HashMap::default()),
+            Rc::new(HashMap::default()),
+            Rc::new(HashMap::default()),
             None,
         )
         .in_module(Path::from_py("enum_analysis_runtime"));

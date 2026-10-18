@@ -335,10 +335,10 @@ mod unix {
     use pyo3_bindgen::{
         ArtifactUpdate, TestPublicationFailure, publication::AnalysisDeliveryState,
     };
-    use pyo3_bindgen_cli::{
-        CliArgs, ExitClass, OperationCode, RunOutcome, run_cli_detailed, run_cli_outcome,
-    };
+    use pyo3_bindgen_cli::{CliArgs, ExitClass, OperationCode, run_cli_detailed, run_cli_outcome};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    type PublicationFailureCase = (fn(TestPublicationFailure), &'static str, bool, bool);
 
     fn paired(command: &mut assert_cmd::Command) -> &mut assert_cmd::Command {
         command.args([
@@ -441,9 +441,9 @@ mod unix {
 
     #[test]
     fn rich_receipts_and_legacy_conversion_keep_partial_failure_and_correlation() {
-        for (hook, expected_code, rust_present, analysis_present) in [
+        let failures: [PublicationFailureCase; 3] = [
             (
-                pyo3_bindgen::inject_output_publication_failure_once as fn(TestPublicationFailure),
+                pyo3_bindgen::inject_output_publication_failure_once,
                 "output_write_failed",
                 false,
                 false,
@@ -460,7 +460,8 @@ mod unix {
                 true,
                 true,
             ),
-        ] {
+        ];
+        for (hook, expected_code, rust_present, analysis_present) in failures {
             let dir = fixture();
             hook(TestPublicationFailure::NotPublished);
             let outcome = run_cli_outcome(api_args(&dir, &[]));
@@ -505,7 +506,7 @@ mod unix {
         }
         let dir = fixture();
         let rich = run_cli_outcome(api_args(&dir, &["--precision-budget", "0"]));
-        let legacy: RunOutcome = run_cli_detailed(api_args(&dir, &["--precision-budget", "0"]));
+        let legacy = run_cli_detailed(api_args(&dir, &["--precision-budget", "0"]));
         assert_eq!(
             rich.failure().unwrap().primary().code().as_str(),
             "precision_limit_exceeded"

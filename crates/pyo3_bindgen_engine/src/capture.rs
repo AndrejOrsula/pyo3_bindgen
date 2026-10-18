@@ -67,6 +67,10 @@ impl CaptureOptions {
     /// digits, `-`, `_` or `.`. Case and separator runs are normalized before
     /// sorting/deduplication. These are distribution names, not module names.
     /// Unavailable versions remain unknown; no packages are selected by default.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a capture option or provenance validation failure.
     pub fn with_distributions<I, S>(mut self, names: I) -> crate::PyBindgenResult<Self>
     where
         I: IntoIterator<Item = S>,
@@ -109,6 +113,10 @@ impl CaptureOptions {
     ///
     /// At most 256 entries, with nonempty keys up to 256 UTF-8 bytes and values up
     /// to 4,096 bytes. Values are explicit caller data, not verified provenance.
+    ///
+    /// # Errors
+    ///
+    /// The error reports a capture option or provenance validation failure.
     pub fn with_provenance(
         mut self,
         provenance: BTreeMap<String, String>,
@@ -285,7 +293,7 @@ pub struct CaptureRuntime {
     pub(crate) free_threaded_build: bool,
 }
 impl CaptureRuntime {
-    /// Interpreter implementation selected by the compiled PyO3 configuration.
+    /// Interpreter implementation selected by the compiled `PyO3` configuration.
     pub const fn implementation(&self) -> &'static str {
         self.implementation
     }
@@ -333,7 +341,7 @@ struct SchemaIdentity {
     bytes: usize,
 }
 
-/// Versioned provenance associated with one validated SchemaIr.
+/// Versioned provenance associated with one validated `SchemaIr`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CaptureManifest {
     generator_version: &'static str,
@@ -370,11 +378,11 @@ impl CaptureManifest {
     pub const fn allow_partial(&self) -> bool {
         self.options.allow_partial
     }
-    /// SHA-256 of compact SchemaIr JSON with no newline.
+    /// SHA-256 of compact `SchemaIr` JSON with no newline.
     pub fn schema_sha256(&self) -> &str {
         &self.schema.sha256
     }
-    /// Exact byte length of that canonical SchemaIr projection.
+    /// Exact byte length of that canonical `SchemaIr` projection.
     pub const fn schema_bytes(&self) -> usize {
         self.schema.bytes
     }

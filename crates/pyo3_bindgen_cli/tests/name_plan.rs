@@ -170,11 +170,7 @@ fn name_plan_rejects_invalid_requests_without_partial_output() {
 
     let cases = [
         ("empty", Vec::new(), "invalid name-plan JSON request"),
-        (
-            "malformed",
-            br#"{"#.to_vec(),
-            "invalid name-plan JSON request",
-        ),
+        ("malformed", b"{".to_vec(), "invalid name-plan JSON request"),
         ("invalid UTF-8", invalid_utf8, "invalid unicode code point"),
         (
             "trailing JSON",
@@ -222,7 +218,7 @@ fn name_plan_rejects_invalid_requests_without_partial_output() {
 #[test]
 fn name_plan_reports_deterministic_diagnostics() {
     assert_exact_invalid_request(
-        br#"{"#.to_vec(),
+        b"{".to_vec(),
         "ERROR[invalid_arguments]: invalid name-plan JSON request: EOF while parsing an object at line 1 column 1\n",
     );
     assert_exact_invalid_request(

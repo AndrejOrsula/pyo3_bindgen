@@ -137,7 +137,8 @@ impl StubArgs {
         for name in &self.module_names {
             options = options.with_module_name(name.clone());
         }
-        if self.module_names.iter().collect::<BTreeSet<_>>().len() != self.module_names.len() {
+        let mut seen = BTreeSet::new();
+        if !self.module_names.iter().all(|name| seen.insert(name)) {
             return Err("stub module names must be distinct".to_owned());
         }
         Ok(options)

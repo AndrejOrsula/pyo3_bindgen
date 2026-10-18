@@ -15,10 +15,10 @@ pub struct Args {
 }
 
 impl Parse for Args {
-    fn parse(input: ParseStream) -> Result<Self> {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
         // Python module name might contain dots, so it is parsed as a string literal
         let literal = input.parse::<LitStr>()?;
-        Ok(Args {
+        Ok(Self {
             module_name: literal.value(),
             literal,
         })

@@ -291,12 +291,6 @@ impl Capture {
                     .push(child.path.clone());
             }
         }
-        let declared = self
-            .declarations
-            .values()
-            .filter(|declaration| declaration.kind == DeclarationKind::Class)
-            .map(|declaration| declaration.path.clone())
-            .collect::<BTreeSet<_>>();
         let mut plans = Vec::new();
         let mut planned_targets = BTreeSet::new();
         for (class, hierarchy) in &facts.hierarchies {
@@ -310,7 +304,7 @@ impl Capture {
                     meter.visit()?;
                     let leaf = child.name();
                     let target = class.join(&leaf.clone().into());
-                    if declared.contains(&target) || !planned_targets.insert(target.clone()) {
+                    if class_paths.contains(&target) || !planned_targets.insert(target.clone()) {
                         continue;
                     }
                     plans.push((child.clone(), target, class.clone()));
@@ -376,11 +370,10 @@ fn collect_property_scopes(
                 });
             scopes.insert(
                 path.clone(),
-                accessor_scope
-                    .map(|scope| Ok(scope.module().cloned()))
-                    .unwrap_or_else(|| {
-                        property.selection_annotation_scope(&path, facts, class_modules)
-                    }),
+                accessor_scope.map_or_else(
+                    || property.selection_annotation_scope(&path, facts, class_modules),
+                    |scope| Ok(scope.module().cloned()),
+                ),
             );
         }
     }
@@ -399,11 +392,10 @@ fn collect_property_scopes(
             });
         scopes.insert(
             property.name.clone(),
-            accessor_scope
-                .map(|scope| Ok(scope.module().cloned()))
-                .unwrap_or_else(|| {
-                    property.selection_annotation_scope(&property.name, facts, class_modules)
-                }),
+            accessor_scope.map_or_else(
+                || property.selection_annotation_scope(&property.name, facts, class_modules),
+                |scope| Ok(scope.module().cloned()),
+            ),
         );
     }
     for child in &module.submodules {

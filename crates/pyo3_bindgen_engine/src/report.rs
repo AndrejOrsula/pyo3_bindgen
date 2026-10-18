@@ -32,7 +32,7 @@ pub struct GenerationReportDocument {
 }
 
 impl Serialize for GenerationReportDocument {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
@@ -304,12 +304,20 @@ impl DiagnosticCode {
             Self::Unknown(value) => value,
         }
     }
+}
 
-    pub(crate) fn into_string(self) -> String {
-        match self {
-            Self::Unknown(value) => value,
+impl From<DiagnosticCode> for String {
+    fn from(code: DiagnosticCode) -> Self {
+        match code {
+            DiagnosticCode::Unknown(value) => value,
             known => known.as_str().to_owned(),
         }
+    }
+}
+
+impl std::fmt::Display for DiagnosticCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -438,7 +446,7 @@ impl From<DomainDiagnostic> for GenerationDiagnostic {
     fn from(value: DomainDiagnostic) -> Self {
         Self {
             severity: value.severity.into(),
-            code: value.code.into_string(),
+            code: String::from(value.code),
             path: value.path,
             message: value.message,
         }
@@ -524,8 +532,7 @@ impl GenerationReport {
             generator: GeneratorMetadata {
                 name: "pyo3_bindgen".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
-                pyo3_version: option_env!("PYO3_BINDGEN_PYO3_VERSION")
-                    .map(std::borrow::ToOwned::to_owned),
+                pyo3_version: option_env!("PYO3_BINDGEN_PYO3_VERSION").map(ToOwned::to_owned),
             },
             python,
             modules,
@@ -577,7 +584,7 @@ impl GenerationDiagnostic {
     ) -> Self {
         Self {
             severity: DiagnosticSeverity::Info,
-            code: code.into().into_string(),
+            code: String::from(code.into()),
             path: Some(path.into()),
             message: message.into(),
         }
@@ -591,7 +598,7 @@ impl GenerationDiagnostic {
     ) -> Self {
         Self {
             severity: DiagnosticSeverity::Warning,
-            code: code.into().into_string(),
+            code: String::from(code.into()),
             path: Some(path.into()),
             message: message.into(),
         }
@@ -680,7 +687,7 @@ pub(crate) struct StableFnv1a64(u64);
 
 impl Default for StableFnv1a64 {
     fn default() -> Self {
-        Self(0xcbf29ce484222325)
+        Self(0xcbf2_9ce4_8422_2325)
     }
 }
 
@@ -692,7 +699,7 @@ impl Hasher for StableFnv1a64 {
     fn write(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
     }
 
@@ -796,7 +803,7 @@ mod tests {
 
         let unknown = DiagnosticCode::from("future_diagnostic_code".to_owned());
         assert_eq!(unknown.as_str(), "future_diagnostic_code");
-        assert_eq!(unknown.into_string(), "future_diagnostic_code");
+        assert_eq!(String::from(unknown), "future_diagnostic_code");
     }
 
     #[test]

@@ -82,7 +82,7 @@ if hasattr(_enum, "CONFORM"):
         WRITE = 2
 "#;
 
-const RUNTIME_BODY: &str = r#"
+const RUNTIME_BODY: &str = "
 from typing import Dict, Set
 from enum_values_owner import Mode as PublicMode
 from enum_values_owner import StrictMode as PublicStrictMode
@@ -118,9 +118,9 @@ class Base:
 
 class Child(Base):
     pass
-"#;
+";
 
-const CAPTURE_OWNER: &str = r#"import enum as _enum
+const CAPTURE_OWNER: &str = "import enum as _enum
 class Mode(_enum.IntFlag):
     READ = 1
     READ_ALIAS = 1
@@ -145,7 +145,7 @@ class Unsigned(_enum.Enum):
             item._name_ = None
             item._value_ = value
             return item
-"#;
+";
 
 fn runtime_source() -> String {
     format!(
@@ -412,7 +412,7 @@ fn generated_open_string() -> String {
     .expect("deserialize string-backed open enum schema");
     let schema_bytes = serde_json::to_vec(&schema).expect("serialize schema identity input");
     let envelope = serde_json::json!({
-        "schema": schema.clone(),
+        "schema": schema,
         "extensions": {
             "pyo3_bindgen.enum_values": {
                 "schema_identity": {

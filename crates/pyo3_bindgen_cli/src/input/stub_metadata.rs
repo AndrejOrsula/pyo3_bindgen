@@ -1,18 +1,11 @@
 //! Advisory provenance for static-stub IR. It never supplies replay configuration.
 
+use super::UniqueRawMap;
 use pyo3_bindgen::{
     DiagnosticSeverity, GenerationDiagnostic, GenerationReport, SchemaIr, StubManifestError,
     read_stub_manifest,
 };
-use serde::{
-    Deserialize,
-    de::{MapAccess, Visitor},
-};
 use serde_json::value::RawValue;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
 
 const EXTENSION: &str = "pyo3_bindgen.stub";
 const PATH: &str = "extensions.pyo3_bindgen.stub";
@@ -158,38 +151,6 @@ impl StubMetadata {
                 result
             }
         }
-    }
-}
-
-struct UniqueRawMap {
-    fields: BTreeMap<String, Box<RawValue>>,
-    duplicates: BTreeSet<String>,
-}
-
-impl<'de> Deserialize<'de> for UniqueRawMap {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueRawMapVisitor;
-
-        impl<'de> Visitor<'de> for UniqueRawMapVisitor {
-            type Value = UniqueRawMap;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object with unique property names")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut fields = BTreeMap::new();
-                let mut duplicates = BTreeSet::new();
-                while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
-                    if fields.insert(key.clone(), value).is_some() {
-                        duplicates.insert(key);
-                    }
-                }
-                Ok(UniqueRawMap { fields, duplicates })
-            }
-        }
-
-        deserializer.deserialize_map(UniqueRawMapVisitor)
     }
 }
 

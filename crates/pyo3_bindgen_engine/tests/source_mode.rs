@@ -54,7 +54,6 @@ fn built_in_source_adapters_share_one_codegen_seam() {
 
 #[test]
 fn downstream_source_adapter_can_delegate_without_private_domain_access() {
-    let _fixture = python_fixture::isolate();
     struct AuthoredSchema(SchemaIr);
 
     impl BindingSource for AuthoredSchema {
@@ -63,6 +62,7 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
         }
     }
 
+    let _fixture = python_fixture::isolate();
     Codegen::default()
         .source(AuthoredSchema(SchemaIr {
             modules: vec![empty_module("custom_source")],
@@ -74,7 +74,6 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
-    let _fixture = python_fixture::isolate();
     struct SideEffectingSource {
         loads: Arc<AtomicUsize>,
     }
@@ -88,6 +87,7 @@ fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
         }
     }
 
+    let _fixture = python_fixture::isolate();
     let loads = Arc::new(AtomicUsize::new(0));
     let codegen = Codegen::default()
         .module_from_str("value = 1", "live_module")
@@ -105,7 +105,6 @@ fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
-    let _fixture = python_fixture::isolate();
     struct SideEffectingSource {
         loads: Arc<AtomicUsize>,
     }
@@ -119,6 +118,7 @@ fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
         }
     }
 
+    let _fixture = python_fixture::isolate();
     let loads = Arc::new(AtomicUsize::new(0));
     let codegen = Codegen::default()
         .module_from_ir(empty_module("ir_module"))
@@ -282,7 +282,7 @@ fn malformed_live_object_metadata_is_an_error_instead_of_a_panic() {
     .into_iter()
     .enumerate()
     {
-        let result = std::panic::catch_unwind(|| {
+        let result = catch_unwind(|| {
             Codegen::default().module_from_str(source, &format!("bad_metadata_{index}"))
         });
         assert!(
@@ -324,13 +324,13 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
-            let source = std::ffi::CString::new(indoc::indoc! {r#"
+            let source = std::ffi::CString::new(indoc::indoc! {"
                 import types
                 class BrokenModule(types.ModuleType):
                     def __dir__(self):
                         raise RuntimeError('dir failed')
                 broken = BrokenModule('broken_dir')
-            "#})
+            "})
             .unwrap();
             let factory = pyo3::types::PyModule::from_code(
                 py,
@@ -599,7 +599,7 @@ fn embedded_python_module_key_uses_python_not_rust_spelling() {
 /// `Flag` with a composite member (`RW = 3`), an `IntFlag` with a true alias
 /// (`ALIAS_A = 1`), and an unsupported flag class (a negative member) that must keep the
 /// owning-wrapper fallback.
-const FLAG_FIXTURE: &str = indoc::indoc! { r#"
+const FLAG_FIXTURE: &str = indoc::indoc! { "
     import enum
 
     class Perm(enum.Flag):
@@ -618,7 +618,7 @@ const FLAG_FIXTURE: &str = indoc::indoc! { r#"
 
     class Huge(enum.Flag):
         BIG = 1 << 64
-"# };
+" };
 
 /// Generate the flag fixture under `module_name`, returning the pretty-printed Rust source
 /// and the generation report.

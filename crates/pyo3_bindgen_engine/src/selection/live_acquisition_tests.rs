@@ -35,15 +35,13 @@ impl TempPackage {
 }
 
 fn remove_sys_path_entry(path: &Bound<'_, pyo3::types::PyList>, expected: &str) {
-    let indices = (0..path.len())
-        .filter(|index| {
-            path.get_item(*index)
-                .ok()
-                .and_then(|entry| entry.extract::<String>().ok())
-                .is_some_and(|entry| entry == expected)
-        })
-        .collect::<Vec<_>>();
-    for index in indices.into_iter().rev() {
+    let indices = (0..path.len()).rev().filter(|index| {
+        path.get_item(*index)
+            .ok()
+            .and_then(|entry| entry.extract::<String>().ok())
+            .is_some_and(|entry| entry == expected)
+    });
+    for index in indices {
         path.del_item(index).expect("sys.path cleanup");
     }
 }
@@ -110,8 +108,8 @@ fn parse_preloaded(
             pyo3::ffi::c_str!("live_acquisition_preloaded.py"),
             module_name_c.as_c_str(),
         )?;
-        live_operation::with_preloaded(&module, LivePolicy::from_config(config), |session| {
-            session.inspect_module(config, &module, None, facts)
+        live_operation::with_preloaded(&module, LivePolicy::from_config(config), |_| {
+            live_operation::LiveSession::inspect_module(config, &module, None, facts)
         })
     })
 }
@@ -483,9 +481,8 @@ fn recovered_import_preserves_source_member_identity() {
             .module_name(&unique)
             .expect("recovered package registration")
             .generate_selected_fixture();
-        let error = match result {
-            Ok(_) => panic!("source owner outside the acquired graph was accepted"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("source owner outside the acquired graph was accepted");
         };
         assert!(
             error.to_string().contains("UnacquiredRoot"),
@@ -499,7 +496,7 @@ fn recovered_import_preserves_source_member_identity() {
             .expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
         let _ = modules.del_item(format!("{unique}.child"));
-        Ok::<_, pyo3::PyErr>(())
+        Ok::<_, PyErr>(())
     });
     result.expect("recovered import test");
 }
@@ -598,7 +595,7 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
             .expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
         let _ = modules.del_item(format!("{unique}.child"));
-        Ok::<_, pyo3::PyErr>(())
+        Ok::<_, PyErr>(())
     });
     result.expect("recovered disabled enum test");
 }
@@ -697,7 +694,7 @@ fn failed_child_discards_partial_model_but_records_boundary() {
             .cast_into::<pyo3::types::PyDict>()
             .expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
-        Ok::<_, pyo3::PyErr>(())
+        Ok::<_, PyErr>(())
     });
     result.expect("failed child remains a best-effort boundary");
 }
@@ -765,7 +762,7 @@ fn discovered_dependency_acquisition_reaches_selected_terminal() {
         let modules = sys
             .getattr(pyo3::intern!(py, "modules"))?
             .cast_into::<pyo3::types::PyDict>()
-            .map_err(pyo3::PyErr::from)?;
+            .map_err(PyErr::from)?;
         modules.set_item(dependency_name.as_c_str(), &dependency)?;
 
         let config = Config {

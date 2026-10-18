@@ -53,6 +53,7 @@ impl Request {
 
     /// Select conditional file publication instead of unconditional replacement.
     /// Check mode and standard output cannot use this policy.
+    #[must_use]
     pub fn with_write_if_changed(mut self, enabled: bool) -> Self {
         self.write_if_changed = enabled;
         self
@@ -86,6 +87,11 @@ impl Request {
     }
 
     /// Validate the request, freeze target identities, and acquire the engine's ordered locks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outcome with the failure and delivery state if validation, path snapshotting,
+    /// or lock acquisition fails.
     pub fn start(self) -> Result<Session, Outcome> {
         if let Err(failure) = self.validate() {
             return Err(self.reject(failure));
@@ -270,21 +276,37 @@ impl Session {
     }
 
     /// Revalidate every captured artifact identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a captured artifact identity no longer matches its snapshot.
     pub fn revalidate(&self) -> Result<(), String> {
         self.inner.revalidate()
     }
 
     /// Open the captured input with the engine's identity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the captured input cannot be opened safely.
     pub fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.inner.open_ir()
     }
 
     /// Open the frozen input role for text comparison, rejecting final symlinks and FIFOs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input is absent, unsafe, or cannot be opened.
     pub fn open_text_input(&self) -> Result<File, IrArtifactOpenError> {
         self.inner.open_text_input()
     }
 
     /// Check output bytes. Record verification only when the caller's other policies accept it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects the check or reading/comparing fails.
     pub fn check_output(
         &mut self,
         artifact: &RustArtifact,
@@ -294,6 +316,10 @@ impl Session {
     }
 
     /// Check exact text bytes under the same path and caller-policy guards as Rust output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects the check or reading/comparing fails.
     pub fn check_text_output(
         &mut self,
         artifact: &TextArtifact,
@@ -315,11 +341,19 @@ impl Session {
     }
 
     /// Publish the output file and retain its receipt, including uncertain/durability failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or delivery fails.
     pub fn publish_output(&mut self, artifact: &RustArtifact) -> Result<(), OperationFailure> {
         self.publish_text_output(artifact.as_text())
     }
 
     /// Publish exact text without parsing or formatting, retaining actual delivery evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or delivery fails.
     pub fn publish_text_output(&mut self, artifact: &TextArtifact) -> Result<(), OperationFailure> {
         self.begin_output(false, true, false)?;
         let attempt = self.inner.publish_text_output(artifact);
@@ -333,6 +367,10 @@ impl Session {
     /// Retain and synchronize equal file contents, or atomically replace different bytes.
     /// The retained delivery receipt also covers accepted unchanged contents; the typed result
     /// distinguishes that case from replacement. Report delivery remains independent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or delivery fails.
     pub fn publish_output_if_changed(
         &mut self,
         artifact: &RustArtifact,
@@ -341,6 +379,10 @@ impl Session {
     }
 
     /// Synchronize equal text without replacement, or atomically publish changed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or delivery fails.
     pub fn publish_text_output_if_changed(
         &mut self,
         artifact: &TextArtifact,
@@ -367,6 +409,11 @@ impl Session {
     }
 
     /// Write to the caller-selected standard-output writer, preserving uncertain-prefix errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects output, revalidation fails, or writing
+    /// fails (possibly after writing a prefix).
     pub fn write_stdout<W: Write>(
         &mut self,
         artifact: &RustArtifact,
@@ -376,6 +423,11 @@ impl Session {
     }
 
     /// Write exact text to the selected stdout writer, preserving uncertain-prefix failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects output, revalidation fails, or writing
+    /// fails (possibly after writing a prefix).
     pub fn write_text_stdout<W: Write>(
         &mut self,
         artifact: &TextArtifact,
@@ -568,6 +620,10 @@ impl Outcome {
         self.inner.operation_id()
     }
     /// Preserve the traditional string-error command interface.
+    ///
+    /// # Errors
+    ///
+    /// Returns the legacy failure message when this outcome did not succeed.
     pub fn into_legacy_result(self) -> Result<(), String> {
         self.inner.into_legacy_result()
     }

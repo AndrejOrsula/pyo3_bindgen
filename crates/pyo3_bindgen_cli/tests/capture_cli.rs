@@ -399,7 +399,7 @@ fn captured_schema_replays_when_python_startup_would_fail() {
         .assert()
         .success();
     let rust = String::from_utf8_lossy(&replay.get_output().stdout);
-    assert!(rust.contains("pub fn answer<'py>"));
+    assert!(rust.contains("pub fn answer(") || rust.contains("pub fn answer<'py>("));
     assert!(rust.contains("answer_builder"));
 }
 
@@ -514,7 +514,7 @@ fn replay_metadata_warnings_are_advisory_in_plain_and_analysis_paths() {
             let result = command.assert().code(file_exit());
             let output = result.get_output();
             let rust = String::from_utf8_lossy(&output.stdout);
-            assert!(rust.contains("pub fn blend<'py>"));
+            assert!(rust.contains("pub fn blend(") || rust.contains("pub fn blend<'py>("));
             assert!(!rust.contains("PRIVATE_METADATA"));
             if let Some(expected) = &expected_rust {
                 assert_eq!(&output.stdout, expected);

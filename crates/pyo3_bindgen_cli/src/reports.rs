@@ -245,8 +245,7 @@ mod tests {
             assert_eq!(
                 message,
                 format!(
-                    "failed to read schema\nAdditionally, Report {} was published, but parent directory synchronization is unsupported on this platform",
-                    resolved_report_path
+                    "failed to read schema\nAdditionally, Report {resolved_report_path} was published, but parent directory synchronization is unsupported on this platform"
                 )
             );
         }

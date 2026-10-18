@@ -362,6 +362,17 @@ bind to the accessed wrapper. Property getter and setter annotations may use
 different scopes. This applies to both full and selected generation and does not
 evaluate annotation strings.
 
+### Generated attributes and lifetimes
+
+Each generated top-level module allows the lints that preserved Python spellings, absent
+Python docstrings, docstring text, and generated paths would otherwise raise in a consumer, so
+crates that warn on or deny those lints can include generated bindings unchanged. Each
+generation-global support item emitted beside those modules, such as the deduplicated
+model's `PyObjectBase`, `PyTypeMarker`, and `PyCollection`, carries the same allowance.
+`#[automatically_derived]` marks only trait implementations. A generated callable names
+`'py` only when a parameter type or its return type borrows from the interpreter token;
+otherwise it takes `py: Python<'_>`. Both forms declare the same late-bound lifetime.
+
 ## Enum semantics
 
 `Config::generate_enums = false` omits every `EnumIr`, including any `enum_ir_class_fallback`

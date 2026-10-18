@@ -430,7 +430,7 @@ fn live_selection_alias_with_unacquired_origin_is_not_an_unsupported_declaration
 #[test]
 fn live_selection_repeated_terminals_do_not_reinspect_owners_or_accessors() {
     use pyo3::types::PyAnyMethods;
-    let source = r#"
+    let source = "
 _reads = {'class_metadata': 0, 'accessors': 0}
 class _Meta(type):
     def __getattribute__(cls, name):
@@ -446,7 +446,7 @@ class A(metaclass=_Meta):
     field: int
     @_Property
     def value(self) -> int: return 7
-"#;
+";
     let reads = || {
         crate::live_operation::with_attached(
             crate::live_operation::LivePolicy::from_config(&Config::default()),

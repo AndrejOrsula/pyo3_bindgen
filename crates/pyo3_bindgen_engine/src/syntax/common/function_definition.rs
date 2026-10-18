@@ -17,9 +17,18 @@ pub(crate) enum SignatureResult {
     Setter,
 }
 
+impl SignatureResult {
+    /// The lowered Rust result, when this signature has one.
+    pub(crate) const fn lowered(&self) -> Option<&LoweredType> {
+        match self {
+            Self::Lowered(lowered) => Some(lowered),
+            Self::Constructor | Self::Setter => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 // These private observations feed the selected-result analysis API.
-#[allow(dead_code)]
 pub(crate) struct Signature {
     /// Legacy model path. The containing emission supplies the actual bound owner.
     pub(crate) member: Path,
@@ -43,7 +52,6 @@ pub(crate) fn lowered_type_is_impl_trait(lowered: &LoweredType) -> bool {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) enum MemberLocation {
     Module,
     Inherent {
@@ -59,7 +67,6 @@ pub(crate) enum MemberLocation {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct EmittedSignature {
     pub(crate) bound_member: Path,
     /// Actual Rust module containing a nested class signature, when it differs from
@@ -91,7 +98,6 @@ pub(crate) enum ExportKind {
 
 /// One actual pub-use edge. Module aliases remain finite edges, not expanded paths.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct ExportDecision {
     pub(crate) origin: Path,
     pub(crate) target: Path,
@@ -99,7 +105,6 @@ pub(crate) struct ExportDecision {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct TypeAliasDecision {
     pub(crate) member: Path,
     pub(crate) ident: syn::Ident,
@@ -107,7 +112,6 @@ pub(crate) struct TypeAliasDecision {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct ModuleSignatures {
     /// The actual sanitized Rust module path already computed by module emission.
     pub(crate) module: Path,
@@ -124,7 +128,6 @@ pub(crate) struct ModuleSignatures {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BuilderDecision {
     /// Python member identity bound by this emitted builder.
     pub(crate) bound_member: Path,
@@ -158,6 +161,14 @@ pub(crate) enum FunctionImplementation {
 }
 
 impl FunctionImplementation {
+    /// Module-level function tokens and signatures, or `None` for a trait method.
+    pub(crate) fn into_function(self) -> Option<(proc_macro2::TokenStream, Vec<Rc<Signature>>)> {
+        match self {
+            Self::Function(generated, observed) => Some((generated, observed)),
+            Self::Method(_) => None,
+        }
+    }
+
     pub(crate) fn empty_function() -> Self {
         Self::Function(proc_macro2::TokenStream::new(), Vec::new())
     }
@@ -167,7 +178,7 @@ impl FunctionImplementation {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct TraitMethod {
     pub(crate) trait_fn: proc_macro2::TokenStream,
     pub(crate) impl_fn: proc_macro2::TokenStream,
@@ -181,12 +192,7 @@ pub(crate) struct TraitMethod {
 
 impl TraitMethod {
     pub(crate) fn empty() -> Self {
-        Self {
-            trait_fn: proc_macro2::TokenStream::new(),
-            impl_fn: proc_macro2::TokenStream::new(),
-            forwarders: Vec::new(),
-            signatures: Vec::new(),
-        }
+        Self::default()
     }
 }
 

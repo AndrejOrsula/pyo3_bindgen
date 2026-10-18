@@ -26,6 +26,7 @@ impl SemanticRequest {
     }
 
     /// Also deliver the analysis bytes from the same generated bundle.
+    #[must_use]
     pub fn with_analysis(mut self, path: impl Into<PathBuf>) -> Self {
         self.analysis = Some(path.into());
         self
@@ -57,6 +58,11 @@ impl SemanticRequest {
     }
 
     /// Freeze every requested target role and acquire one ordered engine lock set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outcome if the request is invalid, an artifact path is unsafe, or lock
+    /// acquisition fails.
     pub fn start(self) -> Result<SemanticSession, SemanticOutcome> {
         if let Err(failure) = self.base.validate() {
             return Err(self.reject(failure.into()));
@@ -244,9 +250,19 @@ impl SemanticSession {
             .semantic()
             .map(std::path::Path::to_owned)
     }
+    /// Revalidate all captured artifact identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a captured artifact identity no longer matches its snapshot.
     pub fn revalidate(&self) -> Result<(), String> {
         self.base.revalidate()
     }
+    /// Open the captured input with the engine's identity checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the captured input cannot be opened safely.
     pub fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.base.open_ir()
     }
@@ -327,6 +343,11 @@ impl SemanticSession {
 
     /// Deliver Rust with its replacement/unchanged policy, then semantic and optional analysis.
     /// Any primary failure prevents sidecar publication; reports remain independently recoverable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects publication or any requested delivery
+    /// fails.
     pub fn publish_output(
         &mut self,
         output: &SelectionOutput,
@@ -345,6 +366,11 @@ impl SemanticSession {
     }
 
     /// Deliver Rust to the supplied writer, then semantic and optional analysis files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects output, writing fails, or a requested
+    /// sidecar delivery fails.
     pub fn write_stdout<W: Write>(
         &mut self,
         output: &SelectionOutput,
@@ -362,6 +388,11 @@ impl SemanticSession {
 
     /// Verify only after caller acceptance and every requested generated file compares current.
     /// Missing/unreadable files retain the existing typed check-error behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation failure if this session rejects the check or comparing an artifact
+    /// fails.
     pub fn check_output(
         &mut self,
         output: &SelectionOutput,
@@ -620,6 +651,11 @@ impl SemanticOutcome {
         }
     }
 
+    /// Convert to the compatibility result, preserving the legacy failure message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the legacy failure message when this outcome did not succeed.
     pub fn into_legacy_result(self) -> Result<(), String> {
         self.into_legacy_outcome().into_legacy_result()
     }

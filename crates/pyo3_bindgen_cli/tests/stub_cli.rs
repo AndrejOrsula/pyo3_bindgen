@@ -462,7 +462,8 @@ fn replay_recognizes_stub_metadata_and_keeps_invalid_metadata_advisory() {
         .args(["--analysis", "analysis.json"])
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
-    assert!(String::from_utf8_lossy(&replay.get_output().stdout).contains("pub fn answer<'py>"));
+    let rust = String::from_utf8_lossy(&replay.get_output().stdout);
+    assert!(rust.contains("pub fn answer(") || rust.contains("pub fn answer<'py>("));
     let report = replay_report(&directory);
     assert_eq!(report["complete"], true);
     assert!(report["python"].is_null());
@@ -480,7 +481,8 @@ fn replay_recognizes_stub_metadata_and_keeps_invalid_metadata_advisory() {
         .args(["--analysis", "analysis.json"])
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
-    assert!(String::from_utf8_lossy(&replay.get_output().stdout).contains("pub fn answer<'py>"));
+    let rust = String::from_utf8_lossy(&replay.get_output().stdout);
+    assert!(rust.contains("pub fn answer(") || rust.contains("pub fn answer<'py>("));
     let report = replay_report(&directory);
     assert!(has_diagnostic(&report, "stub_schema_mismatch"));
     assert!(!has_diagnostic(&report, "stub_manifest"));

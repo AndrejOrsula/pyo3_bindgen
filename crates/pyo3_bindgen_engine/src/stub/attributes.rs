@@ -53,13 +53,13 @@ pub(super) fn classify_annotation<'tree>(
             });
         }
         let (spelling, argument, malformed_arguments) = qualifier_parts(annotation, source);
-        let Some(()) = resolved_qualifier(spelling, imports) else {
+        if !resolved_qualifier(spelling, imports) {
             return Ok(ClassifiedAnnotation {
                 annotation,
                 annotation_spelling: None,
                 readonly,
             });
-        };
+        }
         let Some(argument) = argument else {
             return Err(InvalidQualifier::MissingTypeArgument);
         };
@@ -100,7 +100,7 @@ fn strip_quoted_qualifiers(
     let mut changed = false;
     loop {
         let (head, argument, malformed_arguments) = string_qualifier_parts(spelling);
-        if resolved_qualifier(head, imports).is_none() {
+        if !resolved_qualifier(head, imports) {
             return Ok(changed.then(|| spelling.to_owned()));
         }
         let Some(argument) = argument else {
@@ -186,19 +186,17 @@ fn qualifier_parts<'tree, 'source>(
             let args = parameter
                 .map(|parameter| super::syntax::named_children(*parameter))
                 .unwrap_or_default();
-            let head = source[annotation.byte_range()]
-                .split_once('[')
-                .map_or(source[annotation.byte_range()].trim(), |(head, _)| {
-                    head.trim()
-                });
+            let head = source[annotation.byte_range()].split_once('[').map_or_else(
+                || source[annotation.byte_range()].trim(),
+                |(head, _)| head.trim(),
+            );
             let argument = args.iter().copied().find(|child| child.kind() == "type");
             (head, argument, args.len() != 1)
         }
         "subscript" => {
             let head = annotation
                 .child_by_field_name("value")
-                .map(|head| source[head.byte_range()].trim())
-                .unwrap_or("");
+                .map_or("", |head| source[head.byte_range()].trim());
             let argument = annotation.child_by_field_name("subscript");
             let text = &source[annotation.byte_range()];
             (head, argument, top_level_comma_in_subscript(text))
@@ -237,23 +235,28 @@ fn top_level_comma_in_subscript(text: &str) -> bool {
     false
 }
 
-fn resolved_qualifier(head: &str, imports: &BTreeMap<String, String>) -> Option<()> {
-    let (alias, suffix) = imports
+fn resolved_qualifier(head: &str, imports: &BTreeMap<String, String>) -> bool {
+    let Some((target, suffix)) = imports
         .iter()
         .filter_map(|(alias, target)| {
             let suffix = head.strip_prefix(alias)?;
             (suffix.is_empty() || suffix.starts_with('.')).then_some((alias, target, suffix))
         })
         .max_by_key(|(alias, _, _)| alias.len())
-        .map(|(_, target, suffix)| (target.as_str(), suffix))?;
-    let canonical = format!("{alias}{suffix}");
-    match canonical.as_str() {
-        "Final"
-        | "typing.Final"
-        | "typing_extensions.Final"
-        | "ClassVar"
-        | "typing.ClassVar"
-        | "typing_extensions.ClassVar" => Some(()),
-        _ => None,
-    }
+        .map(|(_, target, suffix)| (target.as_str(), suffix))
+    else {
+        return false;
+    };
+    matches!(
+        (target, suffix),
+        (
+            "Final"
+                | "typing.Final"
+                | "typing_extensions.Final"
+                | "ClassVar"
+                | "typing.ClassVar"
+                | "typing_extensions.ClassVar",
+            ""
+        ) | ("typing" | "typing_extensions", ".Final" | ".ClassVar")
+    )
 }

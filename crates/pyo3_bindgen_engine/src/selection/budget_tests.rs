@@ -204,9 +204,8 @@ fn candidate_projection_exact_budget_passes_and_one_less_is_typed() {
 
     let tracker = BudgetTracker::new(budget(required - 1));
     let mut below = SelectionMeter::new(&tracker, ResourcePhase::Emission);
-    let error = match projection(&inventory, &modules, &cfg, &mut below) {
-        Err(error) => error,
-        Ok(_) => panic!("projection crossed the boundary without a resource error"),
+    let Err(error) = projection(&inventory, &modules, &cfg, &mut below) else {
+        panic!("projection crossed the boundary without a resource error");
     };
     let SourceProjectionError::Resource(error) = error else {
         panic!("projection crossed the boundary without a resource error");
@@ -274,8 +273,8 @@ fn duplicate_root_closure_exact_budget_preserves_finite_witness() {
         .unwrap_err();
     assert_native_limit(
         match error {
-            SourceSelectionError::Resource(error) => error,
-            SourceSelectionError::Kernel(super::SelectionError::Resource(error)) => error,
+            SourceSelectionError::Resource(error)
+            | SourceSelectionError::Kernel(super::SelectionError::Resource(error)) => error,
             other => panic!("closure crossed the boundary with {other:?}"),
         },
         ResourcePhase::Emission,

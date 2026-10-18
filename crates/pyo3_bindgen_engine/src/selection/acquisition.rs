@@ -94,19 +94,15 @@ impl LiveSelectionFacts {
     /// Mark an already observed hierarchy as incomplete. A placeholder is retained when an
     /// existing branch failed before it could return any structure.
     pub(crate) fn mark_hierarchy_incomplete(&mut self, path: Path) {
-        if let Some(hierarchy) = self.hierarchies.get_mut(&path) {
-            hierarchy.complete = false;
-        } else {
-            self.hierarchies.insert(
-                path,
-                LiveHierarchy {
-                    direct_bases: Vec::new(),
-                    mro: Vec::new(),
-                    owners: BTreeMap::new(),
-                    complete: false,
-                },
-            );
-        }
+        self.hierarchies
+            .entry(path)
+            .and_modify(|hierarchy| hierarchy.complete = false)
+            .or_insert_with(|| LiveHierarchy {
+                direct_bases: Vec::new(),
+                mro: Vec::new(),
+                owners: BTreeMap::new(),
+                complete: false,
+            });
     }
 
     /// Merge one committed child scope into its parent without allowing a complete retry to

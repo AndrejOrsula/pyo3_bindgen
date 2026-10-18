@@ -1,5 +1,7 @@
 //! CLI tool for automatic generation of Rust FFI bindings to Python modules.
 
+#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
+
 mod analysis_outcome;
 mod analysis_run;
 mod compare;
@@ -69,7 +71,6 @@ use reports::{
 
 #[cfg(test)]
 use clap::Parser;
-#[cfg(all(test, windows))]
 use std::io;
 #[cfg(test)]
 use std::{
@@ -77,6 +78,11 @@ use std::{
     sync::atomic::Ordering,
 };
 
+/// Runs the CLI with process level defaults.
+///
+/// # Errors
+///
+/// Returns an error when argument processing, generation, or output publication fails.
 pub fn run(args: Args) -> Result<(), String> {
     run_with_process_policy(
         args,
@@ -193,7 +199,12 @@ fn finish_failure_report(
         operation_id = operation_id.as_deref().unwrap_or("unavailable"),
         exit_class = outcome.exit_class().code(),
         outcome = "failure",
-        operation_code = outcome.failure().unwrap().primary.code.as_str(),
+        operation_code = outcome
+            .failure()
+            .expect("finish_failure always records a failure")
+            .primary
+            .code
+            .as_str(),
         "publication operation completed"
     );
     outcome
@@ -468,8 +479,10 @@ fn run_inner(
                 .diagnostics
                 .iter()
                 .find(|diagnostic| diagnostic.code == code)
-                .map(|diagnostic| diagnostic.message.as_str())
-                .unwrap_or("attempted=0;emitted=0;skipped=0;failed=0;truncated=0")
+                .map_or(
+                    "attempted=0;emitted=0;skipped=0;failed=0;truncated=0",
+                    |diagnostic| diagnostic.message.as_str(),
+                )
         };
         let incomplete = report.diagnostics.iter().any(|diagnostic| {
             matches!(
@@ -502,7 +515,7 @@ fn run_inner(
     let output_target = output_path.as_deref();
     let delivered_output = || {
         OutputMetadata::from_path_bytes(
-            output_target.map(|_| "file").unwrap_or("stdout"),
+            output_target.map_or("stdout", |_| "file"),
             output_target,
             artifact.bytes(),
         )
@@ -600,15 +613,6 @@ fn run_inner(
                             Some(output.display().to_string()),
                         );
                     }
-                    OperationCode::OutputWriteFailed => {
-                        return finish_failure_report(
-                            publication,
-                            report,
-                            failure,
-                            "output_write_failed",
-                            Some(output.display().to_string()),
-                        );
-                    }
                     OperationCode::OutputCheckFailed => {
                         return finish_failure_report(
                             publication,
@@ -642,7 +646,7 @@ fn run_inner(
                 report.outputs.push(delivered_output());
             }
         } else {
-            if let Err(failure) = publication.write_stdout(&artifact, &mut std::io::stdout()) {
+            if let Err(failure) = publication.write_stdout(&artifact, &mut io::stdout()) {
                 let diagnostic = if failure.code == OperationCode::ArtifactRevalidationFailed {
                     "artifact_revalidation_failed"
                 } else {
@@ -1426,14 +1430,9 @@ mod tests {
         let report_path = directory.join("report.json");
         std::fs::write(&ir_path, "original").unwrap();
         std::fs::write(&replacement, "replacement").unwrap();
-        let mut publication = Request::new(
-            Some(ir_path.clone()),
-            None,
-            Some(report_path.clone()),
-            false,
-        )
-        .start()
-        .unwrap();
+        let mut publication = Request::new(Some(ir_path), None, Some(report_path.clone()), false)
+            .start()
+            .unwrap();
         let ir_target = publication.ir_target().unwrap();
         publication.revalidate().unwrap();
 
@@ -1517,7 +1516,7 @@ mod tests {
     #[test]
     fn windows_artifact_component_rejects_control_characters() {
         for control in [0, 1, 0x1f] {
-            let component = [b'o' as u16, b'k' as u16, control];
+            let component = [u16::from(b'o'), u16::from(b'k'), control];
 
             assert_eq!(
                 validate_windows_artifact_component(&component),
@@ -1739,22 +1738,22 @@ mod tests {
         );
 
         let first = PathBuf::from(OsString::from_wide(&[
-            b'C' as u16,
-            b':' as u16,
-            b'\\' as u16,
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
             0xd800,
-            b'.' as u16,
-            b'r' as u16,
-            b's' as u16,
+            u16::from(b'.'),
+            u16::from(b'r'),
+            u16::from(b's'),
         ]));
         let second = PathBuf::from(OsString::from_wide(&[
-            b'C' as u16,
-            b':' as u16,
-            b'\\' as u16,
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
             0xd801,
-            b'.' as u16,
-            b'r' as u16,
-            b's' as u16,
+            u16::from(b'.'),
+            u16::from(b'r'),
+            u16::from(b's'),
         ]));
         assert_ne!(
             artifact_identity_key(&first).unwrap(),

@@ -799,8 +799,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     let internal_rows = rows_by_kind(&rows, "workspace-internal");
     assert_eq!(
         internal_rows.keys().cloned().collect::<BTreeSet<_>>(),
-        ["feature:internal-test-hooks"]
-            .into_iter()
+        std::iter::once("feature:internal-test-hooks")
             .map(str::to_owned)
             .collect(),
         "every workspace-internal control needs exactly one matrix row"
@@ -960,7 +959,7 @@ fn indexed_check_requirement_is_exercised_for_both_sources() {
         .expect("--check must have one indexed row");
     assert_eq!(
         check.get("Conflicts"),
-        r#"semantic requirement after parsing: `--output` or `--output-dir`"#
+        "semantic requirement after parsing: `--output` or `--output-dir`"
     );
     let temp = PolicyTempDir::new();
 

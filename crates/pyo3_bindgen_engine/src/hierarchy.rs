@@ -4,6 +4,12 @@ use std::collections::BTreeMap;
 
 const LOGICAL_VECTOR_SLOT_BYTES: usize = 24;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
 /// Optional resource ceilings for C3 linearization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct C3Limits {
@@ -59,7 +65,7 @@ pub(crate) fn c3_linearizations(
     }
 
     // An explicit enter/exit stack detects cycles without using the Rust call stack.
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut state: BTreeMap<&str, VisitState> = BTreeMap::new();
     let mut memo: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for root in direct_bases.keys() {
         if memo.contains_key(root) {
@@ -76,7 +82,7 @@ pub(crate) fn c3_linearizations(
                 let sequence_count = bases
                     .len()
                     .checked_add(usize::from(!bases.is_empty()))
-                    .ok_or(C3Error::RetainedBytesLimitExceeded {
+                    .ok_or_else(|| C3Error::RetainedBytesLimitExceeded {
                         limit: limits.map_or(usize::MAX, |limits| limits.max_retained_bytes),
                     })?;
                 budget.retained_vec_slots(sequence_count)?;
@@ -93,13 +99,11 @@ pub(crate) fn c3_linearizations(
                     sequences.push(bases.clone());
                 }
                 let merged = merge(sequences, class, &mut budget)?;
-                let mro_count =
-                    merged
-                        .len()
-                        .checked_add(1)
-                        .ok_or(C3Error::RetainedBytesLimitExceeded {
-                            limit: limits.map_or(usize::MAX, |limits| limits.max_retained_bytes),
-                        })?;
+                let mro_count = merged.len().checked_add(1).ok_or_else(|| {
+                    C3Error::RetainedBytesLimitExceeded {
+                        limit: limits.map_or(usize::MAX, |limits| limits.max_retained_bytes),
+                    }
+                })?;
                 budget.retained_vec_slots(mro_count)?;
                 let mut mro = Vec::with_capacity(mro_count);
                 budget.retained_bytes(class.len())?;
@@ -110,33 +114,33 @@ pub(crate) fn c3_linearizations(
                 }
                 budget.retained_bytes(class.len())?;
                 memo.insert(class.to_owned(), mro);
-                state.insert(class, 2);
+                state.insert(class, VisitState::Visited);
                 continue;
             }
 
-            match state.get(class).copied().unwrap_or(0) {
-                1 => {
+            match state.get(class).copied() {
+                Some(VisitState::Visiting) => {
                     let parent = stack.last().map_or(class, |(parent, _)| *parent);
                     return Err(C3Error::Cycle {
                         class: parent.to_owned(),
                         base: class.to_owned(),
                     });
                 }
-                2 => continue,
+                Some(VisitState::Visited) => continue,
                 _ => {}
             }
-            state.insert(class, 1);
+            state.insert(class, VisitState::Visiting);
             stack.push((class, true));
             for base in direct_bases[class].iter().rev() {
                 budget.work(1)?;
-                match state.get(base.as_str()).copied().unwrap_or(0) {
-                    1 => {
+                match state.get(base.as_str()).copied() {
+                    Some(VisitState::Visiting) => {
                         return Err(C3Error::Cycle {
                             class: class.to_owned(),
                             base: base.clone(),
                         });
                     }
-                    2 => {}
+                    Some(VisitState::Visited) => {}
                     _ => stack.push((base, false)),
                 }
             }
@@ -153,13 +157,13 @@ fn merge(
     let mut result_capacity = 0usize;
     for sequence in &sequences {
         budget.work(1)?;
-        result_capacity = result_capacity.checked_add(sequence.len()).ok_or(
+        result_capacity = result_capacity.checked_add(sequence.len()).ok_or_else(|| {
             C3Error::RetainedBytesLimitExceeded {
                 limit: budget
                     .limits
                     .map_or(usize::MAX, |limits| limits.max_retained_bytes),
-            },
-        )?;
+            }
+        })?;
     }
     budget.retained_vec_slots(result_capacity)?;
     let mut result = Vec::with_capacity(result_capacity);
@@ -262,7 +266,7 @@ impl Budget {
         }
         let bytes = paths.iter().try_fold(0usize, |sum, path| {
             sum.checked_add(path.len())
-                .ok_or(C3Error::RetainedBytesLimitExceeded {
+                .ok_or_else(|| C3Error::RetainedBytesLimitExceeded {
                     limit: self
                         .limits
                         .map_or(usize::MAX, |limits| limits.max_retained_bytes),

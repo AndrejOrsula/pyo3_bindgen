@@ -1,3 +1,9 @@
+#![allow(
+    clippy::redundant_type_annotations,
+    unused_qualifications,
+    reason = "type annotations and qualified paths assert facade and engine identities"
+)]
+
 use pyo3_bindgen::environment::{BuildInfo, PythonBuildInfo, build_info};
 
 #[test]

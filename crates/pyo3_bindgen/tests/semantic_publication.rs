@@ -367,6 +367,20 @@ fn sidecar_failures_stop_later_delivery_and_preserve_prior_receipts() {
     }
 }
 
+struct Prefix(bool);
+impl Write for Prefix {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0 {
+            return Err(io::Error::other("prefix failure"));
+        }
+        self.0 = true;
+        Ok(bytes.len().min(3))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn mismatched_bundle_and_stdout_prefix_failure_publish_no_sidecars() {
     let directory = bounded_consumer::ConsumerWorkspace::new("semantic-bundle-shape");
@@ -374,20 +388,6 @@ fn mismatched_bundle_and_stdout_prefix_failure_publish_no_sidecars() {
     assert!(session.publish_output(&generated(false)).is_err());
     assert!(!directory.path().join("bindings.rs").exists());
     assert_eq!(session.finish().exit_class(), ExitClass::Failure);
-
-    struct Prefix(bool);
-    impl Write for Prefix {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.0 {
-                return Err(io::Error::other("prefix failure"));
-            }
-            self.0 = true;
-            Ok(bytes.len().min(3))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let mut session = Request::new(None, None, None, false)
         .with_semantic_manifest(directory.path().join("semantic.json"))
         .with_analysis(directory.path().join("analysis.json"))

@@ -209,11 +209,13 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn unique(values: &[String]) -> Result<(), ComparisonError> {
-    if values.iter().collect::<BTreeSet<_>>().len() == values.len() {
-        Ok(())
-    } else {
-        Err(invalid("duplicate semantic set element"))
+    let mut seen = rustc_hash::FxHashSet::default();
+    for value in values {
+        if !seen.insert(value.as_str()) {
+            return Err(invalid("duplicate semantic set element"));
+        }
     }
+    Ok(())
 }
 const PARAMETER_KINDS: &[&str] = &[
     "PositionalOnly",
@@ -525,8 +527,7 @@ fn canonicalize_impls(value: &mut Value) -> Result<(), ComparisonError> {
                     .chain(docs.as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
                     .collect();
-                previous["docs"] =
-                    Value::Array(docs.into_iter().map(|value| value.into()).collect());
+                previous["docs"] = Value::Array(docs.into_iter().map(Into::into).collect());
             }
         }
     }

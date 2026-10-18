@@ -1059,8 +1059,10 @@ fn excluded_package_names_exist_in_the_workspace() {
             member
                 .lines()
                 .find_map(|line| line.trim().strip_prefix("name = "))
-                .map(|name| name.trim().trim_matches('"').to_owned())
-                .unwrap_or_else(|| panic!("workspace member {path} should declare a name"))
+                .map_or_else(
+                    || panic!("workspace member {path} should declare a name"),
+                    |name| name.trim().trim_matches('"').to_owned(),
+                )
         })
         .collect::<Vec<_>>();
     members.sort();

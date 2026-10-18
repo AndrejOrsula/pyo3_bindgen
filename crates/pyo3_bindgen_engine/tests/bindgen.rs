@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
@@ -32,17 +33,17 @@ fn assert_bindgen_eq(code_py: &str, module_name: &str, code_rs: &str) {
 #[test]
 fn live_static_method_keeps_parameter_named_self() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             class Widget:
                 @staticmethod
                 def keep(self: int) -> int:
                     return self
-        "# },
+        " },
         "mod_static_self",
     );
 
     assert!(
-        generated.contains("pub fn keep<'py>(\n            py:"),
+        generated.contains("pub fn keep(\n            py:"),
         "descriptor-proven static method must remain associated: {generated}"
     );
     assert!(
@@ -50,7 +51,7 @@ fn live_static_method_keeps_parameter_named_self() {
         "static method must keep its legal 'self' argument: {generated}"
     );
     assert!(
-        !generated.contains("fn keep<'py>(\n            &self,"),
+        !generated.contains("fn keep(\n            &self,"),
         "static method must not become an instance method: {generated}"
     );
 }
@@ -58,14 +59,14 @@ fn live_static_method_keeps_parameter_named_self() {
 #[test]
 fn live_inferred_method_keeps_non_positional_self_parameters() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             class Widget:
                 def collect_star(*self):
                     return self
 
                 def collect_kwargs(**self):
                     return self
-        "# },
+        " },
         "mod_live_variadic_self",
     );
 
@@ -88,7 +89,7 @@ fn live_inferred_method_keeps_non_positional_self_parameters() {
 
 #[test]
 fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
-    let source = indoc::indoc! { r#"
+    let source = indoc::indoc! { "
         def explicit(*, self: int, other: str) -> str:
             return str(self) + other
 
@@ -107,7 +108,7 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
         class Widget:
             def method(self, other: str) -> str:
                 return other
-    "# };
+    " };
     let generated = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
         generate_provenance: false,
         ..Default::default()
@@ -135,7 +136,7 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
         "a free variadic self remains caller-visible: {generated_code}"
     );
     assert!(
-        generated_code.contains("fn method<'py>(\n            &self,"),
+        generated_code.contains("fn method(\n            &self,"),
         "a real class receiver remains an instance receiver: {generated_code}"
     );
     let diagnostics = &generated.report.diagnostics;
@@ -212,7 +213,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -281,7 +282,7 @@ fn builtin_classmethod_descriptor_keeps_bound_signature() {
 #[test]
 fn live_builtin_subclass_annotations_keep_custom_identity() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             class UserId(int):
                 pass
 
@@ -293,7 +294,7 @@ fn live_builtin_subclass_annotations_keep_custom_identity() {
 
             def echo_list(value: UserList) -> UserList:
                 return value
-        "# },
+        " },
         "mod_custom_builtin_subclasses",
     );
 
@@ -311,12 +312,12 @@ fn live_builtin_subclass_annotations_keep_custom_identity() {
 #[test]
 fn live_datetime_annotation_is_not_flattened_to_date() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             import datetime
 
             def identity(value: datetime.datetime) -> datetime.datetime:
                 return value
-        "# },
+        " },
         "mod_datetime_annotation",
     );
 
@@ -333,13 +334,13 @@ fn live_datetime_annotation_is_not_flattened_to_date() {
 #[test]
 fn live_c_descriptors_remain_methods_and_plain_classes_keep_constructor() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             class Plain:
                 pass
 
             class ListSubclass(list):
                 pass
-        "# },
+        " },
         "mod_c_descriptors",
     );
 
@@ -353,9 +354,9 @@ fn live_c_descriptors_remain_methods_and_plain_classes_keep_constructor() {
     );
 
     assert!(
-        generated.contains("#[automatically_derived]\n    impl Plain {")
+        !generated.contains("#[automatically_derived]\n    impl Plain {")
             && generated
-                .split("#[automatically_derived]\n    impl Plain {")
+                .split("\n    impl Plain {")
                 .skip(1)
                 .any(|plain_impl| plain_impl.contains("pub fn new<'py>(")),
         "object.__init__ wrapper descriptor must seed a constructor for plain classes: {generated}"
@@ -391,7 +392,7 @@ fn live_literal_raw_identifier_keeps_python_lookup_name() {
 #[test]
 fn live_zero_receiver_fallback_keeps_owning_class_path() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             import inspect
 
             class Zero:
@@ -399,7 +400,7 @@ fn live_zero_receiver_fallback_keeps_owning_class_path() {
                     return 1
 
             Zero.method.__signature__ = inspect.Signature([])
-        "# },
+        " },
         "mod_zero_receiver",
     );
 
@@ -417,7 +418,7 @@ fn live_zero_receiver_fallback_keeps_owning_class_path() {
 #[test]
 fn live_non_runtime_protocol_falls_back_to_untyped_alias() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             from typing import Protocol
 
             class SupportsRun(Protocol):
@@ -425,7 +426,7 @@ fn live_non_runtime_protocol_falls_back_to_untyped_alias() {
 
             def consume(value: SupportsRun) -> int:
                 return value.run()
-        "# },
+        " },
         "mod_protocol",
     );
 
@@ -484,7 +485,7 @@ fn live_quoted_and_forward_ref_annotations_resolve_local_class() {
 
     for function in ["quoted", "forwarded", "textual", "annotated"] {
         let signature = generated
-            .split(&format!("pub fn {function}<'py>("))
+            .split(&format!("pub fn {function}("))
             .nth(1)
             .and_then(|rest| rest.split('{').next())
             .unwrap_or_else(|| panic!("missing {function} signature: {generated}"));
@@ -495,7 +496,7 @@ fn live_quoted_and_forward_ref_annotations_resolve_local_class() {
     }
 
     let nested = generated
-        .split("pub fn nested<'py>(")
+        .split("pub fn nested(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing nested signature: {generated}"));
@@ -540,7 +541,7 @@ fn postponed_annotations_follow_wrapped_function_globals() {
     );
 
     let signature = generated
-        .split("pub fn echo<'py>(")
+        .split("pub fn echo(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing wrapped function signature: {generated}"));
@@ -554,7 +555,7 @@ fn postponed_annotations_follow_wrapped_function_globals() {
 #[test]
 fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
     let generated = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             from __future__ import annotations
 
             List = list
@@ -570,12 +571,12 @@ fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
 
             def types(value: Type[int]) -> Type[int]:
                 return value
-        "# },
+        " },
         "mod_builtin_type_aliases",
     );
 
     let lists = generated
-        .split("pub fn lists<'py>(")
+        .split("pub fn lists(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing aliased-list signature: {generated}"));
@@ -586,7 +587,7 @@ fn postponed_builtin_type_aliases_keep_bound_runtime_semantics() {
     );
 
     let dictionaries = generated
-        .split("pub fn dictionaries<'py>(")
+        .split("pub fn dictionaries(")
         .nth(1)
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing aliased-dict signature: {generated}"));
@@ -700,7 +701,7 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
     };
     let generated = pyo3_bindgen_engine::Codegen::new(cfg)
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from enum import Enum, Flag, auto
 
                 class Color(Enum):
@@ -713,7 +714,7 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
 
                 class LegacyPermission(Flag):
                     ALL = -1
-            "# },
+            " },
             "mod_bindgen_report",
         )
         .unwrap()
@@ -871,7 +872,7 @@ fn generation_report_counts_only_enabled_outputs() {
     };
     let generated = pyo3_bindgen_engine::Codegen::new(cfg)
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 from enum import Enum
 
                 class Color(Enum):
@@ -879,7 +880,7 @@ fn generation_report_counts_only_enabled_outputs() {
 
                 def hidden() -> int:
                     return 1
-            "# },
+            " },
             "report_enabled_outputs",
         )
         .unwrap()
@@ -948,25 +949,28 @@ fn bindgen_report_tracks_generation_time_renames() {
 #[test]
 fn bindgen_property() {
     assert_bindgen_eq(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             my_property: float = 0.42
-        "# },
+        " },
         "mod_bindgen_property",
         indoc::indoc! { r#"
             #[allow(
                 clippy::all,
                 clippy::nursery,
                 clippy::pedantic,
+                clippy::restriction,
+                missing_docs,
                 non_camel_case_types,
                 non_snake_case,
                 non_upper_case_globals,
+                rustdoc::all,
                 unused
             )]
             pub mod mod_bindgen_property {
                 /// Embed the Python source code of the module into the Python interpreter
                 /// in order to enable the use of the generated Rust bindings.
-                pub fn pyo3_embed_python_source_code<'py>(
-                    py: ::pyo3::marker::Python<'py>,
+                pub fn pyo3_embed_python_source_code(
+                    py: ::pyo3::marker::Python<'_>,
                 ) -> ::pyo3::PyResult<()> {
                     pyo3::types::PyAnyMethods::set_item(
                         &pyo3::types::PyAnyMethods::getattr(
@@ -982,8 +986,8 @@ fn bindgen_property() {
                         )?,
                     )
                 }
-                pub fn my_property<'py>(
-                    py: ::pyo3::marker::Python<'py>,
+                pub fn my_property(
+                    py: ::pyo3::marker::Python<'_>,
                 ) -> ::pyo3::PyResult<::core::primitive::f64> {
                     ::std::result::Result::Ok(
                         ::pyo3::types::PyAnyMethods::extract(
@@ -994,8 +998,8 @@ fn bindgen_property() {
                         )?,
                     )
                 }
-                pub fn set_my_property<'py>(
-                    py: ::pyo3::marker::Python<'py>,
+                pub fn set_my_property(
+                    py: ::pyo3::marker::Python<'_>,
                     p_value: ::core::primitive::f64,
                 ) -> ::pyo3::PyResult<()> {
                     ::pyo3::types::PyAnyMethods::setattr(
@@ -1023,16 +1027,19 @@ fn bindgen_function() {
                 clippy::all,
                 clippy::nursery,
                 clippy::pedantic,
+                clippy::restriction,
+                missing_docs,
                 non_camel_case_types,
                 non_snake_case,
                 non_upper_case_globals,
+                rustdoc::all,
                 unused
             )]
             pub mod mod_bindgen_function {
                 /// Embed the Python source code of the module into the Python interpreter
                 /// in order to enable the use of the generated Rust bindings.
-                pub fn pyo3_embed_python_source_code<'py>(
-                    py: ::pyo3::marker::Python<'py>,
+                pub fn pyo3_embed_python_source_code(
+                    py: ::pyo3::marker::Python<'_>,
                 ) -> ::pyo3::PyResult<()> {
                     pyo3::types::PyAnyMethods::set_item(
                         &pyo3::types::PyAnyMethods::getattr(
@@ -1051,8 +1058,8 @@ fn bindgen_function() {
                     )
                 }
                 /// My docstring for `my_function`
-                pub fn my_function<'py>(
-                    py: ::pyo3::marker::Python<'py>,
+                pub fn my_function(
+                    py: ::pyo3::marker::Python<'_>,
                     p_my_arg1: &::core::primitive::str,
                 ) -> ::pyo3::PyResult<::core::primitive::i64> {
                     ::std::result::Result::Ok(
@@ -1106,7 +1113,7 @@ fn bindgen_class_uses_owning_wrapper_contract() {
         .find("    /// My docstring for `MyClass`\n    #[derive(Debug)]")
         .unwrap();
     let constructor_start = generated_code
-        .find("    #[automatically_derived]\n    impl MyClass {\n        /// My docstring for __init__")
+        .find("    impl MyClass {\n        /// My docstring for __init__")
         .unwrap();
     let wrapper_block = generated_code[wrapper_start..constructor_start]
         .lines()
@@ -1121,10 +1128,9 @@ fn bindgen_class_uses_owning_wrapper_contract() {
             pub struct MyClass {
                 obj: ::pyo3::Py<::pyo3::types::PyAny>,
             }
-            #[automatically_derived]
             impl MyClass {
-                pub fn from_py_any<'py>(
-                    obj: ::pyo3::Bound<'py, ::pyo3::types::PyAny>,
+                pub fn from_py_any(
+                    obj: ::pyo3::Bound<'_, ::pyo3::types::PyAny>,
                 ) -> ::pyo3::PyResult<Self> {
                     let py = obj.py();
                     let expected_type = ::pyo3::types::PyAnyMethods::getattr(
@@ -1216,11 +1222,11 @@ fn bindgen_class_uses_owning_wrapper_contract() {
         "pub fn as_any<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
         "pub fn clone_ref(&self, py: ::pyo3::marker::Python<'_>) -> Self",
         "pub fn into_py_any(self) -> ::pyo3::Py<::pyo3::types::PyAny>",
-        "pub fn new<'py>(\n            py: ::pyo3::marker::Python<'py>,",
+        "pub fn new(\n            py: ::pyo3::marker::Python<'_>,",
         "fn my_method<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
-        "fn set_my_property<'py>(\n            &self,\n            py: ::pyo3::marker::Python<'py>,",
+        "fn set_my_property(\n            &self,\n            py: ::pyo3::marker::Python<'_>,",
         "pub fn my_function_with_class_param<'py>(\n        py: ::pyo3::marker::Python<'py>,\n        p_my_arg1: &MyClass,",
-        "pub fn my_function_with_class_return<'py>(\n        py: ::pyo3::marker::Python<'py>,\n    ) -> ::pyo3::PyResult<MyClass>",
+        "pub fn my_function_with_class_return(\n        py: ::pyo3::marker::Python<'_>,\n    ) -> ::pyo3::PyResult<MyClass>",
     ] {
         assert!(
             generated_code.contains(expected),
@@ -1294,14 +1300,14 @@ fn bindgen_int_enum_variants_get_explicit_value_discriminants() {
     // real Python int value as an explicit Rust discriminant, or `Ord` would
     // silently disagree with Python (Python: `LOW < MEDIUM < HIGH`).
     let generated_code = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             from enum import IntEnum
 
             class Priority(IntEnum):
                 HIGH = 3
                 LOW = 1
                 MEDIUM = 2
-        "# },
+        " },
         "mod_bindgen_int_enum_discriminant",
     );
 
@@ -1355,7 +1361,7 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
     let generate = || {
         pyo3_bindgen_engine::Codegen::default()
             .module_from_str(
-                indoc::indoc! { r#"
+                indoc::indoc! { "
                     from enum import Enum
 
                     class Marker:
@@ -1366,7 +1372,7 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
 
                     # Retain the value's type without exporting malformed class metadata.
                     del Marker
-                "# },
+                " },
                 "mod_bindgen_enum_repr_missing_module",
             )
             .unwrap()
@@ -1399,7 +1405,7 @@ fn bindgen_unsupported_flag_enum_falls_back_to_class_wrapper() {
     // A negative member cannot be stored in the `u64` flag newtype, so this class keeps the
     // owning Python-object wrapper (a named-field struct, not the newtype mirror).
     let generated_code = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             from enum import Flag
 
             class Permission(Flag):
@@ -1407,7 +1413,7 @@ fn bindgen_unsupported_flag_enum_falls_back_to_class_wrapper() {
 
             def default_permission() -> Permission:
                 return Permission.ALL
-        "# },
+        " },
         "mod_bindgen_flag",
     );
 
@@ -1420,13 +1426,13 @@ fn bindgen_unsupported_flag_enum_falls_back_to_class_wrapper() {
 #[test]
 fn bindgen_enum_name_collision_falls_back_to_class_wrapper() {
     let generated_code = generate_bindings(
-        indoc::indoc! { r#"
+        indoc::indoc! { "
             from enum import Enum
 
             class Weird(Enum):
                 A_B = 1
                 A__B = 2
-        "# },
+        " },
         "mod_bindgen_enum_collision",
     );
 
@@ -1677,7 +1683,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -1819,7 +1825,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -1851,7 +1857,7 @@ mod tests {{
 /// `PyResult` error rather than a panic or a fabricated member.
 #[test]
 fn generated_flag_enum_fixture_compiles_and_runs() {
-    let code_py = indoc::indoc! { r#"
+    let code_py = indoc::indoc! { "
         import enum
 
         class Perm(enum.Flag):
@@ -1870,7 +1876,7 @@ fn generated_flag_enum_fixture_compiles_and_runs() {
 
         def perm_value(perm: Perm) -> int:
             return perm.value
-    "# };
+    " };
     let generated_code = generate_bindings(code_py, "mod_flag_runtime");
 
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_flag_runtime")
@@ -1974,7 +1980,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -2007,16 +2013,10 @@ fn config_without_dedup() -> pyo3_bindgen_engine::Config {
 
 /// A block of `count` distinct instance methods, each with parameters and a docstring.
 fn documented_methods(count: usize) -> String {
-    (0..count)
-        .map(|i| {
-            format!(
-                "    def m{i}(self, a: int, b: str, c: float) -> int:\n\
-                \x20       \"\"\"Documentation for method m{i}: a reasonably long description so \
-                the emitted method is substantial.\"\"\"\n\
-                \x20       ...\n"
-            )
-        })
-        .collect()
+    (0..count).fold(String::new(), |mut methods, i| {
+        writeln!(methods, "    def m{i}(self, a: int, b: str, c: float) -> int:\n        \"\"\"Documentation for method m{i}: a reasonably long description so the emitted method is substantial.\"\"\"\n        ...").unwrap();
+        methods
+    })
 }
 
 #[test]
@@ -2068,8 +2068,8 @@ fn live_deduplicates_inherited_members_via_supertraits() {
     // classes under the flat model. So the flat count is exactly 3x the dedup count. The
     // aggregate size check below would miss a *partial* drop (one subclass keeps the member)
     // that still nets smaller; this pins it exactly.
-    let dedup_m0 = dedup.matches("fn m0<'py>").count();
-    let flat_m0 = flat.matches("fn m0<'py>").count();
+    let dedup_m0 = dedup.matches("fn m0(").count();
+    let flat_m0 = flat.matches("fn m0(").count();
     assert!(
         dedup_m0 > 0,
         "m0 must still be emitted on its owner under dedup:\n{dedup}"
@@ -2257,7 +2257,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
     .unwrap();
     std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("check")
         .arg("--quiet")
@@ -2343,7 +2343,7 @@ fn live_dedup_preserves_subclass_field_reannotations() {
         "fixture must select the deduplicated model:\n{dedup}"
     );
     assert!(
-        derived_methods.contains("fn value<'py>(")
+        derived_methods.contains("fn value(")
             && derived_methods.contains("::std::string::String")
             && derived_methods.contains("p_value: &::core::primitive::str"),
         "a subclass field re-annotation must remain an own typed property instead of \
@@ -2385,7 +2385,7 @@ fn live_dedup_preserves_out_of_scope_intermediate_field_reannotations() {
          {leaf_trait_header}"
     );
     assert!(
-        leaf_methods.contains("fn value<'py>(")
+        leaf_methods.contains("fn value(")
             && leaf_methods.contains("::std::string::String")
             && leaf_methods.contains("p_value: &::core::primitive::str"),
         "a field re-annotation on an out-of-scope intermediate base must remain on the \
@@ -2505,7 +2505,7 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
              trait/newtype is not emitted"
         );
         assert!(
-            adaptive.contains("fn m0<'py>") && !adaptive.contains("BaseMethods for Derived"),
+            adaptive.contains("fn m0(") && !adaptive.contains("BaseMethods for Derived"),
             "Derived must retain inherited members on the flat model: {adaptive}"
         );
         modules.del_item("mod_dedup_pkg.sub").unwrap();
@@ -2518,11 +2518,11 @@ fn live_keeps_an_isolated_class_on_the_flat_model() {
     // A class with no in-scope base and no in-scope subclass cannot exploit the
     // deduplicated object model, so it stays flat even with deduplication enabled -- and
     // the whole module is byte-identical to the non-deduplicated build (zero overhead).
-    let code = indoc::indoc! { r#"
+    let code = indoc::indoc! { "
         class Standalone:
             def solo(self): ...
             def only(self): ...
-    "# };
+    " };
     let dedup = generate_bindings(code, "mod_dedup_isolated");
     let flat = generate_bindings_with_config(code, "mod_dedup_isolated", config_without_dedup());
 
@@ -2578,7 +2578,8 @@ fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
         ("make", "static method"),
         ("from_thing", "class method"),
     ] {
-        let count = dedup.matches(&format!("pub fn {name}<'py>")).count();
+        let count = dedup.matches(&format!("pub fn {name}(")).count()
+            + dedup.matches(&format!("pub fn {name}<'py>(")).count();
         assert_eq!(
             count, 3,
             "inherited {kind} `{name}` must stay on both deduplicated subclasses \
@@ -2591,11 +2592,14 @@ fn live_dedup_keeps_inherited_static_class_and_constructor_members() {
 /// their emitted size.
 fn big_doc_methods(count: usize) -> String {
     let doc = "x".repeat(2000);
-    (0..count)
-        .map(|i| {
-            format!("    def m{i}(self) -> int:\n        \"\"\"{doc}\"\"\"\n        return {i}\n")
-        })
-        .collect()
+    (0..count).fold(String::new(), |mut methods, i| {
+        writeln!(
+            methods,
+            "    def m{i}(self) -> int:\n        \"\"\"{doc}\"\"\"\n        return {i}"
+        )
+        .unwrap();
+        methods
+    })
 }
 
 #[test]
@@ -2639,9 +2643,14 @@ fn live_dedup_preserves_base_traits_with_whitespace_collapsed_docstrings() {
     // Docstrings dominated by whitespace collapse before emission. That size change must
     // not make default generation drop the base-trait implementation.
     let pad = " ".repeat(4000);
-    let methods: String = (0..4)
-        .map(|i| format!("    def m{i}(self):\n        \"\"\"A{pad}B\"\"\"\n        ...\n"))
-        .collect();
+    let methods: String = (0..4).fold(String::new(), |mut methods, i| {
+        writeln!(
+            methods,
+            "    def m{i}(self):\n        \"\"\"A{pad}B\"\"\"\n        ..."
+        )
+        .unwrap();
+        methods
+    });
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
     let dedup = generate_bindings(&code, "mod_ws_doc");
     let flat = generate_bindings_with_config(&code, "mod_ws_doc", config_without_dedup());
@@ -2660,13 +2669,13 @@ fn live_dedup_preserves_base_traits_for_a_small_hierarchy() {
     // Even a hierarchy with trivial members must keep the ancestor trait implemented by the
     // derived wrapper under default generation. Callers may still request the historical flat
     // output explicitly.
-    let code = indoc::indoc! { r#"
+    let code = indoc::indoc! { "
         class Base:
             def a(self): ...
             def b(self): ...
         class Sub(Base):
             def c(self): ...
-    "# };
+    " };
     let dedup = generate_bindings(code, "mod_marginal");
     let flat = generate_bindings_with_config(code, "mod_marginal", config_without_dedup());
     assert!(
@@ -2774,7 +2783,7 @@ fn dedup_model_hoists_wrapper_boilerplate_to_root_trait_defaults() {
         "`into_py_any` stays a per-class inherent method (Base + Sub):\n{dedup}"
     );
     assert_eq!(
-        dedup.matches("pub fn from_py_any<'py>(").count(),
+        dedup.matches("pub fn from_py_any(").count(),
         2,
         "`from_py_any` stays per class (Base + Sub):\n{dedup}"
     );
@@ -2927,7 +2936,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -3085,7 +3094,7 @@ mod tests {{
     .unwrap();
 
     let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".to_owned()));
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")

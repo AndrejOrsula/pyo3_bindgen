@@ -41,11 +41,13 @@ impl SelectionOptions {
     pub const fn referenced_types(&self) -> ReferencedTypes {
         self.referenced_types
     }
+}
 
-    pub(crate) fn into_request(self) -> Request {
-        Request {
-            roots: self.roots,
-            referenced_types: self.referenced_types,
+impl From<SelectionOptions> for Request {
+    fn from(options: SelectionOptions) -> Self {
+        Self {
+            roots: options.roots,
+            referenced_types: options.referenced_types,
         }
     }
 }

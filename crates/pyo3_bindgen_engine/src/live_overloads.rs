@@ -23,16 +23,13 @@ pub(crate) enum LiveOverloads<'py> {
 /// The result distinguishes absent inspection support from an empty registration and from
 /// unusable API output. The returned values are the original Python function objects; this
 /// function does not inspect annotations or execute any declaration body.
-pub(crate) fn inspect<'py>(
-    py: Python<'py>,
-    callable: &Bound<'py, PyAny>,
-) -> crate::Result<LiveOverloads<'py>> {
+pub(crate) fn inspect<'py>(py: Python<'py>, callable: &Bound<'py, PyAny>) -> LiveOverloads<'py> {
     let get_overloads = match get_overloads_api(py) {
-        ApiLookup::Unavailable => return Ok(LiveOverloads::Unavailable),
-        ApiLookup::Unreadable => return Ok(LiveOverloads::Unreadable),
+        ApiLookup::Unavailable => return LiveOverloads::Unavailable,
+        ApiLookup::Unreadable => return LiveOverloads::Unreadable,
         ApiLookup::Available(api) => api,
     };
-    Ok(inspect_with_api(callable, &get_overloads))
+    inspect_with_api(callable, &get_overloads)
 }
 
 fn inspect_with_api<'py>(
@@ -131,11 +128,10 @@ fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
     };
     match extensions.getattr("get_overloads") {
         Ok(api) if api.is_callable() => ApiLookup::Available(api),
-        Ok(_) => ApiLookup::Unreadable,
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
             ApiLookup::Unavailable
         }
-        Err(_) => ApiLookup::Unreadable,
+        Ok(_) | Err(_) => ApiLookup::Unreadable,
     }
 }
 
@@ -190,9 +186,8 @@ mod tests {
                 ApiLookup::Available(api) => {
                     let expected = api.call1((&function,)).expect("registered declarations");
                     let expected = expected.cast_exact::<PyList>().expect("list");
-                    let actual = match inspect(py, &function).expect("inspection") {
-                        LiveOverloads::Present(values) => values,
-                        _ => panic!("expected overload declarations"),
+                    let LiveOverloads::Present(actual) = inspect(py, &function) else {
+                        panic!("expected overload declarations");
                     };
                     assert_eq!(actual.len(), 2);
                     for (index, declaration) in actual.iter().enumerate() {
@@ -200,10 +195,7 @@ mod tests {
                     }
                 }
                 ApiLookup::Unavailable => {
-                    assert!(matches!(
-                        inspect(py, &function).expect("inspection"),
-                        LiveOverloads::Unavailable
-                    ));
+                    assert!(matches!(inspect(py, &function), LiveOverloads::Unavailable));
                     let first = fixture
                         .getattr("declaration_int")
                         .expect("first declaration");
@@ -212,9 +204,10 @@ mod tests {
                         .expect("second declaration");
                     let controlled_values = PyList::new(py, [first, second]).expect("list");
                     let controlled_api = api_returning_values(py, controlled_values.as_any());
-                    let actual = match inspect_with_api(&function, &controlled_api) {
-                        LiveOverloads::Present(values) => values,
-                        _ => panic!("expected controlled declarations"),
+                    let LiveOverloads::Present(actual) =
+                        inspect_with_api(&function, &controlled_api)
+                    else {
+                        panic!("expected controlled declarations");
                     };
                     assert_eq!(actual.len(), 2);
                     assert!(actual[0].is(controlled_values.get_item(0).expect("first item")));
@@ -258,15 +251,14 @@ mod tests {
                         let expected = expected_value
                             .cast_into_exact::<PyList>()
                             .expect("overload list");
-                        let actual = match inspect(py, &implementation).expect("inspection") {
-                            LiveOverloads::Present(values) => values,
-                            _ => panic!("expected declarations for {name}"),
+                        let LiveOverloads::Present(actual) = inspect(py, &implementation) else {
+                            panic!("expected declarations for {name}");
                         };
                         (expected, actual)
                     }
                     ApiLookup::Unavailable => {
                         assert!(matches!(
-                            inspect(py, &implementation).expect("inspection"),
+                            inspect(py, &implementation),
                             LiveOverloads::Unavailable
                         ));
                         let expected = descriptor_groups
@@ -275,9 +267,10 @@ mod tests {
                             .cast_into_exact::<PyList>()
                             .expect("descriptor list");
                         let controlled_api = api_returning_values(py, expected.as_any());
-                        let actual = match inspect_with_api(&implementation, &controlled_api) {
-                            LiveOverloads::Present(values) => values,
-                            _ => panic!("expected controlled descriptors for {name}"),
+                        let LiveOverloads::Present(actual) =
+                            inspect_with_api(&implementation, &controlled_api)
+                        else {
+                            panic!("expected controlled descriptors for {name}");
                         };
                         (expected, actual)
                     }

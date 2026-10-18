@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -89,11 +90,11 @@ pub fn python_pi(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<f64> {
     math::pi(py)
 }
 "#;
-const MACRO_COMPILE_FAIL_SOURCE: &str = r#"
+const MACRO_COMPILE_FAIL_SOURCE: &str = "
 use pyo3_bindgen::import_python;
 
 import_python!(42);
-"#;
+";
 
 struct PackagedArchive {
     name: &'static str,
@@ -104,7 +105,7 @@ fn workspace_root() -> Option<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .find(|directory| {
-            std::fs::read_to_string(directory.join("Cargo.toml"))
+            fs::read_to_string(directory.join("Cargo.toml"))
                 .is_ok_and(|manifest| manifest.contains("[workspace]"))
         })
         .map(Path::to_path_buf)
@@ -112,7 +113,7 @@ fn workspace_root() -> Option<PathBuf> {
 
 fn source_workspace() -> Option<(PathBuf, String)> {
     let root = workspace_root()?;
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
     manifest.contains("[workspace]").then_some((root, manifest))
 }
 
@@ -245,7 +246,7 @@ impl TempDir {
                         remove_on_drop: true,
                     };
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!(
                     "temporary package directory {} should be created: {error}",
                     path.display()
@@ -547,7 +548,7 @@ fn run_bounded(
     })
 }
 
-fn assert_command_succeeds(name: &str, output: std::process::Output) {
+fn assert_command_succeeds(name: &str, output: Output) {
     assert!(
         output.status.success(),
         "{name} failed with {}\nstdout:\n{}\nstderr:\n{}",
@@ -778,8 +779,7 @@ fn package_and_extract(
         archive.display()
     );
     let extracted_root = temp.path().join("archives");
-    std::fs::create_dir_all(&extracted_root)
-        .expect("archive extraction directory should be created");
+    fs::create_dir_all(&extracted_root).expect("archive extraction directory should be created");
     let mut extract = Command::new("tar");
     extract
         .args(["-xzf"])
@@ -835,11 +835,13 @@ fn package_interfaces(root: &Path, manifest: &str, temp: &mut TempDir) -> Vec<Pa
 fn cargo_patch_section(archives: &[PackagedArchive]) -> String {
     let mut section = String::from("[patch.crates-io]\n");
     for archive in archives {
-        section.push_str(&format!(
-            "{} = {{ path = {:?} }}\n",
+        writeln!(
+            section,
+            "{} = {{ path = {:?} }}",
             archive.name,
-            archive.root.to_string_lossy().to_string()
-        ));
+            archive.root.to_string_lossy()
+        )
+        .unwrap();
     }
     section
 }
@@ -877,16 +879,16 @@ fn write_consumer(
     source: &str,
     archives: &[PackagedArchive],
 ) {
-    std::fs::create_dir_all(temp.path().join("src")).expect("consumer source directory writable");
+    fs::create_dir_all(temp.path().join("src")).expect("consumer source directory writable");
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\n{}\n{}\n{}",
         dependency_spec(dependency, dependency_features),
         extra_dependencies,
         cargo_patch_section(archives),
     );
-    std::fs::write(temp.path().join("Cargo.toml"), manifest)
+    fs::write(temp.path().join("Cargo.toml"), manifest)
         .expect("isolated consumer manifest should be writable");
-    std::fs::write(temp.path().join("src/lib.rs"), source)
+    fs::write(temp.path().join("src/lib.rs"), source)
         .expect("isolated consumer source should be writable");
 }
 
@@ -931,9 +933,8 @@ fn assert_library_consumer(archives: &[PackagedArchive], package: &str, source: 
         ""
     };
     let features = match package {
-        "pyo3_bindgen_engine" => ["numpy", "num-complex"].as_slice(),
+        "pyo3_bindgen_engine" | "pyo3_bindgen_macros" => ["numpy", "num-complex"].as_slice(),
         "pyo3_bindgen" => ["macros", "numpy", "num-complex"].as_slice(),
-        "pyo3_bindgen_macros" => ["numpy", "num-complex"].as_slice(),
         other => panic!("unsupported library consumer {other}"),
     };
     write_consumer(
@@ -950,7 +951,7 @@ fn assert_library_consumer(archives: &[PackagedArchive], package: &str, source: 
 }
 
 fn engine_consumer_source() -> &'static str {
-    r#"
+    "
 use pyo3_bindgen_engine::{Codegen, Config, SchemaIr};
 use pyo3_bindgen_engine::selection::{ReferencedTypes, SelectedArtifact, SelectionOptions};
 
@@ -983,7 +984,7 @@ pub fn comparison_probe(old: &[u8], new: &[u8]) -> Result<pyo3_bindgen_engine::c
     let options = ComparisonOptions::default();
     compare(&Manifest::from_slice(old, &options)?, &Manifest::from_slice(new, &options)?, &options)
 }
-"#
+"
 }
 
 fn facade_consumer_source() -> &'static str {
@@ -1225,7 +1226,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     assert!(capture_help_text.contains("Usage: pyo3_bindgen capture"));
     assert!(capture_help_text.contains("--allow-partial"));
     assert!(capture_help_text.contains("--max-capture-bytes"));
-    std::fs::write(
+    fs::write(
         root.path().join("packaged_capture.py"),
         "def answer(value: int = 4) -> int:\n    return value + 1\n\ndef omit() -> int:\n    return 99\n",
     )
@@ -1245,7 +1246,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     let capture = run_or_panic("packaged capture", &mut capture, CLI_PROCESS_TIMEOUT, root);
     let captured: serde_json::Value = serde_json::from_slice(&capture.stdout).unwrap();
     let capture_path = root.path().join("capture.json");
-    std::fs::write(&capture_path, &capture.stdout).unwrap();
+    fs::write(&capture_path, &capture.stdout).unwrap();
     assert_command_succeeds("packaged capture", capture);
     assert!(
         captured["extensions"]["pyo3_bindgen.capture"].is_object(),
@@ -1297,7 +1298,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     assert_command_succeeds("packaged selected replay", selected);
 
     let ir = root.path().join("minimal_ir.json");
-    std::fs::write(&ir, include_str!("fixtures/minimal_ir.json").as_bytes())
+    fs::write(&ir, include_str!("fixtures/minimal_ir.json").as_bytes())
         .expect("packaged CLI IR fixture should be writable");
 
     #[cfg(unix)]
@@ -1398,27 +1399,24 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     );
     assert_command_succeeds("packaged CLI external-IR generation", generate);
     assert!(
-        std::fs::metadata(&output_path)
+        fs::metadata(&output_path)
             .expect("packaged CLI should publish generated output")
             .len()
             > 0
     );
     assert!(
-        std::fs::metadata(&report_path).is_ok(),
+        fs::metadata(&report_path).is_ok(),
         "packaged CLI should publish a generation report"
     );
 
-    let expected_bytes = std::fs::read(&output_path).unwrap();
-    std::fs::File::options()
+    let expected_bytes = fs::read(&output_path).unwrap();
+    fs::File::options()
         .write(true)
         .open(&output_path)
         .unwrap()
-        .set_times(
-            std::fs::FileTimes::new()
-                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800)),
-        )
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800)))
         .unwrap();
-    let before = std::fs::metadata(&output_path).unwrap();
+    let before = fs::metadata(&output_path).unwrap();
     let conditional_report = root.path().join("conditional-report.json");
     let mut conditional = Command::new(&executable);
     conditional
@@ -1437,8 +1435,8 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
         root,
     );
     assert_command_succeeds("packaged CLI unchanged output", conditional);
-    let after = std::fs::metadata(&output_path).unwrap();
-    assert_eq!(std::fs::read(&output_path).unwrap(), expected_bytes);
+    let after = fs::metadata(&output_path).unwrap();
+    assert_eq!(fs::read(&output_path).unwrap(), expected_bytes);
     assert_eq!(before.modified().unwrap(), after.modified().unwrap());
     #[cfg(unix)]
     {
@@ -1501,23 +1499,23 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
     };
 
     let canonical_mit =
-        std::fs::read(root.join("LICENSE-MIT")).expect("workspace MIT license should be readable");
-    let canonical_apache = std::fs::read(root.join("LICENSE-APACHE"))
-        .expect("workspace Apache license should be readable");
-    let readme = std::fs::read_to_string(root.join("README.md"))
-        .expect("workspace README should be readable");
+        fs::read(root.join("LICENSE-MIT")).expect("workspace MIT license should be readable");
+    let canonical_apache =
+        fs::read(root.join("LICENSE-APACHE")).expect("workspace Apache license should be readable");
+    let readme =
+        fs::read_to_string(root.join("README.md")).expect("workspace README should be readable");
     let mut command_logs = TempDir::create("package_list_command_logs");
 
     for package in PACKAGES {
         let package_dir = root.join("crates").join(package);
         assert_eq!(
-            std::fs::read(package_dir.join("LICENSE-MIT"))
+            fs::read(package_dir.join("LICENSE-MIT"))
                 .expect("package MIT license should be readable"),
             canonical_mit,
             "{package} must ship the canonical MIT license"
         );
         assert_eq!(
-            std::fs::read(package_dir.join("LICENSE-APACHE"))
+            fs::read(package_dir.join("LICENSE-APACHE"))
                 .expect("package Apache license should be readable"),
             canonical_apache,
             "{package} must ship the canonical Apache license"
@@ -1613,7 +1611,7 @@ fn packaged_engine_feature_consumers_are_self_contained() {
         .join("package")
         .join(format!("pyo3_bindgen_engine-{version}.crate"));
     let extracted_root = temp.path().join("extracted");
-    std::fs::create_dir_all(&extracted_root).expect("archive extraction directory should exist");
+    fs::create_dir_all(&extracted_root).expect("archive extraction directory should exist");
     let mut extract_command = Command::new("tar");
     extract_command
         .arg("-xzf")
@@ -1638,7 +1636,7 @@ fn packaged_engine_feature_consumers_are_self_contained() {
         // package has no workspace resolver metadata, so this preparatory pass necessarily
         // rewrites the seed. Restrict it to the actual host target; otherwise Cargo loads unused
         // target-only manifests that may require a newer Cargo than the MSRV.
-        std::fs::copy(root.join("Cargo.lock"), &extracted_lock)
+        fs::copy(root.join("Cargo.lock"), &extracted_lock)
             .expect("workspace lockfile should seed legacy Cargo package tests");
         let target = host_target(&mut temp);
         let mut prepare_lock = Command::new(env!("CARGO"));

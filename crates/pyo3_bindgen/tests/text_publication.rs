@@ -282,9 +282,8 @@ fn text_session_retains_all_target_locks_until_drop() {
         } else {
             request(Some(path.clone()), false)
         };
-        let outcome = match contender.start() {
-            Ok(_) => panic!("text output lock did not exclude a competing writer"),
-            Err(outcome) => outcome,
+        let Err(outcome) = contender.start() else {
+            panic!("text output lock did not exclude a competing writer")
         };
         assert_eq!(
             outcome.failure().unwrap().primary.code,

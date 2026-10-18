@@ -62,6 +62,10 @@ impl RustArtifact {
     ///    `(89 - 4 * depth, 89]` wraps differently in place than it does in isolation.
     /// 3. `proc_macro2::TokenStream` and `syn`'s AST types are `!Send`, so every shard
     ///    boundary would additionally cost a full `String` round-trip.
+    ///
+    /// # Errors
+    ///
+    /// The error reports that the token stream cannot be parsed as a Rust item file.
     pub fn from_tokens(tokens: TokenStream) -> PyBindgenResult<Self> {
         let file = syn::parse2(tokens)?;
         Ok(Self {

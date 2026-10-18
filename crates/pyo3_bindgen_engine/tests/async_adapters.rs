@@ -1,3 +1,5 @@
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 use pyo3_bindgen_engine::{
     Codegen, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus, SchemaIr,
 };
@@ -90,10 +92,11 @@ fn async_constructor_metadata_never_creates_a_task_adapter() {
         .unwrap();
     let ordinary_rust = ordinary.artifact.contents();
     assert!(!ordinary_rust.contains("new_task"), "{ordinary_rust}");
-    assert!(ordinary_rust.contains("pub fn new<'py>"), "{ordinary_rust}");
-    let constructor_signature = ordinary_rust
-        .split("pub fn new<'py>")
-        .nth(1)
+    assert!(
+        generated_text::declares_fn(ordinary_rust, "new"),
+        "{ordinary_rust}"
+    );
+    let constructor_signature = generated_text::after_fn(ordinary_rust, "new")
         .unwrap()
         .split('{')
         .next()
@@ -128,7 +131,10 @@ fn async_constructor_metadata_never_creates_a_task_adapter() {
         .unwrap();
     let selected_rust = selected.generated().artifact.contents();
     assert!(!selected_rust.contains("new_task"), "{selected_rust}");
-    assert!(selected_rust.contains("pub fn new<'py>"), "{selected_rust}");
+    assert!(
+        generated_text::declares_fn(selected_rust, "new"),
+        "{selected_rust}"
+    );
 }
 
 fn codegen(options: GenerationOptions) -> Codegen {
@@ -170,12 +176,10 @@ fn async_task_adapters_are_opt_in_and_keep_raw_handle_surface() {
             .any(|diagnostic| diagnostic.code == "async_metadata_unconsumed"),
         "valid recognized metadata remains silent when adapters are disabled"
     );
-    assert!(
-        disabled
-            .artifact
-            .contents()
-            .contains("pub fn fetch_task<'py>")
-    );
+    assert!(generated_text::declares_fn(
+        disabled.artifact.contents(),
+        "fetch_task"
+    ));
     assert!(
         !disabled
             .artifact
@@ -189,10 +193,8 @@ fn async_task_adapters_are_opt_in_and_keep_raw_handle_surface() {
         )
         .unwrap();
     let rust = enabled.analyzed().generated().artifact.contents();
-    assert!(rust.contains("pub fn fetch<'py>"), "{rust}");
-    let raw_fetch_signature = rust
-        .split("pub fn fetch<'py>")
-        .nth(1)
+    assert!(generated_text::declares_fn(rust, "fetch"), "{rust}");
+    let raw_fetch_signature = generated_text::after_fn(rust, "fetch")
         .unwrap()
         .split('{')
         .next()
@@ -205,11 +207,11 @@ fn async_task_adapters_are_opt_in_and_keep_raw_handle_surface() {
         !raw_fetch_signature.contains("i64"),
         "{raw_fetch_signature}"
     );
-    assert!(rust.contains("pub fn fetch_task<'py>"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "fetch_task"), "{rust}");
     assert!(rust.contains("i64"), "{rust}");
-    assert!(rust.contains("pub fn load_task<'py>"), "{rust}");
-    assert!(rust.contains("pub fn value_task<'py>"), "{rust}");
-    assert!(rust.contains("pub fn fetch_task1<'py>"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "load_task"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "value_task"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "fetch_task1"), "{rust}");
     let sidecar: Value = serde_json::from_slice(enabled.sidecar().bytes()).unwrap();
     assert_eq!(sidecar["options"]["type_families"]["async_tasks"], 1);
     assert!(
@@ -284,18 +286,18 @@ fn selected_async_task_retains_awaited_result_type_dependencies() {
         .unwrap();
     let rust = selected.generated().artifact.contents();
     assert!(rust.contains("pub struct Item"), "{rust}");
-    assert!(rust.contains("pub fn fetch_task1<'py>"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "fetch_task1"), "{rust}");
 }
 
 #[test]
 fn live_selected_async_task_retains_awaited_result_type_dependencies() {
-    let source = r#"
+    let source = "
 class Item:
     pass
 
 async def fetch() -> Item:
     return Item()
-"#;
+";
     let selected = Codegen::new(pyo3_bindgen_engine::Config::builder().build())
         .with_generation_options(GenerationOptions::new().with_async_adapters(true))
         .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
@@ -308,7 +310,7 @@ async def fetch() -> Item:
         .unwrap();
     let rust = selected.generated().artifact.contents();
     assert!(rust.contains("pub struct Item"), "{rust}");
-    assert!(rust.contains("pub fn fetch_task<'py>"), "{rust}");
+    assert!(generated_text::declares_fn(rust, "fetch_task"), "{rust}");
 }
 
 #[test]

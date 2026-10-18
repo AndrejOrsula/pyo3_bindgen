@@ -1,6 +1,5 @@
 use super::Type;
 use crate::planning::{KnownTypeResolution, LocalTypes, Path};
-use itertools::Itertools;
 use quote::quote;
 use std::rc::Rc;
 
@@ -60,8 +59,13 @@ pub(crate) enum ReferenceTarget {
 }
 
 #[derive(Debug, Clone)]
-// Retained for the private analysis API; default entry points intentionally discard it.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for the private analysis API; default entry points intentionally discard it"
+    )
+)]
 pub(crate) struct TypeDecision {
     pub(crate) input: Type,
     pub(crate) owned: proc_macro2::TokenStream,
@@ -80,7 +84,6 @@ pub(crate) struct LoweredType {
     /// The selected argument form is anonymous `impl Trait`, carried from the
     /// lowering branch that chose it rather than inferred from rendered tokens.
     pub(crate) argument_impl_trait: bool,
-    #[allow(dead_code)]
     pub(crate) decision: TypeDecision,
 }
 
@@ -204,7 +207,7 @@ impl Type {
             output.owned
         };
         LoweredType {
-            tokens: Rc::into_inner(selected).unwrap_or_else(|| unreachable!()),
+            tokens: Rc::into_inner(selected).expect("the other token owner was dropped above"),
             argument_impl_trait: borrowed && output.argument_impl_trait,
             decision,
         }
@@ -226,7 +229,7 @@ impl Type {
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                 quote!(impl ::pyo3::IntoPyObject<'py>),
             ),
-            Self::Other(..) => self.map_type(local_types),
+            Self::Other(type_name) => Self::map_type(type_name, local_types),
 
             // Primitives
             Self::PyBool => OutputType::new_identical(quote!(::core::primitive::bool)),
@@ -424,9 +427,7 @@ impl Type {
             Self::PyTuple(inner_types) => {
                 if inner_types.len() < 2
                     || inner_types.len() > 12
-                    || (inner_types.len() == 2
-                        && *inner_types.last().unwrap_or_else(|| unreachable!())
-                            == Self::PyEllipsis)
+                    || (inner_types.len() == 2 && inner_types.last() == Some(&Self::PyEllipsis))
                 {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
@@ -434,24 +435,17 @@ impl Type {
                     )
                     .with_mapping(Mapping::TupleHandle)
                 } else {
-                    let inner_types = inner_types
-                        .into_iter()
-                        .map(|inner_type| {
-                            inner_type.into_rs_with_explicit_none(local_types, declared, false)
-                        })
-                        .collect_vec();
-                    let contains_py_any = inner_types
-                        .iter()
-                        .any(|inner_type| inner_type.contains_py_any);
-                    let (inner_types, resolutions): (Vec<_>, Vec<_>) = inner_types
-                        .into_iter()
-                        .map(|inner_type| (inner_type.owned, inner_type.resolution))
-                        .unzip();
-                    OutputType::new_identical_with_dynamic(
-                        quote!((#(#inner_types),*)),
-                        contains_py_any,
-                    )
-                    .with_children(resolutions)
+                    let mut contains_py_any = false;
+                    let mut types = Vec::with_capacity(inner_types.len());
+                    let mut resolutions = Vec::with_capacity(inner_types.len());
+                    for inner in inner_types {
+                        let output = inner.into_rs_with_explicit_none(local_types, declared, false);
+                        contains_py_any |= output.contains_py_any;
+                        types.push(output.owned);
+                        resolutions.push(output.resolution);
+                    }
+                    OutputType::new_identical_with_dynamic(quote!((#(#types),*)), contains_py_any)
+                        .with_children(resolutions)
                 }
             }
 
@@ -647,16 +641,11 @@ impl Type {
         self.is_hashable() || self.is_local_enum(local_types)
     }
 
-    fn map_type(self, local_types: &LocalTypes) -> OutputType {
-        // Get the inner name of the type
-        let Self::Other(type_name) = self else {
-            unreachable!()
-        };
-
+    fn map_type(type_name: String, local_types: &LocalTypes) -> OutputType {
         // Try to map the local types
         let type_name_without_delimiters = type_name
             .split_once('[')
-            .map_or(type_name.as_ref(), |s| s.0);
+            .map_or_else(|| type_name.as_ref(), |s| s.0);
         if let Some(path) = Self::local_type_path(type_name_without_delimiters) {
             if let Some(classification) = local_types.classify_original(
                 &path,
@@ -684,14 +673,13 @@ impl Type {
                                     .and_then(|local| local.via_export.clone())
                             })
                         };
-                        let enum_reference = if is_enum && local_types.enum_alias_identity() {
-                            Some(EnumReferenceEvidence {
-                                bound_symbol: Rc::new(local_types.bound_lookup_path(&path)),
-                                symbol: known.definition.clone(),
-                            })
-                        } else {
-                            None
-                        };
+                        let enum_reference =
+                            (is_enum && local_types.enum_alias_identity()).then(|| {
+                                EnumReferenceEvidence {
+                                    bound_symbol: Rc::new(local_types.bound_lookup_path(&path)),
+                                    symbol: known.definition.clone(),
+                                }
+                            });
                         let reference = Some(NamedReference {
                             scope: local_types.annotation_scope(),
                             target: ReferenceTarget::Local(known.definition.clone()),
@@ -1097,30 +1085,18 @@ mod decision_tests {
         .unwrap()
         .with_definition(canonical.clone());
         let types = LocalTypes::from_maps(
-            Rc::new(
-                [(Path::from_py("PublicMode"), alias.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-            Rc::new(
-                [(Path::from_py("consumer.PublicMode"), alias)]
-                    .into_iter()
-                    .collect(),
-            ),
+            Rc::new(std::iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
+            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
         .scoped_to(Path::from_py("consumer"))
         .with_enum_alias_identity(true)
         .with_selection(
-            [(Path::from_py("consumer.PublicMode"), selected.clone())]
-                .into_iter()
-                .collect(),
-            [(Path::from_py("consumer.PublicMode"), selected)]
-                .into_iter()
-                .collect(),
+            std::iter::once((Path::from_py("consumer.PublicMode"), selected.clone())).collect(),
+            std::iter::once((Path::from_py("consumer.PublicMode"), selected)).collect(),
             SelectedTypePolicy::Include,
-            Rc::new([canonical.as_ref().clone()].into_iter().collect()),
+            Rc::new(std::iter::once(canonical.as_ref().clone()).collect()),
         );
 
         let lowered = Type::Other("PublicMode".into()).into_rs_owned_observed(&types);
@@ -1156,11 +1132,7 @@ mod decision_tests {
             .unwrap()
             .with_definition(Rc::new(Path::from_py("pkg.b.Item")));
         let types = LocalTypes::from_maps(
-            Rc::new(
-                [(Path::from_py("Item"), other.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
+            Rc::new(std::iter::once((Path::from_py("Item"), other.clone())).collect()),
             Rc::new(
                 [
                     (Path::from_py("pkg.a.Item"), local.clone()),
@@ -1199,16 +1171,8 @@ mod decision_tests {
                 .unwrap()
                 .with_definition(canonical.clone());
         let types = LocalTypes::from_maps(
-            Rc::new(
-                [(Path::from_py("PublicMode"), alias.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-            Rc::new(
-                [(Path::from_py("consumer.PublicMode"), alias)]
-                    .into_iter()
-                    .collect(),
-            ),
+            Rc::new(std::iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
+            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
@@ -1329,7 +1293,7 @@ mod decision_tests {
                 .unwrap();
         assert!(support.definition.is_none());
         let types = LocalTypes::from_maps(
-            Rc::new([local("Item", false)].into_iter().collect()),
+            Rc::new(std::iter::once(local("Item", false)).collect()),
             Rc::default(),
             Some(Rc::new(support)),
         );
@@ -1358,11 +1322,7 @@ mod decision_tests {
             .unwrap()
             .with_definition(Rc::new(Path::from_py("numpy.ndarray")));
         let types = LocalTypes::from_maps(
-            Rc::new(
-                [(Path::from_py("numpy.ndarray"), local)]
-                    .into_iter()
-                    .collect(),
-            ),
+            Rc::new(std::iter::once((Path::from_py("numpy.ndarray"), local)).collect()),
             Rc::default(),
             None,
         );
@@ -1455,11 +1415,7 @@ mod decision_tests {
         let path = Path::from_py("numpy.ndarray");
         let local =
             crate::planning::LocalType::try_from_path(Path::from_rs("LocalArray"), false).unwrap();
-        let map = Rc::new(
-            [(path, local)]
-                .into_iter()
-                .collect::<rustc_hash::FxHashMap<_, _>>(),
-        );
+        let map = Rc::new(std::iter::once((path, local)).collect::<rustc_hash::FxHashMap<_, _>>());
         let types = LocalTypes::from_maps(map.clone(), map.clone(), None);
         let named = Type::Other("numpy.ndarray[int]".into()).into_rs_owned_observed(&types);
         assert_eq!(
@@ -1846,20 +1802,20 @@ mod decision_tests {
         );
         let first = Type::Other("Item".into()).into_rs_owned_observed(&types);
         let second = Type::Other("Item".into()).into_rs_owned_observed(&types);
-        let first_target = match &first.decision.resolution.reference.as_ref().unwrap().target {
-            ReferenceTarget::Local(path) => path,
-            _ => unreachable!(),
+        let ReferenceTarget::Local(first_target) =
+            &first.decision.resolution.reference.as_ref().unwrap().target
+        else {
+            panic!("the first lookup resolves to a local type");
         };
-        let second_target = match &second
+        let ReferenceTarget::Local(second_target) = &second
             .decision
             .resolution
             .reference
             .as_ref()
             .unwrap()
             .target
-        {
-            ReferenceTarget::Local(path) => path,
-            _ => unreachable!(),
+        else {
+            panic!("the second lookup resolves to a local type");
         };
         assert!(Rc::ptr_eq(first_target, second_target));
         assert_eq!(first_target.as_ref(), &definition);

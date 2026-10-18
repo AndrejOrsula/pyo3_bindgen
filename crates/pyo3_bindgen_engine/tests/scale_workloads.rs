@@ -514,11 +514,12 @@ fn peak_rss_bytes() -> u64 {
         Threading::GetCurrentProcess,
     };
     let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>())
+            .expect("Win32 structure sizes fit in u32"),
         ..PROCESS_MEMORY_COUNTERS::default()
     };
     assert_ne!(
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) },
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) },
         0
     );
     counters.PeakWorkingSetSize as u64

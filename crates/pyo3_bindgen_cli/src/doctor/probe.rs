@@ -406,14 +406,14 @@ fn execute(
     let stdout = read_capture(stdout, "stdout");
     let stderr = read_capture(stderr, "stderr");
     inspection.stderr = match stderr {
-        Ok(bytes) => Some(EncodedString::from_bytes(&bytes)),
+        Ok(bytes) => Some(EncodedString::from(bytes.as_slice())),
         Err(error) => {
             diagnostics.push(error);
             None
         }
     };
     let stdout = stdout?;
-    inspection.stdout = Some(EncodedString::from_bytes(&stdout));
+    inspection.stdout = Some(EncodedString::from(stdout.as_slice()));
     if !diagnostics.is_empty() {
         return Ok(());
     }
@@ -424,7 +424,7 @@ fn execute(
         ));
     }
     let (response, frame) = decode(&stdout, &args.modules)?;
-    inspection.stdout = Some(EncodedString::from_bytes(&stdout[..frame]));
+    inspection.stdout = Some(EncodedString::from(&stdout[..frame]));
     inspection.runtime = response.runtime;
     inspection.modules = response.modules;
     if let Some(error) = response.output_error {

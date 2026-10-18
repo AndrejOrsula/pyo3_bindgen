@@ -16,7 +16,7 @@ const IR: &str = r#"{"modules":[{"name":"literal_cli","is_package":false,"functi
   {"name":"literal_cli.scalar","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"int"}],"return_type":"int"}
 ]}]}"#;
 
-const LIVE: &str = r#"from typing import Literal, Optional, Union
+const LIVE: &str = "from typing import Literal, Optional, Union
 
 def strings(value: Literal['red', 'blue']) -> str: return value
 def integers(value: Literal[1, 2]) -> int: return value
@@ -25,9 +25,9 @@ def optional(value: Optional[Literal['on', 'off']]) -> str: return value or ''
 def overlap(value: Union[Literal['red'], str]) -> str: return value
 def unsupported(value: Literal[1.5]) -> float: return value
 def scalar(value: int) -> int: return value
-"#;
+";
 
-const LIVE_FUTURE: &str = r#"from __future__ import annotations
+const LIVE_FUTURE: &str = "from __future__ import annotations
 from typing import Literal, Optional, Union
 
 def strings(value: Literal['red', 'blue']) -> str: return value
@@ -37,7 +37,7 @@ def optional(value: Optional[Literal['on', 'off']]) -> str: return value or ''
 def overlap(value: Union[Literal['red'], str]) -> str: return value
 def unsupported(value: Literal[1.5]) -> float: return value
 def scalar(value: int) -> int: return value
-"#;
+";
 
 fn fixture() -> TempDir {
     let directory = TempDir::create("literal-unions-cli");

@@ -6,12 +6,12 @@ use crate::{
     normalized::{AcquisitionFacts, NormalizationInput, normalize},
 };
 
+#[cfg(test)]
+use super::source::SourceSelectionError;
 use super::{
     EdgeKind, ReferencedTypes,
     meter::{SelectionMeter, SelectionResourceError},
-    source::{
-        Availability, DeclarationKind, SourceInventory, SourceSelection, SourceSelectionError,
-    },
+    source::{Availability, DeclarationKind, SourceInventory, SourceSelection},
 };
 use crate::{
     emission::{EmissionPolicy, PlanEmission, emit_selected_plan, selected::SelectedEmission},
@@ -25,6 +25,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
+
+impl From<Availability> for KnownTypeAvailability {
+    fn from(value: Availability) -> Self {
+        match value {
+            Availability::Enabled => Self::Enabled,
+            Availability::Disabled => Self::Disabled,
+            Availability::Unsupported | Availability::Unacquired => Self::Unsupported,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[cfg(test)]
@@ -54,15 +64,6 @@ fn known_types(
     plan: &NormalizedPlan<'_>,
     meter: &mut SelectionMeter<'_>,
 ) -> crate::Result<BTreeMap<Path, KnownType>> {
-    fn availability(value: Availability) -> KnownTypeAvailability {
-        match value {
-            Availability::Enabled => KnownTypeAvailability::Enabled,
-            Availability::Disabled => KnownTypeAvailability::Disabled,
-            Availability::Unsupported | Availability::Unacquired => {
-                KnownTypeAvailability::Unsupported
-            }
-        }
-    }
     let mut direct = BTreeMap::new();
     for declaration in inventory.declarations() {
         meter
@@ -86,7 +87,7 @@ fn known_types(
                         declaration.kind == DeclarationKind::Enum
                     },
                     emitted: None,
-                    availability: availability(declaration.availability),
+                    availability: declaration.availability.into(),
                 },
             );
         }
@@ -94,7 +95,7 @@ fn known_types(
     meter
         .charge(direct.len())
         .map_err(SelectionResourceError::into_generation)?;
-    let mut catalog = direct.clone();
+    let mut aliased = Vec::new();
     for alias in inventory.declarations() {
         meter
             .visit()
@@ -130,8 +131,12 @@ fn known_types(
             // Canonical type availability is independent of the optional export route.
             // Explicit disabled alias roots still fail in the source projection.
             let lookup = alias.path.concat(&Path::from(&definition[origin.len()..]));
-            catalog.entry(lookup).or_insert(known);
+            aliased.push((lookup, known));
         }
+    }
+    let mut catalog = direct;
+    for (lookup, known) in aliased {
+        catalog.entry(lookup).or_insert(known);
     }
     Ok(catalog)
 }
@@ -332,10 +337,10 @@ pub(crate) fn emit_candidate(
     let roots = request.roots.iter().map(String::as_str).collect::<Vec<_>>();
     let projection = inventory
         .project_plan_metered(plan, &mut meter)
-        .map_err(super::source::SourceProjectionError::into_generation)?;
+        .map_err(crate::PyBindgenError::from)?;
     let mut source = projection
         .select_metered(&roots, request.referenced_types, &mut meter)
-        .map_err(SourceSelectionError::into_generation)?;
+        .map_err(crate::PyBindgenError::from)?;
     meter
         .charge(source.selection.retained.len().saturating_mul(2))
         .map_err(SelectionResourceError::into_generation)?;
@@ -377,7 +382,7 @@ pub(crate) fn emit_candidate(
         let edges = reference_edges(&emitted, &mut meter)?;
         source = source
             .extend_dependencies_metered(&roots, request.referenced_types, edges, &mut meter)
-            .map_err(SourceSelectionError::into_generation)?;
+            .map_err(crate::PyBindgenError::from)?;
         if previous == source.selection.retained {
             meter
                 .exit()

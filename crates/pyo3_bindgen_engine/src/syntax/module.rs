@@ -80,18 +80,18 @@ enum IrAnnotationOrigin {
 #[derive(Default)]
 struct PreludeExtraction<'py> {
     names: Vec<Ident>,
-    resolved_attrs: HashMap<Ident, pyo3::Bound<'py, pyo3::types::PyAny>>,
+    resolved_attrs: HashMap<Ident, Bound<'py, PyAny>>,
     failed_names: HashSet<Ident>,
 }
 
 /// Read an object's defining module without stringifying malformed metadata or
 /// turning a failing callable metadata lookup into an invented empty origin.
 /// Ordinary values may lack `__module__`; preserve their existing empty-origin
-/// behavior on AttributeError. Callable `None` means that the owner path is the
+/// behavior on `AttributeError`. Callable `None` means that the owner path is the
 /// only available lookup address.
 pub(super) fn live_attribute_module_path(
     py: Python<'_>,
-    attr: &Bound<'_, pyo3::types::PyAny>,
+    attr: &Bound<'_, PyAny>,
     attr_type: &Bound<'_, pyo3::types::PyType>,
     owner_name: &Path,
 ) -> Result<Path> {
@@ -251,7 +251,7 @@ pub(super) fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
 #[derive(Default)]
 struct NestedRustModule {
     items: Vec<proc_macro2::TokenStream>,
-    children: std::collections::BTreeMap<String, NestedRustModule>,
+    children: std::collections::BTreeMap<String, Self>,
 }
 
 impl NestedRustModule {
@@ -269,17 +269,7 @@ impl NestedRustModule {
     fn tokens(self, name: &str) -> proc_macro2::TokenStream {
         let ident = syn::parse_str::<syn::Ident>(name)
             .expect("nested companion namespace segments are allocated Rust identifiers");
-        let mut body = self.items.into_iter().collect::<proc_macro2::TokenStream>();
-        for (child_name, child) in self.children {
-            let child_ident = syn::parse_str::<syn::Ident>(&child_name)
-                .expect("nested owner segments are allocated Rust identifiers");
-            let child_items = child.tokens_body();
-            body.extend(quote::quote! {
-                pub mod #child_ident {
-                    #child_items
-                }
-            });
-        }
+        let body = self.tokens_body();
         quote::quote! {
             pub mod #ident {
                 #body
@@ -325,7 +315,7 @@ pub(crate) struct Module {
     pub(crate) name: Path,
     pub(crate) prelude: Vec<Ident>,
     pub(crate) imports: Vec<Import>,
-    pub(crate) submodules: Vec<Module>,
+    pub(crate) submodules: Vec<Self>,
     pub(crate) enums: Vec<PyEnum>,
     pub(crate) classes: Vec<Class>,
     /// Live Python class names reserved for the opt-in companion namespace.
@@ -651,7 +641,7 @@ impl Module {
         resources
     }
 
-    pub(crate) fn empty(py: pyo3::Python, name: Path) -> Result<Self> {
+    pub(crate) fn empty(py: Python<'_>, name: Path) -> Result<Self> {
         let module = py.import(name.to_py().as_str())?;
 
         // Extract the docstring of the module
@@ -728,11 +718,11 @@ impl Module {
             visiting: &mut rustc_hash::FxHashSet<String>,
             depth: usize,
         ) -> IrAnnotationOrigin {
+            const MAX_IMPORT_CHAIN: usize = 256;
             if index.declares_direct_type(path) {
                 return IrAnnotationOrigin::AuthoredType;
             }
 
-            const MAX_IMPORT_CHAIN: usize = 256;
             if depth >= MAX_IMPORT_CHAIN || !visiting.insert(path.to_owned()) {
                 // Validation diagnoses emitted alias cycles separately. For annotation
                 // classification, avoid silently assigning builtin/typing semantics.
@@ -880,7 +870,7 @@ impl Module {
             cfg,
             ir,
             &IrSchemaAnnotations::new(all_modules),
-            &mut crate::annotation::AnnotationFacts::default(),
+            &mut AnnotationFacts::default(),
         )
     }
 
@@ -893,7 +883,7 @@ impl Module {
         cfg: &Config,
         ir: &crate::schema::ModuleIr,
         schema_annotations: &IrSchemaAnnotations<'_>,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         // The module's own name is validated here too (not only its children below): an empty
@@ -1151,10 +1141,10 @@ impl Module {
     /// metadata such as `__all__` is acquired directly. An absent dictionary key retains
     /// normal `getattr` semantics without creating it.
     fn lookup_module_attr<'py>(
-        module: &pyo3::Bound<'py, pyo3::types::PyModule>,
+        module: &Bound<'py, PyModule>,
         attr_name: &str,
-    ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyAny>> {
-        if let Some(attr) = pyo3::types::PyDictMethods::get_item(&module.dict(), attr_name)? {
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(attr) = PyDictMethods::get_item(&module.dict(), attr_name)? {
             Ok(attr)
         } else {
             module.getattr(attr_name)
@@ -1164,8 +1154,8 @@ impl Module {
     #[cfg(test)]
     pub(crate) fn parse(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
-        facts: &mut crate::annotation::AnnotationFacts,
+        module: &Bound<'_, PyModule>,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_live_module(&module.name()?.to_string())?;
         Self::parse_named(cfg, module, name, facts)
@@ -1173,8 +1163,8 @@ impl Module {
 
     pub(crate) fn parse_with_enum_values(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
-        facts: &mut crate::annotation::AnnotationFacts,
+        module: &Bound<'_, PyModule>,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
         observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
         remaining_members: &mut usize,
@@ -1194,9 +1184,9 @@ impl Module {
     #[cfg(test)]
     pub(crate) fn parse_named(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &Bound<'_, PyModule>,
         name: Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let mut remaining_members = crate::enum_metadata::MAX_MEMBERS;
         Self::parse_named_with_enum_values(
@@ -1212,9 +1202,9 @@ impl Module {
 
     pub(crate) fn parse_named_with_enum_values(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &Bound<'_, PyModule>,
         name: Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
         observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
         remaining_members: &mut usize,
@@ -1241,9 +1231,9 @@ impl Module {
 
     fn parse_named_observed(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &Bound<'_, PyModule>,
         name: Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
         enum_observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
         remaining_members: &mut usize,
@@ -1357,7 +1347,7 @@ impl Module {
                 if !cfg.is_name_allowed(&attr_name) {
                     if selection_enabled {
                         pre_filter_blocked.push((
-                            name.join(&attr_name.clone().into()),
+                            name.join(&attr_name.into()),
                             crate::selection::acquisition::BlockedKind::Disabled,
                             false,
                     ));
@@ -1377,28 +1367,23 @@ impl Module {
                     ));
                     }
                     return None;
-                } else {
-                    match Self::lookup_module_attr(module, attr_name.as_py()) {
-                        Ok(attr) => attr,
-                        Err(_) => {
-                            if selection_enabled {
-                                pre_filter_blocked.push((
-                                    name.join(&attr_name.clone().into()),
-                                    crate::selection::acquisition::BlockedKind::Unacquired,
-                                    false,
-                            ));
-                            }
-                            crate::report::warn(
-                                &mut diagnostics.borrow_mut(),
-                                "attribute_access_failed",
-                                name.to_py(),
-                                format!(
-                                    "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
-                                ),
-                            );
-                            return None;
-                        }
+                } else if let Ok(attr) = Self::lookup_module_attr(module, attr_name.as_py()) { attr } else {
+                    if selection_enabled {
+                        pre_filter_blocked.push((
+                            name.join(&attr_name.clone().into()),
+                            crate::selection::acquisition::BlockedKind::Unacquired,
+                            false,
+                    ));
                     }
+                    crate::report::warn(
+                        &mut diagnostics.borrow_mut(),
+                        "attribute_access_failed",
+                        name.to_py(),
+                        format!(
+                            "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                        ),
+                    );
+                    return None;
                 };
                 let attr_type = attr.get_type();
                 let attr_module = match live_attribute_module_path(py, &attr, &attr_type, &name) {
@@ -1426,13 +1411,13 @@ impl Module {
                 if !cfg.is_module_allowed(&attr_module) && !is_canonical_typing_self {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
-                            attr_name_full.clone(),
+                            attr_name_full,
                             crate::selection::acquisition::BlockedKind::Disabled,
                             false,
                         );
                         if !attr_module.is_empty() {
                             selection.record_blocked(
-                                attr_module.clone(),
+                                attr_module,
                                 crate::selection::acquisition::BlockedKind::Disabled,
                                 true,
                             );
@@ -1447,8 +1432,10 @@ impl Module {
                         let origin = attr_module.join(&Path::from_live_metadata(
                             &attr
                                 .getattr(pyo3::intern!(py, "__name__"))
-                                .map(|a| a.to_string())
-                                .unwrap_or(attr_name.as_py().to_owned()),
+                                .map_or_else(
+                                    |_| attr_name.as_py().to_owned(),
+                                    |a| a.to_string(),
+                                ),
                         )?);
 
                         // Skip if the origin is the same as the target
@@ -1463,19 +1450,19 @@ impl Module {
                             let attr_type = if i == origin.len() - 1 {
                                 attr_type.clone()
                             } else {
-                                py.get_type::<pyo3::types::PyModule>()
+                                py.get_type::<PyModule>()
                             };
                             cfg.is_attr_allowed(attr_name, &attr_module, &attr_type)
                         });
                         if !is_origin_attr_allowed {
                             if let Some(selection) = facts.selection_mut() {
                                 selection.record_blocked(
-                                    attr_name_full.clone(),
+                                    attr_name_full,
                                     crate::selection::acquisition::BlockedKind::Disabled,
                                     false,
                                 );
                                 selection.record_blocked(
-                                    origin.clone(),
+                                    origin,
                                     crate::selection::acquisition::BlockedKind::Disabled,
                                     true,
                                 );
@@ -1504,7 +1491,7 @@ impl Module {
                     }
                     AttributeVariant::Module => {
                         // Note: This should technically not be necessary as `Self::extract_submodules` is supposed to extract all submodules
-                        submodules_to_process.insert(attr_name.clone());
+                        submodules_to_process.insert(attr_name);
                     }
                     AttributeVariant::Class => {
                         crate::live_operation::observe_capture_definition(
@@ -1519,9 +1506,7 @@ impl Module {
                         );
                         let class_type = attr
                             .cast::<pyo3::types::PyType>()
-                            .unwrap_or_else(|_| {
-                                unreachable!("The attribute is known to be a class at this point")
-                            });
+                            .expect("The attribute is known to be a class at this point");
                         if facts.nested_classes_enabled() {
                             let qualname = class_type
                                 .getattr(pyo3::intern!(py, "__qualname__"))?
@@ -1529,7 +1514,7 @@ impl Module {
                             if qualname.contains("<locals>") {
                                 if let Some(selection) = facts.selection_mut() {
                                     selection.record_blocked(
-                                        attr_name_full.clone(),
+                                        attr_name_full,
                                         crate::selection::acquisition::BlockedKind::Unsupported,
                                         true,
                                     );
@@ -1981,7 +1966,7 @@ impl Module {
                     Err(import_error) => {
                         let import_error = import_error.to_string();
                         match module.getattr(submodule_name.as_py()) {
-                            Ok(attr) => attr.cast_into::<pyo3::types::PyModule>().map_err(|error| {
+                            Ok(attr) => attr.cast_into::<PyModule>().map_err(|error| {
                                 format!(
                                     "could not import submodule '{full_submodule_name}': {import_error}; fallback attribute lookup succeeded but the value was not a module: {error}"
                                 )
@@ -2098,7 +2083,7 @@ impl Module {
 
     /// Build the exact namespace shared by member lowering and source selection.
     /// Imported aliases and generated support retain their separate lookup rules.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn local_types(
         &self,
         cfg: &Config,
@@ -2391,7 +2376,7 @@ impl Module {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn generate(
         &self,
         cfg: &Config,
@@ -2459,17 +2444,7 @@ impl Module {
         // Extra configuration for top-level modules
         let is_top_level = top_level_modules.contains(self);
         if is_top_level {
-            output.extend(quote::quote! {
-                #[allow(
-                    clippy::all,
-                    clippy::nursery,
-                    clippy::pedantic,
-                    non_camel_case_types,
-                    non_snake_case,
-                    non_upper_case_globals,
-                    unused
-                )]
-            });
+            output.extend(super::lint_allowance());
         }
 
         // Documentation
@@ -2571,7 +2546,7 @@ impl Module {
                 {
                     continue;
                 }
-                let generated = type_var.generate(cfg, state.diagnostics, &mut type_aliases)?;
+                let generated = type_var.generate(cfg, state.diagnostics, &mut type_aliases);
                 if !generated.is_empty() {
                     counts.type_vars += 1;
                     module_content.extend(generated);
@@ -2735,10 +2710,8 @@ impl Module {
                                 };
                                 (family, reason)
                             }
-                            crate::live_enum_values::LiveEnumValuesResult::Unreadable => {
-                                ("open_integer", "metadata_unavailable")
-                            }
-                            crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
+                            crate::live_enum_values::LiveEnumValuesResult::Unreadable
+                            | crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
                                 ("open_integer", "metadata_unavailable")
                             }
                         };
@@ -2835,9 +2808,9 @@ impl Module {
                         },
                     )?
                 };
-                let FunctionImplementation::Function(generated, observed) = generated else {
-                    unreachable!("Methods in modules are not possible")
-                };
+                let (generated, observed) = generated
+                    .into_function()
+                    .expect("Methods in modules are not possible");
                 if !generated.is_empty() {
                     counts.functions += 1;
                     module_content.extend(generated);
@@ -2939,9 +2912,9 @@ impl Module {
                         property_annotations,
                     )?
                 };
-                let FunctionImplementation::Function(generated, observed) = generated else {
-                    unreachable!("Methods in modules are not possible")
-                };
+                let (generated, observed) = generated
+                    .into_function()
+                    .expect("Methods in modules are not possible");
                 if !generated.is_empty() {
                     counts.properties += 1;
                     module_content.extend(generated);
@@ -3042,7 +3015,7 @@ impl Module {
                 &rust_module_path,
                 &mut exports,
                 state.selected.map(|selected| &selected.members),
-            )?);
+            ));
         }
         // Literal-union helpers belong to this exact Rust module namespace. The registry
         // is shared by module functions, classes, properties, and forwarders, so each
@@ -3093,7 +3066,7 @@ impl Module {
             quote::quote! {
                 /// Embed the Python source code of the module into the Python interpreter
                 /// in order to enable the use of the generated Rust bindings.
-                pub fn pyo3_embed_python_source_code<'py>(py: ::pyo3::marker::Python<'py>) -> ::pyo3::PyResult<()> {
+                pub fn pyo3_embed_python_source_code(py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<()> {
                     pyo3::types::PyAnyMethods::set_item(
                         &pyo3::types::PyAnyMethods::getattr(
                             py.import(pyo3::intern!(py, "sys"))?.as_any(),
@@ -3158,33 +3131,30 @@ impl Module {
 
         // Finalize the module with its content
         let name = self.name.name();
-        let module_ident: syn::Ident = match rust_ident(name, SymbolKind::Module) {
-            Some(ident) => {
-                if TryInto::<syn::Ident>::try_into(name).is_err() {
-                    crate::report::warn(
-                        state.diagnostics,
-                        "module_invalid_ident_renamed",
-                        self.name.to_py(),
-                        format!(
-                            "Module '{}' is an invalid Rust ident for a module name. Renamed to '{ident}'.",
-                            self.name,
-                        ),
-                    );
-                }
-                ident
-            }
-            None => {
+        let module_ident: syn::Ident = if let Some(ident) = rust_ident(name, SymbolKind::Module) {
+            if TryInto::<syn::Ident>::try_into(name).is_err() {
                 crate::report::warn(
                     state.diagnostics,
-                    "module_invalid_ident_skipped",
+                    "module_invalid_ident_renamed",
                     self.name.to_py(),
                     format!(
-                        "Module '{}' is an invalid Rust ident for a module name. Renaming failed. Bindings will not be generated.",
-                        self.name
+                        "Module '{}' is an invalid Rust ident for a module name. Renamed to '{ident}'.",
+                        self.name,
                     ),
                 );
-                return Ok(proc_macro2::TokenStream::new());
             }
+            ident
+        } else {
+            crate::report::warn(
+                state.diagnostics,
+                "module_invalid_ident_skipped",
+                self.name.to_py(),
+                format!(
+                    "Module '{}' is an invalid Rust ident for a module name. Renaming failed. Bindings will not be generated.",
+                    self.name
+                ),
+            );
+            return Ok(proc_macro2::TokenStream::new());
         };
         if state.async_adapters {
             let async_facts = state
@@ -3228,8 +3198,8 @@ impl Module {
                 let fact = target_class
                     .as_ref()
                     .and_then(|class_path| all_classes.get(class_path))
-                    .and_then(|class| {
-                        class.async_callable_for_member(&bound_source, role, async_facts)
+                    .and_then(|_| {
+                        Class::async_callable_for_member(&bound_source, role, async_facts)
                     })
                     .or_else(|| async_facts.get_async_callable(&source, role));
                 let Some(fact) = fact else {
@@ -3254,7 +3224,7 @@ impl Module {
                         let Some(class) = class else { continue };
                         let allocator = class_name_allocators
                             .entry(class_path.clone())
-                            .or_insert(class.member_name_allocator(cfg, import_mode));
+                            .or_insert_with(|| class.member_name_allocator(cfg, import_mode));
                         let helper_ident = allocator.allocate(&format!("{raw_base}_task"));
                         let owner_ident = class_rust_ident(class).ok_or_else(|| {
                             crate::PyBindgenError::CodegenError(format!(
@@ -3321,21 +3291,16 @@ impl Module {
                     quote::quote! { #raw_ident(py, #(#args),*) }
                 };
                 let return_none_value =
-                    crate::annotation::AnnotationFacts::is_none_value_declaration(
-                        &fact.observation,
-                    );
+                    AnnotationFacts::is_none_value_declaration(&fact.observation);
                 let explicit_none = state.explicit_none
                     && (return_none_value
                         || (matches!(fact.awaited_type, crate::planning::Type::PyNone)
-                            && crate::annotation::AnnotationFacts::is_parsed_declaration(
-                                &fact.observation,
-                            )));
-                let typed_numpy_spelling =
-                    crate::annotation::AnnotationFacts::typed_numpy_spelling(&fact.observation);
+                            && AnnotationFacts::is_parsed_declaration(&fact.observation)));
+                let typed_numpy_spelling = AnnotationFacts::typed_numpy_spelling(&fact.observation);
                 let literal_union_spelling =
-                    crate::annotation::AnnotationFacts::literal_union_spelling(&fact.observation);
+                    AnnotationFacts::literal_union_spelling(&fact.observation);
                 let literal_union_fallback =
-                    crate::annotation::AnnotationFacts::literal_union_fallback(&fact.observation);
+                    AnnotationFacts::literal_union_fallback(&fact.observation);
                 let return_annotation = if return_none_value {
                     crate::planning::Type::PyNone
                 } else if helper_local_types.typed_numpy() {
@@ -3383,7 +3348,7 @@ impl Module {
                         };
                         if helper_local_types.literal_unions_enabled() {
                             if let Some(reason) = literal_union_fallback
-                                .or_else(|| literal_union_result.and_then(|result| result.err()))
+                                .or_else(|| literal_union_result.and_then(std::result::Result::err))
                             {
                                 crate::planning::Type::mark_literal_union_fallback(lowered, reason)
                             } else {
@@ -3550,7 +3515,7 @@ impl Module {
                     }
                     let allocator = class_name_allocators
                         .entry(derived.name.clone())
-                        .or_insert(derived.member_name_allocator(cfg, import_mode));
+                        .or_insert_with(|| derived.member_name_allocator(cfg, import_mode));
                     let inherited_helper_ident = allocator.allocate(&format!("{raw_base}_task"));
                     let Some((_, derived_emitted_rust_path, _)) = Self::resolve_emitted_rust_path(
                         top_level_modules,
@@ -3818,6 +3783,7 @@ impl Module {
         applied_targets: &mut Vec<Path>,
         observe: &mut impl FnMut(&Path, &Path, &Path),
     ) -> Result<Option<(Path, Path, SymbolKind)>> {
+        const MAX_IMPORT_CHAIN: usize = 256;
         if let Some((rust_path, kind)) = top_level_modules
             .iter()
             .find_map(|module| module.emitted_rust_path(path, cfg))
@@ -3834,7 +3800,6 @@ impl Module {
                 "import cycle while resolving '{path}': {cycle}"
             )));
         }
-        const MAX_IMPORT_CHAIN: usize = 256;
         if resolving.len() >= MAX_IMPORT_CHAIN {
             return Err(crate::PyBindgenError::CodegenError(format!(
                 "import chain while resolving '{path}' exceeds the supported depth \
@@ -4169,7 +4134,7 @@ impl Module {
     #[cfg(test)]
     fn extract_submodules(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &Bound<'_, PyModule>,
         module_name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<HashSet<Ident>> {
@@ -4178,10 +4143,10 @@ impl Module {
 
     fn extract_submodules_observed(
         cfg: &Config,
-        module: &pyo3::Bound<pyo3::types::PyModule>,
+        module: &Bound<'_, PyModule>,
         module_name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        facts: Option<&mut crate::annotation::AnnotationFacts>,
+        facts: Option<&mut AnnotationFacts>,
     ) -> Result<HashSet<Ident>> {
         let py = module.py();
         let mut facts = facts;
@@ -4214,13 +4179,13 @@ impl Module {
                     if cfg.is_attr_allowed(
                         &submodule_name,
                         module_name,
-                        &py.get_type::<pyo3::types::PyModule>(),
+                        &py.get_type::<PyModule>(),
                     ) =>
                 {
                     Some(Ok(submodule_name))
                 }
                 Ok(submodule_name) => {
-                    let full_submodule_name = module_name.join(&submodule_name.clone().into());
+                    let full_submodule_name = module_name.join(&submodule_name.into());
                     if let Some(facts) = facts.as_deref_mut() {
                         if let Some(selection) = facts.selection_mut() {
                             selection.record_blocked(
@@ -4253,7 +4218,7 @@ impl Module {
 
     fn extract_prelude<'py>(
         cfg: &Config,
-        module: &pyo3::Bound<'py, pyo3::types::PyModule>,
+        module: &Bound<'py, PyModule>,
         module_name: &Path,
         attr_names: &[Ident],
         diagnostics: &mut Vec<DomainDiagnostic>,
@@ -4427,10 +4392,10 @@ impl Module {
         rust_module_path: &Path,
         decisions: &mut Vec<super::common::function_definition::ExportDecision>,
         selected: Option<&super::selected::SelectedMembers>,
-    ) -> Result<proc_macro2::TokenStream> {
+    ) -> proc_macro2::TokenStream {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
-            return Ok(proc_macro2::TokenStream::new());
+            return proc_macro2::TokenStream::new();
         }
 
         // Generate the prelude content (re-export all prelude items)
@@ -4455,11 +4420,11 @@ impl Module {
 
         // Return empty prelude if there are no exports
         if exports.is_empty() {
-            return Ok(proc_macro2::TokenStream::new());
+            return proc_macro2::TokenStream::new();
         }
 
         // Finalize the prelude with its content
-        let mut names = super::naming::NameAllocator::default();
+        let mut names = NameAllocator::default();
         let mut reserve_items = |items: &[(&Ident, SymbolKind)]| {
             for (name, kind) in items {
                 if let Some(ident) = rust_ident(name, *kind) {
@@ -4528,11 +4493,11 @@ impl Module {
                 kind: super::common::function_definition::ExportKind::Prelude,
             }
         }));
-        Ok(quote::quote! {
+        quote::quote! {
             pub mod #prelude_ident {
                 pub use super::{#exports};
             }
-        })
+        }
     }
 
     fn prelude_rust_ident(
@@ -4698,6 +4663,10 @@ member_reads.clear()
     }
 
     fn imported_fingerprint_fixture() -> Module {
+        fn mark_imported(module: &mut Module) {
+            module.ir_input_hash = None;
+            module.submodules.iter_mut().for_each(mark_imported);
+        }
         let ir = serde_json::from_value(serde_json::json!({
             "name": "fingerprint_fixture",
             "docstring": "fixed fixture",
@@ -4773,10 +4742,6 @@ member_reads.clear()
         .unwrap();
         let mut module = Module::from_ir(&Config::default(), &ir).unwrap();
 
-        fn mark_imported(module: &mut Module) {
-            module.ir_input_hash = None;
-            module.submodules.iter_mut().for_each(mark_imported);
-        }
         mark_imported(&mut module);
         module
     }
@@ -4797,7 +4762,7 @@ member_reads.clear()
         let module = imported_fingerprint_fixture();
         let expected = module.imported_module_fingerprint().unwrap();
 
-        let mut changed = module.clone();
+        let mut changed = module;
         changed.source_code = Some("print('not part of imported shape')".to_owned());
         changed.ir_input_hash = Some("fnv1a64:ffffffffffffffff".to_owned());
         changed.diagnostics.push(DomainDiagnostic {
@@ -4859,7 +4824,7 @@ member_reads.clear()
         changed.functions.push(function);
         assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
 
-        let mut reordered = module.clone();
+        let mut reordered = module;
         let mut function = reordered.functions[0].clone();
         function.name = Path::from_py("fingerprint_fixture.other_widget");
         reordered.functions.push(function);
@@ -4874,7 +4839,13 @@ member_reads.clear()
 
     #[test]
     fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
-        pyo3::Python::initialize();
+        struct RemoveDirectory(std::path::PathBuf);
+        impl Drop for RemoveDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        Python::initialize();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4885,16 +4856,10 @@ member_reads.clear()
             unique,
         ));
         std::fs::create_dir_all(&package_dir).unwrap();
-        struct RemoveDirectory(std::path::PathBuf);
-        impl Drop for RemoveDirectory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let _package_dir_cleanup = RemoveDirectory(package_dir.clone());
         std::fs::write(package_dir.join("child.py"), "").unwrap();
 
-        let (discovered, poison_restored) = pyo3::Python::attach(|py| {
+        let (discovered, poison_restored) = Python::attach(|py| {
             crate::io_utils::with_suppressed_python_output(py, false, false, || {
                 crate::runtime_sentinels::prime(py)?;
                 let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
@@ -4906,7 +4871,7 @@ member_reads.clear()
                 let poison = py.eval(pyo3::ffi::c_str!("lambda paths: ()"), None, None)?;
                 pkgutil.setattr(pyo3::intern!(py, "iter_modules"), &poison)?;
 
-                let module = pyo3::types::PyModule::new(py, "pkgutil_guard_fixture")?;
+                let module = PyModule::new(py, "pkgutil_guard_fixture")?;
                 module.setattr(
                     pyo3::intern!(py, "__path__"),
                     [package_dir.to_string_lossy().as_ref()],
@@ -5002,11 +4967,10 @@ member_reads.clear()
 
         let mut diagnostics = Vec::new();
         let mut stats = GenerationStats::default();
-        let inherited_members = [(
+        let inherited_members = std::iter::once((
             Path::from_py("prelude_import_fixture.sub.Foo"),
             super::super::class::InheritedMemberPlan::default(),
-        )]
-        .into_iter()
+        ))
         .collect();
         let mut state = GenerationState::new(&mut diagnostics, &mut stats, &inherited_members);
         let known_modules: HashSet<Path> = HashSet::default();

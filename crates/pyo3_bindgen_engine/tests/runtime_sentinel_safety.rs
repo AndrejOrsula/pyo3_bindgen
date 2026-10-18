@@ -1,3 +1,5 @@
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
 
@@ -107,13 +109,14 @@ fn public_stdlib_replacements_do_not_change_live_api_classification() {
         .and_then(|rest| rest.split("impl FieldsMethods").next())
         .unwrap_or_else(|| panic!("missing FieldsMethods trait:\n{source}"));
     assert!(
-        fields.contains("fn value<'py>(") && fields.contains("fn set_value<'py>("),
+        generated_text::declares_fn(fields, "value")
+            && generated_text::declares_fn(fields, "set_value"),
         "ordinary dataclass fields must retain accessors:\n{fields}",
     );
     for pseudo in ["shared", "incoming", "marker"] {
         assert!(
-            !fields.contains(&format!("fn {pseudo}<'py>("))
-                && !fields.contains(&format!("fn set_{pseudo}<'py>(")),
+            !generated_text::declares_fn(fields, pseudo)
+                && !generated_text::declares_fn(fields, &format!("set_{pseudo}")),
             "pseudo-field `{pseudo}` leaked into the instance API:\n{fields}",
         );
     }
@@ -124,9 +127,9 @@ fn public_stdlib_replacements_do_not_change_live_api_classification() {
         .and_then(|rest| rest.split("impl KeywordFieldsMethods").next())
     {
         assert!(
-            keyword_fields.contains("fn keyword_value<'py>(")
-                && !keyword_fields.contains("fn marker<'py>(")
-                && !keyword_fields.contains("fn set_marker<'py>("),
+            generated_text::declares_fn(keyword_fields, "keyword_value")
+                && !generated_text::declares_fn(keyword_fields, "marker")
+                && !generated_text::declares_fn(keyword_fields, "set_marker"),
             "KW_ONLY must stay metadata while the real field remains:\n{keyword_fields}",
         );
     }
@@ -137,13 +140,11 @@ fn public_stdlib_replacements_do_not_change_live_api_classification() {
         .and_then(|rest| rest.split("impl FrozenChildMethods").next())
         .unwrap_or_else(|| panic!("missing FrozenChildMethods trait:\n{source}"));
     assert!(
-        !frozen_child.contains("fn set_frozen_value<'py>("),
+        !generated_text::declares_fn(frozen_child, "set_frozen_value"),
         "a frozen-base field must not gain an invalid subclass setter:\n{frozen_child}",
     );
 
-    let typed = source
-        .split("pub fn typed<'py>(")
-        .nth(1)
+    let typed = generated_text::after_fn(&source, "typed")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("missing typed function:\n{source}"));
     assert!(
@@ -159,7 +160,7 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
     let _fixture = python_fixture::isolate();
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(
-            indoc::indoc! { r#"
+            indoc::indoc! { "
                 import inspect
 
                 # `inspect` normally resolves this name from builtins. Adding a module
@@ -168,7 +169,7 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
 
                 def typed(value: int) -> int:
                     return value
-            "# },
+            " },
             "mod_added_inspect_global",
         )
         .expect("an added stdlib global must not corrupt live introspection")
@@ -194,9 +195,7 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
     let source = prettyplease::unparse(
         &syn::parse2(generated.tokens).expect("generated bindings must remain valid Rust"),
     );
-    let typed = source
-        .split("pub fn typed<'py>(")
-        .nth(1)
+    let typed = generated_text::after_fn(&source, "typed")
         .and_then(|rest| rest.split('{').next())
         .unwrap_or_else(|| panic!("typed was misclassified as a property:\n{source}"));
     assert!(

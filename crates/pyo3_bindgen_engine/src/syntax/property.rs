@@ -125,11 +125,11 @@ impl PropertyAnnotationPolicy {
             let declaration_scope = facts.class_field_module(path).cloned();
             if let Some(observations) = facts.get_property(path) {
                 if observations.getter_origin == PropertyTypeOrigin::ClassDeclaration {
-                    self.getter_scope = declaration_scope.clone();
+                    self.getter_scope.clone_from(&declaration_scope);
                 }
                 match observations.setter_origin {
                     PropertyTypeOrigin::ClassDeclaration => {
-                        self.setter_scope = declaration_scope.clone();
+                        self.setter_scope = declaration_scope;
                     }
                     PropertyTypeOrigin::Getter
                         if observations.getter_origin == PropertyTypeOrigin::ClassDeclaration =>
@@ -238,18 +238,17 @@ impl Property {
             None
         };
 
-        let setter_scope =
-            if self.is_mutable && type_requires_annotation_scope(&self.setter_annotation) {
-                match origin(Accessor::Setter) {
-                    PropertyTypeOrigin::ClassDeclaration => {
-                        Some(field_scope.clone().ok_or(UNPROVEN_SCOPE)?)
-                    }
-                    PropertyTypeOrigin::Getter => Some(getter_scope.clone().ok_or(UNPROVEN_SCOPE)?),
-                    _ => return Err(UNPROVEN_SCOPE),
-                }
-            } else {
-                None
-            };
+        let setter_scope = if self.is_mutable
+            && type_requires_annotation_scope(&self.setter_annotation)
+        {
+            match origin(Accessor::Setter) {
+                PropertyTypeOrigin::ClassDeclaration => Some(field_scope.ok_or(UNPROVEN_SCOPE)?),
+                PropertyTypeOrigin::Getter => Some(getter_scope.clone().ok_or(UNPROVEN_SCOPE)?),
+                _ => return Err(UNPROVEN_SCOPE),
+            }
+        } else {
+            None
+        };
 
         match (getter_scope, setter_scope) {
             (None, None) => Ok(None),
@@ -271,21 +270,23 @@ impl Property {
 
     /// Python object path resolved when this property is emitted.
     pub(crate) fn import_path(&self) -> Path {
-        self.name.parent().unwrap_or_else(|| unreachable!())
+        self.name
+            .parent()
+            .expect("a module-level property path includes its module")
     }
 
-    pub(crate) fn is_python_property_object(
-        property: &pyo3::Bound<'_, pyo3::types::PyAny>,
-    ) -> Result<bool> {
+    pub(crate) fn is_python_property_object(property: &Bound<'_, PyAny>) -> bool {
         // `builtins.property` is writable. Use CPython's canonical type object and
         // the C-level subtype check so real property subclasses remain accepted
         // without consulting a replacement object's `__instancecheck__`.
-        Ok(unsafe {
+        // SAFETY: `property` is a live PyO3 `Bound` object, and CPython exposes
+        // `PyProperty_Type` as a valid canonical type object for this check.
+        unsafe {
             pyo3::ffi::PyObject_TypeCheck(
                 property.as_ptr(),
                 std::ptr::addr_of_mut!(pyo3::ffi::PyProperty_Type),
             ) != 0
-        })
+        }
     }
 
     pub(crate) fn from_live_annotation(
@@ -361,7 +362,7 @@ impl Property {
 
     pub(crate) fn parse(
         cfg: &Config,
-        property: &pyo3::Bound<pyo3::types::PyAny>,
+        property: &Bound<'_, PyAny>,
         name: Path,
         owner: PropertyOwner,
         diagnostics: &mut Vec<DomainDiagnostic>,
@@ -377,7 +378,7 @@ impl Property {
 
     pub(crate) fn parse_with_live_annotation(
         _cfg: &Config,
-        property: &pyo3::Bound<pyo3::types::PyAny>,
+        property: &Bound<'_, PyAny>,
         name: Path,
         owner: PropertyOwner,
         declared_annotation: Option<&Type>,
@@ -425,7 +426,7 @@ impl Property {
             }
             PropertyOwner::Class => {
                 let inspect = crate::runtime_sentinels::inspect_module(py)?;
-                let is_python_property = Self::is_python_property_object(property)?;
+                let is_python_property = Self::is_python_property_object(property);
 
                 if is_python_property {
                     let getter = property.getattr(pyo3::intern!(py, "fget"))?;
@@ -454,6 +455,10 @@ impl Property {
                                 &inspect, &getter,
                             )?;
                         // Keep failed introspection alive through fallback metadata access.
+                        #[expect(
+                            clippy::single_match_else,
+                            reason = "a `match` keeps the failed introspection error alive through the fallback"
+                        )]
                         match super::Function::inspect_signature(&inspect, &getter) {
                             Ok(function_signature) => {
                                 annotation = if returns_async_handle {
@@ -471,15 +476,17 @@ impl Property {
                                                 (Type::Unknown, AnnotationObservation::Absent, None)
                                             } else {
                                                 let (awaited_type, observation) =
-                                                super::Function::parse_signature_annotation_observed(
-                                                    return_annotation,
-                                                    signature_chain.as_deref(),
-                                                    diagnostics,
-                                                    &name,
-                                                    format!("Awaited getter annotation of property '{name}'"),
-                                                    facts.typed_numpy_normalization(),
-                                                    facts.literal_union_normalization(),
-                                                );
+                                            super::Function::parse_signature_annotation_observed(
+                                                return_annotation,
+                                                signature_chain.as_deref(),
+                                                diagnostics,
+                                                &name,
+                                                format!(
+                                                    "Awaited getter annotation of property '{name}'"
+                                                ),
+                                                facts.typed_numpy_normalization(),
+                                                facts.literal_union_normalization(),
+                                            );
                                                 let spelling =
                                                     AnnotationFacts::async_source_spelling(
                                                         &observation,
@@ -638,7 +645,12 @@ impl Property {
                         } else {
                             is_mutable = true;
 
-                            // Extract the annotation from the parameter of the function (if available)
+                            // Extract the annotation from the parameter of the function (if
+                            // available), keeping failed introspection alive through fallback.
+                            #[expect(
+                                clippy::single_match_else,
+                                reason = "a `match` keeps the failed introspection error alive through the fallback"
+                            )]
                             match super::Function::inspect_signature(&inspect, &setter) {
                                 Ok(function_signature) => {
                                     observations.setter = AnnotationObservation::Absent;
@@ -681,14 +693,14 @@ impl Property {
                                                 )
                                             } else {
                                                 let (parsed, observation) = super::Function::parse_signature_annotation_observed(
-                                                annotation,
-                                                signature_chain.as_deref(),
-                                                diagnostics,
-                                                &name,
-                                                format!("Setter annotation of property '{name}'"),
-                                                facts.typed_numpy_normalization(),
-                                                facts.literal_union_normalization(),
-                                                );
+                                            annotation,
+                                            signature_chain.as_deref(),
+                                            diagnostics,
+                                            &name,
+                                            format!("Setter annotation of property '{name}'"),
+                                            facts.typed_numpy_normalization(),
+                                            facts.literal_union_normalization(),
+                                            );
                                                 observations.setter = observation;
                                                 observations.setter_origin =
                                                     PropertyTypeOrigin::Annotation;
@@ -747,7 +759,7 @@ impl Property {
                         // `slice.start` use the same type but reject assignment. Require
                         // the descriptor's owning class to declare this exact name in
                         // `__slots__` before emitting a setter.
-                        is_mutable = is_writable_slot_descriptor(py, property)?;
+                        is_mutable = is_writable_slot_descriptor(py, property);
                         setter_annotation = if is_mutable {
                             observations.setter_origin = PropertyTypeOrigin::Getter;
                             annotation.clone()
@@ -868,7 +880,7 @@ impl Property {
                     facts.literal_union_normalization(),
                 );
                 if facts.typed_numpy_normalization() {
-                    if let crate::annotation::AnnotationObservation::Declared {
+                    if let AnnotationObservation::Declared {
                         typed_numpy_spelling,
                         ..
                     } = &mut async_fact.observation
@@ -928,9 +940,10 @@ impl Property {
                         .module()
                         .is_some_and(|scope| local_types.has_original_lookup_for(scope));
                 if own_declaration {
-                    owner
-                        .map(|owner| local_types.with_declaring_class(owner))
-                        .unwrap_or_else(|| local_types.scoped_to(scope.module_or_builtins()))
+                    owner.map_or_else(
+                        || local_types.scoped_to(scope.module_or_builtins()),
+                        |owner| local_types.with_declaring_class(owner),
+                    )
                 } else {
                     let scope = scope.module_or_builtins();
                     match owner {
@@ -1077,6 +1090,7 @@ impl Property {
         import_mode: &ImportMode,
         policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
+        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let PropertyLoweringObservation {
             explicit_none,
             async_handle,
@@ -1169,7 +1183,6 @@ impl Property {
         } else {
             annotation.into_rs_owned_observed(local_types)
         };
-        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
             call_builder: None,
             member: self.name.clone(),
@@ -1180,13 +1193,22 @@ impl Property {
             parameters: Vec::new(),
             result: SignatureResult::Lowered(param_type),
         });
-        let SignatureResult::Lowered(param_type) = &signature.result else {
-            unreachable!()
-        };
+        let param_type = signature
+            .result
+            .lowered()
+            .expect("the getter signature was built with a lowered result");
+        let super::PyLifetime {
+            generics: py_generics,
+            lifetime: py_lifetime,
+        } = super::PyLifetime::for_uses([&param_type.tokens]);
         match &self.owner {
             PropertyOwner::Module => {
-                let import =
-                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?;
+                let import = import_mode.resolve(
+                    &self
+                        .name
+                        .parent()
+                        .expect("a module-level property path includes its module"),
+                )?;
                 let result = if none_property {
                     quote::quote! {
                         let __pyo3_bindgen_result = ::pyo3::types::PyAnyMethods::getattr(
@@ -1210,8 +1232,8 @@ impl Property {
                     }
                 };
                 impl_fn.extend(quote::quote! {
-                    pub fn #function_ident<'py>(
-                        py: ::pyo3::marker::Python<'py>,
+                    pub fn #function_ident #py_generics(
+                        py: ::pyo3::marker::Python<#py_lifetime>,
                     ) -> ::pyo3::PyResult<#param_type> {
                         #result
                     }
@@ -1252,9 +1274,9 @@ impl Property {
                     }
                 };
                 let method = quote::quote! {
-                    fn #function_ident<'py>(
+                    fn #function_ident #py_generics(
                         &self,
-                        py: ::pyo3::marker::Python<'py>,
+                        py: ::pyo3::marker::Python<#py_lifetime>,
                     ) -> ::pyo3::PyResult<#param_type> {
                         #result
                     }
@@ -1274,9 +1296,9 @@ impl Property {
                     });
                 } else {
                     trait_fn.extend(quote::quote! {
-                        fn #function_ident<'py>(
+                        fn #function_ident #py_generics(
                             &self,
-                            py: ::pyo3::marker::Python<'py>,
+                            py: ::pyo3::marker::Python<#py_lifetime>,
                         ) -> ::pyo3::PyResult<#param_type>;
                     });
                     impl_fn.extend(method);
@@ -1300,11 +1322,12 @@ impl Property {
         import_mode: &ImportMode,
         policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
+        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let PropertyLoweringObservation {
             explicit_none,
-            async_handle: _,
             typed_numpy_spelling,
             literal_union,
+            ..
         } = policy;
         let LiteralUnionObservation {
             spelling: literal_union_spelling,
@@ -1394,7 +1417,6 @@ impl Property {
             &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
             false,
         );
-        use super::common::function_definition::{MemberKind, Signature, SignatureResult};
         let signature = std::rc::Rc::new(Signature {
             call_builder: None,
             member: self.name.clone(),
@@ -1406,13 +1428,21 @@ impl Property {
             result: SignatureResult::Setter,
         });
         let param_type = &signature.parameters[0].1;
+        let super::PyLifetime {
+            generics: py_generics,
+            lifetime: py_lifetime,
+        } = super::PyLifetime::for_uses([&param_type.tokens]);
         match &self.owner {
             PropertyOwner::Module => {
-                let import =
-                    import_mode.resolve(&self.name.parent().unwrap_or_else(|| unreachable!()))?;
+                let import = import_mode.resolve(
+                    &self
+                        .name
+                        .parent()
+                        .expect("a module-level property path includes its module"),
+                )?;
                 impl_fn.extend(quote::quote! {
-                    pub fn #function_ident<'py>(
-                        py: ::pyo3::marker::Python<'py>,
+                    pub fn #function_ident #py_generics(
+                        py: ::pyo3::marker::Python<#py_lifetime>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()> {
                         #param_preprocessing
@@ -1434,9 +1464,9 @@ impl Property {
                     super::common::function_definition::lowered_type_is_impl_trait(param_type)
                         .then(|| quote::quote!(where Self: ::core::marker::Sized));
                 let method = quote::quote! {
-                    fn #function_ident<'py>(
+                    fn #function_ident #py_generics(
                         &self,
-                        py: ::pyo3::marker::Python<'py>,
+                        py: ::pyo3::marker::Python<#py_lifetime>,
                         p_value: #param_type,
                     ) -> ::pyo3::PyResult<()> #receiver_bound {
                         #param_preprocessing
@@ -1447,7 +1477,7 @@ impl Property {
                     trait_fn.extend(std::mem::take(&mut impl_fn));
                     trait_fn.extend(method);
                     forwarders.push(super::Forwarder {
-                        ident: function_ident.clone(),
+                        ident: function_ident,
                         params: quote::quote! { p_value: #param_type },
                         args: quote::quote! { p_value },
                         ret: quote::quote! { () },
@@ -1458,9 +1488,9 @@ impl Property {
                         super::common::function_definition::lowered_type_is_impl_trait(param_type)
                             .then(|| quote::quote!(where Self: ::core::marker::Sized));
                     trait_fn.extend(quote::quote! {
-                        fn #function_ident<'py>(
+                        fn #function_ident #py_generics(
                             &self,
-                            py: ::pyo3::marker::Python<'py>,
+                            py: ::pyo3::marker::Python<#py_lifetime>,
                             p_value: #param_type,
                         ) -> ::pyo3::PyResult<()> #receiver_bound;
                     });
@@ -1658,41 +1688,43 @@ fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
     }
 }
 
-fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> Result<bool> {
+fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool {
     // `types.MemberDescriptorType` is writable; use the canonical C type while
     // retaining subclasses through `PyObject_TypeCheck`.
+    // SAFETY: `value` is a live PyO3 `Bound` object, and CPython exposes
+    // `PyMemberDescr_Type` as a valid canonical type object for this check.
     if unsafe {
         pyo3::ffi::PyObject_TypeCheck(
             value.as_ptr(),
             std::ptr::addr_of_mut!(pyo3::ffi::PyMemberDescr_Type),
         ) == 0
     } {
-        return Ok(false);
+        return false;
     }
 
     // Treat incomplete or unusual descriptor metadata conservatively. A false
     // negative only omits an ergonomic setter; a false positive emits a method that
     // deterministically fails at runtime.
     let Ok(owner) = value.getattr(pyo3::intern!(py, "__objclass__")) else {
-        return Ok(false);
+        return false;
     };
     let Ok(owner_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
-        return Ok(false);
+        return false;
     };
     let Ok(slots) = owner_dict.get_item(pyo3::intern!(py, "__slots__")) else {
-        return Ok(false);
+        return false;
     };
     let Ok(descriptor_name) = value
         .getattr(pyo3::intern!(py, "__name__"))
         .and_then(|name| name.extract::<String>())
     else {
-        return Ok(false);
+        return false;
     };
     let Ok(owner_name) = owner
         .getattr(pyo3::intern!(py, "__name__"))
         .and_then(|name| name.extract::<String>())
     else {
-        return Ok(false);
+        return false;
     };
 
     let is_declared_slot = |slot_name: &str| {
@@ -1702,20 +1734,20 @@ fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> Resu
                 .is_ok_and(|declared| declared.is(value))
     };
     if let Ok(slot_name) = slots.extract::<String>() {
-        return Ok(is_declared_slot(&slot_name));
+        return is_declared_slot(&slot_name);
     }
     let Ok(slot_names) = slots.try_iter() else {
-        return Ok(false);
+        return false;
     };
     for slot_name in slot_names {
         let Ok(slot_name) = slot_name.and_then(|slot_name| slot_name.extract::<String>()) else {
-            return Ok(false);
+            return false;
         };
         if is_declared_slot(&slot_name) {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 fn mangle_slot_name(slot_name: &str, owner_name: &str) -> String {
@@ -1734,9 +1766,7 @@ mod selection_annotation_scope_tests {
     use crate::annotation::{AnnotationForm, AnnotationOutcome, ClassFieldObservation, ParseFacts};
 
     fn class_modules() -> std::collections::BTreeMap<Path, Option<Path>> {
-        [(Path::from_py("pkg.a.A"), Some(Path::from_py("pkg.a")))]
-            .into_iter()
-            .collect()
+        std::iter::once((Path::from_py("pkg.a.A"), Some(Path::from_py("pkg.a")))).collect()
     }
 
     fn property(getter: Type, setter: Type, has_getter: bool, is_mutable: bool) -> Property {

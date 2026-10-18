@@ -4,17 +4,17 @@ use std::{fs, process::Command};
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-const TYPES_SOURCE: &str = r#"
+const TYPES_SOURCE: &str = "
 class EnvSpec:
     pass
-"#;
+";
 
-const CHILD_SOURCE: &str = r#"
+const CHILD_SOURCE: &str = "
 from gymnasium_inheritance import Wrapper
 
 class ChildWrapper(Wrapper):
     pass
-"#;
+";
 
 #[test]
 fn inherited_optional_class_property_compiles_and_runs_in_consumer() {

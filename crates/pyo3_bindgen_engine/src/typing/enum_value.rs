@@ -162,8 +162,9 @@ fn check_member_allocations(
     allocated: &[AllocatedEnumMember],
 ) -> Result<BTreeMap<String, Ident>, EnumValueEmitError> {
     let reserved = match &entry.family {
-        EnumFamily::FlagBits { .. } => ["from_value", "value", "from_py", "into_py"].as_slice(),
-        EnumFamily::OpenInteger => ["from_value", "value", "from_py", "into_py"].as_slice(),
+        EnumFamily::FlagBits { .. } | EnumFamily::OpenInteger => {
+            ["from_value", "value", "from_py", "into_py"].as_slice()
+        }
         EnumFamily::OpenString => {
             ["from_value", "value", "into_value", "from_py", "into_py"].as_slice()
         }
@@ -212,7 +213,11 @@ fn check_member_allocations(
 
 fn normalize_ident(ident: &Ident) -> String {
     let rendered = ident.to_string();
-    rendered.strip_prefix("r#").unwrap_or(&rendered).to_owned()
+    if let Some(stripped) = rendered.strip_prefix("r#") {
+        stripped.to_owned()
+    } else {
+        rendered
+    }
 }
 
 fn check_class_path(path: &PythonClassPath) -> Result<(), EnumValueEmitError> {
@@ -243,7 +248,7 @@ fn class_expression(path: &PythonClassPath) -> TokenStream {
 }
 
 // Keep independently validated enum emission inputs explicit at this boundary.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_numeric(
     entry: &EnumValueEntry,
     type_ident: &Ident,
@@ -294,7 +299,7 @@ fn emit_numeric(
             pub const fn from_value(value: #scalar_ty) -> Self { Self(value) }
             pub const fn value(self) -> #scalar_ty { self.0 }
 
-            pub fn from_py<'py>(value: &::pyo3::Bound<'py, ::pyo3::types::PyAny>) -> ::pyo3::PyResult<Self> {
+            pub fn from_py(value: &::pyo3::Bound<'_, ::pyo3::types::PyAny>) -> ::pyo3::PyResult<Self> {
                 let py = value.py();
                 let expected_type = #class;
                 if !::pyo3::types::PyAnyMethods::is_instance(value, &expected_type)? {

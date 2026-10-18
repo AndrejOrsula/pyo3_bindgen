@@ -75,34 +75,22 @@ pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> io::Resu
 
 fn open_prefix_directory(prefix: &Prefix<'_>) -> io::Result<File> {
     let mut path = match prefix {
-        Prefix::Disk(drive) => {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
             let mut value = OsStr::new(r"\\?\").encode_wide().collect::<Vec<_>>();
-            value.extend([*drive as u16, b':' as u16]);
+            value.extend([u16::from(*drive), u16::from(b':')]);
             value
         }
-        Prefix::VerbatimDisk(drive) => {
-            let mut value = OsStr::new(r"\\?\").encode_wide().collect::<Vec<_>>();
-            value.extend([*drive as u16, b':' as u16]);
-            value
-        }
-        Prefix::UNC(server, share) => {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
             let mut value = OsStr::new(r"\\?\UNC\").encode_wide().collect::<Vec<_>>();
             value.extend(server.encode_wide());
-            value.push(b'\\' as u16);
-            value.extend(share.encode_wide());
-            value
-        }
-        Prefix::VerbatimUNC(server, share) => {
-            let mut value = OsStr::new(r"\\?\UNC\").encode_wide().collect::<Vec<_>>();
-            value.extend(server.encode_wide());
-            value.push(b'\\' as u16);
+            value.push(u16::from(b'\\'));
             value.extend(share.encode_wide());
             value
         }
         // Device namespace paths can name devices outside a filesystem root.
         Prefix::DeviceNS(_) | Prefix::Verbatim(_) => return Err(invalid_path()),
     };
-    path.push(b'\\' as u16);
+    path.push(u16::from(b'\\'));
     path.push(0);
 
     // SAFETY: `path` is NUL-terminated and remains alive for this call. The returned
@@ -154,7 +142,7 @@ fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Resul
     let name = name.encode_wide().collect::<Vec<_>>();
     let byte_len = name
         .len()
-        .checked_mul(std::mem::size_of::<u16>())
+        .checked_mul(size_of::<u16>())
         .and_then(|length| u16::try_from(length).ok())
         .filter(|length| *length != 0)
         .ok_or_else(invalid_path)?;
@@ -167,9 +155,10 @@ fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Resul
         Buffer: name.as_ptr().cast_mut(),
     };
     let attributes = OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
+            .expect("Win32 structure sizes fit in u32"),
         RootDirectory: directory.as_raw_handle().cast(),
-        ObjectName: &unicode_name,
+        ObjectName: &raw const unicode_name,
         Attributes: OBJ_DONT_REPARSE,
         SecurityDescriptor: ptr::null(),
         SecurityQualityOfService: ptr::null(),
@@ -192,10 +181,10 @@ fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Resul
     // handle is a live directory handle and the open disposition cannot create files.
     let result = unsafe {
         NtCreateFile(
-            &mut handle,
+            &raw mut handle,
             access,
-            &attributes,
-            &mut status,
+            &raw const attributes,
+            &raw mut status,
             ptr::null(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

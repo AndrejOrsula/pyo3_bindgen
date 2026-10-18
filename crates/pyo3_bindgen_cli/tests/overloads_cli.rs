@@ -29,7 +29,7 @@ fn command(directory: &TempDir) -> assert_cmd::Command {
 fn envelope(directory: &TempDir) -> Value {
     fs::write(
         directory.join("sample.pyi"),
-        r#"from typing import overload
+        "from typing import overload
 @overload
 def convert(value: int, scale: int = ...) -> int: ...
 @overload
@@ -39,7 +39,7 @@ class Box:
     def parse(self, value: int) -> int: ...
     @overload
     def parse(self, value: str) -> str: ...
-"#,
+",
     )
     .unwrap();
     let output = command(directory)

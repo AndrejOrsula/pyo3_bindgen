@@ -136,13 +136,13 @@ fn resolve_emitted_definition_kind_in_schema(
     resolving: &mut Vec<String>,
     applied_targets: &mut Vec<String>,
 ) -> Result<Option<DefinitionKind>> {
+    const MAX_IMPORT_CHAIN: usize = 256;
     if let Some(kind) = emitted_definition_kind_in_schema(modules, path, cfg) {
         return Ok(Some(kind));
     }
     if !cfg.generate_imports {
         return Ok(None);
     }
-    const MAX_IMPORT_CHAIN: usize = 256;
     if resolving.len() >= MAX_IMPORT_CHAIN {
         return Err(PyBindgenError::CodegenError(format!(
             "external IR import chain while resolving '{path}' exceeds the supported depth \
@@ -161,17 +161,16 @@ fn resolve_emitted_definition_kind_in_schema(
     let mut imports = Vec::new();
     collect_emitted_imports_matching(modules, path, cfg, true, true, &mut imports);
     let longest_target = imports.iter().map(|import| import.target.len()).max();
-    let imports = longest_target.map_or_else(Vec::new, |longest_target| {
-        imports
-            .into_iter()
-            .filter(|import| import.target.len() == longest_target)
-            .collect::<Vec<_>>()
-    });
+    if let Some(longest_target) = longest_target {
+        imports.retain(|import| import.target.len() == longest_target);
+    } else {
+        imports.clear();
+    }
     match imports.as_slice() {
         [] => Ok(None),
         [import] => {
             let suffix = dotted_path_suffix(path, &import.target)
-                .unwrap_or_else(|| unreachable!("collected only matching import prefixes"));
+                .expect("collected only matching import prefixes");
             let rewritten = if suffix.is_empty() {
                 import.origin.clone()
             } else {
@@ -330,8 +329,9 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     let canonical_module_paths = module_paths
         .iter()
         .flat_map(|path| {
-            let segments = path.split('.').collect::<Vec<_>>();
-            (1..=segments.len()).map(move |length| segments[..length].join("."))
+            path.match_indices('.')
+                .map(|(index, _)| path[..index].to_owned())
+                .chain(std::iter::once(path.to_owned()))
         })
         .collect::<rustc_hash::FxHashSet<_>>();
     let emitted_canonical_module_paths = canonical_module_paths
@@ -340,7 +340,6 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         .cloned()
         .collect::<rustc_hash::FxHashSet<_>>();
     let definition_is_emitted = |path: &str, kind: &str| match kind {
-        "module" => true,
         "class" => cfg.generate_classes,
         "enum" => cfg.generate_enums,
         "function" => cfg.generate_functions,
@@ -424,8 +423,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         )
         .ok_or_else(|| {
             PyBindgenError::CodegenError(format!(
-                "external IR module '{}' cannot be represented as a Rust type symbol",
-                root
+                "external IR module '{root}' cannot be represented as a Rust type symbol"
             ))
         })?;
         register_rust_type_symbol(&mut root_type_symbols, &rust_ident.to_string(), root)?;
@@ -583,7 +581,7 @@ fn schema_mentions_collection(
     scan_root_support(modules, schema_annotations, cfg, true, true, false)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_modules(
     modules: &[crate::schema::ModuleIr],
     all_modules: &[crate::schema::ModuleIr],
@@ -1239,8 +1237,9 @@ fn validate_function_parameters(
             // default never reaches the emitted Rust signature (`has_default` is
             // metadata only), so the lowering is order-independent -- both strict and
             // lenient IR accept it and emit the same code the pinned generator did.
-            ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword => {}
-            ParameterKindIr::KeywordOnly => {}
+            ParameterKindIr::PositionalOnly
+            | ParameterKindIr::PositionalOrKeyword
+            | ParameterKindIr::KeywordOnly => {}
         }
     }
 
@@ -1299,6 +1298,7 @@ fn validate_external_callable_annotations(
     annotation: &str,
     local_annotation_types: &crate::syntax::IrAnnotationTypes,
 ) -> Result<()> {
+    const CALLABLE: &[u8] = b"Callable";
     let bytes = annotation.as_bytes();
     let mut index = 0;
     let mut quote = None;
@@ -1322,7 +1322,6 @@ fn validate_external_callable_annotations(
             continue;
         }
 
-        const CALLABLE: &[u8] = b"Callable";
         if bytes[index..].starts_with(CALLABLE) {
             let end = index + CALLABLE.len();
             // A non-ASCII byte may be part of a valid Python identifier. Treat it as

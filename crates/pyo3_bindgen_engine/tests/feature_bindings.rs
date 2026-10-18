@@ -1,14 +1,14 @@
 #![cfg(any(feature = "num-complex", feature = "numpy"))]
 
-#[cfg(feature = "numpy")]
-use pyo3_bindgen_engine::ClassIr;
 use pyo3_bindgen_engine::{
-    Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ImportIr,
-    MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ClassIr, Codegen, Config, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr,
+    ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 
 fn generated_function(annotation: &str, builders: bool) -> String {
     let module = ModuleIr {
@@ -54,7 +54,7 @@ fn exact_import_alias_type_references_compile_for_consumers() {
         name: "alias_types.sub".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "alias_types.sub.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -132,7 +132,7 @@ fn exact_import_alias_uses_sanitized_origin_path() {
         name: "sanitized_alias.sub".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "sanitized_alias.sub.Self".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -196,7 +196,7 @@ fn non_traversed_import_origin_is_not_reexported_or_mapped() {
         name: "hidden_import.child".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "hidden_import.child.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -258,7 +258,7 @@ fn disabled_class_import_origin_is_not_reexported_or_mapped() {
         name: "disabled_class_import".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "disabled_class_import.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -363,7 +363,7 @@ fn disabled_enum_does_not_collide_with_enabled_class_import() {
         name: "disabled_enum_collision.child".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "disabled_enum_collision.child.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -435,7 +435,7 @@ fn disabled_import_alias_is_not_mapped_as_a_local_type() {
         name: "disabled_import_alias.child".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "disabled_import_alias.child.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -612,7 +612,7 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
 
 #[test]
 fn disabled_class_members_do_not_affect_enabled_name_plans() {
-    let class = pyo3_bindgen_engine::ClassIr {
+    let class = ClassIr {
         name: "member_flags.Widget".to_owned(),
         base_classes: vec![],
         docstring: None,
@@ -638,7 +638,7 @@ fn disabled_class_members_do_not_affect_enabled_name_plans() {
         name: "member_flags".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![class.clone()],
+        classes: vec![class],
         enums: vec![],
         functions: vec![],
         properties: vec![],
@@ -657,11 +657,11 @@ fn disabled_class_members_do_not_affect_enabled_name_plans() {
         .unwrap();
     let methods_disabled = prettyplease::unparse(&syn::parse2(methods_disabled).unwrap());
     assert!(
-        methods_disabled.contains("fn f_not_valid<'py>"),
+        generated_text::declares_fn(&methods_disabled, "f_not_valid"),
         "{methods_disabled}"
     );
     assert!(
-        !methods_disabled.contains("fn get_f_not_valid<'py>"),
+        !generated_text::declares_fn(&methods_disabled, "get_f_not_valid"),
         "{methods_disabled}"
     );
     assert!(
@@ -683,7 +683,7 @@ fn disabled_class_members_do_not_affect_enabled_name_plans() {
         .unwrap();
     let properties_disabled = prettyplease::unparse(&syn::parse2(properties_disabled).unwrap());
     assert!(
-        properties_disabled.contains("fn f_not_valid<'py>"),
+        generated_text::declares_fn(&properties_disabled, "f_not_valid"),
         "{properties_disabled}"
     );
     assert!(
@@ -735,9 +735,12 @@ fn disabled_module_function_does_not_reserve_property_name() {
         .unwrap();
     let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
 
-    assert!(generated.contains("fn f_not_valid<'py>"), "{generated}");
     assert!(
-        !generated.contains("fn get_f_not_valid<'py>"),
+        generated_text::declares_fn(&generated, "f_not_valid"),
+        "{generated}"
+    );
+    assert!(
+        !generated_text::declares_fn(&generated, "get_f_not_valid"),
         "{generated}"
     );
     assert!(!generated.contains("not-valid"), "{generated}");
@@ -806,7 +809,10 @@ fn property_import_uses_name_plan_without_disabled_functions() {
         generated.contains("pub use self::child::f_not_valid as AliasProperty;"),
         "{generated}"
     );
-    assert!(generated.contains("fn f_not_valid<'py>"), "{generated}");
+    assert!(
+        generated_text::declares_fn(&generated, "f_not_valid"),
+        "{generated}"
+    );
     assert!(!generated.contains("get_f_not_valid"), "{generated}");
     assert!(!generated.contains("not-valid"), "{generated}");
     assert_generated_crate_checks(
@@ -870,7 +876,7 @@ fn prelude_name_reservations_only_include_emitted_items() {
                 docstring: None,
                 setter_docstring: None,
             }),
-            "class" => module.classes.push(pyo3_bindgen_engine::ClassIr {
+            "class" => module.classes.push(ClassIr {
                 name: "prelude_flags.prelude".to_owned(),
                 base_classes: vec![],
                 docstring: None,
@@ -909,7 +915,7 @@ fn prelude_name_reservations_only_include_emitted_items() {
                     name: "prelude_flags.child".to_owned(),
                     docstring: None,
                     is_package: false,
-                    classes: vec![pyo3_bindgen_engine::ClassIr {
+                    classes: vec![ClassIr {
                         name: "prelude_flags.child.C".to_owned(),
                         base_classes: vec![],
                         docstring: None,
@@ -964,7 +970,7 @@ fn prelude_name_reservations_only_include_emitted_items() {
         name: "prelude_flags.child".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "prelude_flags.child.C".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -1164,7 +1170,7 @@ fn module_import_alias_preserves_sanitized_descendant_paths() {
         name: "alias_descendants.sub".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "alias_descendants.sub.Self".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -1241,7 +1247,7 @@ fn sanitized_local_type_references_compile_for_consumers() {
         name: "sanitized_types".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "sanitized_types.Self".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -1299,7 +1305,7 @@ fn disabled_class_references_fall_back_dynamic_for_consumers() {
         name: "PyObjectBase".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "PyObjectBase.Widget".to_owned(),
             base_classes: vec![],
             docstring: None,
@@ -1405,7 +1411,7 @@ fn non_traversed_type_references_fall_back_dynamic_for_consumers() {
         name: "not_traversed.child".to_owned(),
         docstring: None,
         is_package: false,
-        classes: vec![pyo3_bindgen_engine::ClassIr {
+        classes: vec![ClassIr {
             name: "not_traversed.child.Hidden".to_owned(),
             base_classes: vec![],
             docstring: None,

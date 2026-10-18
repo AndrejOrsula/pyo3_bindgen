@@ -1,5 +1,7 @@
 #![cfg(feature = "stubs")]
 
+use std::fmt::Write as _;
+
 use pyo3_bindgen_engine::{
     StubFailure, StubLimits, StubOptions, StubTargetProfile, produce_stubs, read_stub_manifest,
 };
@@ -24,7 +26,7 @@ impl OwnedTempDir {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("could not create test directory: {error}"),
             }
         }
@@ -49,9 +51,11 @@ fn overload(name: &str, signatures: usize) -> String {
     let mut source = String::new();
     for index in 0..signatures {
         let annotation = if index % 2 == 0 { "int" } else { "str" };
-        source.push_str(&format!(
-            "@overload\ndef {name}(value: {annotation}) -> {annotation}: ...\n"
-        ));
+        writeln!(
+            source,
+            "@overload\ndef {name}(value: {annotation}) -> {annotation}: ..."
+        )
+        .unwrap();
     }
     source
 }

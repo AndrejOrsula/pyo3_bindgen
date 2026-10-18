@@ -7,6 +7,8 @@ use std::{fs, path::PathBuf, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
+#[path = "../test_support/generated_text.rs"]
+mod generated_text;
 
 const SOURCE: &str = "from collections import namedtuple\n_Base = namedtuple('TokenInfo', 'type string')\nclass TokenInfo(_Base):\n    def kind(self) -> str:\n        return self.type\n";
 const HIDDEN_DIRECT_BASE_SOURCE: &str = "class VisibleAncestor:\n    def value(self) -> int:\n        return 1\n_Hidden = type('Clash', (VisibleAncestor,), {})\n_Hidden.__module__ = __name__\n_Hidden.__qualname__ = 'Clash'\nclass Clash(_Hidden):\n    pass\nclass Derived(_Hidden):\n    pass\n";
@@ -91,14 +93,16 @@ fn namedtuple_base_with_colliding_path_compiles_as_a_safe_redeclaration() {
 
     let shared_target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir().unwrap().join(path)
-            }
-        })
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        .map_or_else(
+            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            |path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir().unwrap().join(path)
+                }
+            },
+        );
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["check", "--offline", "--quiet"])
@@ -168,7 +172,7 @@ fn mixed_accessor_capture_preserves_each_annotation_module_on_replay() {
     assert!(generated.contains("pub struct Holder"));
     assert!(generated.contains("::pyo3::PyResult<Widget>"));
     assert!(generated.contains("p_value: &super::ext::Widget"));
-    assert!(generated.contains("fn external<'py>("));
+    assert!(generated_text::declares_fn(generated, "external"));
     assert!(generated.contains("::pyo3::PyResult<super::ext::Widget>"));
 }
 

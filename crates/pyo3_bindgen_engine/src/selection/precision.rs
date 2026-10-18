@@ -245,7 +245,7 @@ impl<'a> Explanation<'a> {
                         }
                         (PositionKind::Setter, typ)
                     }
-                    MemberKind::Callable(_) => unreachable!(),
+                    MemberKind::Callable(_) => return Err(inconsistent("property member kind")),
                 };
                 self.explain_slot(member, &source, SymbolKind::Property, kind, &typ.decision)?;
             }
@@ -479,7 +479,7 @@ mod tests {
         let precision = SelectionPrecision::from_selected(
             &emitted.decisions,
             source,
-            &crate::resource::BudgetTracker::new(GenerationBudget::default()),
+            &BudgetTracker::new(GenerationBudget::default()),
         )
         .expect("selection precision");
         (emitted, precision)
@@ -698,7 +698,7 @@ mod tests {
                 SelectionPrecision::from_selected(
                     &emitted.decisions,
                     source,
-                    &crate::resource::BudgetTracker::new(budget(*limit)),
+                    &BudgetTracker::new(budget(*limit)),
                 )
                 .is_ok()
             })
@@ -708,14 +708,14 @@ mod tests {
         SelectionPrecision::from_selected(
             &emitted.decisions,
             source,
-            &crate::resource::BudgetTracker::new(budget(minimum)),
+            &BudgetTracker::new(budget(minimum)),
         )
         .expect("inclusive exact boundary");
 
         let error = SelectionPrecision::from_selected(
             &emitted.decisions,
             source,
-            &crate::resource::BudgetTracker::new(budget(0)),
+            &BudgetTracker::new(budget(0)),
         )
         .expect_err("zero node budget must reject precision work");
         assert!(matches!(
@@ -727,7 +727,7 @@ mod tests {
         let error = SelectionPrecision::from_selected(
             &emitted.decisions,
             source,
-            &crate::resource::BudgetTracker::new(budget(minimum - 1)),
+            &BudgetTracker::new(budget(minimum - 1)),
         )
         .expect_err("below exact node boundary must reject precision work");
         assert!(matches!(

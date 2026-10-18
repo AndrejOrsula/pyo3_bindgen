@@ -70,11 +70,19 @@ pub enum MetadataStatus {
 
 impl ExternalIrMetadata {
     /// Interpret a JSON object containing extension names and values.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid JSON or extension metadata.
     pub fn from_extensions_json(schema: &SchemaIr, input: &[u8]) -> PyBindgenResult<Self> {
         Self::from_json(schema, input, JsonInput::Extensions)
     }
 
     /// Interpret `extensions` from an already accepted external-IR envelope.
+    ///
+    /// # Errors
+    ///
+    /// The error reports invalid JSON or extension metadata.
     pub fn from_envelope_json(schema: &SchemaIr, input: &[u8]) -> PyBindgenResult<Self> {
         Self::from_json(schema, input, JsonInput::Envelope)
     }
@@ -113,11 +121,17 @@ impl ExternalIrMetadata {
         add_nodes(&mut total, overload_state_nodes(&self.overloads)?)?;
         add_nodes(
             &mut total,
-            recognized_nodes(&self.asynchronous, |value| value.model_nodes()),
+            recognized_nodes(
+                &self.asynchronous,
+                super::async_metadata::AsyncMetadata::model_nodes,
+            ),
         )?;
         add_nodes(
             &mut total,
-            recognized_nodes(&self.enum_values, |value| value.model_nodes()),
+            recognized_nodes(
+                &self.enum_values,
+                super::enum_metadata::EnumMetadata::model_nodes,
+            ),
         )?;
         add_nodes(
             &mut total,
@@ -293,15 +307,10 @@ fn parse_overloads(
     let stub = stub.map(|raw| parse_stub_overloads(raw, schema));
     let universal = universal.map(|raw| parse_universal_overloads(raw, schema));
     for state in [stub.as_ref(), universal.as_ref()].into_iter().flatten() {
-        if matches!(
-            state,
-            MetadataState::Invalid | MetadataState::SchemaMismatch
-        ) {
-            return match state {
-                MetadataState::Invalid => MetadataState::Invalid,
-                MetadataState::SchemaMismatch => MetadataState::SchemaMismatch,
-                _ => unreachable!(),
-            };
+        match state {
+            MetadataState::Invalid => return MetadataState::Invalid,
+            MetadataState::SchemaMismatch => return MetadataState::SchemaMismatch,
+            _ => {}
         }
     }
     let stub = match stub {
@@ -327,9 +336,8 @@ fn parse_universal_overloads(
     raw: &[u8],
     schema: &SchemaIr,
 ) -> MetadataState<crate::overload::OverloadMetadata> {
-    let raw = match std::str::from_utf8(raw) {
-        Ok(value) => value,
-        Err(_) => return MetadataState::Invalid,
+    let Ok(raw) = std::str::from_utf8(raw) else {
+        return MetadataState::Invalid;
     };
     match crate::overload::OverloadMetadata::parse_associated_manifest(raw, schema) {
         Ok(metadata) => MetadataState::Recognized(metadata),

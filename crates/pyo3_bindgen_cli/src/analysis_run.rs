@@ -166,7 +166,7 @@ impl Publication {
                 .check_output(output, true)
                 .map(|status| (status.output(), status.analysis(), Some(status.semantic())))
                 .map_err(Into::into),
-            _ => unreachable!("generation and publication use the same sidecar request"),
+            _ => Err(mismatched_artifacts()),
         }
     }
     fn deliver(
@@ -203,9 +203,19 @@ impl Publication {
                 }
                 .map_err(Into::into)
             }
-            _ => unreachable!("generation and publication use the same sidecar request"),
+            _ => Err(mismatched_artifacts()),
         }
     }
+}
+
+/// Generation and publication derive from the same sidecar request, so a mismatch is an
+/// internal error rather than a user-visible mode.
+fn mismatched_artifacts() -> CliOperationFailure {
+    OperationFailure::new(
+        OperationCode::GenerationFailed,
+        "generation and publication use the same sidecar request".to_owned(),
+    )
+    .into()
 }
 
 enum Artifacts {
@@ -257,8 +267,8 @@ struct InputContext {
     sha256: String,
     byte_limit: usize,
     warnings: Vec<String>,
-    capture_metadata: crate::input::CaptureMetadata,
-    stub_metadata: crate::input::StubMetadata,
+    capture_metadata: input::CaptureMetadata,
+    stub_metadata: input::StubMetadata,
 }
 
 impl InputContext {
@@ -287,9 +297,7 @@ impl InputContext {
             }
             ("recognized", _) => Ok(capture),
             (_, "recognized") => Ok(stub),
-            _ if !matches!(self.capture_metadata, crate::input::CaptureMetadata::Absent) => {
-                Ok(capture)
-            }
+            _ if !matches!(self.capture_metadata, input::CaptureMetadata::Absent) => Ok(capture),
             _ => Ok(stub),
         }
     }
@@ -504,7 +512,7 @@ fn run_inner(
             compatibility_warnings,
             capture_metadata,
             stub_metadata,
-            accepted_envelope: _,
+            ..
         } = snapshot;
         input = Some(InputContext {
             bytes: raw_bytes.len(),

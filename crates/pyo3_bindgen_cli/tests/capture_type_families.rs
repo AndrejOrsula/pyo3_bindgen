@@ -324,16 +324,16 @@ def choose(value):
     };
     assert_eq!(probe["provider"].as_str(), expected_provider);
     let capability = stdlib_overload_provider_available(&probe);
-    if !capability {
-        assert!(!result.status.success());
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("capture_incomplete"), "{stderr}");
-    } else {
+    if capability {
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+    } else {
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("capture_incomplete"), "{stderr}");
     }
 
     let captured = if result.status.success() {
