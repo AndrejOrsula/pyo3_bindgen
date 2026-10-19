@@ -238,9 +238,7 @@ impl TextArtifact {
     pub fn check(&self, path: impl AsRef<Path>) -> io::Result<ArtifactStatus> {
         let path = path.as_ref();
         let mut file = open_regular_file(path, false)?;
-        let mut existing = String::new();
-        file.read_to_string(&mut existing)?;
-        Ok(if existing == self.contents {
+        Ok(if file_matches(&mut file, self.bytes())? {
             ArtifactStatus::Current
         } else {
             ArtifactStatus::Drifted
@@ -285,6 +283,64 @@ impl TextArtifact {
         path: impl AsRef<Path>,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
         write_atomically_detailed(path.as_ref(), self.bytes())
+    }
+}
+
+#[cfg(test)]
+mod artifact_check_tests {
+    use super::{ArtifactStatus, RustArtifact, TEMP_FILE_COUNTER, TextArtifact};
+    use std::{fs::File, sync::atomic::Ordering};
+
+    fn output(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_artifact_check_{name}_{}_{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("bindings.rs");
+        (directory, output)
+    }
+
+    #[test]
+    fn invalid_utf8_destination_is_drifted() {
+        let (directory, output) = output("invalid_utf8");
+        std::fs::write(&output, [0xff, 0xfe]).unwrap();
+
+        assert_eq!(
+            TextArtifact::new("bindings").check(&output).unwrap(),
+            ArtifactStatus::Drifted
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn oversized_destination_is_drifted_without_reading_contents() {
+        let (directory, output) = output("oversized");
+        File::create(&output).unwrap().set_len(1 << 30).unwrap();
+
+        assert_eq!(
+            TextArtifact::new("bindings").check(&output).unwrap(),
+            ArtifactStatus::Drifted
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn equal_text_and_rust_artifacts_are_current() {
+        let (directory, output) = output("equal");
+        let text = TextArtifact::new("bindings");
+        let rust = RustArtifact::from_tokens(quote::quote! { pub fn bindings() {} }).unwrap();
+        std::fs::write(&output, rust.bytes()).unwrap();
+
+        assert_eq!(rust.check(&output).unwrap(), ArtifactStatus::Current);
+        std::fs::write(&output, text.bytes()).unwrap();
+        assert_eq!(text.check(&output).unwrap(), ArtifactStatus::Current);
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
 

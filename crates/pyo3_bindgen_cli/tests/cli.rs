@@ -490,7 +490,7 @@ class Choice(Enum):
     }
 
     #[test]
-    fn test_cli_check_reports_non_utf8_output_as_unreadable() {
+    fn test_cli_check_reports_non_utf8_output_as_drifted() {
         let temp_dir = temp_dir("check_non_utf8_output");
         let ir_path = temp_dir.join("schema.json");
         let output = temp_dir.join("bindings.rs");
@@ -507,19 +507,10 @@ class Choice(Enum):
             .arg(&report)
             .assert()
             .failure()
-            .stderr(predicate::str::contains(
-                "failed to read existing generated output",
-            ));
+            .stderr(predicate::str::contains("generated output drift detected"));
 
         let report_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-        assert!(
-            report_json["diagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|diagnostic| diagnostic["code"] == "output_missing")
-        );
         assert_eq!(report_json["outputs"], serde_json::json!([]));
     }
 

@@ -13,7 +13,7 @@ Automatic generation of Rust FFI bindings to Python modules via [PyO3](https://p
 An example of a generated Rust function signature and its intended usage is shown below. Of course, manually wrapping parts of the generated bindings in a more idiomatic Rust API might be beneficial in most cases.
 
 <table>
-<tr><th><img src="https://www.svgrepo.com/show/354238/python.svg" width="12" height="12"></a> Source code (Python) <img src="https://www.svgrepo.com/show/354238/python.svg" width="12" height="12"></a></th><th><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="12" height="12"> Generated code (Rust) <img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="12" height="12"></th></tr>
+<tr><th><img src="https://www.svgrepo.com/show/354238/python.svg" width="12" height="12"> Source code (Python) <img src="https://www.svgrepo.com/show/354238/python.svg" width="12" height="12"></th><th><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="12" height="12"> Generated code (Rust) <img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="12" height="12"></th></tr>
 <tr>
 <td>
 
@@ -96,6 +96,7 @@ Public contracts and user guides are indexed under [`docs/`](docs/README.md).
 Features of `pyo3_bindgen`:
 
 - **`macros` \[experimental\]:** Enables `import_python!` macro from `pyo3_bindgen_macros` crate
+- **`stubs`:** Enables generation from static `.pyi` interfaces without importing their implementation modules; see [Static interface stubs](#static-interface-stubs)
 - **`numpy` \[experimental\]:** Maps Python [`numpy::ndarray`](https://numpy.org/doc/stable/reference/generated/numpy.ndarray.html) annotations of unknown dtype to Rust [`numpy::PyUntypedArray`](https://docs.rs/numpy/latest/numpy/struct.PyUntypedArray.html)
 - **`num-complex` \[experimental\]:** Maps Python `complex` annotations to [`num_complex::Complex64`](https://docs.rs/num-complex/latest/num_complex/type.Complex64.html)
 

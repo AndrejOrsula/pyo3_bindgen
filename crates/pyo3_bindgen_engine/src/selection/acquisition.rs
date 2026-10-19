@@ -1,4 +1,4 @@
-//! Test-only facts retained by the trusted live acquisition pass.
+//! Facts retained by the trusted live acquisition pass for member selection.
 //!
 //! The legacy syntax model remains the source of ordinary generation.  This sidecar only
 //! records facts which the live parser already observed before a declaration, child, or

@@ -46,7 +46,9 @@ impl AnalysisOutputOptions {
     }
 }
 
-/// Canonical Rust with its bounded version-1 JSON sidecar, before filesystem delivery.
+/// Canonical Rust with its bounded JSON sidecar, before filesystem delivery.
+///
+/// The sidecar records type families when any are present.
 #[derive(Debug, Clone)]
 pub struct AnalysisOutput {
     analyzed: AnalyzedArtifact,

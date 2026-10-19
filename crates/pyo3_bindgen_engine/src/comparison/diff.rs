@@ -403,7 +403,8 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
         .flatten()
         .map(|item| (reader::interface_key(item), item))
         .collect();
-    for key in left.keys().chain(right.keys()) {
+    let keys: BTreeSet<_> = left.keys().chain(right.keys()).collect();
+    for key in keys {
         match (left.get(key), right.get(key)) {
             (Some(before), Some(after)) => {
                 let name = path(before, "path");
@@ -626,7 +627,8 @@ fn parameters(
         .into_iter()
         .flatten()
         .any(|parameter| parameter["kind"] == "VarKeyword");
-    for key in left.keys().chain(right.keys()) {
+    let keys: BTreeSet<_> = left.keys().chain(right.keys()).collect();
+    for key in keys {
         match (left.get(key), right.get(key)) {
             (Some(old), Some(new)) => {
                 for field in if builder {
@@ -991,5 +993,31 @@ mod tests {
             fn value(py: Python<'_>, amount: i64) -> PyResult<i64>
         });
         assert_ne!(elided_signature(&before), elided_signature(&after));
+    }
+
+    #[test]
+    fn one_interface_field_edit_emits_one_change() {
+        let mut before = serde_json::json!({
+            "interfaces": [{
+                "path": "crate::Thing",
+                "kind": "struct",
+                "visibility": "pub",
+                "docs": [],
+                "exposure": [],
+                "fields": [],
+                "variants": [],
+                "derives": [],
+                "supertraits": []
+            }],
+            "precision": {"fallbacks": []}
+        });
+        let mut after = before.clone();
+        before["interfaces"][0]["visibility"] = "pub(crate)".into();
+        after["interfaces"][0]["visibility"] = "pub".into();
+
+        let changes = compare(&before, &after, &ComparisonOptions::default()).unwrap();
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].detail, "visibility");
     }
 }

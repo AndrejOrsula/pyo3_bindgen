@@ -101,6 +101,9 @@ generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.ar
 
 compiler_download_bytes="$("${python}" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["download_bytes"])' "${work}/compiler/manifest.json")"
 
+# Validation and removal below are separate pathname operations. They assume that no
+# other writer renames or replaces entries in the output's parent directory during
+# the build, so keep the output under a directory that only this build writes.
 if [[ -e "${output}" || -L "${output}" ]]; then
     if [[ -L "${output}" ]] || ! validate_output "${output}"; then
         echo "refusing to replace ${output}: output changed during the build; use a fresh build output, then carry forward Pages notices during delivery" >&2

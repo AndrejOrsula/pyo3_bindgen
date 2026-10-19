@@ -821,7 +821,7 @@ fn direct_artifact_writers_publish_to_a_configured_unc_path() {
 }
 
 #[test]
-fn text_check_rejects_non_utf8_existing_content() {
+fn text_check_reports_non_utf8_existing_content_as_drifted() {
     let directory = temp_dir("artifact_non_utf8");
     let output = directory.join("bindings.rs");
     std::fs::write(&output, [0xff]).unwrap();
@@ -830,9 +830,7 @@ fn text_check_rejects_non_utf8_existing_content() {
     ))
     .unwrap();
 
-    let error = artifact.check(&output).unwrap_err();
-
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(artifact.check(&output).unwrap(), ArtifactStatus::Drifted);
     let _ = std::fs::remove_dir_all(directory);
 }
 

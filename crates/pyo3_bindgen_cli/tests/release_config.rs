@@ -2468,8 +2468,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         );
     }
     assert!(
-        deny_config.contains("BSD-2-Clause"),
-        "the license policy should permit the locked NumPy consumer dependency"
+        !deny_config.contains("crate = \"numpy\""),
+        "the license policy should not retain an unmatched NumPy exception"
     );
     assert!(
         security_policy.contains("security/advisories/new")

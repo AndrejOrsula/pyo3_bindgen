@@ -33,7 +33,10 @@ kinds and never require Python execution during stub production.
 Default values are not evaluated or serialized. Missing annotations remain empty
 strings in IR and overload metadata; generation keeps them dynamic. Explicit
 `typing.Any` and declared `None` stay distinct. Quoted forward annotations
-are decoded as strings, never evaluated. Module-level annotations and aliases resolve
+are decoded as strings, never evaluated. In quoted annotations, docstrings, and literal
+`__all__` entries, `\N{...}` escapes decode only formal printable-ASCII character names,
+matched case-insensitively as Python does; other names, including aliases, are diagnosed
+instead of decoded. Module-level annotations and aliases resolve
 against the selected module namespace. Class-scoped `TypeAlias` declarations are
 unsupported and diagnosed; they are omitted rather than emitted as properties.
 

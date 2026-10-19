@@ -1,4 +1,4 @@
-//! Test-only acquired source inventory and candidate projection.
+//! Acquired source inventory and candidate projection for member selection.
 //!
 //! The ordinary inventory is built from validated IR headers. It does not inspect ordinary
 //! annotations, lower signatures a second time, or mutate the normalized source graph. The

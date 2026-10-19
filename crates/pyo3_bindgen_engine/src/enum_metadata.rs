@@ -292,17 +292,29 @@ fn parse_members(
     {
         return invalid("member names or order differ from IR");
     }
+    let alias_targets = alias_target_index(&ir.aliases, || {});
     for member in &members {
-        let expected = ir
-            .aliases
-            .iter()
-            .find(|a| a.py_name == member.name)
-            .map(|a| a.target_py_name.as_str());
+        let expected = alias_targets.get(member.name.as_str()).copied();
         if member.alias_of.as_deref() != expected {
             return invalid("alias target differs from IR");
         }
     }
     Ok(members)
+}
+
+fn alias_target_index(
+    aliases: &[crate::schema::EnumAliasIr],
+    mut on_visit: impl FnMut(),
+) -> BTreeMap<&str, &str> {
+    let mut index = BTreeMap::new();
+    for alias in aliases {
+        on_visit();
+        // Preserve `.find()` semantics if malformed IR repeats a Python alias name.
+        index
+            .entry(alias.py_name.as_str())
+            .or_insert(alias.target_py_name.as_str());
+    }
+    index
 }
 
 fn parse_value(
@@ -736,5 +748,22 @@ mod tests {
             bytes.len()
         );
         assert!(parse(manifest.as_bytes(), &schema).is_ok());
+    }
+
+    #[test]
+    fn alias_target_index_visits_maximum_adversarial_alias_set_once() {
+        let aliases = (0..MAX_MEMBERS)
+            .map(|index| crate::schema::EnumAliasIr {
+                py_name: format!("ALIAS_{index:06}"),
+                target_py_name: format!("CANONICAL_{index:06}"),
+                value_repr: String::new(),
+            })
+            .collect::<Vec<_>>();
+        let mut visits = 0;
+        let index = alias_target_index(&aliases, || visits += 1);
+
+        assert_eq!(visits, MAX_MEMBERS);
+        assert_eq!(index.len(), MAX_MEMBERS);
+        assert_eq!(index.get("ALIAS_099999"), Some(&"CANONICAL_099999"));
     }
 }

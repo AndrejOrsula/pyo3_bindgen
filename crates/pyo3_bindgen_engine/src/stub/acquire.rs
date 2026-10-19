@@ -88,11 +88,11 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
                     message: error.to_string(),
                 }
             })?;
-        let read_cap = options
-            .limits
-            .max_file_bytes
+        let remaining_total_bytes = options.limits.max_total_bytes.saturating_sub(total_bytes);
+        let accepted_bytes = options.limits.max_file_bytes.min(remaining_total_bytes);
+        let read_cap = accepted_bytes
             .checked_add(1)
-            .ok_or_else(|| StubFailure::Limit("per-file byte limit overflow".to_owned()))?;
+            .ok_or_else(|| StubFailure::Limit("source byte limit overflow".to_owned()))?;
         let metadata = file.metadata().map_err(|error| StubFailure::Read {
             path: relative_path.clone(),
             message: error.to_string(),
@@ -100,16 +100,20 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
         let initial_capacity = usize::try_from(metadata.len().min(read_cap as u64))
             .map_err(|_| StubFailure::Limit("file capacity exceeds this platform".to_owned()))?;
         let mut bytes = Vec::with_capacity(initial_capacity);
-        file.take(read_cap as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|error| StubFailure::Read {
-                path: relative_path.clone(),
-                message: error.to_string(),
-            })?;
+        read_bounded(file, read_cap, &mut bytes).map_err(|error| StubFailure::Read {
+            path: relative_path.clone(),
+            message: error.to_string(),
+        })?;
         if bytes.len() > options.limits.max_file_bytes {
             return Err(StubFailure::Limit(format!(
                 "'{relative_path}' exceeds {} bytes",
                 options.limits.max_file_bytes
+            )));
+        }
+        if bytes.len() > remaining_total_bytes {
+            return Err(StubFailure::Limit(format!(
+                "combined .pyi sources exceed {} bytes",
+                options.limits.max_total_bytes
             )));
         }
         total_bytes = total_bytes
@@ -226,6 +230,12 @@ pub(super) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
         sources,
         overloads,
     })
+}
+
+fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    let read_cap = u64::try_from(read_cap)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    reader.take(read_cap).read_to_end(bytes).map(|_| ())
 }
 
 fn valid_module_name(name: &str) -> bool {
@@ -620,7 +630,7 @@ pub(super) fn resolve_relative_import(module: &str, package: bool, import: &str)
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests {
-    use super::{StubFailure, checked_roots, find_module, open_regular_at};
+    use super::{StubFailure, checked_roots, find_module, open_regular_at, read_bounded};
     use std::{
         fs,
         io::Read,
@@ -697,5 +707,33 @@ mod tests {
             checked_roots(std::slice::from_ref(&root), 1),
             Err(StubFailure::Symlink(_))
         ));
+    }
+
+    #[test]
+    fn aggregate_read_window_consumes_only_remaining_bytes_and_one_sentinel() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = buffer.len().min(self.remaining);
+                buffer[..count].fill(b'x');
+                self.remaining -= count;
+                self.bytes_read += count;
+                Ok(count)
+            }
+        }
+
+        let remaining_total_bytes = 5;
+        let mut reader = CountingReader {
+            remaining: 100,
+            bytes_read: 0,
+        };
+        let mut bytes = Vec::new();
+        read_bounded(&mut reader, remaining_total_bytes + 1, &mut bytes).unwrap();
+        assert_eq!(reader.bytes_read, remaining_total_bytes + 1);
+        assert_eq!(bytes.len(), remaining_total_bytes + 1);
     }
 }

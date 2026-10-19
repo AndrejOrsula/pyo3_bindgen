@@ -1645,6 +1645,31 @@ fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
     ));
 }
 
+#[test]
+fn aggregate_source_overflow_keeps_limit_failure_and_diagnostic() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_aggregate_read_limit").unwrap();
+    let source = "import child\n";
+    fs::write(root.path().join("parent.pyi"), source).unwrap();
+    fs::write(root.path().join("child.pyi"), "x".repeat(64)).unwrap();
+
+    let result = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root.path())
+            .with_module_name("parent")
+            .with_limits(
+                StubLimits::default()
+                    .with_max_file_bytes(128)
+                    .with_max_total_bytes(source.len() + 4),
+            ),
+    );
+
+    assert!(matches!(
+        result,
+        Err(StubFailure::Limit(message))
+            if message == format!("combined .pyi sources exceed {} bytes", source.len() + 4)
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_roots_and_stub_files_are_rejected() {
@@ -1992,7 +2017,7 @@ fn unsupported_annotation_and_export_string_escapes_are_diagnosed() {
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_unsupported_string_escape").unwrap();
     fs::write(
         temp.path().join("named_escape.pyi"),
-        "def f(value: \"\\N{LATIN SMALL LETTER I}nt\") -> \"\\N{LATIN SMALL LETTER I}nt\": ...\n",
+        "def f(value: \"\\N{GREEK SMALL LETTER ALPHA}\") -> \"\\N{NO SUCH UNICODE CHARACTER}\": ...\n",
     )
     .unwrap();
     fs::write(
@@ -2007,12 +2032,12 @@ fn unsupported_annotation_and_export_string_escapes_are_diagnosed() {
     .unwrap();
     fs::write(
         temp.path().join("named_export.pyi"),
-        "__all__ = [\"\\N{LATIN SMALL LETTER I}tem\"]\ndef item() -> int: ...\n",
+        "__all__ = [\"\\N{GREEK SMALL LETTER ALPHA}\"]\ndef item() -> int: ...\n",
     )
     .unwrap();
     fs::write(
         temp.path().join("docstring_escape.pyi"),
-        "\"\\N{LATIN SMALL LETTER I}nt\"\ndef item() -> int: ...\n",
+        "\"\\N{GREEK SMALL LETTER ALPHA}\"\ndef item() -> int: ...\n",
     )
     .unwrap();
     fs::write(
@@ -2074,6 +2099,24 @@ fn unsupported_annotation_and_export_string_escapes_are_diagnosed() {
             partial.diagnostics()
         );
     }
+
+    fs::write(
+        temp.path().join("ascii_named_escape.pyi"),
+        "\"\\N{LATIN SMALL LETTER I}nt\"\n__all__ = [\"\\N{LATIN SMALL LETTER I}tem\"]\ndef item(value: \"\\N{latin small letter i}nt\") -> \"\\N{LATIN SMALL LETTER I}nt\": ...\n",
+    )
+    .unwrap();
+    let ascii = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("ascii_named_escape"),
+    )
+    .unwrap();
+    assert!(ascii.complete(), "{:?}", ascii.diagnostics());
+    let ascii_module = module(ascii.schema(), "ascii_named_escape");
+    assert_eq!(ascii_module.docstring.as_deref(), Some("int"));
+    assert_eq!(ascii_module.prelude, ["item"]);
+    assert_eq!(ascii_module.functions[0].params[0].annotation, "int");
+    assert_eq!(ascii_module.functions[0].return_type, "int");
 
     let raw = produce_stubs(
         StubOptions::new(profile(3, 12, "linux"))

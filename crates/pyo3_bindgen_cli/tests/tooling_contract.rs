@@ -17,6 +17,35 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
+fn cli_analysis_run_span_fields_are_cataloged() {
+    let root = workspace_root();
+    let source = fs::read_to_string(root.join("crates/pyo3_bindgen_cli/src/analysis_run.rs"))
+        .expect("CLI analysis runner should exist");
+    let span = source
+        .split_once("let span = tracing::info_span!(")
+        .map(|(_, span)| span.split_once(");").expect("run span should close").0)
+        .expect("CLI analysis runner should define its run span");
+    let contract = fs::read_to_string(root.join("docs/OBSERVABILITY_CONTRACT.md"))
+        .expect("observability contract should exist");
+
+    for field in span.lines().filter_map(|line| {
+        let line = line.trim();
+        let (name, _) = line.split_once('=')?;
+        let name = name.trim();
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        .then_some(name)
+    }) {
+        assert!(
+            contract.contains(&format!("`{field}`")),
+            "CLI analysis_run span field `{field}` is missing from the observability catalog"
+        );
+    }
+}
+
+#[test]
 fn rust_2024_edition_and_msrv_are_consistent() {
     let root = workspace_root();
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();

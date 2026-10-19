@@ -209,6 +209,78 @@ pub(super) fn decode_annotation_checked(node: Node<'_>, source: &str) -> Option<
     }
 }
 
+/// Resolve a `\N{...}` character name within printable ASCII, the only range a
+/// typing qualifier or builtin type name can be spelled with.
+///
+/// Python matches names case-insensitively. Names outside this range, aliases, and
+/// unknown names stay unresolved so the caller diagnoses the annotation instead of
+/// embedding the full Unicode name table.
+fn ascii_character_named(name: &str) -> Option<char> {
+    const DIGITS: [&str; 10] = [
+        "ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE",
+    ];
+    const SYMBOLS: [(&str, char); 33] = [
+        ("SPACE", ' '),
+        ("EXCLAMATION MARK", '!'),
+        ("QUOTATION MARK", '"'),
+        ("NUMBER SIGN", '#'),
+        ("DOLLAR SIGN", '$'),
+        ("PERCENT SIGN", '%'),
+        ("AMPERSAND", '&'),
+        ("APOSTROPHE", '\''),
+        ("LEFT PARENTHESIS", '('),
+        ("RIGHT PARENTHESIS", ')'),
+        ("ASTERISK", '*'),
+        ("PLUS SIGN", '+'),
+        ("COMMA", ','),
+        ("HYPHEN-MINUS", '-'),
+        ("FULL STOP", '.'),
+        ("SOLIDUS", '/'),
+        ("COLON", ':'),
+        ("SEMICOLON", ';'),
+        ("LESS-THAN SIGN", '<'),
+        ("EQUALS SIGN", '='),
+        ("GREATER-THAN SIGN", '>'),
+        ("QUESTION MARK", '?'),
+        ("COMMERCIAL AT", '@'),
+        ("LEFT SQUARE BRACKET", '['),
+        ("REVERSE SOLIDUS", '\\'),
+        ("RIGHT SQUARE BRACKET", ']'),
+        ("CIRCUMFLEX ACCENT", '^'),
+        ("LOW LINE", '_'),
+        ("GRAVE ACCENT", '`'),
+        ("LEFT CURLY BRACKET", '{'),
+        ("VERTICAL LINE", '|'),
+        ("RIGHT CURLY BRACKET", '}'),
+        ("TILDE", '~'),
+    ];
+    let name = name.to_ascii_uppercase();
+    for (prefix, lowercase) in [
+        ("LATIN CAPITAL LETTER ", false),
+        ("LATIN SMALL LETTER ", true),
+    ] {
+        if let Some(letter) = name.strip_prefix(prefix) {
+            let mut letters = letter.chars();
+            let (Some(letter @ 'A'..='Z'), None) = (letters.next(), letters.next()) else {
+                return None;
+            };
+            return Some(if lowercase {
+                letter.to_ascii_lowercase()
+            } else {
+                letter
+            });
+        }
+    }
+    if let Some(digit) = name.strip_prefix("DIGIT ") {
+        let value = DIGITS.iter().position(|candidate| *candidate == digit)?;
+        return char::from_digit(u32::try_from(value).ok()?, 10);
+    }
+    SYMBOLS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, character)| *character)
+}
+
 fn decode_string_literal(raw: &str) -> Option<String> {
     let quote_start = raw.find(['\'', '"'])?;
     let quote = raw.as_bytes()[quote_start];
@@ -277,7 +349,20 @@ fn decode_string_literal(raw: &str) -> Option<String> {
                 result.push(char::from_u32(number)?);
                 index = end;
             }
-            'N' => return None,
+            'N' => {
+                if chars.get(index) != Some(&'{') {
+                    return None;
+                }
+                let name_start = index + 1;
+                let name_end = name_start
+                    + chars
+                        .get(name_start..)?
+                        .iter()
+                        .position(|character| *character == '}')?;
+                let name = chars.get(name_start..name_end)?.iter().collect::<String>();
+                result.push(ascii_character_named(&name)?);
+                index = name_end + 1;
+            }
             '0'..='7' => {
                 let mut value = escaped.to_digit(8)?;
                 for _ in 0..2 {
@@ -296,4 +381,47 @@ fn decode_string_literal(raw: &str) -> Option<String> {
         }
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_string_literal;
+
+    #[test]
+    fn named_escapes_decode_printable_ascii_case_insensitively() {
+        assert_eq!(
+            decode_string_literal(r"'\N{LATIN CAPITAL LETTER F}inal[\N{latin small letter i}nt]'")
+                .as_deref(),
+            Some("Final[int]")
+        );
+        assert_eq!(
+            decode_string_literal(r"'t\N{FULL STOP}List\N{LEFT SQUARE BRACKET}\N{DIGIT SEVEN}]'")
+                .as_deref(),
+            Some("t.List[7]")
+        );
+        assert_eq!(
+            decode_string_literal(r"'\N{REVERSE SOLIDUS}\N{APOSTROPHE}\N{tilde}'").as_deref(),
+            Some("\\'~")
+        );
+        assert_eq!(
+            decode_string_literal(r"r'\N{SPACE}'").as_deref(),
+            Some(r"\N{SPACE}")
+        );
+    }
+
+    #[test]
+    fn unresolved_named_escapes_fail_decoding() {
+        for literal in [
+            r"'\N{NO SUCH UNICODE CHARACTER}'",
+            r"'\N{GREEK SMALL LETTER ALPHA}'",
+            r"'\N{LATIN CAPITAL LETTER AE}'",
+            r"'\N{SP}'",
+            r"'\N{ SPACE}'",
+            r"'\N{SPACE'",
+            r"'\NSPACE'",
+            r"'\N'",
+        ] {
+            assert_eq!(decode_string_literal(literal), None, "{literal}");
+        }
+    }
 }

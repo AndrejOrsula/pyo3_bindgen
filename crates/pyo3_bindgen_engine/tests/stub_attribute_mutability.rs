@@ -227,3 +227,41 @@ fn malformed_qualifier_arguments_are_diagnosed_and_omitted_deterministically() {
             && diagnostic.column().is_some()
     }));
 }
+
+#[test]
+fn quoted_named_escapes_keep_qualifier_views_and_unresolved_names_are_diagnosed() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_named_escape_views").unwrap();
+    fs::write(
+        root.path().join("attribute_views.pyi"),
+        "from typing import Final, ClassVar\n\nclass Values:\n    escaped_type: Final['\\N{LATIN SMALL LETTER I}nt']\n    escaped_qualifier: '\\N{LATIN CAPITAL LETTER F}inal[\\N{latin small letter i}nt]'\n    escaped_classvar: 'ClassVar\\N{LEFT SQUARE BRACKET}int\\N{RIGHT SQUARE BRACKET}'\n    unknown_name: 'Final[\\N{NO SUCH UNICODE CHARACTER}]'\n",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        produce_stubs(options(&root)),
+        Err(StubFailure::Incomplete(_))
+    ));
+    let first = produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let second = produce_stubs(options(&root).allow_partial(true)).unwrap();
+    assert_eq!(first.diagnostics(), second.diagnostics());
+    let properties = &first.schema().modules[0].classes[0].properties;
+    for name in ["escaped_type", "escaped_qualifier", "escaped_classvar"] {
+        let property = properties
+            .iter()
+            .find(|property| property.name == name)
+            .unwrap_or_else(|| panic!("missing property {name}"));
+        assert!(property.readonly, "{name} should be read-only");
+        assert_eq!(property.py_type, "int", "{name} qualifier not unwrapped");
+    }
+    assert_ne!(first.diagnostics(), []);
+    assert!(
+        first.diagnostics().iter().all(|diagnostic| {
+            diagnostic.code() == "unsupported_annotation_string"
+                && diagnostic.path() == Some("attribute_views.pyi")
+                && diagnostic.line() == Some(7)
+                && diagnostic.column().is_some()
+        }),
+        "{:?}",
+        first.diagnostics()
+    );
+}

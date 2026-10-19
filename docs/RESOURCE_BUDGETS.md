@@ -185,7 +185,9 @@ The `max_files` value also independently caps the number of explicit source
 roots, bounding the directory handles retained before file discovery. Root
 handles do not consume the distinct acquired-file count.
 Count bytes while reading (including sources reached through imports), before
-parsing. Reject duplicate/ambiguous identities and symlinked paths; traverse
+parsing. Each read is capped at `min(max_file_bytes, max_total_bytes - bytes_already_read) + 1`;
+the extra byte is the overflow sentinel. Aggregate overflow therefore reads at most one byte
+beyond the remaining total allowance. Reject duplicate/ambiguous identities and symlinked paths; traverse
 imports with a visited set and the same file/byte budget. Use iterative syntax
 walking and bounded alias resolution. No declaration is registered after a
 limit failure, and partial mode cannot convert a limit failure into success.
