@@ -112,6 +112,13 @@ required argument is opaque; optional opaque builder setters remain inherent met
 signature changes affect generated APIs, so regenerate and compile consumers that call the methods
 through generic bounds or trait objects.
 
+Generated documentation keeps a docstring's body: after the summary paragraph, the body is
+emitted verbatim in a `text` code fence with its common indentation removed, so Python
+examples, argument lists, and tables keep their layout and never become Rust doctests.
+Earlier releases trimmed every line and collapsed whitespace. Regeneration changes
+documentation bytes and output hashes for docstrings with a body; items and signatures do
+not change.
+
 ## Wrapper semantics
 
 Each generated Python class is an owning newtype around `Py<PyAny>`.
@@ -248,7 +255,10 @@ content retain their native `PyDict`/`PySet` fallback.
 `Codegen::generate_with_report` and `Codegen::build_with_report` expose
 `GenerationReport`. The CLI writes the same structure as pretty JSON when
 `--report PATH` is present. Its schema-version-1 top level contains `generator`,
-optional `python`, `modules`, `diagnostics`, and `outputs`.
+optional `python`, `modules`, `diagnostics`, and `outputs`. The generator's
+`pyo3_version` comes from the engine package manifest; `workspace = true` defers
+to the defining workspace, an unrelated ancestor manifest never supplies it, and a
+build from a moved checkout resolves it again.
 
 The report allows non-reserved producer extensions at the root. Nested typed
 objects are closed.
@@ -288,7 +298,9 @@ Path revalidation and atomic publication assume the requested artifact parent
 directories are trusted and are not concurrently replaced or renamed by an
 uncooperative process. If Windows reports that a partial replacement may have
 moved or removed the destination, the synchronized staged replacement is preserved
-and its recovery path is returned in the error.
+and its recovery path is returned in the error. When removing a staging file fails
+after a publication error, the cleanup failure is appended to the primary I/O
+error, which keeps its `ErrorKind`; an already-absent staging file counts as clean.
 
 Hashed lock files persist so concurrent callers keep referring to the same lock
 inode. Do not remove lock files while cooperating writers may be active. Abrupt
@@ -322,7 +334,10 @@ signatures, unsupported live enum semantics, and best-effort dependency imports.
 External IR is stricter: malformed ownership, duplicate or colliding symbols,
 malformed parameter signatures or preludes, unsupported enum semantics (unless
 the enum opts in via `plain_mirror` or lenient external IR is enabled), and
-invalid ancestry are errors rather than inferred behavior. A required
+invalid ancestry are errors rather than inferred behavior. External-IR JSON
+rejects a repeated object key at any schema depth, in current and legacy
+documents, and reports the first duplicate's JSON Pointer as `ir_parse_failed`;
+namespace-owned envelope extension payloads stay opaque to schema decoding. A required
 positional parameter following a defaulted one is accepted by external-IR
 validation. Ordinary generated calls still take all declared arguments explicitly.
 When call builders are enabled, `has_default` determines required entry arguments
@@ -346,7 +361,12 @@ alias that resolves to a module with a private path segment is skipped by defaul
 and is emitted only when `include_private` is enabled.
 
 Live generation supports one main CPython interpreter per process; finalization,
-reinitialization, and subinterpreters are unsupported (see the README).
+reinitialization, and subinterpreters are unsupported (see the README). Restoring
+the known standard-library sentinel dictionaries no longer clears them, so on
+free-threaded CPython other threads no longer see every builtin vanish during an
+operation: changed entries are rewritten in place, and unchanged keys are
+reinserted, one at a time, only to repair insertion order a callback disturbed. A
+dictionary holding a key that is not an exact `str` is still cleared and refilled.
 
 On Unix CPython, `import_python!` caches one best-effort `RTLD_GLOBAL` preload of
 the interpreter library. The path comes from `sysconfig` and covers ordinary

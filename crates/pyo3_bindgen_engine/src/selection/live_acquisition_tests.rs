@@ -439,6 +439,10 @@ fn recovered_import_preserves_source_member_identity() {
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
     let result = Python::attach(|py| {
+        // Hold the runtime lock across import and parsing, as a live session does. On a
+        // free-threaded interpreter another test's stdlib restoration can otherwise
+        // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
+        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys
@@ -529,6 +533,10 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
     let result = Python::attach(|py| {
+        // Hold the runtime lock across import and parsing, as a live session does. On a
+        // free-threaded interpreter another test's stdlib restoration can otherwise
+        // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
+        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys
@@ -624,6 +632,10 @@ fn failed_child_discards_partial_model_but_records_boundary() {
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
     let result = Python::attach(|py| {
+        // Hold the runtime lock across import and parsing, as a live session does. On a
+        // free-threaded interpreter another test's stdlib restoration can otherwise
+        // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
+        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys.getattr(pyo3::intern!(py, "path")).expect("sys.path");

@@ -29,6 +29,8 @@ const catalogFile = existsSync(join(site, 'examples.js'))
   : join(here, '..', 'site', 'examples.js');
 const { DEFAULT_EXAMPLE, EXAMPLES, selectStarterBody } = await import(pathToFileURL(catalogFile).href);
 const defaultsFromGenerator = () => toJs(playground.default_options());
+// Starter crates pin the PyO3 version the playground itself builds against.
+const pyo3Pin = /^pyo3 = \{ version = "=([^"]+)"/m.exec(readFileSync(join(here, '..', 'Cargo.toml'), 'utf8'))[1];
 
 let pyodide;
 let playground;
@@ -143,7 +145,10 @@ describe('normal', () => {
     assert.equal(result.files['orbit.py'], source);
     assert.match(result.files['src/main.rs'], /orbit::pyo3_embed_python_source_code\(py\)\?;/);
     assert.match(result.files['src/main.rs'], /\/\/ let value = orbit::period\(py, semi_major_axis\)\?;/);
-    assert.match(result.files['Cargo.toml'], /pyo3 = \{ version = "=0\.29\.2", features = \["auto-initialize"\] \}/);
+    assert.ok(
+      result.files['Cargo.toml'].includes(`pyo3 = { version = "=${pyo3Pin}", features = ["auto-initialize"] }\n`),
+      result.files['Cargo.toml'],
+    );
   });
 
   it('replaces a pasted module when it is pasted again', () => {

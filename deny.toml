@@ -35,7 +35,11 @@ allow = [
     "MIT",                            # https://spdx.org/licenses/MIT.html
     "Unicode-3.0",                    # https://spdx.org/licenses/Unicode-3.0.html
 ]
-exceptions = []
+# The `numpy` crate is BSD-2-Clause. The workspace graph does not contain it, but the
+# locked `numpy_consumer` fixture that CI checks against this policy does.
+exceptions = [
+    { allow = ["BSD-2-Clause"], crate = "numpy" }, # https://spdx.org/licenses/BSD-2-Clause.html
+]
 
 # Considered when running `cargo deny check sources`
 # https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html

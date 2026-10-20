@@ -1,10 +1,13 @@
 use pyo3::{
-    exceptions::{PyAttributeError, PyModuleNotFoundError, PyRuntimeError},
+    exceptions::{PyAttributeError, PyKeyError, PyModuleNotFoundError, PyRuntimeError},
     prelude::*,
-    sync::PyOnceLock,
-    types::{PyDict, PyDictMethods, PyModule, PyModuleMethods},
+    sync::{PyOnceLock, critical_section::with_critical_section},
+    types::{PyDict, PyDictMethods, PyModule, PyModuleMethods, PyString},
 };
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum StdlibModule {
@@ -346,19 +349,39 @@ fn reassert_dictionary(
 
     // Replacing only desired sentinel names is insufficient: arbitrary target callbacks
     // can add module globals that shadow builtins used by otherwise-canonical stdlib
-    // functions. Rebuild the whole exact dictionary so absent keys are removed and the
+    // functions. Restore the whole exact dictionary so absent keys are removed and the
     // desired key identities/insertion order are restored too.
     //
-    // Retain every displaced key and value until all modules have been rebuilt. Clearing
-    // the dictionary therefore cannot run their finalizers mid-pass, and no Python
+    // Retain every displaced key and value until all modules have been rebuilt. Removing
+    // or replacing entries therefore cannot run their finalizers mid-pass, and no Python
     // hash/equality callback runs while a Rust dictionary iterator is live.
-    let current_entries = actual
+    let py = actual.py();
+    let desired_entries = desired.iter().collect::<Vec<_>>();
+    let current_entries = with_critical_section(actual.as_any(), || {
+        actual
+            .iter()
+            .map(|(key, value)| (key.unbind(), value.unbind()))
+            .collect::<Vec<_>>()
+    });
+    let exact_string_keys = current_entries
         .iter()
-        .map(|(key, value)| (key.unbind(), value.unbind()))
-        .collect::<Vec<_>>();
-    actual.clear();
-    if let Err(error) = actual.update(desired.as_mapping()) {
-        record_first_error(first_error, error);
+        .all(|(key, _)| key.bind(py).is_exact_instance_of::<PyString>())
+        && desired_entries
+            .iter()
+            .all(|(key, _)| key.is_exact_instance_of::<PyString>());
+    if exact_string_keys {
+        // Hold the dictionary's critical section so no other writer interleaves; the
+        // reconciliation runs no Python code, so the section is never suspended.
+        with_critical_section(actual.as_any(), || {
+            reconcile_dictionary(actual, &current_entries, &desired_entries, first_error);
+        });
+    } else {
+        // Hashing or comparing a key of another type can run Python code; clearing and
+        // filling the empty dictionary compares no keys already in it.
+        actual.clear();
+        if let Err(error) = actual.update(desired.as_mapping()) {
+            record_first_error(first_error, error);
+        }
     }
     for (key, value) in current_entries {
         displaced.push(key);
@@ -366,15 +389,103 @@ fn reassert_dictionary(
     }
 }
 
+/// Rewrite `actual` into `desired` without removing a key both hold, except to restore
+/// insertion order.
+///
+/// On a free-threaded interpreter other threads read these stdlib dictionaries while the
+/// engine restores them, so clearing and refilling one hides every builtin from them for
+/// a moment (a concurrent `class` statement then fails with `NameError` for `object`).
+/// Instead, keys absent from `desired` are deleted, changed values are replaced in place,
+/// and only the keys from the first one out of insertion order onward are deleted and
+/// reinserted, one at a time. Every key is an exact `str`, so no step runs a Python hash
+/// or equality callback, and the caller retains every displaced key and value.
+fn reconcile_dictionary(
+    actual: &Bound<'_, PyDict>,
+    current_entries: &[(Py<PyAny>, Py<PyAny>)],
+    desired_entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
+    first_error: &mut Option<PyErr>,
+) {
+    let py = actual.py();
+    let desired_positions = desired_entries
+        .iter()
+        .enumerate()
+        .map(|(position, (key, _))| (key.as_ptr(), position))
+        .collect::<HashMap<_, _>>();
+    let current_positions = current_entries
+        .iter()
+        .map(|(key, _)| desired_positions.get(&key.as_ptr()).copied())
+        .collect::<Vec<_>>();
+    let mut current_values = vec![None; desired_entries.len()];
+    for ((_, value), position) in current_entries.iter().zip(&current_positions) {
+        if let Some(position) = position {
+            current_values[*position] = Some(value);
+        }
+    }
+
+    for ((key, _), position) in current_entries.iter().zip(&current_positions) {
+        if position.is_none() {
+            delete_entry(actual, key.bind(py), first_error);
+        }
+    }
+    let ordered = ordered_prefix(&current_positions);
+    for (position, (key, value)) in desired_entries.iter().enumerate() {
+        let current = current_values[position];
+        if position < ordered {
+            if current.is_some_and(|current| current.is(value)) {
+                continue;
+            }
+        } else if current.is_some() {
+            delete_entry(actual, key, first_error);
+        }
+        if let Err(error) = actual.set_item(key, value) {
+            record_first_error(first_error, error);
+        }
+    }
+}
+
+fn delete_entry(
+    actual: &Bound<'_, PyDict>,
+    key: &Bound<'_, PyAny>,
+    first_error: &mut Option<PyErr>,
+) {
+    // Another thread may already have deleted the key, which is the outcome wanted here.
+    if let Err(error) = actual.del_item(key) {
+        if !error.is_instance_of::<PyKeyError>(actual.py()) {
+            record_first_error(first_error, error);
+        }
+    }
+}
+
+/// The number of leading desired entries a dictionary already holds in insertion order.
+///
+/// `current_positions` maps each current key, in order, to its desired position (`None`
+/// for a key `desired` lacks). Deleting the unmatched keys leaves the matched ones in
+/// order, and reinsertion is needed only from the first that is not at its position.
+fn ordered_prefix(current_positions: &[Option<usize>]) -> usize {
+    current_positions
+        .iter()
+        .flatten()
+        .zip(0..)
+        .take_while(|(position, expected)| **position == *expected)
+        .count()
+}
+
 fn dictionary_matches(actual: &Bound<'_, PyDict>, desired: &Bound<'_, PyDict>) -> bool {
     if actual.len() != desired.len() {
         return false;
     }
-    actual.iter().zip(desired.iter()).all(
-        |((actual_key, actual_value), (desired_key, desired_value))| {
-            actual_key.is(&desired_key) && actual_value.is(&desired_value)
-        },
-    )
+    // Snapshots are private, but another thread may resize a live stdlib dictionary, and
+    // PyO3 panics when a dictionary changes size during iteration. Traverse it under its
+    // critical section, comparing identities only, so no Python code runs inside.
+    let desired_entries = desired.iter().collect::<Vec<_>>();
+    with_critical_section(actual.as_any(), || {
+        actual.len() == desired_entries.len()
+            && actual.iter().zip(&desired_entries).all(
+                |((actual_key, actual_value), (desired_key, desired_value))| {
+                    actual_key.is(desired_key) && actual_value.is(desired_value)
+                },
+            )
+    })
 }
 
 fn record_first_error(first_error: &mut Option<PyErr>, error: PyErr) {
@@ -1640,5 +1751,135 @@ builtins.property = Bomb()
             })
             .unwrap();
         });
+    }
+
+    /// A private dictionary with `count` exact-string keys `k0`, `k1`, ... and fresh
+    /// object values, so tampering never touches a shared stdlib module.
+    fn private_dictionary(py: Python<'_>, count: usize) -> PyResult<Bound<'_, PyDict>> {
+        let dictionary = PyDict::new(py);
+        for index in 0..count {
+            let value = py.eval(pyo3::ffi::c_str!("object()"), None, None)?;
+            dictionary.set_item(PyString::intern(py, &format!("k{index}")), value)?;
+        }
+        Ok(dictionary)
+    }
+
+    fn reassert_cleanly(actual: &Bound<'_, PyDict>, desired: &Bound<'_, PyDict>) {
+        let mut displaced = Vec::new();
+        let mut first_error = None;
+        reassert_dictionary(actual, desired, &mut displaced, &mut first_error);
+        assert!(first_error.is_none(), "unexpected error: {first_error:?}");
+        assert!(dictionary_matches(actual, desired));
+    }
+
+    #[test]
+    fn ordered_prefix_stops_at_the_first_key_out_of_place() {
+        assert_eq!(ordered_prefix(&[]), 0);
+        assert_eq!(ordered_prefix(&[Some(0), Some(1), Some(2)]), 3);
+        assert_eq!(
+            ordered_prefix(&[Some(0), None, Some(1), Some(3), Some(2)]),
+            2
+        );
+        assert_eq!(ordered_prefix(&[Some(1), Some(0)]), 0);
+        assert_eq!(ordered_prefix(&[Some(0), Some(2)]), 1);
+    }
+
+    #[test]
+    fn reassertion_restores_the_exact_keys_values_and_order() {
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let desired = private_dictionary(py, 8)?;
+
+            // An added key and a replaced value are repaired in place.
+            let actual = desired.copy()?;
+            actual.set_item("shadow", 1)?;
+            actual.set_item("k3", 2)?;
+            reassert_cleanly(&actual, &desired);
+
+            // A deleted key and a key moved to the end are reinserted in order.
+            let actual = desired.copy()?;
+            actual.del_item("k2")?;
+            let moved = actual.get_item("k5")?.expect("k5 is present");
+            actual.del_item("k5")?;
+            actual.set_item("k5", moved)?;
+            reassert_cleanly(&actual, &desired);
+
+            // An equal key of another identity gives way to the desired key object.
+            let actual = desired.copy()?;
+            let value = actual.get_item("k7")?.expect("k7 is present");
+            actual.del_item("k7")?;
+            actual.set_item(PyString::new(py, "k7"), value)?;
+            reassert_cleanly(&actual, &desired);
+
+            // A key that is not an exact `str` takes the clearing path.
+            let actual = desired.copy()?;
+            let key = py.eval(
+                pyo3::ffi::c_str!("type('Name', (str,), {})('extra')"),
+                None,
+                None,
+            )?;
+            actual.set_item(key, 1)?;
+            reassert_cleanly(&actual, &desired);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reassertion_never_hides_an_unchanged_key_from_a_concurrent_reader() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // A stress test: on a free-threaded interpreter another thread can read a stdlib
+        // dictionary while the engine restores it, and a key that was never displaced
+        // must stay visible throughout. Overlap is likely there, not guaranteed; a GIL
+        // build cannot interleave inside one restoration, so it always passes.
+        Python::initialize();
+        let (actual, desired) = Python::attach(|py| -> PyResult<_> {
+            let desired = private_dictionary(py, 64)?;
+            Ok((desired.copy()?.unbind(), desired.unbind()))
+        })
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reading = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let actual = Python::attach(|py| actual.clone_ref(py));
+            let stop = Arc::clone(&stop);
+            let reading = Arc::clone(&reading);
+            std::thread::spawn(move || {
+                let mut misses = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    Python::attach(|py| {
+                        let actual = actual.bind(py);
+                        for key in ["k0", "k1", "k31"] {
+                            if !actual.contains(key).unwrap() {
+                                misses += 1;
+                            }
+                        }
+                    });
+                    reading.store(true, Ordering::Relaxed);
+                }
+                misses
+            })
+        };
+        while !reading.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        for round in 0..10_000_usize {
+            Python::attach(|py| {
+                let actual = actual.bind(py);
+                actual.set_item("shadow", round).unwrap();
+                actual.set_item("k40", round).unwrap();
+                // Moving `k48` to the end forces the reinsertion path from there on.
+                let moved = actual.get_item("k48").unwrap().unwrap();
+                actual.del_item("k48").unwrap();
+                actual.set_item("k48", moved).unwrap();
+                reassert_cleanly(actual, desired.bind(py));
+            });
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(reader.join().unwrap(), 0, "an unchanged key disappeared");
     }
 }

@@ -150,7 +150,10 @@ Multiple callers and threads are supported only while attached to that same inte
 Process-static `Py<T>` caches are not keyed by interpreter identity.
 The engine's process-wide coordination protects known engine-managed globals such as output streams
 and restored standard-library sentinels; it is not a transaction or sandbox for arbitrary Python
-imports, descriptors, callbacks, finalizers, or other Python effects.
+imports, descriptors, callbacks, finalizers, or other Python effects. Other threads can observe the
+restored sentinels while an operation runs. Restoration rewrites changed entries in place; it
+removes an unchanged key only to repair insertion order a callback disturbed, one key at a time,
+and clears a dictionary only when it holds a key that is not an exact `str`.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
@@ -817,8 +820,8 @@ application's `Cargo.lock`, and the producer's input/environment lock under vers
 control.
 
 For live build scripts, declare known Python source files and relevant environment
-variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, and
-`CONDA_PREFIX` with the corresponding Cargo directives. Also track a producer-owned
+variables such as `PYO3_PYTHON`, `PYO3_ENVIRONMENT_SIGNATURE`, `PYTHONPATH`,
+`PYTHONHOME`, `VIRTUAL_ENV`, and `CONDA_PREFIX` with the corresponding Cargo directives. Also track a producer-owned
 environment lock or input manifest and recreate that environment when it changes.
 Dynamic imports and installed-package changes are not universally discoverable from
 module names; the generator does not infer a complete Cargo dependency list or pin

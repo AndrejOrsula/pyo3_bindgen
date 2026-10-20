@@ -11,7 +11,7 @@ use crate::{
 };
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyFunction, PyModule, PyString, PyTuple, PyType},
+    types::{PyDict, PyModule, PyString, PyTuple, PyType},
 };
 
 impl Function {
@@ -522,7 +522,7 @@ impl Function {
         #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
         exact!(pyo3::types::PyFrame, "frame");
         #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
-        exact!(PyFunction, "function");
+        exact!(pyo3::types::PyFunction, "function");
         exact!(pyo3::types::PyModule, "module");
         #[cfg(not(PyPy))]
         exact!(pyo3::types::PySuper, "super");

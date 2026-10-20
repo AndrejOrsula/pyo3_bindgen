@@ -381,6 +381,16 @@ model's `PyObjectBase`, `PyTypeMarker`, and `PyCollection`, carries the same all
 `'py` only when a parameter type or its return type borrows from the interpreter token;
 otherwise it takes `py: Python<'_>`. Both forms declare the same late-bound lifetime.
 
+When documentation is enabled, a docstring's summary paragraph, its lines up to the first
+blank line, becomes Rust documentation text: each line is trimmed, and runs of whitespace,
+backticks, and tildes collapse, so it cannot open a code block. Any body after that blank
+line is emitted verbatim in a `text` code fence, after removing the indentation its non-blank
+lines share (a tab advances to the next multiple of eight columns, as in Python's
+`inspect.cleandoc`) and trailing whitespace. The fence is one backtick longer than the
+longest backtick run in the body and at least three long, so the body cannot close it.
+Python examples, argument lists, and tables keep their layout, and rustdoc compiles none of
+them as doctests. A docstring without such a body renders as summary text only.
+
 ## Enum semantics
 
 `Config::generate_enums = false` omits every `EnumIr`, including any `enum_ir_class_fallback`

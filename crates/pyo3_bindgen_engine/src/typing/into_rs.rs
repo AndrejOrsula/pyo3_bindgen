@@ -268,7 +268,7 @@ impl Type {
                 .with_children(vec![resolution])
             }
             Self::Union(_inner_types) => {
-                // TODO: Support Rust enums where possible | alternatively, overload functions for each variant
+                // A union names no Rust enum or conversion, so it stays dynamic.
                 OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
@@ -464,7 +464,8 @@ impl Type {
                 OutputType::new(quote!(::std::net::IpAddr), quote!(::std::net::Ipv6Addr))
             }
             Self::Path => OutputType::new(quote!(::std::path::PathBuf), quote!(&::std::path::Path)),
-            // TODO: Map `PySlice` to `std::ops::Range` if possible
+            // `std::ops::Range` cannot carry omitted or negative bounds, a step, or the
+            // length-dependent normalization of `PySlice::indices`, so slices stay Python objects.
             Self::PySlice => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PySlice>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PySlice>),
@@ -524,7 +525,8 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyCode>),
             ),
             Self::PyEllipsis => {
-                // TODO: Determine if PyEllipsis is even possible
+                // `...` has no Rust counterpart and its semantics stay deferred, so it lowers
+                // dynamically.
                 OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
@@ -825,7 +827,8 @@ impl Type {
     }
 
     fn try_map_external_type(type_name: &str) -> Option<OutputType> {
-        // TODO: Handle types from other packages with Rust bindings here
+        // Only the feature-gated adapters below map other packages' types; a general mapping
+        // needs a specified target type and conversions.
         let base_type = type_name
             .split_once('[')
             .map_or(type_name, |(base_type, _)| base_type);
