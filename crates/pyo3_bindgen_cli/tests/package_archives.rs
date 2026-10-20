@@ -930,7 +930,7 @@ fn assert_library_consumer(archives: &[PackagedArchive], package: &str, source: 
         .unwrap_or_else(|| panic!("packaged {package} archive must be available"));
     let mut consumer = TempDir::create(&format!("{package}_consumer"));
     let extra_dependencies = if matches!(package, "pyo3_bindgen" | "pyo3_bindgen_macros") {
-        "pyo3 = { version = \"=0.29.2\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n"
+        "pyo3 = { version = \"=0.29.3\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n"
     } else {
         ""
     };
@@ -1052,7 +1052,7 @@ fn assert_packaged_macro_contract(archives: &[PackagedArchive]) {
         .iter()
         .find(|archive| archive.name == "pyo3_bindgen_macros")
         .expect("packaged macro archive must be available");
-    let extra_dependencies = "pyo3 = { version = \"=0.29.2\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n";
+    let extra_dependencies = "pyo3 = { version = \"=0.29.3\", default-features = false, features = [\"py-clone\", \"num-complex\"] }\n";
     let mut pass = TempDir::create("packaged_macro_pass");
     write_consumer(
         &pass,
@@ -1203,7 +1203,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
         snapshot["build"]["generator_version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(snapshot["build"]["pyo3_version"], "0.29.2");
+    assert_eq!(snapshot["build"]["pyo3_version"], "0.29.3");
     assert!(
         snapshot["build"]["rustc_version"]
             .as_str()

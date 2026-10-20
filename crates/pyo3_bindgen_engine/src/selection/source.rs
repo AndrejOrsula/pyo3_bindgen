@@ -78,6 +78,8 @@ pub(super) struct Declaration {
     /// ordinary callable in the normalized candidate.
     pub(super) metadata_overload_group: bool,
     pub(super) edges: Vec<Edge>,
+    /// Membership index over `edges`; insertion order stays in the vector.
+    edge_set: BTreeSet<Edge>,
 }
 
 impl Declaration {
@@ -94,18 +96,26 @@ impl Declaration {
             unsupported_reason: None,
             metadata_overload_group: false,
             edges: Vec::new(),
+            edge_set: BTreeSet::new(),
         }
     }
 
+    /// Append an edge unless an equal edge exists, with one indexed lookup per insertion.
     fn add_edge(&mut self, kind: EdgeKind, target: Path) {
-        let target = target.to_py();
-        if !self
-            .edges
-            .iter()
-            .any(|edge| edge.kind == kind && edge.target == target)
-        {
-            self.edges.push(Edge { kind, target });
+        let edge = Edge {
+            kind,
+            target: target.to_py(),
+        };
+        #[cfg(test)]
+        tests::EDGE_PROBES.with(|probes| probes.set(probes.get() + 1));
+        if self.edge_set.insert(edge.clone()) {
+            self.edges.push(edge);
         }
+    }
+
+    fn remove_edges(&mut self, kind: EdgeKind) {
+        self.edges.retain(|edge| edge.kind != kind);
+        self.edge_set.retain(|edge| edge.kind != kind);
     }
 }
 
@@ -299,7 +309,7 @@ impl SourceInventory {
             if let Some(class) = capture.declarations.get_mut(&class_path) {
                 class.owner = Some(owner_path.clone());
                 class.scope = owner_path.clone();
-                class.edges.retain(|edge| edge.kind != EdgeKind::Owner);
+                class.remove_edges(EdgeKind::Owner);
                 class.add_edge(EdgeKind::Owner, owner_path.clone());
                 capture.scope_member_metered(&owner_path, &class_path, meter)?;
             }
@@ -2073,6 +2083,84 @@ fn import_mode_shape(mode: &ImportMode) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static EDGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The scan `add_edge` replaced: one comparison per existing edge.
+    fn scanned_insert(edges: &mut Vec<Edge>, edge: Edge, comparisons: &mut u64) {
+        for existing in edges.iter() {
+            *comparisons += 1;
+            if *existing == edge {
+                return;
+            }
+        }
+        edges.push(edge);
+    }
+
+    fn adversarial_edges(count: usize) -> Vec<(EdgeKind, Path)> {
+        // Distinct targets defeat early exits; repeats and a second kind exercise dedup.
+        let mut edges = (0..count)
+            .map(|index| {
+                (
+                    EdgeKind::TypeReference,
+                    Path::from_py(&format!("pkg.T{index}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        edges.push((EdgeKind::TypeReference, Path::from_py("pkg.T0")));
+        edges.push((EdgeKind::Ancestor, Path::from_py("pkg.T0")));
+        edges
+    }
+
+    #[test]
+    fn edge_insertion_is_one_probe_per_edge_and_keeps_first_seen_order() {
+        let mut counts = Vec::new();
+        for count in [128, 256] {
+            let mut declaration = Declaration::new(
+                Path::from_py("pkg.f"),
+                DeclarationKind::Function(CallableKind::Function),
+                None,
+                Path::from_py("pkg"),
+            );
+            let mut scanned = Vec::new();
+            let mut comparisons = 0;
+            EDGE_PROBES.with(|probes| probes.set(0));
+            for (kind, target) in adversarial_edges(count) {
+                let edge = Edge {
+                    kind,
+                    target: target.to_py(),
+                };
+                scanned_insert(&mut scanned, edge, &mut comparisons);
+                declaration.add_edge(kind, target);
+            }
+            assert_eq!(declaration.edges, scanned);
+            assert_eq!(declaration.edges.len(), count + 1);
+            counts.push((comparisons, EDGE_PROBES.with(std::cell::Cell::get)));
+        }
+        // The scan grows quadratically; the index grows with the insertions.
+        assert_eq!(counts, [(8_257, 130), (32_897, 258)]);
+
+        let mut declaration = Declaration::new(
+            Path::from_py("pkg.C"),
+            DeclarationKind::Class,
+            None,
+            Path::from_py("pkg"),
+        );
+        declaration.add_edge(EdgeKind::Owner, Path::from_py("pkg"));
+        declaration.remove_edges(EdgeKind::Owner);
+        declaration.add_edge(EdgeKind::Owner, Path::from_py("pkg.outer"));
+        declaration.add_edge(EdgeKind::Owner, Path::from_py("pkg"));
+        assert_eq!(
+            declaration
+                .edges
+                .iter()
+                .map(|edge| edge.target.as_str())
+                .collect::<Vec<_>>(),
+            ["pkg.outer", "pkg"]
+        );
+    }
     use crate::selection::{Cause, Extent, Visit, acquisition::BlockedKind};
     use crate::{
         annotation::AnnotationFacts,

@@ -5,7 +5,7 @@ use crate::{
     GeneratedArtifactFailure, GenerationReport, PyBindgenError, Result,
     resource::{BudgetTracker, ResourceKind, ResourcePhase},
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Validated selection and inclusive limit for an opt-in precision operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,8 +500,17 @@ impl WorkMeter<'_> {
 
 pub(crate) struct SymbolSelection<'a> {
     policy: Option<&'a PrecisionPolicy>,
+    patterns: SymbolPatterns<'a>,
     matched: Vec<bool>,
     work: WorkMeter<'a>,
+}
+
+/// Pattern indexes by form; each pattern is distinct, so each key names one policy index.
+#[derive(Default)]
+struct SymbolPatterns<'a> {
+    every: Option<usize>,
+    exact: BTreeMap<&'a str, usize>,
+    descendants: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> SymbolSelection<'a> {
@@ -509,22 +518,35 @@ impl<'a> SymbolSelection<'a> {
         policy: Option<&'a PrecisionPolicy>,
         budget: &'a BudgetTracker,
     ) -> Result<Self> {
-        let work = WorkMeter { budget, visits: 0 };
+        let mut work = WorkMeter { budget, visits: 0 };
         let count = policy.map_or(0, |policy| policy.symbols.len());
-        if policy.is_some() {
+        let mut patterns = SymbolPatterns::default();
+        if let Some(policy) = policy {
             work.checkpoint()?;
             budget.check_whole_resource(
                 ResourceKind::ModelNodes,
                 ResourcePhase::Emission,
                 count as u128,
             )?;
+            for (index, pattern) in policy.symbols.iter().enumerate() {
+                work.visit()?;
+                if pattern == "*" {
+                    patterns.every = Some(index);
+                } else if let Some(prefix) = pattern.strip_suffix(".*") {
+                    patterns.descendants.insert(prefix, index);
+                } else {
+                    patterns.exact.insert(pattern, index);
+                }
+            }
         }
         Ok(Self {
             policy,
+            patterns,
             matched: vec![false; count],
             work,
         })
     }
+    /// Probes the symbol itself and each dotted ancestor, never the whole pattern list.
     pub(crate) fn matches(&mut self, symbol: &str) -> Result<bool> {
         let Some(policy) = self.policy else {
             return Ok(true);
@@ -533,22 +555,20 @@ impl<'a> SymbolSelection<'a> {
         if policy.symbols.is_empty() {
             return Ok(true);
         }
-        let mut selected = false;
-        for (index, pattern) in policy.symbols.iter().enumerate() {
-            self.work.visit()?;
-            let matches = if pattern == "*" {
-                true
-            } else if let Some(prefix) = pattern.strip_suffix(".*") {
-                symbol
-                    .strip_prefix(prefix)
-                    .is_some_and(|suffix| suffix.starts_with('.'))
-            } else {
-                pattern == symbol
-            };
-            self.matched[index] |= matches;
-            selected |= matches;
+        let SymbolPatterns {
+            every,
+            exact,
+            descendants,
+        } = &self.patterns;
+        let mut hits = Vec::from_iter(*every);
+        hits.extend(probe(&mut self.work, exact, symbol)?);
+        for (dot, _) in symbol.match_indices('.') {
+            hits.extend(probe(&mut self.work, descendants, &symbol[..dot])?);
         }
-        Ok(selected)
+        for &index in &hits {
+            self.matched[index] = true;
+        }
+        Ok(!hits.is_empty())
     }
     pub(crate) fn finish(mut self) -> Result<Vec<String>> {
         let Some(policy) = self.policy else {
@@ -563,5 +583,137 @@ impl<'a> SymbolSelection<'a> {
         }
         self.work.checkpoint()?;
         Ok(unmatched)
+    }
+}
+
+fn probe(
+    work: &mut WorkMeter<'_>,
+    index: &BTreeMap<&str, usize>,
+    key: &str,
+) -> Result<Option<usize>> {
+    work.visit()?;
+    #[cfg(test)]
+    tests::PATTERN_PROBES.with(|probes| probes.set(probes.get() + 1));
+    Ok(index.get(key).copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PrecisionPolicy, SymbolSelection};
+    use crate::{GenerationBudget, resource::BudgetTracker};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static PATTERN_PROBES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The former selection: every symbol compared against every pattern.
+    fn scanned(policy: &PrecisionPolicy, symbols: &[String]) -> (Vec<bool>, Vec<String>, u64) {
+        let mut matched = vec![false; policy.symbols.len()];
+        let mut probes = 0;
+        let selected = symbols
+            .iter()
+            .map(|symbol| {
+                let mut selected = false;
+                for (index, pattern) in policy.symbols.iter().enumerate() {
+                    probes += 1;
+                    let matches = if pattern == "*" {
+                        true
+                    } else if let Some(prefix) = pattern.strip_suffix(".*") {
+                        symbol
+                            .strip_prefix(prefix)
+                            .is_some_and(|suffix| suffix.starts_with('.'))
+                    } else {
+                        pattern == symbol
+                    };
+                    matched[index] |= matches;
+                    selected |= matches;
+                }
+                selected
+            })
+            .collect();
+        let unmatched = policy
+            .symbols
+            .iter()
+            .zip(matched)
+            .filter(|(_, matched)| !matched)
+            .map(|(pattern, _)| pattern.clone())
+            .collect();
+        (selected, unmatched, probes)
+    }
+
+    fn indexed(policy: &PrecisionPolicy, symbols: &[String]) -> (Vec<bool>, Vec<String>, u64) {
+        let budget = BudgetTracker::new(GenerationBudget::default());
+        let mut selection = SymbolSelection::new(Some(policy), &budget).unwrap();
+        PATTERN_PROBES.with(|probes| probes.set(0));
+        let selected = symbols
+            .iter()
+            .map(|symbol| selection.matches(symbol).unwrap())
+            .collect();
+        let probes = PATTERN_PROBES.with(Cell::get);
+        (selected, selection.finish().unwrap(), probes)
+    }
+
+    fn policy(patterns: &[&str]) -> PrecisionPolicy {
+        PrecisionPolicy::new(0)
+            .with_symbols(patterns.iter().copied())
+            .unwrap()
+    }
+
+    #[test]
+    fn symbol_filters_probe_the_symbol_and_its_ancestors_instead_of_every_pattern() {
+        let counts = [64, 128].map(|count| {
+            let patterns: Vec<String> = (0..count)
+                .flat_map(|index| [format!("pkg.m{index}.f"), format!("pkg.d{index}.*")])
+                .collect();
+            let policy = PrecisionPolicy::new(0).with_symbols(patterns).unwrap();
+            let symbols: Vec<String> = (0..count)
+                .flat_map(|index| {
+                    [
+                        format!("pkg.m{index}.f"),
+                        format!("pkg.d{index}.x.y"),
+                        format!("pkg.miss{index}"),
+                    ]
+                })
+                .collect();
+            let (selected, unmatched, scanned_probes) = scanned(&policy, &symbols);
+            let (indexed_selected, indexed_unmatched, indexed_probes) = indexed(&policy, &symbols);
+            assert_eq!(indexed_selected, selected);
+            assert_eq!(indexed_unmatched, unmatched);
+            assert_eq!(unmatched, Vec::<String>::new());
+            (scanned_probes, indexed_probes)
+        });
+        // The scan grows with symbols times patterns; probes grow with symbols times depth.
+        assert_eq!(counts, [(6 * 64 * 64, 9 * 64), (6 * 128 * 128, 9 * 128)]);
+    }
+
+    #[test]
+    fn indexed_filters_keep_exact_descendant_and_global_semantics() {
+        let symbols = [
+            "pkg.a",
+            "pkg.abc",
+            "pkg.a.x",
+            "pkg.ab.c.d",
+            "other",
+            "pkg.b.",
+        ]
+        .map(String::from);
+        for patterns in [
+            &["pkg.a", "pkg.a.*", "pkg.ab.*", "pkg.b", "pkg.b.*", "pkg.zz"][..],
+            &["*", "pkg.abc", "pkg.c.*"],
+            &["pkg.*"],
+        ] {
+            let policy = policy(patterns);
+            let (selected, unmatched, _) = scanned(&policy, &symbols);
+            let (indexed_selected, indexed_unmatched, _) = indexed(&policy, &symbols);
+            assert_eq!(indexed_selected, selected, "{patterns:?}");
+            assert_eq!(indexed_unmatched, unmatched, "{patterns:?}");
+        }
+        let (selected, unmatched, _) = indexed(
+            &policy(&["pkg.a", "pkg.a.*", "pkg.ab.*", "pkg.b", "pkg.zz"]),
+            &symbols,
+        );
+        assert_eq!(selected, [true, false, true, true, false, false]);
+        assert_eq!(unmatched, ["pkg.b", "pkg.zz"]);
     }
 }

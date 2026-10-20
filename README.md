@@ -163,7 +163,7 @@ dependency. The examples below use the workspace's compatible PyO3 version.
 pyo3_bindgen = "=0.6.0"
 
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
+pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
 ```
 
 Create `tutorial.py` beside `Cargo.toml`:
@@ -619,7 +619,7 @@ In a new Rust binary crate using edition 2021 or 2024, add:
 
 ```toml
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
+pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
 ```
 
 Create `captured_tutorial.py` beside `Cargo.toml`:
@@ -739,7 +739,7 @@ pyo3_bindgen = "=0.6.0"
 serde_json = "1"
 
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["auto-initialize"] }
+pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
 ```
 
 Save this reviewed interface as `schema.json` beside the manifest. The producer

@@ -633,7 +633,7 @@ def make_notices(output: Path, assets: dict[str, object]) -> None:
         "",
         "Rust 1.93.0 is distributed under MIT OR Apache-2.0. Its bundled",
         "COPYRIGHT and full component notices are preserved in this directory.",
-        "PyO3 0.29.2 and every locked Rust dependency retain their license",
+        "PyO3 0.29.3 and every locked Rust dependency retain their license",
         "files. v86, SeaBIOS, the browser WASI shim, Linux, BusyBox, and LLD",
         "retain their upstream notices. Debian runtime library notices and",
         "corresponding sources retain Debian metadata and patches.",
@@ -1131,7 +1131,7 @@ def build(args: argparse.Namespace) -> None:
 
         manifest = {
             "rust_version": "1.93.0",
-            "pyo3_version": "0.29.2",
+            "pyo3_version": "0.29.3",
             "pyodide_version": "314.0.7",
             "target": "wasm32-unknown-emscripten",
             "memory_bytes": 1073741824,

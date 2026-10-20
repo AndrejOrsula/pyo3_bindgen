@@ -1814,7 +1814,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         normalized_embedded_python_action.contains("using: composite")
             && normalized_embedded_python_action
-                .contains("uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",)
+                .contains("uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884",)
             && normalized_embedded_python_action.contains("version: \"0.12.10\""),
         "embedded Python composite action must use the pinned setup-uv 0.12.10 dependency"
     );

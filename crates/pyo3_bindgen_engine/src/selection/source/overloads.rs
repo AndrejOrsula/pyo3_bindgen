@@ -55,6 +55,7 @@ impl SourceInventory {
         let Some(metadata) = metadata else {
             return Ok(());
         };
+        let modules = ModuleNames::new(schema);
         for callable in &metadata.callables {
             let Some(annotation) = callable.awaited_return.as_deref() else {
                 continue;
@@ -74,7 +75,7 @@ impl SourceInventory {
             else {
                 continue;
             };
-            let scope = module_scope(schema, &callable.path);
+            let scope = modules.scope(&callable.path);
             self.add_async_type(&callable.path, &scope, &ty, enum_alias_identity, meter)?;
         }
         Ok(())
@@ -325,32 +326,44 @@ fn collect_annotation_edges(
     })
 }
 
-fn module_scope(schema: &crate::SchemaIr, callable_path: &str) -> String {
-    fn visit<'a>(
-        modules: &'a [crate::ModuleIr],
-        callable_path: &str,
-        selected: &mut Option<&'a str>,
-    ) {
-        for module in modules {
-            if callable_path
-                .strip_prefix(&module.name)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-                && selected.is_none_or(|current| module.name.len() > current.len())
-            {
-                *selected = Some(&module.name);
+/// Every module name in a schema, indexed once so each callable resolves its enclosing
+/// module by probing its own dotted ancestors.
+struct ModuleNames<'a>(std::collections::BTreeSet<&'a str>);
+
+impl<'a> ModuleNames<'a> {
+    fn new(schema: &'a crate::SchemaIr) -> Self {
+        fn visit<'a>(
+            modules: &'a [crate::ModuleIr],
+            names: &mut std::collections::BTreeSet<&'a str>,
+        ) {
+            for module in modules {
+                names.insert(&module.name);
+                visit(&module.submodules, names);
             }
-            visit(&module.submodules, callable_path, selected);
         }
+        let mut names = std::collections::BTreeSet::new();
+        visit(&schema.modules, &mut names);
+        Self(names)
     }
-    let mut selected = None;
-    visit(&schema.modules, callable_path, &mut selected);
-    selected
-        .unwrap_or_else(|| {
-            callable_path
-                .rsplit_once('.')
-                .map_or(callable_path, |(parent, _)| parent)
-        })
-        .to_owned()
+
+    /// The longest module name that is a dotted ancestor of `callable_path`, else the
+    /// path's own parent spelling.
+    fn scope(&self, callable_path: &str) -> String {
+        callable_path
+            .rmatch_indices('.')
+            .map(|(dot, _)| &callable_path[..dot])
+            .find(|ancestor| {
+                #[cfg(test)]
+                tests::SCOPE_PROBES.with(|probes| probes.set(probes.get() + 1));
+                self.0.contains(ancestor)
+            })
+            .unwrap_or_else(|| {
+                callable_path
+                    .rsplit_once('.')
+                    .map_or(callable_path, |(parent, _)| parent)
+            })
+            .to_owned()
+    }
 }
 
 fn resolve_local_reference(
@@ -417,6 +430,94 @@ fn visit_type_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SCOPE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The per-callable module scan that `ModuleNames` replaced, counting module visits.
+    fn scanned_scope(schema: &SchemaIr, callable_path: &str, visits: &mut u64) -> String {
+        fn visit<'a>(
+            modules: &'a [ModuleIr],
+            callable_path: &str,
+            selected: &mut Option<&'a str>,
+            visits: &mut u64,
+        ) {
+            for module in modules {
+                *visits += 1;
+                if callable_path
+                    .strip_prefix(&module.name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+                    && selected.is_none_or(|current| module.name.len() > current.len())
+                {
+                    *selected = Some(&module.name);
+                }
+                visit(&module.submodules, callable_path, selected, visits);
+            }
+        }
+        let mut selected = None;
+        visit(&schema.modules, callable_path, &mut selected, visits);
+        selected
+            .unwrap_or_else(|| {
+                callable_path
+                    .rsplit_once('.')
+                    .map_or(callable_path, |(parent, _)| parent)
+            })
+            .to_owned()
+    }
+
+    fn module(name: &str, submodules: Vec<ModuleIr>) -> ModuleIr {
+        serde_json::from_value(serde_json::json!({"name": name, "is_package": true}))
+            .map(|module: ModuleIr| ModuleIr {
+                submodules,
+                ..module
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn callable_scopes_probe_ancestors_instead_of_scanning_every_module() {
+        let mut counts = Vec::new();
+        for count in [64, 128] {
+            let schema = SchemaIr {
+                modules: (0..count)
+                    .map(|index| {
+                        module(
+                            &format!("m{index}"),
+                            vec![module(&format!("m{index}.sub"), Vec::new())],
+                        )
+                    })
+                    .collect(),
+            };
+            let modules = ModuleNames::new(&schema);
+            let mut visits = 0;
+            SCOPE_PROBES.with(|probes| probes.set(0));
+            for index in 0..count {
+                for path in [
+                    format!("m{index}.sub.f"),
+                    format!("m{index}.sub.C.method"),
+                    format!("m{index}.missing.f"),
+                    format!("elsewhere{index}.f"),
+                ] {
+                    assert_eq!(
+                        modules.scope(&path),
+                        scanned_scope(&schema, &path, &mut visits),
+                        "{path}"
+                    );
+                }
+            }
+            counts.push((visits, SCOPE_PROBES.with(std::cell::Cell::get)));
+        }
+        // Each query scanned all 2n modules; the index probes at most each path's dots.
+        assert_eq!(counts, [(4 * 64 * 128, 6 * 64), (4 * 128 * 256, 6 * 128)]);
+        assert_eq!(
+            ModuleNames::new(&SchemaIr {
+                modules: Vec::new()
+            })
+            .scope("bare"),
+            "bare"
+        );
+    }
     use crate::{
         Config,
         annotation::AnnotationFacts,

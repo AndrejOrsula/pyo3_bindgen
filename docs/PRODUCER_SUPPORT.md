@@ -6,7 +6,7 @@ downstream package policy into the engine.
 ## Static stubs
 
 The optional `stubs` feature adds a producer for `.pyi` files. The selected parser
-is `tree-sitter` 0.26.3 with `tree-sitter-python` 0.25.0 and
+is `tree-sitter` 0.26.13 with `tree-sitter-python` 0.25.0 and
 `tree-sitter-language` 0.1.7. This exact combination compiles on Rust 1.85;
 the newer language support crate requires a higher MSRV. All three are MIT
 licensed. The [Python grammar](https://docs.rs/crate/tree-sitter-python/0.25.0/source/grammar.js)

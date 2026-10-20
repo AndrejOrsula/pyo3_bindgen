@@ -13,7 +13,8 @@ const FACADE_MANIFEST: &str = include_str!("../../pyo3_bindgen/Cargo.toml");
 const ENGINE_MANIFEST: &str = include_str!("../../pyo3_bindgen_engine/Cargo.toml");
 const CLI_MANIFEST: &str = include_str!("../Cargo.toml");
 const MACRO_SOURCE: &str = include_str!("../../pyo3_bindgen_macros/src/lib.rs");
-const SYNTAX_CLASS_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/syntax/class.rs");
+const SYNTAX_CLASS_SOURCE: &str =
+    include_str!("../../pyo3_bindgen_engine/src/syntax/class/generate.rs");
 const TYPE_EMISSION_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/typing/into_rs.rs");
 const REQUIRED_COLUMNS: [&str; 10] = [
     "Index",

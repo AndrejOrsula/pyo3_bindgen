@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub(crate) use crate::limits::MAX_REQUEST_BYTES;
 pub(crate) const MAX_RUST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEFINITIONS: usize = 5_000;

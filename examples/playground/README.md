@@ -127,7 +127,7 @@ other custom source stays unclassified and is never replaced to match an example
 The static curated page is a secondary precomputed reference and optional
 fallback. It bundles the `greeting`, `shapes`, and `palette` Python fixtures, generated
 bindings, and runnable starters built with the real native generator and pinned
-Python 3.14.2/PyO3 0.29.2 toolchain. Each starter executes and asserts its example
+Python 3.14.2/PyO3 0.29.3 toolchain. Each starter executes and asserts its example
 call without needing the generator. The page shows each example's source,
 complete generated Rust, generation options, provenance, and limitations. Output
 is labeled precomputed; static examples do not execute visitor input. Exact
@@ -162,7 +162,7 @@ limit. The VM is released after five idle minutes, and the in-memory compile
 cache does not persist across page reloads. Cancellation frees compiler resources
 while preserving the Python worker and its installed packages. A compile has a total 300-second limit;
 execution has a separate 30-second limit. The shipped compiler supports the
-standard library and PyO3 0.29.2 without procedural macros; it does not fetch
+standard library and PyO3 0.29.3 without procedural macros; it does not fetch
 arbitrary Cargo dependencies.
 
 The editable main, generated bindings, and Python input belong to one captured
@@ -228,7 +228,7 @@ existing directory. Recognized generated files are disposable and may be
 replaced; keep user edits in source files.
 
 The browser compiler is assembled from hash-pinned Rust 1.93.0, standard
-library, PyO3 0.29.2, v86, WASI shim, linker, and VM inputs. Its source pins
+library, PyO3 0.29.3, v86, WASI shim, linker, and VM inputs. Its source pins
 and VM rebuild recipe are in [`compiler/assets.json`](compiler/assets.json)
 and [`compiler/VM_BUILD.md`](compiler/VM_BUILD.md). The generated VM receipt
 is copied to `compiler/provenance/vm-build.json` in the built site.

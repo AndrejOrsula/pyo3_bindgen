@@ -381,7 +381,7 @@ rust-version = "1.85"
 publish = false
 [workspace]
 [dependencies]
-pyo3 = {{ version = "=0.29.2", default-features = false, features = ["auto-initialize", "macros"] }}
+pyo3 = {{ version = "=0.29.3", default-features = false, features = ["auto-initialize", "macros"] }}
 "#
         ),
     )

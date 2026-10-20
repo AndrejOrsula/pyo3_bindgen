@@ -1010,7 +1010,7 @@ fn collect_impl_item(
 ) -> crate::Result<()> {
     let first = output.len();
     let self_type = tokens(&item_impl.self_ty);
-    let trait_path = item_impl.trait_.as_ref().map(|(_, path, _)| tokens(path));
+    let trait_path = item_impl.trait_.as_ref().map(|(path, _)| tokens(path));
     let impl_label = trait_path.as_ref().map_or_else(
         || format!("inherent impl {self_type}"),
         |path| format!("impl {path} for {self_type}"),
@@ -1129,7 +1129,7 @@ fn collect_impl_item(
     let trait_ident = item_impl
         .trait_
         .as_ref()
-        .and_then(|(_, path, _)| path.segments.last())
+        .and_then(|(path, _)| path.segments.last())
         .map(|segment| segment.ident.to_string());
     for item in &mut output[first..] {
         item.owner_ident.clone_from(&owner);
@@ -2092,7 +2092,7 @@ fn append_path(path: &[String], segment: String) -> Vec<String> {
 fn trait_header(item: &syn::ItemTrait) -> String {
     let (unsafety, auto_token, ident, generics, colon, bounds, where_clause) = (
         &item.unsafety,
-        &item.auto_token,
+        &item.modifiers.auto_token,
         &item.ident,
         &item.generics,
         &item.colon_token,
@@ -2105,8 +2105,9 @@ fn trait_header(item: &syn::ItemTrait) -> String {
 }
 
 fn impl_header(item: &syn::ItemImpl) -> String {
-    let (defaultness, unsafety, generics, self_ty, where_clause) = (
-        &item.defaultness,
+    let (defaultness, polarity, unsafety, generics, self_ty, where_clause) = (
+        &item.modifiers.defaultness,
+        &item.modifiers.polarity,
         &item.unsafety,
         &item.generics,
         &item.self_ty,
@@ -2115,7 +2116,7 @@ fn impl_header(item: &syn::ItemImpl) -> String {
     let trait_path = item
         .trait_
         .as_ref()
-        .map(|(bang, path, for_token)| quote::quote!(#bang #path #for_token));
+        .map(|(path, for_token)| quote::quote!(#polarity #path #for_token));
     tokens(&quote::quote!(#defaultness #unsafety impl #generics #trait_path #self_ty #where_clause))
 }
 

@@ -258,7 +258,7 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 parameters borrow their generated type (`&Class` or `&Enum`); returned values remain owned.
 `bytearray` stays unhashable for typed containers.
 
-Fixed tuples above PyO3 0.29.2's supported native conversion arity retain their
+Fixed tuples above PyO3 0.29.3's supported native conversion arity retain their
 Python tuple identity through the existing tuple-handle mapping. Their elements
 are opaque, just as for the existing empty, singleton, and variadic mappings;
 the fallback does not validate the annotated length or element types. Nested

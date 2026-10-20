@@ -149,8 +149,7 @@ impl ReplaceFailure {
     fn into_failure(self, staged: &Path) -> ArtifactWriteFailure {
         match self.staged_file {
             StagedFileState::Unchanged => {
-                let _ = std::fs::remove_file(staged);
-                ArtifactWriteFailure::NotPublished(self.error)
+                ArtifactWriteFailure::NotPublished(discard_staged(self.error, staged))
             }
             #[cfg(any(test, windows))]
             StagedFileState::ReplacementPreserved(partial_state) => {
@@ -165,6 +164,48 @@ impl ReplaceFailure {
     #[cfg(test)]
     fn finish(self, staged: &Path) -> io::Error {
         self.into_failure(staged).into_io_error()
+    }
+}
+
+/// Removes an unpublished staging file. A failed removal is appended to the primary
+/// error, which keeps its kind and stays the error source; an absent file is clean.
+fn discard_staged(error: io::Error, staged: &Path) -> io::Error {
+    match std::fs::remove_file(staged) {
+        Err(cleanup) if cleanup.kind() != io::ErrorKind::NotFound => io::Error::new(
+            error.kind(),
+            StagingCleanupFailed {
+                primary: error,
+                staged: staged.to_path_buf(),
+                cleanup,
+            },
+        ),
+        Ok(()) | Err(_) => error,
+    }
+}
+
+/// A publication failure whose staging file could not be removed afterwards.
+#[derive(Debug)]
+struct StagingCleanupFailed {
+    primary: io::Error,
+    staged: PathBuf,
+    cleanup: io::Error,
+}
+
+impl fmt::Display for StagingCleanupFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}; staged file {} was not removed: {}",
+            self.primary,
+            self.staged.display(),
+            self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for StagingCleanupFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
     }
 }
 
@@ -574,8 +615,7 @@ fn write_atomically_detailed(
     })();
     if let Err(err) = staged {
         drop(temp_file);
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(err.into());
+        return Err(discard_staged(err, &temp_path).into());
     }
     drop(temp_file);
 
@@ -914,6 +954,43 @@ mod replace_failure_tests {
         assert!(!staged.exists());
         assert_eq!(error.raw_os_error(), Some(1175));
         let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+    }
+
+    #[test]
+    fn staging_cleanup_failures_extend_the_primary_error_and_keep_its_kind() {
+        let staged = staged_file("cleanup");
+        let directory = staged.parent().unwrap().to_path_buf();
+        // A directory cannot be removed as a file on any supported platform.
+        let error = ReplaceFailure::unchanged(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "replace denied",
+        ))
+        .finish(&directory);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(
+            message.starts_with("replace denied; staged file "),
+            "{message}"
+        );
+        assert!(
+            message.contains(&directory.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains(" was not removed: "), "{message}");
+        let inner = error
+            .get_ref()
+            .expect("cleanup context wraps the primary error");
+        assert_eq!(inner.source().unwrap().to_string(), "replace denied");
+        assert!(directory.is_dir());
+
+        // Removed and already-absent staging files leave the primary error untouched.
+        for _ in 0..2 {
+            let error =
+                ReplaceFailure::unchanged(io::Error::from_raw_os_error(1175)).finish(&staged);
+            assert_eq!(error.raw_os_error(), Some(1175));
+            assert!(!staged.exists());
+        }
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

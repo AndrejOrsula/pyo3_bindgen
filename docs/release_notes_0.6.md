@@ -10,7 +10,7 @@ path retains the generator's ordinary PyO3 build/link requirements.
 ## Compatibility
 
 - Generated bindings target the PyO3 `0.29` API and the workspace pins
-  `pyo3 = 0.29.2`.
+  `pyo3 = 0.29.3`.
 - All workspace crates use Rust edition 2024. The Rust MSRV is 1.85 (raised from
   1.83); CI also checks stable and beta.
 - The live-introspection surface targets CPython 3.8 through 3.14; Linux CI
@@ -88,7 +88,7 @@ declaring traits; generic calls with colliding trait methods may require UFCS.
 External IR always uses the deduplicated hierarchy.
 
 Fixed tuple annotations with more than 12 elements now use checked Python tuple
-handles because PyO3 0.29.2 has no native tuple conversion for that arity. Arity
+handles because PyO3 0.29.3 has no native tuple conversion for that arity. Arity
 2–12 remains native; empty, singleton, and variadic tuples keep their existing
 handle mapping. Oversized tuple elements and lengths are opaque to the generated
 signature. Inspect the handle explicitly when an application needs those checks.

@@ -5,6 +5,7 @@ use crate::{
     runtime_sentinels::{self, StdlibModule},
 };
 use pyo3::prelude::*;
+use std::collections::HashSet;
 
 // `Type::from_str` has a large match frame; keep this below the point where Rust's
 // smaller test/worker thread stacks overflow before the guard can report an error.
@@ -728,7 +729,13 @@ impl Type {
     }
 
     fn union_from(inner_types: Vec<Self>) -> Self {
-        fn push_normalized(inner: Type, distinct: &mut Vec<Type>) {
+        /// Distinct members in first-seen order; the set only answers membership.
+        #[derive(Default)]
+        struct Distinct {
+            members: Vec<Type>,
+            seen: HashSet<Type>,
+        }
+        fn push_normalized(inner: Type, distinct: &mut Distinct) {
             match inner {
                 Type::Union(members) => {
                     for member in members {
@@ -739,15 +746,21 @@ impl Type {
                     push_normalized(*inner, distinct);
                     push_normalized(Type::PyNone, distinct);
                 }
-                inner if !distinct.contains(&inner) => distinct.push(inner),
-                _ => {}
+                inner => {
+                    #[cfg(test)]
+                    tests::UNION_PROBES.with(|probes| probes.set(probes.get() + 1));
+                    if distinct.seen.insert(inner.clone()) {
+                        distinct.members.push(inner);
+                    }
+                }
             }
         }
 
-        let mut distinct = Vec::with_capacity(inner_types.len());
+        let mut distinct = Distinct::default();
         for inner in inner_types {
             push_normalized(inner, &mut distinct);
         }
+        let mut distinct = distinct.members;
         match distinct.len() {
             0 => Self::Unknown,
             1 => distinct.pop().expect("union length was checked"),
@@ -1422,6 +1435,40 @@ fn split_nonempty_top_level(
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    thread_local! {
+        pub(super) static UNION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn union_members_dedupe_by_one_set_probe_in_first_seen_order() {
+        let counts = [128, 256].map(|count| {
+            let members: Vec<Type> = (0..count)
+                .map(|index| Type::Other(format!("pkg.T{index}")))
+                .collect();
+            // The former normalization compared each member with every earlier distinct one.
+            let scanned = count * (count - 1) / 2;
+            UNION_PROBES.with(|probes| probes.set(0));
+            assert_eq!(Type::union_from(members.clone()), Type::Union(members));
+            (scanned, UNION_PROBES.with(std::cell::Cell::get))
+        });
+        assert_eq!(counts, [(8_128, 128), (32_640, 256)]);
+
+        let other = |name: &str| Type::Other(name.to_owned());
+        assert_eq!(
+            Type::union_from(vec![
+                other("b"),
+                Type::Optional(Box::new(other("a"))),
+                Type::Union(vec![other("b"), Type::PyNone, other("c")]),
+                other("a"),
+            ]),
+            Type::Union(vec![other("b"), other("a"), Type::PyNone, other("c")])
+        );
+        assert_eq!(
+            Type::union_from(vec![Type::PyNone, other("a"), Type::PyNone]),
+            Type::Optional(Box::new(other("a")))
+        );
+    }
 
     #[test]
     fn parse_facts_record_only_branches_the_parser_visits() {

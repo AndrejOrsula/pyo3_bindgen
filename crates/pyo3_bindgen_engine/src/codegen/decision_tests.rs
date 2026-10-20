@@ -133,7 +133,7 @@ pub(super) fn assert_emitted_positions(emitted: &EmittedBindings) {
                     let owner = item.self_ty.to_token_stream().to_string();
                     let scope = item.trait_.as_ref().map_or_else(
                         || format!("inherent:{owner}"),
-                        |(_, path, _)| format!("impl:{owner}:{}", path.to_token_stream()),
+                        |(path, _)| format!("impl:{owner}:{}", path.to_token_stream()),
                     );
                     for member in &item.items {
                         if let syn::ImplItem::Fn(member) = member {

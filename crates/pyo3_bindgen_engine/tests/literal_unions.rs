@@ -574,7 +574,7 @@ fn assert_runtime_consumer(source: &str, edition: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"literal_unions_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"literal_unions_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.3\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .unwrap();

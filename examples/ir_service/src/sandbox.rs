@@ -14,7 +14,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 128 * 1024;
 const JOB_TIMEOUT: Duration = Duration::from_secs(10);
@@ -220,7 +219,7 @@ impl Backend {
         if self.poisoned.is_cancelled() {
             return Err(BackendError::Unavailable);
         }
-        if input.len() > MAX_INPUT_BYTES {
+        if input.len() > crate::limits::MAX_REQUEST_BYTES {
             return Err(BackendError::InputTooLarge);
         }
 

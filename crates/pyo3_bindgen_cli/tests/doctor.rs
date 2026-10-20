@@ -121,7 +121,7 @@ fn default_doctor_reports_linked_facts_without_starting_python() {
         document["build"]["generator_version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(document["build"]["pyo3_version"], "0.29.2");
+    assert_eq!(document["build"]["pyo3_version"], "0.29.3");
     assert!(
         document["diagnostics"]
             .as_array()

@@ -23,7 +23,7 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
     let same_identity: pyo3_bindgen_engine::environment::BuildInfo = info.clone();
     assert_eq!(info, same_identity);
     assert_eq!(info.generator_version(), env!("CARGO_PKG_VERSION"));
-    assert_eq!(info.pyo3_version(), Some("0.29.2"));
+    assert_eq!(info.pyo3_version(), Some("0.29.3"));
     assert_ne!((info.host()).len(), 0);
     assert_ne!((info.target()).len(), 0);
     assert!(info.rustc_version().unwrap().starts_with("rustc "));

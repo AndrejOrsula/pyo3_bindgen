@@ -211,6 +211,7 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
     assert!(workflow.contains("Enforce public main Pages source"));
     assert!(workflow.contains("Enforce public main Pages deployment"));
     assert!(workflow.contains("github-pages"));
+    assert!(workflow.contains("actions: read"));
     assert!(workflow.contains("pages: write"));
     assert!(workflow.contains("id-token: write"));
 }
@@ -643,7 +644,7 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
         .expect("IR service workflow should exist");
     let portable = workflow_job(&workflow, "portable");
     let setup_node = portable
-        .find("uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020")
+        .find("uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1")
         .expect("portable lane should set up the pinned Node action");
     let syntax_check = portable
         .find("run: node --check examples/ir_service/site/app.js")

@@ -16,8 +16,12 @@ use crate::{
         GenerationReport, ModuleReport, OutputMetadata, PythonMetadata,
     },
     resource::{BudgetTracker, ResourceKind, ResourcePhase},
-    syntax::{GenerationState, GenerationStats},
+    syntax::{
+        GenerationState, GenerationStats,
+        common::function_definition::{EmittedSignature, ModuleSignatures},
+    },
 };
+use std::collections::BTreeMap;
 
 pub(crate) mod selected;
 
@@ -49,7 +53,7 @@ pub(crate) struct EmittedBindings {
 /// Observations from exactly one successfully emitted candidate.
 pub(crate) struct EmissionDecisions {
     pub(crate) annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
-    pub(crate) modules: Vec<crate::syntax::common::function_definition::ModuleSignatures>,
+    pub(crate) modules: Vec<ModuleSignatures>,
     /// Source-derived overload declarations with locations from this emitted candidate.
     pub(crate) overloads: Option<Vec<OverloadAnalysisGroup>>,
     /// Async adapter decisions: `None` means disabled, `Some([])` means enabled.
@@ -160,14 +164,9 @@ impl EmittedBindings {
 pub(crate) struct EmissionPolicy {
     generation_options: crate::GenerationOptions,
     overload_groups: Option<std::sync::Arc<crate::overload::OverloadEmissionMap>>,
-    enum_values: Option<
-        std::sync::Arc<std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
-    >,
-    enum_value_observations: Option<
-        std::sync::Arc<
-            std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
-        >,
-    >,
+    enum_values: Option<std::sync::Arc<BTreeMap<String, crate::enum_metadata::EnumValueEntry>>>,
+    enum_value_observations:
+        Option<std::sync::Arc<BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>>,
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
@@ -248,11 +247,8 @@ impl EmissionPolicy {
 
     pub(crate) fn with_enum_values(
         mut self,
-        entries: std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        observations: std::collections::BTreeMap<
-            String,
-            crate::live_enum_values::LiveEnumValuesResult,
-        >,
+        entries: BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        observations: BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
     ) -> Self {
         self.enum_values = Some(std::sync::Arc::new(entries));
         self.enum_value_observations = Some(std::sync::Arc::new(observations));
@@ -261,14 +257,13 @@ impl EmissionPolicy {
 
     pub(crate) fn enum_values(
         &self,
-    ) -> Option<&std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>> {
+    ) -> Option<&BTreeMap<String, crate::enum_metadata::EnumValueEntry>> {
         self.enum_values.as_deref()
     }
 
     pub(crate) fn enum_value_observations(
         &self,
-    ) -> Option<&std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>
-    {
+    ) -> Option<&BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>> {
         self.enum_value_observations.as_deref()
     }
 
@@ -525,12 +520,49 @@ fn emit_plan_with_selection(
     })
 }
 
+/// One emitted overload signature and the Rust module that contains it.
+type EmittedOverload<'a> = (&'a ModuleSignatures, &'a EmittedSignature);
+
+/// Emitted overload signatures by source path and ordinal, each in module traversal order.
+struct OverloadSignatures<'a>(BTreeMap<String, BTreeMap<usize, Vec<EmittedOverload<'a>>>>);
+
+impl<'a> OverloadSignatures<'a> {
+    fn new(modules: &'a [ModuleSignatures]) -> Self {
+        let mut index = BTreeMap::<String, BTreeMap<_, Vec<_>>>::new();
+        for module in modules {
+            for emitted in &module.signatures {
+                #[cfg(test)]
+                tests::count_overload_probe();
+                if let Some(ordinal) = emitted.signature.signature_ordinal {
+                    index
+                        .entry(emitted.signature.member.to_py())
+                        .or_default()
+                        .entry(ordinal)
+                        .or_default()
+                        .push((module, emitted));
+                }
+            }
+        }
+        Self(index)
+    }
+
+    fn get(&self, path: &str, ordinal: usize) -> &[EmittedOverload<'a>] {
+        #[cfg(test)]
+        tests::count_overload_probe();
+        self.0
+            .get(path)
+            .and_then(|ordinals| ordinals.get(&ordinal))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 fn overload_analysis_decisions(
-    modules: &[crate::syntax::common::function_definition::ModuleSignatures],
+    modules: &[ModuleSignatures],
     facts: &crate::annotation::AnnotationFacts,
 ) -> Vec<OverloadAnalysisGroup> {
     use crate::analysis::RustScope;
 
+    let emitted_overloads = OverloadSignatures::new(modules);
     let mut groups = Vec::new();
     for group in facts.overload_emission_groups() {
         let symbol_kind = match &group.kind {
@@ -541,45 +573,38 @@ fn overload_analysis_decisions(
         let mut signatures = Vec::new();
         for overload in &group.signatures {
             let mut locations = Vec::new();
-            for module in modules {
-                for emitted in &module.signatures {
-                    if emitted.signature.member.to_py() != group.path
-                        || emitted.signature.signature_ordinal != Some(overload.ordinal)
-                    {
-                        continue;
-                    }
-                    for location in &emitted.locations {
-                        let scope = match location {
-                            crate::syntax::common::function_definition::MemberLocation::Module => {
-                                RustScope::Module
-                            }
-                            crate::syntax::common::function_definition::MemberLocation::Inherent {
-                                class,
-                                delegate,
-                            } => RustScope::Inherent {
-                                class: class.to_string(),
-                                delegate: delegate.as_ref().map(ToString::to_string),
-                            },
-                            crate::syntax::common::function_definition::MemberLocation::Trait(
-                                name,
-                            ) => RustScope::Trait {
-                                name: name.to_string(),
-                            },
-                            crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
-                                class,
-                                trait_ident,
-                            } => RustScope::TraitImplementation {
-                                class: class.to_string(),
-                                trait_name: trait_ident.to_string(),
-                            },
-                        };
-                        locations.push(OverloadAnalysisLocation {
-                            bound_symbol: emitted.bound_member.to_py(),
-                            rust_module: module.module.to_py(),
-                            scope,
-                            member: emitted.signature.ident.to_string(),
-                        });
-                    }
+            for &(module, emitted) in emitted_overloads.get(&group.path, overload.ordinal) {
+                for location in &emitted.locations {
+                    let scope = match location {
+                        crate::syntax::common::function_definition::MemberLocation::Module => {
+                            RustScope::Module
+                        }
+                        crate::syntax::common::function_definition::MemberLocation::Inherent {
+                            class,
+                            delegate,
+                        } => RustScope::Inherent {
+                            class: class.to_string(),
+                            delegate: delegate.as_ref().map(ToString::to_string),
+                        },
+                        crate::syntax::common::function_definition::MemberLocation::Trait(
+                            name,
+                        ) => RustScope::Trait {
+                            name: name.to_string(),
+                        },
+                        crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
+                            class,
+                            trait_ident,
+                        } => RustScope::TraitImplementation {
+                            class: class.to_string(),
+                            trait_name: trait_ident.to_string(),
+                        },
+                    };
+                    locations.push(OverloadAnalysisLocation {
+                        bound_symbol: emitted.bound_member.to_py(),
+                        rust_module: module.module.to_py(),
+                        scope,
+                        member: emitted.signature.ident.to_string(),
+                    });
                 }
             }
             locations.sort();
@@ -1061,5 +1086,104 @@ mod tests {
                 "emission must not import host modules, but imported {calls:?}"
             );
         });
+    }
+
+    thread_local! {
+        static OVERLOAD_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count_overload_probe() {
+        OVERLOAD_PROBES.with(|probes| probes.set(probes.get() + 1));
+    }
+
+    fn overload_signature(member: &str, ordinal: Option<usize>) -> EmittedSignature {
+        use crate::{
+            annotation::CallableKind,
+            syntax::common::function_definition::{MemberKind, Signature, SignatureResult},
+        };
+
+        EmittedSignature::module(std::rc::Rc::new(Signature {
+            member: Path::from_py(member),
+            kind: MemberKind::Callable(CallableKind::Function),
+            ident: quote::format_ident!("value"),
+            receiver: false,
+            signature_ordinal: ordinal,
+            parameters: Vec::new(),
+            result: SignatureResult::Constructor,
+            call_builder: None,
+        }))
+    }
+
+    #[test]
+    fn overload_locations_are_looked_up_by_path_and_ordinal_instead_of_scanned() {
+        let counts = [64, 128].map(|count| {
+            let modules = ["pkg", "pkg.alias"].map(|module| ModuleSignatures {
+                module: Path::from_py(module),
+                signatures: (0..count)
+                    .flat_map(|index| {
+                        [1, 2].map(|ordinal| {
+                            overload_signature(&format!("pkg.f{index}"), Some(ordinal))
+                        })
+                    })
+                    .collect(),
+                builders: Vec::new(),
+                exports: Vec::new(),
+                type_aliases: Vec::new(),
+            });
+            let lookups: Vec<(String, usize)> = (0..count)
+                .flat_map(|index| [1, 2].map(|ordinal| (format!("pkg.f{index}"), ordinal)))
+                .collect();
+            let mut comparisons = 0_u64;
+            let scanned: Vec<Vec<String>> = lookups
+                .iter()
+                .map(|(path, ordinal)| {
+                    let mut found = Vec::new();
+                    for module in &modules {
+                        for emitted in &module.signatures {
+                            comparisons += 1;
+                            if emitted.signature.member.to_py() == *path
+                                && emitted.signature.signature_ordinal == Some(*ordinal)
+                            {
+                                found.push(module.module.to_py());
+                            }
+                        }
+                    }
+                    found
+                })
+                .collect();
+            OVERLOAD_PROBES.with(|probes| probes.set(0));
+            let index = OverloadSignatures::new(&modules);
+            let indexed: Vec<Vec<String>> = lookups
+                .iter()
+                .map(|(path, ordinal)| {
+                    index
+                        .get(path, *ordinal)
+                        .iter()
+                        .map(|(module, _)| module.module.to_py())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(indexed, scanned);
+            assert!(indexed.iter().all(|found| found == &["pkg", "pkg.alias"]));
+            (comparisons, OVERLOAD_PROBES.with(std::cell::Cell::get))
+        });
+        // The scan compares every lookup with every signature; the index inserts each
+        // signature once and probes once per lookup.
+        assert_eq!(counts, [(8 * 64 * 64, 6 * 64), (8 * 128 * 128, 6 * 128)]);
+
+        let modules = [ModuleSignatures {
+            module: Path::from_py("pkg"),
+            signatures: vec![
+                overload_signature("pkg.f", None),
+                overload_signature("pkg.f", Some(1)),
+            ],
+            builders: Vec::new(),
+            exports: Vec::new(),
+            type_aliases: Vec::new(),
+        }];
+        let index = OverloadSignatures::new(&modules);
+        assert_eq!(index.get("pkg.f", 1).len(), 1);
+        assert!(index.get("pkg.f", 2).is_empty());
+        assert!(index.get("pkg.g", 1).is_empty());
     }
 }

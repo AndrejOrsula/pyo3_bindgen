@@ -8,6 +8,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "../src/limits.rs"]
+mod limits;
 #[path = "../src/sandbox.rs"]
 mod sandbox;
 

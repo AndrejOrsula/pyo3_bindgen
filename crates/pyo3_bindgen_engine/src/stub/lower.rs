@@ -131,6 +131,8 @@ pub(super) fn lower_all(
             alias_expansion: &mut alias_expansion,
             top_overloads: BTreeMap::new(),
             class_facts: &mut class_facts,
+            class_slots: BTreeMap::new(),
+            function_slots: BTreeMap::new(),
         };
         context.module.docstring = context.docstring(root);
         context.lower_suite(root, None, &mut exported)?;
@@ -994,6 +996,26 @@ fn append_inherited_type_name(
     }
 }
 
+/// Places a declaration, keeping the first slot of a repeated name and replacing its value
+/// with the later declaration. Returns whether an earlier declaration was replaced.
+fn retain_later<T>(
+    items: &mut Vec<T>,
+    slots: &mut BTreeMap<String, usize>,
+    name: String,
+    item: T,
+) -> bool {
+    #[cfg(test)]
+    tests::NAME_PROBES.with(|probes| probes.set(probes.get() + 1));
+    if let Some(&index) = slots.get(&name) {
+        items[index] = item;
+        true
+    } else {
+        slots.insert(name, items.len());
+        items.push(item);
+        false
+    }
+}
+
 struct ModuleContext<'a> {
     module: &'a mut ModuleIr,
     module_name: &'a str,
@@ -1009,6 +1031,10 @@ struct ModuleContext<'a> {
     alias_expansion: &'a mut AliasExpansionBudget,
     top_overloads: BTreeMap<String, Vec<FunctionIr>>,
     class_facts: &'a mut BTreeMap<String, ClassFacts>,
+    /// Slot of each name in `module.classes`, for [`retain_later`].
+    class_slots: BTreeMap<String, usize>,
+    /// Slot of each name in `module.functions`, for [`retain_later`].
+    function_slots: BTreeMap<String, usize>,
 }
 
 #[derive(Default, Clone)]
@@ -1199,6 +1225,7 @@ impl ModuleContext<'_> {
         let body = syntax::field(declaration, "body");
         let mut properties = BTreeMap::<String, PropertyIr>::new();
         let mut methods = Vec::<FunctionIr>::new();
+        let mut method_slots = BTreeMap::<String, usize>::new();
         let mut overload_groups = BTreeMap::<String, Vec<FunctionIr>>::new();
         let mut noncallable_members = BTreeSet::<String>::new();
         let mut declared_members = BTreeSet::<String>::new();
@@ -1270,18 +1297,17 @@ impl ModuleContext<'_> {
                             Some(&path),
                             decorators.method_kind(function, self.source),
                         ) {
-                            if let Some(index) = methods
-                                .iter()
-                                .position(|previous| previous.name == method.name)
-                            {
+                            if retain_later(
+                                &mut methods,
+                                &mut method_slots,
+                                method.name.clone(),
+                                method,
+                            ) {
                                 self.unsupported(
                                     item,
                                     "duplicate_declaration",
                                     "duplicate method declaration is not marked as an overload; the later declaration was retained",
                                 );
-                                methods[index] = method;
-                            } else {
-                                methods.push(method);
                             }
                         }
                     }
@@ -1480,20 +1506,17 @@ impl ModuleContext<'_> {
                 self.aliases.remove(&name);
             }
         }
-        if let Some(index) = self
-            .module
-            .classes
-            .iter()
-            .position(|previous| previous.name == class_ir.name)
-        {
+        if retain_later(
+            &mut self.module.classes,
+            &mut self.class_slots,
+            class_ir.name.clone(),
+            class_ir,
+        ) {
             self.unsupported(
                 wrapper,
                 "duplicate_declaration",
                 "duplicate class declaration; the later declaration was retained",
             );
-            self.module.classes[index] = class_ir;
-        } else {
-            self.module.classes.push(class_ir);
         }
     }
 
@@ -1535,20 +1558,17 @@ impl ModuleContext<'_> {
                     "orphan_method",
                     "method declaration has no class owner",
                 );
-            } else if let Some(index) = self
-                .module
-                .functions
-                .iter()
-                .position(|previous| previous.name == ir.name)
-            {
+            } else if retain_later(
+                &mut self.module.functions,
+                &mut self.function_slots,
+                ir.name.clone(),
+                ir,
+            ) {
                 self.unsupported(
                     wrapper,
                     "duplicate_declaration",
                     "duplicate function declaration is not marked as an overload; the later declaration was retained",
                 );
-                self.module.functions[index] = ir;
-            } else {
-                self.module.functions.push(ir);
             }
         }
     }
@@ -3184,4 +3204,73 @@ fn parse_string_value(node: Node<'_>, source: &str) -> Option<String> {
     matches!(node.kind(), "string" | "concatenated_string")
         .then(|| syntax::decode_annotation_checked(node, source))
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retain_later;
+    use std::{cell::Cell, collections::BTreeMap};
+
+    thread_local! {
+        pub(super) static NAME_PROBES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The former placement: each declaration scanned every earlier retained name.
+    fn scanned(names: &[String]) -> (Vec<(String, usize)>, u64) {
+        let mut items = Vec::<(String, usize)>::new();
+        let mut comparisons = 0;
+        for (order, name) in names.iter().enumerate() {
+            let position = items.iter().position(|(previous, _)| {
+                comparisons += 1;
+                previous == name
+            });
+            match position {
+                Some(index) => items[index] = (name.clone(), order),
+                None => items.push((name.clone(), order)),
+            }
+        }
+        (items, comparisons)
+    }
+
+    fn indexed(names: &[String]) -> (Vec<(String, usize)>, Vec<bool>, u64) {
+        let mut items = Vec::new();
+        let mut slots = BTreeMap::new();
+        NAME_PROBES.with(|probes| probes.set(0));
+        let replaced = names
+            .iter()
+            .enumerate()
+            .map(|(order, name)| {
+                retain_later(&mut items, &mut slots, name.clone(), (name.clone(), order))
+            })
+            .collect();
+        (items, replaced, NAME_PROBES.with(Cell::get))
+    }
+
+    #[test]
+    fn declarations_are_placed_by_one_name_probe_with_first_slot_last_value() {
+        let counts = [2_048, 4_096].map(|count| {
+            let names: Vec<String> = (0..count).map(|index| format!("name{index}")).collect();
+            let (items, comparisons) = scanned(&names);
+            let (indexed_items, replaced, probes) = indexed(&names);
+            assert_eq!(indexed_items, items);
+            assert!(replaced.iter().all(|replaced| !replaced));
+            (comparisons, probes)
+        });
+        // Distinct names cost the scan `n * (n - 1) / 2` comparisons and the index `n` probes.
+        assert_eq!(counts, [(2_096_128, 2_048), (8_386_560, 4_096)]);
+
+        let names = ["b", "a", "b", "c", "a", "b"].map(String::from);
+        let (items, replaced, probes) = indexed(&names);
+        assert_eq!(items, scanned(&names).0);
+        assert_eq!(
+            items,
+            [
+                ("b".to_owned(), 5),
+                ("a".to_owned(), 4),
+                ("c".to_owned(), 3)
+            ]
+        );
+        assert_eq!(replaced, [false, false, true, false, true, true]);
+        assert_eq!(probes, 6);
+    }
 }

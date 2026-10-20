@@ -866,7 +866,7 @@ fn run_compile_consumer(generated: &str, edition: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"nested_parity_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"nested_parity_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.3\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .expect("write parity consumer manifest");
@@ -906,7 +906,7 @@ fn run_selected_property_consumer(generated: &str) {
     fs::create_dir(root.join("src")).expect("create selected consumer source directory");
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"selected_nested_property_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\npyo3 = { version = \"=0.29.2\", features = [\"auto-initialize\"] }\n",
+        "[package]\nname = \"selected_nested_property_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\npyo3 = { version = \"=0.29.3\", features = [\"auto-initialize\"] }\n",
     )
     .expect("write selected consumer manifest");
     fs::write(
@@ -1023,7 +1023,7 @@ fn run_runtime_consumer(generated: &str, edition: &str, deduplicated: bool) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"nested_classes_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.2\", features = [\"auto-initialize\"] }}\n"
+            "[package]\nname = \"nested_classes_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.3\", features = [\"auto-initialize\"] }}\n"
         ),
     )
     .expect("write consumer manifest");

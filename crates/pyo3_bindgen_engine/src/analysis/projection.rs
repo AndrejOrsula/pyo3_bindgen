@@ -22,7 +22,7 @@ use crate::{
         into_rs::{LoweredType, Mapping, Resolution},
     },
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Bound};
 
 impl GenerationAnalysis {
     pub(crate) fn from_selected(
@@ -621,34 +621,36 @@ impl Builder<'_> {
                             ordinal: parameter.parameter_ordinal,
                         },
                     };
-                    let identity_matches = |identity: &PositionIdentity| {
-                        identity.symbol == task.source
-                            && identity.symbol_kind == task.symbol_kind
-                            && identity.kind == kind
-                            && identity.signature_ordinal.is_none()
+                    // Uncorrelated helper parameters own exactly this identity; correlated
+                    // overload positions for the same slot follow it in key order.
+                    let identity = PositionIdentity {
+                        symbol: task.source.clone(),
+                        symbol_kind: task.symbol_kind,
+                        kind,
+                        signature_ordinal: None,
                     };
-                    let match_count = self
+                    let in_context = |mapping: &PositionMapping| {
+                        mapping.bound_symbol == helper.bound_symbol
+                            && mapping.rust_module == helper.rust_module
+                    };
+                    #[cfg(test)]
+                    async_task_tests::count_position_probe();
+                    if !self
                         .positions
-                        .iter()
-                        .filter(|(identity, mappings)| {
-                            identity_matches(identity)
-                                && mappings.iter().any(|mapping| {
-                                    mapping.bound_symbol == helper.bound_symbol
-                                        && mapping.rust_module == helper.rust_module
-                                })
-                        })
-                        .count();
-                    if match_count != 1 {
-                        let has_only_correlated_overload_positions = match_count == 0
-                            && self.positions.iter().any(|(identity, mappings)| {
-                                identity.symbol == task.source
-                                    && identity.symbol_kind == task.symbol_kind
-                                    && identity.kind == kind
-                                    && identity.signature_ordinal.is_some()
-                                    && mappings.iter().any(|mapping| {
-                                        mapping.bound_symbol == helper.bound_symbol
-                                            && mapping.rust_module == helper.rust_module
-                                    })
+                        .get(&identity)
+                        .is_some_and(|mappings| mappings.iter().any(in_context))
+                    {
+                        let last_overload = PositionIdentity {
+                            signature_ordinal: Some(usize::MAX),
+                            ..identity.clone()
+                        };
+                        let has_only_correlated_overload_positions = self
+                            .positions
+                            .range((Bound::Excluded(&identity), Bound::Included(&last_overload)))
+                            .any(|(_, mappings)| {
+                                #[cfg(test)]
+                                async_task_tests::count_position_probe();
+                                mappings.iter().any(in_context)
                             });
                         if has_only_correlated_overload_positions {
                             // Async facts carry no overload ordinal. Leave the helper's
@@ -658,18 +660,12 @@ impl Builder<'_> {
                         return Err(invariant("async helper parameter association"));
                     }
                     self.meter.add()?; // actual helper parameter location
-                    let mappings = self
+                    let mapping = self
                         .positions
+                        .get_mut(&identity)
+                        .ok_or_else(|| invariant("async helper parameter position"))?
                         .iter_mut()
-                        .find(|(identity, _)| identity_matches(identity))
-                        .map(|(_, mappings)| mappings)
-                        .ok_or_else(|| invariant("async helper parameter position"))?;
-                    let mapping = mappings
-                        .iter_mut()
-                        .find(|mapping| {
-                            mapping.bound_symbol == helper.bound_symbol
-                                && mapping.rust_module == helper.rust_module
-                        })
+                        .find(|mapping| in_context(mapping))
                         .ok_or_else(|| invariant("async helper parameter context"))?;
                     if mapping.emitted_type != parameter.lowered_type.tokens.to_string()
                         || mapping.owned_type != parameter.lowered_type.decision.owned.to_string()
@@ -1067,6 +1063,14 @@ mod overload_tests {
 #[cfg(test)]
 mod async_task_tests {
     use super::*;
+
+    thread_local! {
+        static POSITION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count_position_probe() {
+        POSITION_PROBES.with(|probes| probes.set(probes.get() + 1));
+    }
     use crate::{
         GenerationBudget,
         annotation::{AnnotationForm, AnnotationOutcome, ParseFacts},
@@ -1394,6 +1398,90 @@ mod async_task_tests {
             kind: PositionKind::AwaitedReturn,
             signature_ordinal: None,
         }));
+    }
+
+    #[test]
+    fn helper_parameters_resolve_their_position_by_key_not_by_scanning() {
+        let mut counts = Vec::new();
+        for count in [64_usize, 128] {
+            let budget = BudgetTracker::new(GenerationBudget::default());
+            let facts = AnnotationFacts::default();
+            let mut builder = Builder {
+                facts: &facts,
+                declared_source: true,
+                meter: Meter {
+                    budget: &budget,
+                    nodes: 0,
+                },
+                positions: BTreeMap::new(),
+                exports: Vec::new(),
+                selection: SymbolSelection::new(None, &budget).unwrap(),
+            };
+            let annotation = AnnotationObservation::Absent;
+            let parameter_type = Type::PyInt.into_rs_owned_observed(&LocalTypes::default());
+            for ordinal in 0..count {
+                for symbol in ["pkg.call".to_owned(), format!("pkg.other{ordinal}")] {
+                    let (mut identity, mapping) = mapping(
+                        "pkg.call",
+                        "pkg",
+                        "call",
+                        PositionKind::Parameter { ordinal },
+                        &annotation,
+                        &parameter_type,
+                    );
+                    identity.symbol = symbol;
+                    builder.insert(identity, mapping).unwrap();
+                }
+            }
+            // The replaced association filtered every position, including the awaited
+            // result inserted first, once per helper parameter.
+            let scanned_visits = count * (builder.positions.len() + 1);
+            let awaited_type = Type::PyString;
+            let task = AsyncTaskAnalysisDecision {
+                source: "pkg.call".to_owned(),
+                symbol_kind: SymbolKind::Function,
+                bound_symbol: "pkg.call".to_owned(),
+                declaring_member: Some("pkg.call".to_owned()),
+                rust_module: "pkg".to_owned(),
+                awaited_type: awaited_type.clone(),
+                annotation: AnnotationObservation::Absent,
+                lowered_type: awaited_type.into_rs_owned_observed(&LocalTypes::default()),
+                helper_locations: vec![AsyncTaskAnalysisLocation {
+                    bound_symbol: "pkg.call".to_owned(),
+                    rust_module: "pkg".to_owned(),
+                    helper_member: "call_task".to_owned(),
+                    location: MemberLocation::Module,
+                    parameters: (0..count)
+                        .map(|ordinal| AsyncTaskAnalysisParameter {
+                            source_ordinal: Some(ordinal),
+                            parameter_ordinal: ordinal,
+                            helper_ident: format!("value{ordinal}"),
+                            lowered_type: parameter_type.clone(),
+                        })
+                        .collect(),
+                }],
+            };
+            POSITION_PROBES.with(|probes| probes.set(0));
+            builder.async_tasks(&[task]).unwrap();
+            for ordinal in 0..count {
+                let locations = &builder.positions[&PositionIdentity {
+                    symbol: "pkg.call".to_owned(),
+                    symbol_kind: SymbolKind::Function,
+                    kind: PositionKind::Parameter { ordinal },
+                    signature_ordinal: None,
+                }][0]
+                    .locations;
+                assert_eq!(locations.len(), 2);
+                assert!(
+                    locations
+                        .iter()
+                        .any(|location| location.parameter.as_deref()
+                            == Some(format!("value{ordinal}").as_str()))
+                );
+            }
+            counts.push((scanned_visits, POSITION_PROBES.with(std::cell::Cell::get)));
+        }
+        assert_eq!(counts, [(64 * 129, 64), (128 * 257, 128)]);
     }
 }
 
