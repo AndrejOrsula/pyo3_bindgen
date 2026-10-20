@@ -218,26 +218,23 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
     let crate_dir = crate_guard.path().to_owned();
     fs::create_dir_all(crate_dir.join("src")).unwrap();
 
-    // Minimal consumer manifest. The pyo3 requirement is taken from the workspace pin that
-    // `build.rs` exposes (never hardcoded) so the consumer can never drift to a different
-    // pyo3 than the one the emitted code targets; the feature set matches for the same
-    // reason, and so the shared target directory is reused across every batch.
+    // Every batch copies one committed manifest and lockfile, so `--locked` resolves the
+    // same registry packages as the workspace lock (the release-configuration tests keep
+    // them in step). The pyo3 pin must equal the one `build.rs` exposes, so the consumer can
+    // never drift from the pyo3 the emitted code targets; one package name and feature set
+    // also let every batch reuse the shared target directory.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/compile_sweep_consumer");
+    let manifest = fs::read_to_string(fixture.join("Cargo.toml.fixture")).unwrap();
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    fs::write(
-        crate_dir.join("Cargo.toml"),
-        format!(
-            r#"[package]
-name = "pyo3_bindgen_compile_sweep_{batch}"
-version = "0.0.0"
-edition = "2024"
-publish = false
-
-[workspace]
-
-[dependencies]
-pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py-clone"] }}
-"#
-        ),
+    assert!(
+        manifest.contains(&format!(r#"pyo3 = {{ version = "={pyo3_version}""#)),
+        "the compile-sweep fixture must pin the workspace PyO3 version {pyo3_version}"
+    );
+    fs::write(crate_dir.join("Cargo.toml"), manifest).unwrap();
+    fs::copy(
+        fixture.join("Cargo.lock.fixture"),
+        crate_dir.join("Cargo.lock"),
     )
     .unwrap();
 
@@ -258,6 +255,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
     command
         .arg("check")
         .arg("--quiet")
+        .arg("--locked")
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", sweep_target_dir());
     let output = match crate_guard.run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT) {

@@ -389,7 +389,11 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
     let manifest_pin = format!(r#"pyo3 = {{ version = "={pyo3_version}""#);
     let lock_pin = format!("name = \"pyo3\"\nversion = \"{pyo3_version}\"");
 
-    for fixture in ["num_complex_consumer", "numpy_consumer"] {
+    for fixture in [
+        "compile_sweep_consumer",
+        "num_complex_consumer",
+        "numpy_consumer",
+    ] {
         let fixture = root
             .join("crates/pyo3_bindgen_engine/tests/fixtures")
             .join(fixture);
@@ -423,6 +427,57 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
                 && source_text.contains(r#"version = "={pyo3_version}""#)
                 && !source_text.contains(&format!(r#"version = "{pyo3_version}""#)),
             "{source} temporary consumers must use the exact workspace PyO3 pin",
+        );
+    }
+}
+
+/// `(name, version) -> checksum` for every registry package in a Cargo lockfile.
+fn locked_registry_packages(lock: &str) -> std::collections::BTreeMap<(String, String), String> {
+    let field = |entry: &str, key: &str| {
+        entry.lines().find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|value| value.strip_prefix(" = \""))
+                .and_then(|value| value.strip_suffix('"'))
+                .map(str::to_owned)
+        })
+    };
+    lock.split("[[package]]")
+        .skip(1)
+        .filter_map(|entry| {
+            field(entry, "source").filter(|source| source.starts_with("registry+"))?;
+            Some((
+                (field(entry, "name")?, field(entry, "version")?),
+                field(entry, "checksum")?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn compile_sweep_fixture_lock_matches_the_workspace_lock() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let workspace_lock =
+        locked_registry_packages(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap());
+    let fixture_lock = locked_registry_packages(
+        &std::fs::read_to_string(root.join(
+            "crates/pyo3_bindgen_engine/tests/fixtures/compile_sweep_consumer/Cargo.lock.fixture",
+        ))
+        .expect("compile-sweep consumer lockfile should exist"),
+    );
+
+    assert!(
+        fixture_lock.contains_key(&("pyo3".to_owned(), workspace_pyo3_version(&root))),
+        "the compile-sweep lockfile should resolve the workspace PyO3 version"
+    );
+    for (package, checksum) in &fixture_lock {
+        assert_eq!(
+            workspace_lock.get(package),
+            Some(checksum),
+            "compile-sweep lockfile package {} {} must match the workspace lockfile",
+            package.0,
+            package.1,
         );
     }
 }
@@ -2065,13 +2120,13 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     assert!(
         rust_workflow.contains(
-            r#"pyo3 = { version = "%s", default-features = false, features = ["py-clone"] }"#
-        ) && rust_workflow.contains(r#""${pyo3_requirement}" > Cargo.toml"#),
-        "the compile-sweep warmup must preserve the exact workspace PyO3 requirement"
-    );
-    assert!(
-        !rust_workflow.contains(r#"pyo3 = { version = "=%s""#),
-        "the compile-sweep warmup must not prepend a second `=` to the workspace requirement"
+            r#"cp "${fixture}/Cargo.toml.fixture" "${RUNNER_TEMP}/sweep-warm/Cargo.toml""#
+        ) && rust_workflow.contains(
+            r#"cp "${fixture}/Cargo.lock.fixture" "${RUNNER_TEMP}/sweep-warm/Cargo.lock""#
+        ) && rust_workflow.contains(
+            r#"CARGO_TARGET_DIR="${PYO3_BINDGEN_SWEEP_TARGET_DIR}" cargo check --quiet --locked"#
+        ),
+        "the compile-sweep warmup must build the committed locked sweep consumer"
     );
     let windows_msrv_job = workflow_job(&rust_workflow, "windows-msrv-cross-check");
     let normalized_windows_msrv_job = normalize_whitespace(windows_msrv_job);

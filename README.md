@@ -716,8 +716,9 @@ pyo3_bindgen doctor --json --module-name math --timeout-seconds 10
 
 The optional probe reports actual implementation/version, executable, prefixes,
 `sys.path`, ordered module outcomes and captured stdout/stderr. It runs in a fresh
-process with a default 30-second deadline and observed 1 MiB limits per captured
-stream. These guards are not a sandbox or hard memory/disk/process-tree limits.
+process with a default 30-second deadline and retains at most 1 MiB per captured
+stream, in memory only. These guards are not a sandbox or hard
+memory/disk/process-tree limits.
 Ordinary bytecode-cache writes are disabled; trusted imports can have other effects.
 No packages are installed and no persistent environment repair is attempted.
 
@@ -816,11 +817,12 @@ application's `Cargo.lock`, and the producer's input/environment lock under vers
 control.
 
 For live build scripts, declare known Python source files and relevant environment
-variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, and `VIRTUAL_ENV` with
-the corresponding Cargo directives. Also track a producer-owned environment lock
-or input manifest and recreate that environment when it changes. Dynamic imports
-and installed-package changes are not universally discoverable from module names;
-the generator does not infer a complete Cargo dependency list or pin that environment.
+variables such as `PYO3_PYTHON`, `PYTHONPATH`, `PYTHONHOME`, `VIRTUAL_ENV`, and
+`CONDA_PREFIX` with the corresponding Cargo directives. Also track a producer-owned
+environment lock or input manifest and recreate that environment when it changes.
+Dynamic imports and installed-package changes are not universally discoverable from
+module names; the generator does not infer a complete Cargo dependency list or pin
+that environment.
 
 The built-in external-IR path does not initialize, attach to, or execute a Python interpreter. The
 generator itself still builds on PyO3 and may retain the platform's normal `libpython` link/load

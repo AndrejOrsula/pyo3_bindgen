@@ -11,8 +11,8 @@ pub(crate) use stub_metadata::StubMetadata;
 use crate::outcome::{OperationCode, OperationFailure};
 use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, publication};
 use serde::{
-    Deserialize,
-    de::{MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+    de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -157,7 +157,7 @@ fn decode_wire_document(
     ),
     ExternalIrInputError,
 > {
-    let document =
+    let mut document =
         serde_json::from_slice::<Value>(raw_bytes).map_err(ExternalIrInputError::Parse)?;
     let Some(object) = document.as_object() else {
         return decode_bare_schema(raw_bytes);
@@ -170,7 +170,8 @@ fn decode_wire_document(
 
     // A bare `SchemaIr` accepts and warns on arbitrary root fields when no root
     // `"schema"` wrapper is present.
-    let Some(schema) = object.get("schema") else {
+    let (Some(schema), Some(schema_raw)) = (object.get("schema"), raw_object.fields.get("schema"))
+    else {
         return decode_bare_schema(raw_bytes);
     };
     if raw_object.duplicates.contains("schema") {
@@ -190,8 +191,14 @@ fn decode_wire_document(
         });
     }
 
+    // `Value` keeps the last of repeated keys, so reject them before the schema is read.
+    reject_duplicate_keys(schema_raw.get().as_bytes(), "/schema")?;
     validate_current_schema(schema, "schema")?;
-    let schema = serde_json::from_value(schema.clone()).map_err(ExternalIrInputError::Parse)?;
+    let schema = document
+        .get_mut("schema")
+        .map(Value::take)
+        .expect("the envelope schema field was matched above");
+    let schema = serde_json::from_value(schema).map_err(ExternalIrInputError::Parse)?;
     let raw_extensions = raw_object.fields.get("extensions").map(Box::as_ref);
     let duplicate_extensions = raw_object.duplicates.contains("extensions");
     let duplicate_capture = raw_extensions.is_some_and(|extensions| {
@@ -218,7 +225,111 @@ fn decode_wire_document(
 }
 
 pub(super) fn has_duplicate_keys(raw: &RawValue) -> Result<bool, serde_json::Error> {
-    serde_json::from_str::<DuplicateKeyValue>(raw.get()).map(|value| value.duplicates)
+    first_duplicate_key(raw.get().as_bytes(), "").map(|pointer| pointer.is_some())
+}
+
+/// Fail as a parse error when any object in `raw_bytes` repeats a key.
+fn reject_duplicate_keys(raw_bytes: &[u8], base: &str) -> Result<(), ExternalIrInputError> {
+    match first_duplicate_key(raw_bytes, base).map_err(ExternalIrInputError::Parse)? {
+        Some(pointer) => Err(ExternalIrInputError::Parse(serde::de::Error::custom(
+            format_args!("duplicate object key at JSON pointer {pointer}"),
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Return the RFC 6901 pointer, prefixed by `base`, of the first repeated object key.
+///
+/// The scan checks syntax without building values, so it is independent of how
+/// `serde_json` represents numbers in the active feature set.
+fn first_duplicate_key(raw_bytes: &[u8], base: &str) -> Result<Option<String>, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
+    let mut scan = DuplicateKeyScan {
+        pointer: base.to_owned(),
+        first: None,
+    };
+    DuplicateKeySeed(&mut scan).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(scan.first)
+}
+
+struct DuplicateKeyScan {
+    pointer: String,
+    first: Option<String>,
+}
+
+struct DuplicateKeySeed<'scan>(&'scan mut DuplicateKeyScan);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeySeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let parent = self.0.pointer.len();
+            self.0.pointer.push('/');
+            self.0
+                .pointer
+                .push_str(&key.replace('~', "~0").replace('/', "~1"));
+            if !keys.insert(key) && self.0.first.is_none() {
+                self.0.first = Some(self.0.pointer.clone());
+            }
+            map.next_value_seed(DuplicateKeySeed(&mut *self.0))?;
+            self.0.pointer.truncate(parent);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+        let mut index = 0_usize;
+        loop {
+            let parent = self.0.pointer.len();
+            self.0.pointer.push('/');
+            self.0.pointer.push_str(&index.to_string());
+            let element = sequence.next_element_seed(DuplicateKeySeed(&mut *self.0))?;
+            self.0.pointer.truncate(parent);
+            if element.is_none() {
+                return Ok(());
+            }
+            index += 1;
+        }
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
 }
 
 pub(super) struct UniqueRawMap {
@@ -227,7 +338,7 @@ pub(super) struct UniqueRawMap {
 }
 
 impl<'de> Deserialize<'de> for UniqueRawMap {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct UniqueRawMapVisitor;
 
         impl<'de> Visitor<'de> for UniqueRawMapVisitor {
@@ -256,78 +367,6 @@ impl<'de> Deserialize<'de> for UniqueRawMap {
         }
 
         deserializer.deserialize_map(UniqueRawMapVisitor)
-    }
-}
-
-#[derive(Default)]
-struct DuplicateKeyValue {
-    duplicates: bool,
-}
-
-impl<'de> Deserialize<'de> for DuplicateKeyValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DuplicateKeyVisitor;
-
-        impl<'de> Visitor<'de> for DuplicateKeyVisitor {
-            type Value = DuplicateKeyValue;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut keys = BTreeSet::new();
-                let mut duplicates = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    if !keys.insert(key) {
-                        duplicates = true;
-                    }
-                    duplicates |= map.next_value::<DuplicateKeyValue>()?.duplicates;
-                }
-                Ok(DuplicateKeyValue { duplicates })
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut duplicates = false;
-                while let Some(value) = sequence.next_element::<DuplicateKeyValue>()? {
-                    duplicates |= value.duplicates;
-                }
-                Ok(DuplicateKeyValue { duplicates })
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(DuplicateKeyValue::default())
-            }
-        }
-
-        deserializer.deserialize_any(DuplicateKeyVisitor)
     }
 }
 
@@ -394,6 +433,7 @@ fn decode_bare_schema(
     ),
     ExternalIrInputError,
 > {
+    reject_duplicate_keys(raw_bytes, "")?;
     let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
     let mut warnings = Vec::new();
     let schema = serde_ignored::deserialize(&mut deserializer, |path| {
@@ -922,6 +962,81 @@ mod tests {
 
         assert_eq!(snapshot.schema.modules.len(), 0);
         assert_eq!(snapshot.warnings(), ["extensions".to_owned()]);
+    }
+
+    fn duplicate_key_error(raw_bytes: &[u8]) -> String {
+        let error = read_external_ir_snapshot(Cursor::new(raw_bytes), raw_bytes.len())
+            .expect_err("repeated object keys must be rejected");
+        assert_eq!(error.code(), "ir_parse_failed");
+        assert!(matches!(error, ExternalIrInputError::Parse(_)));
+        error.to_string()
+    }
+
+    #[test]
+    fn envelope_rejects_duplicate_keys_at_every_schema_depth() {
+        let class = br#"{"schema":{"modules":[{"name":"m","is_package":false,
+            "classes":[{"name":"m.A","name":"m.B"}]}]},"extensions":{}}"#;
+        assert!(
+            duplicate_key_error(class)
+                .contains("duplicate object key at JSON pointer /schema/modules/0/classes/0/name")
+        );
+
+        let parameter = br#"{"schema":{"modules":[{"name":"m","is_package":false,
+            "functions":[{"name":"m.f","kind":"function","params":[{"name":"a","kind":"positional_or_keyword","name":"b"}]}]}]}}"#;
+        assert!(duplicate_key_error(parameter).contains(
+            "duplicate object key at JSON pointer /schema/modules/0/functions/0/params/0/name"
+        ));
+
+        let schema_root = br#"{"schema":{"modules":[],"modules":[]}}"#;
+        assert!(
+            duplicate_key_error(schema_root)
+                .contains("duplicate object key at JSON pointer /schema/modules")
+        );
+
+        let escaped = br#"{"schema":{"modules":[{"a/b~c":1,"a/b~c":2}]}}"#;
+        assert!(
+            duplicate_key_error(escaped)
+                .contains("duplicate object key at JSON pointer /schema/modules/0/a~1b~0c")
+        );
+
+        // The parser's nesting limit applies before any key check, in both input forms.
+        let deep = format!("{}{{\"k\":1,\"k\":2}}{}", "[".repeat(200), "]".repeat(200));
+        for document in [
+            format!(r#"{{"schema":{{"modules":{deep}}}}}"#),
+            format!(r#"{{"modules":{deep}}}"#),
+        ] {
+            let error = read_external_ir_snapshot(Cursor::new(document.as_bytes()), document.len())
+                .expect_err("over-deep input must be rejected");
+            assert_eq!(error.code(), "ir_parse_failed");
+            assert!(error.to_string().contains("recursion limit"), "{error}");
+        }
+    }
+
+    #[test]
+    fn bare_form_rejects_duplicate_keys_at_every_depth() {
+        let nested = br#"{"modules":[{"name":"m","is_package":false,"is_package":true}]}"#;
+        assert!(
+            duplicate_key_error(nested)
+                .contains("duplicate object key at JSON pointer /modules/0/is_package")
+        );
+
+        let ignored = br#"{"modules":[],"producer":{"tag":1,"tag":2}}"#;
+        assert!(
+            duplicate_key_error(ignored)
+                .contains("duplicate object key at JSON pointer /producer/tag")
+        );
+    }
+
+    #[test]
+    fn envelope_extensions_keep_their_namespace_owned_duplicate_handling() {
+        let raw_bytes = br#"{"schema":{"modules":[]},
+            "extensions":{"vendor.example":{"tag":1,"tag":2}}}"#;
+
+        let snapshot = read_external_ir_snapshot(Cursor::new(raw_bytes), raw_bytes.len())
+            .expect("foreign extension payloads are opaque to schema decoding");
+
+        assert_eq!(snapshot.schema.modules.len(), 0);
+        assert!(snapshot.accepted_envelope);
     }
 
     #[test]

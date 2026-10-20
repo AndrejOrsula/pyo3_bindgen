@@ -23,6 +23,14 @@ normalization.
 The public `SchemaIr` DTO alone ignores unknown serde fields; the CLI envelope and the checked schema
 reject them, and bare CLI input accepts them with path-qualified warnings.
 
+The CLI rejects a repeated object key at any depth of a bare root or the envelope's `schema` as an
+`ir_parse_failed` input-parse failure whose message names the key's JSON Pointer; decoding would
+otherwise keep only the last value. Nesting beyond the JSON parser's 128-level limit is an
+`ir_parse_failed` failure before any key check. Repeated envelope `schema` keys
+remain `ir_invalid_envelope`. Extension payloads belong to their namespaces: a repeated `extensions` key, or a
+repeated key inside `pyo3_bindgen.capture`, marks that metadata invalid, and other extension payloads
+are not inspected.
+
 The CLI accepts at most 64 MiB (`--max-ir-bytes <BYTES>` overrides) and rejects an oversized input
 before UTF-8/JSON decoding by reading one byte past the limit. One accepted-byte snapshot is parsed and
 stays authoritative even if the path is rewritten later. Reports keep two identities:

@@ -326,10 +326,20 @@ fn timeout_reaps_the_direct_probe_and_removes_captures() {
 }
 
 #[test]
-fn observed_output_threshold_rejects_both_streams() {
+fn output_limit_rejects_both_streams_without_spilling_to_disk() {
     let directory = TempDir::create("doctor_noisy");
-    for descriptor in [1, 2] {
-        fs::write(directory.join("doctor_noisy.py"), format!("import os, time\nos.write({descriptor}, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)\n")).unwrap();
+    // A slow child is caught while alive; a fast child writes far past the limit and exits.
+    for (descriptor, body) in [
+        (1, "os.write(1, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)"),
+        (2, "os.write(2, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)"),
+        (1, "os.write(1, b'x' * (64 * 1024 * 1024))"),
+        (2, "os.write(2, b'x' * (64 * 1024 * 1024))"),
+    ] {
+        fs::write(
+            directory.join("doctor_noisy.py"),
+            format!("import os, time\n{body}\n"),
+        )
+        .unwrap();
         let result = command(&directory)
             .args([
                 "--json",
@@ -341,9 +351,17 @@ fn observed_output_threshold_rejects_both_streams() {
             .assert()
             .code(1);
         let document = json(&result);
-        assert!(has_code(&document, "probe_output_limit"));
+        let limits = document["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["code"] == "probe_output_limit")
+            .count();
+        assert_eq!(limits, 1, "fd {descriptor}");
         assert!(!has_code(&document, "probe_timeout"));
         assert_eq!(document["inspection"]["status"], "failed");
+        let stream = ["stdout", "stderr"][descriptor - 1];
+        assert_eq!(document["inspection"][stream], Value::Null);
         captures_removed(&directory);
     }
     fs::write(
@@ -362,6 +380,47 @@ fn observed_output_threshold_rejects_both_streams() {
             .unwrap()
             .len(),
         1024 * 1024
+    );
+    captures_removed(&directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn descendants_holding_inherited_streams_fail_after_the_drain_grace() {
+    let directory = TempDir::create("doctor_descendant");
+    fs::write(
+        directory.join("doctor_daemon.py"),
+        "import subprocess\nfrom pathlib import Path\nprint('before spawn', flush=True)\nchild = subprocess.Popen(['sleep', '60'])\nPath('descendant-pid').write_text(str(child.pid))\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let result = command(&directory)
+        .args(["--json", "--module-name", "doctor_daemon"])
+        .assert()
+        .code(1);
+    let elapsed = started.elapsed();
+    let pid: libc::pid_t = fs::read_to_string(directory.join("descendant-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The marker names the descendant this test's module started; the parent leaves it alone.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    let document = json(&result);
+    assert!(has_code(&document, "probe_io_failed"));
+    assert!(!has_code(&document, "probe_timeout"));
+    assert_eq!(document["inspection"]["status"], "failed");
+    assert_eq!(document["inspection"]["exit_code"], 0);
+    assert_eq!(
+        document["inspection"]["modules"][0]["status"],
+        "unavailable"
+    );
+    assert!(
+        document["inspection"]["stdout"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("before spawn\n")
     );
     captures_removed(&directory);
 }

@@ -241,18 +241,22 @@ the filesystem, and all generated text is rendered as text.
 Doctor's default metadata inspection performs no Python initialization or module
 imports. An explicitly requested initialization/import probe runs in a fresh
 process with a 30-second default deadline, configurable from 1 through 300 seconds.
-Limit requests to 32 module names of at most 4096 UTF-8 bytes each. The parent
-polls direct-child completion and the two private capture-file lengths, rejecting
-an observed stream above 1 MiB. Retained reads use a 1 MiB plus one sentinel-byte
-window; oversized or malformed protocol output cannot be accepted as success.
+Limit requests to 32 module names of at most 4096 UTF-8 bytes each. The probe's
+stdout and stderr are anonymous pipes, each drained by its own parent reader thread
+into memory. A reader retains at most 1 MiB plus one sentinel byte; the sentinel
+marks the stream as oversized, and that reader then closes its pipe end, so later
+writes by the probe or its descendants fail instead of growing the capture. No
+capture touches the filesystem. The parent polls direct-child completion and both
+readers; oversized or malformed protocol output cannot be accepted as success.
 
-These are an elapsed-time guard and observed output thresholds, separate from
-`GenerationBudget`. Scheduling, process startup, filesystem calls, termination
-and cleanup can exceed the nominal deadline; capture writes can overshoot between
-polls. The guards do not bound Python memory, total disk use or descendant process
-lifetime. On timeout or output failure the parent kills the direct probe, without
-waiting on inherited pipes, and polls at most five more seconds to reap it.
-Unconfirmed termination is an error and retains the owned capture directory for
-diagnosis. Cleanup owns only the freshly created system temporary directory, whose
-base must be trusted; Unix directories/files use 0700/0600 modes and Windows keeps
-inherited ACLs. The probe executes trusted code and is not a security sandbox.
+These are an elapsed-time guard and exact retained-output limits, separate from
+`GenerationBudget`. Scheduling, process startup, termination and pipe draining can
+exceed the nominal deadline. The guards do not bound Python memory, files written
+by trusted startup/import code or descendant process lifetime. On timeout or output
+failure the parent kills the direct probe and polls at most five more seconds to
+reap it; unconfirmed termination is a `probe_cleanup_failed` error. After the direct
+probe stops, the parent waits at most five more seconds for both streams to close.
+A stream that a descendant keeps open past that grace fails the inspection with
+`probe_io_failed` and reports the bytes read so far; the parent neither waits for
+nor terminates descendants. The probe executes trusted code and is not a security
+sandbox.

@@ -1,0 +1,10 @@
+[package]
+name = "pyo3_bindgen_compile_sweep_fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+pyo3 = { version = "=0.29.2", default-features = false, features = ["py-clone"] }

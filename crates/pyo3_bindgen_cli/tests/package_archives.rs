@@ -1554,7 +1554,11 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
             );
         }
         if *package == "pyo3_bindgen_engine" {
-            for fixture in ["num_complex_consumer", "numpy_consumer"] {
+            for fixture in [
+                "compile_sweep_consumer",
+                "num_complex_consumer",
+                "numpy_consumer",
+            ] {
                 for template in ["Cargo.toml.fixture", "Cargo.lock.fixture"] {
                     let required = format!("tests/fixtures/{fixture}/{template}");
                     assert!(

@@ -5,20 +5,20 @@ use crate::ExitClass;
 use pyo3_bindgen::pyo3::{prelude::*, types::PyString};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    path::PathBuf,
+    mem,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-const MAX_CAPTURE: u64 = 1024 * 1024;
+const MAX_CAPTURE: usize = 1024 * 1024;
+const READ_CHUNK: usize = 8 * 1024;
 const POLL: Duration = Duration::from_millis(20);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME: &[u8] = b"\n\x1ePYO3_BINDGEN_DOCTOR ";
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -132,75 +132,111 @@ pub(super) fn run_child(modules: &[String]) -> ExitClass {
     }
 }
 
-struct Workspace {
-    path: PathBuf,
-    cleanup: bool,
+/// Bytes read from one probe stream by its reader thread.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    oversized: bool,
+    error: Option<io::Error>,
+    closed: bool,
 }
 
-impl Workspace {
-    fn create() -> io::Result<Self> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        for _ in 0..128 {
-            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pyo3_bindgen_doctor_{}_{timestamp}_{sequence}",
-                std::process::id()
-            ));
-            let builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            let builder = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = builder;
-                builder.mode(0o700);
-                builder
-            };
-            match builder.create(&path) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path,
-                        cleanup: true,
-                    });
+/// One probe stream drained into memory by a dedicated reader thread.
+///
+/// The reader keeps at most `MAX_CAPTURE` bytes plus one sentinel byte. On the sentinel it
+/// stops and drops its pipe end, so further writes fail rather than grow the capture. A
+/// descendant that inherited the write end can keep the stream open indefinitely; the
+/// parent therefore only ever waits for a closed stream with a deadline.
+struct Capture {
+    name: &'static str,
+    state: Arc<Mutex<Captured>>,
+}
+
+impl Capture {
+    fn spawn(name: &'static str, stream: impl Read + Send + 'static) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(Captured::default()));
+        let shared = Arc::clone(&state);
+        thread::Builder::new()
+            .name(format!("doctor-probe-{name}"))
+            .spawn(move || drain(stream, &shared))?;
+        Ok(Self { name, state })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Captured> {
+        lock(&self.state)
+    }
+
+    fn limit_diagnostic(&self) -> Diagnostic {
+        diagnostic(
+            "probe_output_limit",
+            format!("Probe {} exceeded the 1 MiB capture limit.", self.name),
+        )
+    }
+
+    /// Waits until the stream closes or `deadline` passes and returns the retained bytes
+    /// with the diagnostic, if any, that makes them untrustworthy.
+    fn collect(&self, deadline: Instant) -> (Option<Vec<u8>>, Option<Diagnostic>) {
+        loop {
+            {
+                let mut captured = self.lock();
+                if captured.oversized {
+                    return (None, Some(self.limit_diagnostic()));
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(error) => return Err(error),
+                if let Some(error) = captured.error.take() {
+                    let failure = diagnostic(
+                        "probe_io_failed",
+                        format!("Cannot read probe {}: {error}", self.name),
+                    );
+                    return (Some(mem::take(&mut captured.bytes)), Some(failure));
+                }
+                if captured.closed {
+                    return (Some(mem::take(&mut captured.bytes)), None);
+                }
+                if Instant::now() >= deadline {
+                    let failure = diagnostic(
+                        "probe_io_failed",
+                        format!(
+                            "Probe {} stayed open {} seconds after the direct probe stopped; a descendant process retains it.",
+                            self.name,
+                            DRAIN_TIMEOUT.as_secs()
+                        ),
+                    );
+                    return (Some(captured.bytes.clone()), Some(failure));
+                }
             }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate an exclusive doctor directory",
-        ))
-    }
-
-    fn capture(&self, name: &str) -> io::Result<(File, File)> {
-        let path = self.path.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let writer = options.open(&path)?;
-        // Opening separately gives the reader its own cursor, including when a descendant
-        // retains the child's writer. A cloned handle would share the writer's cursor.
-        let reader = File::open(&path)?;
-        Ok((writer, reader))
-    }
-
-    fn remove(&mut self) -> io::Result<()> {
-        fs::remove_dir_all(&self.path)?;
-        self.cleanup = false;
-        Ok(())
     }
 }
 
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = fs::remove_dir_all(&self.path);
+fn lock(state: &Mutex<Captured>) -> MutexGuard<'_, Captured> {
+    // The reader never panics while holding the lock; recovering keeps the bytes it stored.
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn drain(mut stream: impl Read, state: &Mutex<Captured>) {
+    let mut buffer = [0; READ_CHUNK];
+    loop {
+        let result = stream.read(&mut buffer);
+        let mut captured = lock(state);
+        match result {
+            Ok(0) => {
+                captured.closed = true;
+                return;
+            }
+            Ok(read) => {
+                let room = (MAX_CAPTURE + 1).saturating_sub(captured.bytes.len());
+                captured.bytes.extend_from_slice(&buffer[..read.min(room)]);
+                if captured.bytes.len() > MAX_CAPTURE {
+                    captured.oversized = true;
+                    return;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => {
+                captured.error = Some(error);
+                return;
+            }
         }
     }
 }
@@ -239,45 +275,37 @@ fn terminate(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
+/// Why monitoring stopped before the direct probe exited.
+enum Interrupted {
+    /// A capture reached its sentinel byte; collecting that capture reports it.
+    Oversized,
+    Failed(Diagnostic),
+}
+
 fn monitor(
     child: &mut Child,
-    stdout: &File,
-    stderr: &File,
+    captures: &[Capture],
     started: Instant,
     timeout: Duration,
-) -> Result<ExitStatus, Diagnostic> {
+) -> Result<ExitStatus, Interrupted> {
     loop {
-        for (name, file) in [("stdout", stdout), ("stderr", stderr)] {
-            let size = file
-                .metadata()
-                .map_err(|error| {
-                    diagnostic(
-                        "probe_io_failed",
-                        format!("Cannot inspect probe {name}: {error}"),
-                    )
-                })?
-                .len();
-            if size > MAX_CAPTURE {
-                return Err(diagnostic(
-                    "probe_output_limit",
-                    format!("Probe {name} exceeded the observed 1 MiB capture threshold."),
-                ));
-            }
+        if captures.iter().any(|capture| capture.lock().oversized) {
+            return Err(Interrupted::Oversized);
         }
         if started.elapsed() >= timeout {
-            return Err(diagnostic(
+            return Err(Interrupted::Failed(diagnostic(
                 "probe_timeout",
                 format!(
                     "The Python probe exceeded its {}-second deadline.",
                     timeout.as_secs()
                 ),
-            ));
+            )));
         }
         if let Some(status) = child.try_wait().map_err(|error| {
-            diagnostic(
+            Interrupted::Failed(diagnostic(
                 "probe_io_failed",
                 format!("Cannot inspect probe process status: {error}"),
-            )
+            ))
         })? {
             return Ok(status);
         }
@@ -285,23 +313,18 @@ fn monitor(
     }
 }
 
-fn read_capture(file: File, name: &str) -> Result<Vec<u8>, Diagnostic> {
-    let mut bytes = Vec::new();
-    file.take(MAX_CAPTURE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            diagnostic(
-                "probe_io_failed",
-                format!("Cannot read probe {name}: {error}"),
-            )
-        })?;
-    if bytes.len() as u64 > MAX_CAPTURE {
-        return Err(diagnostic(
-            "probe_output_limit",
-            format!("Probe {name} exceeded the 1 MiB retained capture limit."),
-        ));
+/// Kills and reaps the direct probe, recording unconfirmed termination.
+fn stop(child: &mut Child, diagnostics: &mut Vec<Diagnostic>) -> Option<ExitStatus> {
+    match terminate(child) {
+        Ok(status) => Some(status),
+        Err(error) => {
+            diagnostics.push(diagnostic(
+                "probe_cleanup_failed",
+                format!("Direct probe termination is unconfirmed: {error}."),
+            ));
+            None
+        }
     }
-    Ok(bytes)
 }
 
 fn decode(bytes: &[u8], modules: &[String]) -> Result<(Response, usize), Diagnostic> {
@@ -342,23 +365,10 @@ fn decode(bytes: &[u8], modules: &[String]) -> Result<(Response, usize), Diagnos
 
 fn execute(
     args: &DoctorArgs,
-    workspace: &mut Workspace,
     started: Instant,
     inspection: &mut Inspection,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), Diagnostic> {
-    let (stdout_writer, stdout) = workspace.capture("stdout").map_err(|error| {
-        diagnostic(
-            "probe_start_failed",
-            format!("Cannot create probe stdout: {error}"),
-        )
-    })?;
-    let (stderr_writer, stderr) = workspace.capture("stderr").map_err(|error| {
-        diagnostic(
-            "probe_start_failed",
-            format!("Cannot create probe stderr: {error}"),
-        )
-    })?;
     let executable = std::env::current_exe().map_err(|error| {
         diagnostic(
             "probe_start_failed",
@@ -370,8 +380,8 @@ fn execute(
         .args(["doctor", "--__probe-v1"])
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
-        .stdout(stdout_writer)
-        .stderr(stderr_writer);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for name in &args.modules {
         command.arg(format!("--module-name={name}"));
     }
@@ -381,42 +391,48 @@ fn execute(
             format!("Cannot start the Python probe: {error}"),
         )
     })?;
-    let result = monitor(
+    let stdout = child.stdout.take().expect("probe stdout is piped");
+    let stderr = child.stderr.take().expect("probe stderr is piped");
+    let captures = match Capture::spawn("stdout", stdout)
+        .and_then(|stdout| Ok([stdout, Capture::spawn("stderr", stderr)?]))
+    {
+        Ok(captures) => captures,
+        Err(error) => {
+            diagnostics.push(diagnostic(
+                "probe_start_failed",
+                format!("Cannot start a probe output reader: {error}"),
+            ));
+            stop(&mut child, diagnostics);
+            return Ok(());
+        }
+    };
+    let status = match monitor(
         &mut child,
-        &stdout,
-        &stderr,
+        &captures,
         started,
         Duration::from_secs(args.timeout_seconds),
-    );
-    let status = match result {
+    ) {
         Ok(status) => Some(status),
-        Err(error) => {
-            diagnostics.push(error);
-            match terminate(&mut child) {
-                Ok(status) => Some(status),
-                Err(error) => {
-                    workspace.cleanup = false;
-                    diagnostics.push(diagnostic("probe_cleanup_failed", format!("Direct probe termination is unconfirmed: {error}; captures retained at {:?}.", workspace.path.as_os_str())));
-                    None
-                }
+        Err(interrupted) => {
+            if let Interrupted::Failed(error) = interrupted {
+                diagnostics.push(error);
             }
+            stop(&mut child, diagnostics)
         }
     };
     inspection.exit_code = status.and_then(|status| status.code());
-    let stdout = read_capture(stdout, "stdout");
-    let stderr = read_capture(stderr, "stderr");
-    inspection.stderr = match stderr {
-        Ok(bytes) => Some(EncodedString::from(bytes.as_slice())),
-        Err(error) => {
-            diagnostics.push(error);
-            None
-        }
-    };
-    let stdout = stdout?;
-    inspection.stdout = Some(EncodedString::from(stdout.as_slice()));
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    let [stdout, stderr] = captures.map(|capture| {
+        let (bytes, failure) = capture.collect(deadline);
+        diagnostics.extend(failure);
+        bytes
+    });
+    inspection.stdout = stdout.as_deref().map(EncodedString::from);
+    inspection.stderr = stderr.as_deref().map(EncodedString::from);
     if !diagnostics.is_empty() {
         return Ok(());
     }
+    let stdout = stdout.expect("a capture without a diagnostic retains its bytes");
     if !status.is_some_and(|status| status.success()) {
         return Err(diagnostic(
             "probe_exit_failed",
@@ -483,33 +499,8 @@ pub(super) fn inspect(args: &DoctorArgs, diagnostics: &mut Vec<Diagnostic>) -> I
         });
         return inspection;
     }
-    match Workspace::create() {
-        Ok(mut workspace) => {
-            if let Err(error) = execute(
-                args,
-                &mut workspace,
-                started,
-                &mut inspection,
-                &mut failures,
-            ) {
-                failures.push(error);
-            }
-            if workspace.cleanup {
-                if let Err(error) = workspace.remove() {
-                    failures.push(diagnostic(
-                        "probe_cleanup_failed",
-                        format!(
-                            "Cannot remove owned probe directory {:?}: {error}",
-                            workspace.path.as_os_str()
-                        ),
-                    ));
-                }
-            }
-        }
-        Err(error) => failures.push(diagnostic(
-            "probe_start_failed",
-            format!("Cannot create the private probe directory: {error}"),
-        )),
+    if let Err(error) = execute(args, started, &mut inspection, &mut failures) {
+        failures.push(error);
     }
     if !failures.is_empty() {
         inspection.status = "failed";
@@ -520,8 +511,110 @@ pub(super) fn inspect(args: &DoctorArgs, diagnostics: &mut Vec<Diagnostic>) -> I
 
 #[cfg(test)]
 mod tests {
-    use super::{FRAME, decode};
+    use super::{Capture, FRAME, MAX_CAPTURE, READ_CHUNK, decode};
     use serde_json::{Value, json};
+    use std::{
+        io::{self, Read},
+        sync::mpsc::{Receiver, SyncSender, sync_channel},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// A pipe stand-in whose reads block until the test sends the next result.
+    struct Scripted(Receiver<io::Result<Vec<u8>>>);
+
+    impl Read for Scripted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.recv() {
+                Ok(Ok(chunk)) => {
+                    buffer[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(chunk.len())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    fn scripted() -> (SyncSender<io::Result<Vec<u8>>>, Capture) {
+        // A rendezvous channel completes each send only once the reader has taken it.
+        let (sender, receiver) = sync_channel(0);
+        (
+            sender,
+            Capture::spawn("stdout", Scripted(receiver)).unwrap(),
+        )
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn captures_keep_the_exact_limit_and_close_the_stream_at_the_sentinel() {
+        let (sender, capture) = scripted();
+        for _ in 0..MAX_CAPTURE / READ_CHUNK {
+            sender.send(Ok(vec![b'x'; READ_CHUNK])).unwrap();
+        }
+        drop(sender);
+        let (bytes, failure) = capture.collect(soon());
+        assert_eq!(bytes.map(|bytes| bytes.len()), Some(MAX_CAPTURE));
+        assert!(failure.is_none());
+
+        let (sender, capture) = scripted();
+        let mut accepted = 0;
+        while sender.send(Ok(vec![b'x'; READ_CHUNK])).is_ok() {
+            accepted += 1;
+        }
+        // The chunk carrying the sentinel byte is the last one the reader accepts.
+        assert_eq!(accepted, MAX_CAPTURE / READ_CHUNK + 1);
+        assert_eq!(capture.lock().bytes.len(), MAX_CAPTURE + 1);
+        let (bytes, failure) = capture.collect(soon());
+        assert!(bytes.is_none());
+        assert_eq!(failure.unwrap().code, "probe_output_limit");
+    }
+
+    #[test]
+    fn interrupted_reads_retry_and_read_errors_keep_partial_bytes() {
+        let (sender, capture) = scripted();
+        for result in [
+            Ok(b"a".to_vec()),
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(b"b".to_vec()),
+            Err(io::Error::other("broken stream")),
+        ] {
+            sender.send(result).unwrap();
+        }
+        let (bytes, failure) = capture.collect(soon());
+        assert_eq!(bytes.as_deref(), Some(&b"ab"[..]));
+        let failure = failure.unwrap();
+        assert_eq!(failure.code, "probe_io_failed");
+        assert!(
+            failure.message.contains("broken stream"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn streams_left_open_report_partial_bytes_once_the_drain_deadline_passes() {
+        let (sender, capture) = scripted();
+        sender.send(Ok(b"partial".to_vec())).unwrap();
+        while capture.lock().bytes.is_empty() {
+            thread::yield_now();
+        }
+        let started = Instant::now();
+        let (bytes, failure) = capture.collect(started + Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(bytes.as_deref(), Some(&b"partial"[..]));
+        let failure = failure.unwrap();
+        assert_eq!(failure.code, "probe_io_failed");
+        assert!(
+            failure.message.contains("descendant"),
+            "{}",
+            failure.message
+        );
+        drop(sender);
+    }
 
     fn frame(response: &Value) -> Vec<u8> {
         let mut bytes = b"captured output".to_vec();

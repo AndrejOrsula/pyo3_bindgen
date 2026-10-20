@@ -221,16 +221,15 @@ jobs:
         # PYO3_BINDGEN_SWEEP_TARGET_DIR. Building the pinned pyo3 once here keeps the
         # first batch from paying for it.
         run: |
-          # Take the pyo3 pin from the workspace manifest (never hardcoded), matching what
-          # build.rs exposes and the sweep crates consume, so the warmed pyo3 can never drift
-          # from the one the batches build.
-          pyo3_requirement="$(sed -n 's/^pyo3 = { version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-          if [ -z "${pyo3_requirement}" ]; then echo "could not parse pyo3 pin from Cargo.toml" >&2; exit 1; fi
+          # Use the same committed manifest and lockfile as every sweep batch, so the warmed
+          # pyo3 is exactly the locked one the batches build.
+          fixture="${GITHUB_WORKSPACE}/crates/pyo3_bindgen_engine/tests/fixtures/compile_sweep_consumer"
           mkdir -p "${PYO3_BINDGEN_SWEEP_TARGET_DIR}" "${RUNNER_TEMP}/sweep-warm/src"
+          cp "${fixture}/Cargo.toml.fixture" "${RUNNER_TEMP}/sweep-warm/Cargo.toml"
+          cp "${fixture}/Cargo.lock.fixture" "${RUNNER_TEMP}/sweep-warm/Cargo.lock"
           cd "${RUNNER_TEMP}/sweep-warm"
-          printf '[package]\nname = "sweep_warm"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n[workspace]\n[dependencies]\npyo3 = { version = "%s", default-features = false, features = ["py-clone"] }\n' "${pyo3_requirement}" > Cargo.toml
           : > src/lib.rs
-          CARGO_TARGET_DIR="${PYO3_BINDGEN_SWEEP_TARGET_DIR}" cargo check --quiet
+          CARGO_TARGET_DIR="${PYO3_BINDGEN_SWEEP_TARGET_DIR}" cargo check --quiet --locked
       - name: Compile sweep
         env:
           PYO3_BINDGEN_SWEEP_TARGET_DIR: ${{ runner.temp }}/sweep-target
