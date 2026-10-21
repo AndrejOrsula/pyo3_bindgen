@@ -316,7 +316,7 @@ fn generated_builtin_types_survive_local_name_collisions_in_both_editions() {
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_INCREMENTAL", "0");
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.status.success(),

@@ -205,7 +205,7 @@ fn cross_module_c3_and_sync_override_select_the_inherited_async_winner() {
         .current_dir(consumer.path())
         .env("CARGO_TARGET_DIR", consumer.path().join("target"));
     let output = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded consumer failed: {error}\n{}\n{}",

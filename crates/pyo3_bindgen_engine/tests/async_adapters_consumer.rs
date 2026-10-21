@@ -438,7 +438,7 @@ fn run_consumer(
         .current_dir(consumer.path())
         .env("CARGO_TARGET_DIR", consumer.path().join("target"));
     let output = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!("{variant} edition-{edition} consumer failed before exit: {error}")
         });

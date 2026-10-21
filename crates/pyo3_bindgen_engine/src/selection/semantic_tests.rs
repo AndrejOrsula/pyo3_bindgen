@@ -356,9 +356,10 @@ fn selected_builder_collisions_compile_and_run_in_both_editions() {
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
             .args(["run", "--offline", "--quiet"])
-            .current_dir(consumer.path());
+            .current_dir(consumer.path())
+            .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.status.success(),
@@ -724,7 +725,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
             "--nocapture",
         ]).env(CHILD, "1");
         let output = directory
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             output.status.success(),
@@ -799,7 +800,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
                     command.args(["--features", "builders"]);
                 }
                 let output = consumer
-                    .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+                    .run(&mut command, bounded_consumer::cargo_command_timeout())
                     .unwrap();
                 assert!(
                     output.status.success(),

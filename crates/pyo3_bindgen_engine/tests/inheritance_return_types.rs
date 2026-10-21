@@ -129,7 +129,7 @@ fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_INCREMENTAL", "0");
     let result = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap();
     assert!(
         result.status.success(),

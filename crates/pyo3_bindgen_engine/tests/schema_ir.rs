@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
-use bounded_consumer::{CARGO_COMMAND_TIMEOUT, OwnedTempDir};
+use bounded_consumer::{OwnedTempDir, cargo_command_timeout};
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
 fn empty_module(name: &str, is_package: bool) -> ModuleIr {
@@ -7430,7 +7430,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         .arg("--offline")
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
-    let output = match guard.run(&mut command, CARGO_COMMAND_TIMEOUT) {
+    let output = match guard.run(&mut command, cargo_command_timeout()) {
         Ok(output) => output,
         Err(error) => panic!(
             "generated enum-fallback crate failed before exit\n{error}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",
@@ -7485,7 +7485,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         .arg("--offline")
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
-    let output = match guard.run(&mut command, CARGO_COMMAND_TIMEOUT) {
+    let output = match guard.run(&mut command, cargo_command_timeout()) {
         Ok(output) => output,
         Err(error) => panic!(
             "generated collection runtime crate failed before exit\n{error}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",

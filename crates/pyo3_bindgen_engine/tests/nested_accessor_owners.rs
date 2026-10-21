@@ -138,7 +138,7 @@ fn each_accessor_uses_its_declaring_nested_class() -> pyo3::PyResult<()> {{
         .env("CARGO_PROFILE_TEST_DEBUG", "0")
         .env("CARGO_INCREMENTAL", "0");
     let result = directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .expect("consumer Cargo process should run");
     assert!(
         result.status.success(),

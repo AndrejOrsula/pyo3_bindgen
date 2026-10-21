@@ -3,7 +3,7 @@ use pyo3_bindgen_engine::{
     capture::{CaptureOptions, CaptureOutput},
     selection::SelectionOptions,
 };
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -91,28 +91,16 @@ fn namedtuple_base_with_colliding_path_compiles_as_a_safe_redeclaration() {
     )
     .unwrap();
 
-    let shared_target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map_or_else(
-            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
-            |path| {
-                if path.is_absolute() {
-                    path
-                } else {
-                    std::env::current_dir().unwrap().join(path)
-                }
-            },
-        );
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["check", "--offline", "--quiet"])
         .current_dir(consumer.path())
-        .env("CARGO_TARGET_DIR", shared_target)
+        .env("CARGO_TARGET_DIR", consumer.path().join("target"))
         .env("CARGO_BUILD_JOBS", "2")
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_INCREMENTAL", "0");
     let result = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .expect("consumer Cargo process should run");
     assert!(
         result.status.success(),

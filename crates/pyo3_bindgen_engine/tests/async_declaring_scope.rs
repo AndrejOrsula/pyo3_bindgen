@@ -3,7 +3,7 @@ use pyo3_bindgen_engine::{
 };
 use serde_json::Value;
 use std::fmt::Write as _;
-use std::{fs, process::Command, time::Duration};
+use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -297,7 +297,7 @@ fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("bounded async declaring-scope consumer failed: {error}"));
     if !output.status.success() {
         directory.retain();

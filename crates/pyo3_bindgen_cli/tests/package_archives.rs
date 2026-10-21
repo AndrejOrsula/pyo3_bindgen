@@ -31,8 +31,12 @@ const CLI_PACKAGE_PATCHES: &[&str] =
 // run alone. A 900-second version then failed the same way: the packaged `feature_bindings` run
 // passed all 24 tests in 1,369 s at a load average of 30 to 60 on 32 cores. Keep them generous
 // enough that only a real hang trips them, and below the 60-minute CI job limit.
+// `PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS` replaces both for every nested Cargo build, as it
+// replaces the engine and facade consumer bounds; see `nested_cargo_timeout`.
 const CARGO_TIMEOUT: Duration = Duration::from_secs(2_700);
 const CONSUMER_TIMEOUT: Duration = Duration::from_secs(2_700);
+const NESTED_CARGO_TIMEOUT_ENV: &str = "PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS";
+const MAX_NESTED_CARGO_TIMEOUT_SECS: u64 = 86_400;
 const CLI_PROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 const DIRECT_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -117,6 +121,66 @@ fn source_workspace() -> Option<(PathBuf, String)> {
     let root = workspace_root()?;
     let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
     manifest.contains("[workspace]").then_some((root, manifest))
+}
+
+/// Returns `default`, or the override in `PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS` for a host too
+/// loaded to finish the nested builds in time. A malformed or out-of-range value fails the test
+/// instead of falling back.
+fn nested_cargo_timeout(default: Duration) -> Duration {
+    nested_cargo_timeout_from(
+        std::env::var_os(NESTED_CARGO_TIMEOUT_ENV).as_deref(),
+        default,
+    )
+}
+
+fn nested_cargo_timeout_from(value: Option<&std::ffi::OsStr>, default: Duration) -> Duration {
+    let Some(value) = value else {
+        return default;
+    };
+    match value.to_str().map(str::parse::<u64>) {
+        Some(Ok(seconds)) if (1..=MAX_NESTED_CARGO_TIMEOUT_SECS).contains(&seconds) => {
+            Duration::from_secs(seconds)
+        }
+        _ => panic!(
+            "{NESTED_CARGO_TIMEOUT_ENV} must be a whole number of seconds from 1 to \
+             {MAX_NESTED_CARGO_TIMEOUT_SECS}, got {value:?}"
+        ),
+    }
+}
+
+#[test]
+fn nested_cargo_timeout_override_accepts_only_whole_seconds_in_range() {
+    assert_eq!(
+        nested_cargo_timeout_from(None, CARGO_TIMEOUT),
+        CARGO_TIMEOUT
+    );
+    for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
+        assert_eq!(
+            nested_cargo_timeout_from(Some(std::ffi::OsStr::new(value)), CARGO_TIMEOUT),
+            Duration::from_secs(seconds),
+        );
+    }
+    for value in [
+        "",
+        "0",
+        "-5",
+        "1.5",
+        "15m",
+        " 900",
+        "86401",
+        "18446744073709551616",
+    ] {
+        let payload = match std::panic::catch_unwind(|| {
+            nested_cargo_timeout_from(Some(std::ffi::OsStr::new(value)), CARGO_TIMEOUT)
+        }) {
+            Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
+            Err(payload) => payload,
+        };
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the rejection must carry a formatted message");
+        assert!(message.contains(NESTED_CARGO_TIMEOUT_ENV), "{message}");
+    }
 }
 
 #[test]
@@ -212,7 +276,7 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
         let output = run_or_panic(
             "documented capture consumer",
             &mut runtime,
-            CONSUMER_TIMEOUT,
+            nested_cargo_timeout(CONSUMER_TIMEOUT),
             &mut directory,
         );
         assert_command_succeeds("documented capture consumer", output);
@@ -769,7 +833,12 @@ fn package_and_extract(
         // prepare that archive without publishing sibling packages first.
         append_patch_config(&mut package, dependency, &dependency_path);
     }
-    let package = run_or_panic("cargo package", &mut package, CARGO_TIMEOUT, temp);
+    let package = run_or_panic(
+        "cargo package",
+        &mut package,
+        nested_cargo_timeout(CARGO_TIMEOUT),
+        temp,
+    );
     assert_command_succeeds(&format!("cargo package for {name}"), package);
 
     let archive = package_target
@@ -904,7 +973,7 @@ fn cargo_consumer_check(name: &str, temp: &mut TempDir) -> Output {
     let lockfile = run_or_panic(
         "cargo generate-lockfile",
         &mut lockfile,
-        CONSUMER_TIMEOUT,
+        nested_cargo_timeout(CONSUMER_TIMEOUT),
         temp,
     );
     assert_command_succeeds(&format!("{name} consumer lockfile"), lockfile);
@@ -920,7 +989,12 @@ fn cargo_consumer_check(name: &str, temp: &mut TempDir) -> Output {
         ])
         .current_dir(temp.path())
         .env("CARGO_TARGET_DIR", target);
-    run_or_panic("cargo check", &mut check, CONSUMER_TIMEOUT, temp)
+    run_or_panic(
+        "cargo check",
+        &mut check,
+        nested_cargo_timeout(CONSUMER_TIMEOUT),
+        temp,
+    )
 }
 
 fn assert_library_consumer(archives: &[PackagedArchive], package: &str, source: &str) {
@@ -1118,7 +1192,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     let lockfile = run_or_panic(
         "packaged CLI lockfile generation",
         &mut lockfile,
-        CONSUMER_TIMEOUT,
+        nested_cargo_timeout(CONSUMER_TIMEOUT),
         root,
     );
     assert_command_succeeds("packaged CLI lockfile", lockfile);
@@ -1141,7 +1215,12 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
     for archive in archives {
         append_patch_config(&mut build, archive.name, &archive.root);
     }
-    let build = run_or_panic("packaged CLI build", &mut build, CONSUMER_TIMEOUT, root);
+    let build = run_or_panic(
+        "packaged CLI build",
+        &mut build,
+        nested_cargo_timeout(CONSUMER_TIMEOUT),
+        root,
+    );
     assert_command_succeeds("packaged CLI build", build);
 
     let executable = build_target.join("debug").join(cli_executable_name());
@@ -1483,7 +1562,12 @@ fn assert_packaged_engine_test(
         .args(["--all-features", "--locked"])
         .args(test_args)
         .env("CARGO_TARGET_DIR", target_dir);
-    let output = run_or_panic(name, &mut command, CARGO_TIMEOUT, working_directory);
+    let output = run_or_panic(
+        name,
+        &mut command,
+        nested_cargo_timeout(CARGO_TIMEOUT),
+        working_directory,
+    );
     if output.status.success() {
         assert_libtest_execution(name, &output, expected_test_name);
     } else {
@@ -1537,7 +1621,7 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
         let output = run_or_panic(
             "cargo package --list",
             &mut command,
-            CARGO_TIMEOUT,
+            nested_cargo_timeout(CARGO_TIMEOUT),
             &mut command_logs,
         );
         assert!(
@@ -1608,7 +1692,7 @@ fn packaged_engine_feature_consumers_are_self_contained() {
     let package = run_or_panic(
         "cargo package for extracted engine test",
         &mut package_command,
-        CARGO_TIMEOUT,
+        nested_cargo_timeout(CARGO_TIMEOUT),
         &mut temp,
     );
     assert_command_succeeds("cargo package for extracted engine test", package);
@@ -1660,7 +1744,7 @@ fn packaged_engine_feature_consumers_are_self_contained() {
         let prepare_lock = run_or_panic(
             "prepare standalone engine lockfile",
             &mut prepare_lock,
-            CARGO_TIMEOUT,
+            nested_cargo_timeout(CARGO_TIMEOUT),
             &mut temp,
         );
         assert_command_succeeds("prepare standalone engine lockfile", prepare_lock);

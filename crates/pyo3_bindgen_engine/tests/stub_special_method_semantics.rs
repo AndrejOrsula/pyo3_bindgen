@@ -234,7 +234,7 @@ fn generated_new_call_passes_cls_once_and_retains_the_explicit_parameter() -> Py
         .current_dir(consumer.path())
         .env("CARGO_TARGET_DIR", consumer.path().join("target"));
     let result = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap();
     assert!(
         result.status.success(),

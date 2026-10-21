@@ -990,7 +990,7 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
             "--nocapture",
         ]).env(CHILD, "1");
         let output = directory
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             output.status.success(),
@@ -1149,7 +1149,7 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
                         command.args(["--features", "coexisting"]);
                     }
                     let output = consumer
-                        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+                        .run(&mut command, bounded_consumer::cargo_command_timeout())
                         .unwrap();
                     assert!(
                         output.status.success(),

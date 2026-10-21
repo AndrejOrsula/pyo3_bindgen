@@ -259,7 +259,7 @@ fn run_consumer(
         command.args(["--features", "deduplicated"]);
     }
     let output = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("{}: consumer command failed: {error}", run.label));
     assert!(
         output.status.success(),

@@ -226,7 +226,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, std::time::Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated module-method runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
@@ -354,7 +354,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, std::time::Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated partial-annotation runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
@@ -990,7 +990,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, std::time::Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated async/signature-less runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
@@ -1294,7 +1294,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, std::time::Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated postponed-shadow runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",

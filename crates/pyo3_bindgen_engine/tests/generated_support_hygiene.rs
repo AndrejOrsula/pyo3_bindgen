@@ -205,7 +205,7 @@ fn closed_flag_mirrors_survive_local_primitive_collisions_in_both_editions() {
             .env("CARGO_PROFILE_TEST_DEBUG", "0")
             .env("CARGO_INCREMENTAL", "0");
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.stdout.contains("generated_flag_collision_consumer")
@@ -286,7 +286,7 @@ fn typed_numpy_scalar_survives_local_primitive_collision() {
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_INCREMENTAL", "0");
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.stdout.contains("generated_numpy_support_hygiene")
@@ -328,7 +328,7 @@ fn optional_support_helpers_survive_user_item_collisions_in_both_editions() {
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_INCREMENTAL", "0");
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.stdout.contains("generated_support_hygiene_consumer")

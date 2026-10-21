@@ -1773,19 +1773,14 @@ mod tests {{
     )
     .expect("temporary Rust source must be writable");
 
-    let shared_target_directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|directory| directory.join("Cargo.lock").is_file())
-        .expect("engine crate must belong to a locked workspace")
-        .join("target/property-safety-runtime");
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)
-        .env("CARGO_TARGET_DIR", shared_target_directory);
+        .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, std::time::Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated annotation bindings command failed: {error}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{}",

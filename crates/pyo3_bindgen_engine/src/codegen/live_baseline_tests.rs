@@ -169,7 +169,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
         command.args(["--features", "flat"]);
     }
     let output = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("live baseline consumer did not complete: {error}"));
     assert!(
         output.status.success(),
@@ -216,7 +216,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
         .current_dir(consumer.path())
         .env("CARGO_TARGET_DIR", consumer.path().join("target"));
     let output = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("property scope consumer did not complete: {error}"));
     assert!(
         output.status.success(),

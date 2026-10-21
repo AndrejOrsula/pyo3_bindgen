@@ -544,7 +544,7 @@ fn main() -> PyResult<()> {
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("bounded consumer failed: {error}"));
     assert!(
         output.status.success(),

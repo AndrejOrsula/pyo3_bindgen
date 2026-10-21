@@ -351,7 +351,7 @@ fn dyn_method_traits_compile_and_run_for_editions_2021_and_2024() {
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let output = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| panic!("dyn method consumer failed before exit: {error}"));
         assert!(
             output.status.success(),

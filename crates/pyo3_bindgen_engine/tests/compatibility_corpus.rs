@@ -388,7 +388,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
             command.args(["--features", "deferred-annotations"]);
         }
         let output = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| {
                 panic!("edition-{edition} consumer failed before exit: {error}")
             });

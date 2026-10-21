@@ -220,7 +220,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded generated keyword-only self consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -1690,7 +1690,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded generated runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -1832,7 +1832,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded generated enum runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -1987,7 +1987,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded generated flag runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -2265,7 +2265,7 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded cross-module live inherited forwarder check failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -2943,7 +2943,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded dedup wrapper-API check failed: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -3101,7 +3101,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "bounded deduplicated hierarchy runtime check failed: {error}\nstdout:\n{}\nstderr:\n{}",

@@ -569,7 +569,7 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let output = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| panic!("overload consumer failed before exit: {error}"));
         assert!(
             output.status.success(),

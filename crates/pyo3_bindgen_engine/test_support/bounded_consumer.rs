@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
+    ffi::OsStr,
     fmt::Write as FmtWrite,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -11,7 +12,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const CARGO_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
+/// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
+/// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`].
+pub const CARGO_COMMAND_TIMEOUT_ENV: &str = "PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS";
+/// Bounds one generated-consumer Cargo command. The bound catches a hung child; it does not
+/// measure build performance.
+pub const DEFAULT_CARGO_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
+/// Caps the override at one day, which keeps every deadline computation in range.
+pub const MAX_CARGO_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 const DIRECT_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_DIAGNOSTIC_BYTES: usize = 128 * 1024;
@@ -24,6 +32,29 @@ const TIMEOUT_CHILD_DEADLINE: Duration = Duration::from_secs(5);
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 static NEXT_LOG_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the bound for one generated-consumer Cargo command: the default, or the override in
+/// [`CARGO_COMMAND_TIMEOUT_ENV`] for a host too loaded to finish a cold `PyO3` build in time.
+pub fn cargo_command_timeout() -> Duration {
+    cargo_command_timeout_from(std::env::var_os(CARGO_COMMAND_TIMEOUT_ENV).as_deref())
+}
+
+/// Parses an override value; a malformed or out-of-range value fails the test instead of
+/// falling back to the default.
+pub fn cargo_command_timeout_from(value: Option<&OsStr>) -> Duration {
+    let Some(value) = value else {
+        return DEFAULT_CARGO_COMMAND_TIMEOUT;
+    };
+    match value.to_str().map(str::parse::<u64>) {
+        Some(Ok(seconds)) if (1..=MAX_CARGO_COMMAND_TIMEOUT_SECS).contains(&seconds) => {
+            Duration::from_secs(seconds)
+        }
+        _ => panic!(
+            "{CARGO_COMMAND_TIMEOUT_ENV} must be a whole number of seconds from 1 to \
+             {MAX_CARGO_COMMAND_TIMEOUT_SECS}, got {value:?}"
+        ),
+    }
+}
 
 #[allow(dead_code)]
 pub enum ConsumerManifest<'a> {
@@ -543,7 +574,7 @@ pub fn assert_consumer_compiles(
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
 
-    match working_directory.run(&mut command, CARGO_COMMAND_TIMEOUT) {
+    match working_directory.run(&mut command, cargo_command_timeout()) {
         Ok(output) => assert!(
             output.status.success(),
             "generated consumer failed to compile\nstatus: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",

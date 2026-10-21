@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fmt::Write as FmtWrite,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -9,7 +10,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const CARGO_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
+/// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
+/// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`]; the engine's consumer tests read the same variable.
+pub const CARGO_COMMAND_TIMEOUT_ENV: &str = "PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS";
+/// Bounds one facade-consumer Cargo command. The bound catches a hung child; it does not measure
+/// build performance.
+pub const DEFAULT_CARGO_COMMAND_TIMEOUT: Duration = Duration::from_secs(900);
+/// Caps the override at one day, which keeps every deadline computation in range.
+pub const MAX_CARGO_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 const DIRECT_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_DIAGNOSTIC_BYTES: usize = 128 * 1024;
@@ -22,6 +30,29 @@ const TIMEOUT_CHILD_SLEEP: Duration = Duration::from_secs(60);
 const TIMEOUT_CHILD_DEADLINE: Duration = Duration::from_secs(5);
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the bound for one facade-consumer Cargo command: the default, or the override in
+/// [`CARGO_COMMAND_TIMEOUT_ENV`] for a host too loaded to finish a cold `PyO3` build in time.
+pub fn cargo_command_timeout() -> Duration {
+    cargo_command_timeout_from(std::env::var_os(CARGO_COMMAND_TIMEOUT_ENV).as_deref())
+}
+
+/// Parses an override value; a malformed or out-of-range value fails the test instead of
+/// falling back to the default.
+pub fn cargo_command_timeout_from(value: Option<&OsStr>) -> Duration {
+    let Some(value) = value else {
+        return DEFAULT_CARGO_COMMAND_TIMEOUT;
+    };
+    match value.to_str().map(str::parse::<u64>) {
+        Some(Ok(seconds)) if (1..=MAX_CARGO_COMMAND_TIMEOUT_SECS).contains(&seconds) => {
+            Duration::from_secs(seconds)
+        }
+        _ => panic!(
+            "{CARGO_COMMAND_TIMEOUT_ENV} must be a whole number of seconds from 1 to \
+             {MAX_CARGO_COMMAND_TIMEOUT_SECS}, got {value:?}"
+        ),
+    }
+}
 
 /// One test task's exclusive workspace. It retains its directory after an uncertain child
 /// termination because this runner owns only the direct child and makes no process-tree claim.
@@ -447,7 +478,7 @@ fn cargo_with_env(
     run_bounded_command(
         &format!("facade consumer cargo {subcommand}"),
         command,
-        CARGO_COMMAND_TIMEOUT,
+        cargo_command_timeout(),
         working_directory,
         &stdout_path,
         &stderr_path,

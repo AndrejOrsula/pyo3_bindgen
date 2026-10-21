@@ -345,3 +345,41 @@ fn bounded_consumer_timeout_is_proven_by_exact_child_marker() {
         "bounded_consumer_timeout_is_proven_by_exact_child_marker",
     );
 }
+
+#[test]
+fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
+    assert_eq!(
+        bounded_consumer::cargo_command_timeout_from(None),
+        bounded_consumer::DEFAULT_CARGO_COMMAND_TIMEOUT
+    );
+    for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
+        assert_eq!(
+            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value))),
+            std::time::Duration::from_secs(seconds),
+        );
+    }
+    for value in [
+        "",
+        "0",
+        "-5",
+        "1.5",
+        "15m",
+        " 900",
+        "86401",
+        "18446744073709551616",
+    ] {
+        let payload = match std::panic::catch_unwind(|| {
+            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value)))
+        }) {
+            Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
+            Err(payload) => payload,
+        };
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the rejection must carry a formatted message");
+        assert!(
+            message.contains(bounded_consumer::CARGO_COMMAND_TIMEOUT_ENV),
+            "{message}"
+        );
+    }
+}

@@ -258,7 +258,7 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
         .arg("--locked")
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", sweep_target_dir());
-    let output = match crate_guard.run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT) {
+    let output = match crate_guard.run(&mut command, bounded_consumer::cargo_command_timeout()) {
         Ok(output) => output,
         Err(error) => panic!(
             "compile sweep batch `{batch}` could not complete: {error}\nstdout:\n{}\nstderr:\n{}",
@@ -294,6 +294,44 @@ fn bounded_consumer_timeout_reaps_direct_child_and_retains_directory() {
     bounded_consumer::assert_timeout_regression(
         "bounded_consumer_timeout_reaps_direct_child_and_retains_directory",
     );
+}
+
+#[test]
+fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
+    assert_eq!(
+        bounded_consumer::cargo_command_timeout_from(None),
+        bounded_consumer::DEFAULT_CARGO_COMMAND_TIMEOUT
+    );
+    for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
+        assert_eq!(
+            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value))),
+            std::time::Duration::from_secs(seconds),
+        );
+    }
+    for value in [
+        "",
+        "0",
+        "-5",
+        "1.5",
+        "15m",
+        " 900",
+        "86401",
+        "18446744073709551616",
+    ] {
+        let payload = match std::panic::catch_unwind(|| {
+            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value)))
+        }) {
+            Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
+            Err(payload) => payload,
+        };
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the rejection must carry a formatted message");
+        assert!(
+            message.contains(bounded_consumer::CARGO_COMMAND_TIMEOUT_ENV),
+            "{message}"
+        );
+    }
 }
 
 #[test]

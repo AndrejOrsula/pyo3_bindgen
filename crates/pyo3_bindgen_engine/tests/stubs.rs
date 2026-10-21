@@ -1979,7 +1979,7 @@ fn quoted_forward_annotation_escapes_are_decoded_and_generated_bindings_run() {
         .current_dir(consumer.path())
         .env("CARGO_TARGET_DIR", consumer.path().join("target"));
     let result = consumer
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap();
     assert!(
         result.status.success(),
@@ -2269,7 +2269,7 @@ fn generated_call_runs_against_a_runtime_module() -> PyResult<()> {
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.status.success(),

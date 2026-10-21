@@ -158,7 +158,7 @@ fn generated_attribute_accessors_work_with_a_runtime_class() -> PyResult<()> {
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             result.status.success(),

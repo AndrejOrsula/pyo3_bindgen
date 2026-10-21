@@ -184,7 +184,7 @@ mod tests {{
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
     let output = working_directory
-        .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
                 "generated defining-module consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",

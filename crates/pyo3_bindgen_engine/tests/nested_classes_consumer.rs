@@ -4,7 +4,7 @@ use pyo3_bindgen_engine::{
     selection::SelectionOptions,
 };
 use quote::ToTokens;
-use std::{fs, process::Command, time::Duration};
+use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -885,7 +885,7 @@ fn run_compile_consumer(generated: &str, edition: &str) {
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("bounded parity compile failed: {error}"));
     if !output.status.success() {
         directory.retain();
@@ -964,13 +964,9 @@ mod tests {{
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_BUILD_JOBS", "2")
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .env(
-            "CARGO_TARGET_DIR",
-            std::env::var_os("CARGO_TARGET_DIR")
-                .unwrap_or_else(|| root.join("target").into_os_string()),
-        );
+        .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("bounded selected-property consumer failed: {error}"));
     if !output.status.success() {
         directory.retain();
@@ -1130,7 +1126,7 @@ mod tests {{
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| panic!("bounded nested consumer failed: {error}"));
     assert!(
         output.status.success(),

@@ -125,8 +125,12 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     let crate_root = crate_guard.path().to_owned();
     write_temp_crate(&crate_root, &bindings);
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    command.arg("test").arg("-q").current_dir(&crate_root);
-    let output = match crate_guard.run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT) {
+    command
+        .arg("test")
+        .arg("-q")
+        .current_dir(&crate_root)
+        .env("CARGO_TARGET_DIR", crate_root.join("target"));
+    let output = match crate_guard.run(&mut command, bounded_consumer::cargo_command_timeout()) {
         Ok(output) => output,
         Err(error) => {
             panic!(

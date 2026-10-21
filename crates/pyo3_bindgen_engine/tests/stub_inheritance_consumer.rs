@@ -182,7 +182,7 @@ fn main() -> PyResult<()> {
             .env("PYO3_BINDGEN_STUB_RUNTIME_ROOT", runtime.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let result = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| panic!("edition-{edition} stub consumer failed: {error}"));
         assert!(
             result.status.success(),

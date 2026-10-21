@@ -697,7 +697,7 @@ fn run_consumer(live: &str, replay: &str, selected: &str, open_string: &str, mai
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let output = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| panic!("enum values consumer command failed: {error}"));
         assert!(
             output.status.success(),

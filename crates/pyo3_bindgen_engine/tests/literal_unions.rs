@@ -1,7 +1,7 @@
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 use serde_json::Value;
-use std::{fs, process::Command, time::Duration};
+use std::{fs, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -587,7 +587,7 @@ fn assert_runtime_consumer(source: &str, edition: &str) {
         .env("CARGO_BUILD_JOBS", "4")
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .expect("bounded generated consumer command");
     assert!(
         output.status.success(),

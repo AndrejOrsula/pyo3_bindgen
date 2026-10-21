@@ -2,7 +2,7 @@ use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 #[cfg(feature = "numpy")]
 use serde_json::Value;
 #[cfg(feature = "numpy")]
-use std::{fs, process::Command, time::Duration};
+use std::{fs, process::Command};
 
 #[cfg(feature = "numpy")]
 #[path = "../test_support/bounded_consumer.rs"]
@@ -267,7 +267,7 @@ mod typed_numpy_runtime_tests {{
         .current_dir(root)
         .env("CARGO_TARGET_DIR", root.join("target"));
     let output = directory
-        .run(&mut command, Duration::from_secs(900))
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap();
     assert!(
         output.status.success(),

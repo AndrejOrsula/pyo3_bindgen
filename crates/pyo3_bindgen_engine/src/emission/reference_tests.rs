@@ -147,7 +147,7 @@ fn selection_observation_consumers_run_without_initializing_generation_python() 
             "--nocapture",
         ]).env(CHILD, "1");
         let output = directory
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             output.status.success(),
@@ -185,7 +185,7 @@ fn selection_observation_consumers_run_without_initializing_generation_python() 
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
         let output = consumer
-            .run(&mut command, bounded_consumer::CARGO_COMMAND_TIMEOUT)
+            .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap();
         assert!(
             output.status.success(),
