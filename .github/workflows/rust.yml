@@ -68,6 +68,7 @@ jobs:
         if: ${{ matrix.toolchain == 'MSRV' }}
         with:
           toolchain: ${{ env.MSRV }}
+          components: clippy
       - uses: ./.github/actions/setup-rust
         if: ${{ matrix.toolchain == 'stable' }}
         with:
@@ -105,6 +106,15 @@ jobs:
       - name: stable | cargo clippy
         if: ${{ matrix.toolchain == 'stable' }}
         run: cargo clippy --workspace --all-targets --all-features --locked --no-deps --verbose -- --deny warnings
+      # Beta floats independently; keep warning-denied lint and rustdoc gates on MSRV and stable.
+      - name: MSRV | cargo clippy
+        if: ${{ matrix.toolchain == 'MSRV' }}
+        run: cargo clippy --workspace --all-targets --all-features --locked --no-deps --verbose -- --deny warnings
+      - name: MSRV | cargo doc
+        if: ${{ matrix.toolchain == 'MSRV' }}
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --all-features --locked --no-deps --document-private-items --verbose
       - name: stable | Install cargo-hack
         if: ${{ matrix.toolchain == 'stable' }}
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
@@ -177,12 +187,14 @@ jobs:
         if: ${{ matrix.toolchain == 'stable' }}
         run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info
       - name: stable | Upload coverage (informational)
-        if: ${{ matrix.toolchain == 'stable' }}
+        if: ${{ matrix.toolchain == 'stable' && env.CODECOV_TOKEN != '' }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ env.CODECOV_TOKEN }}
           files: lcov.info
-          fail_ci_if_error: false
+          fail_ci_if_error: true
 
   compile-sweep:
     needs: rustfmt
@@ -400,6 +412,9 @@ jobs:
           export LD_LIBRARY_PATH="${python_bin_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           cargo run --locked -p pyo3_bindgen_cli -- --ir crates/pyo3_bindgen_cli/tests/fixtures/minimal_ir.json \
             --output pypy-bindings.rs
+          test -s pypy-bindings.rs
+          grep -Fq 'pub mod mymod' pypy-bindings.rs
+          grep -Fq 'greet' pypy-bindings.rs
 
   graalpy-cross-check:
     needs: rustfmt

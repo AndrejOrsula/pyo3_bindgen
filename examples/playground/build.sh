@@ -70,6 +70,10 @@ source "${emsdk}/emsdk_env.sh" >/dev/null 2>&1
 
 toolchain="$(pyodide config get rust_toolchain)"
 rustup toolchain install "${toolchain}" --profile minimal --target wasm32-unknown-emscripten
+if ! rustup target list --installed --toolchain "${toolchain}" | grep -Fxq wasm32-unknown-emscripten; then
+    echo "wasm32-unknown-emscripten is not installed for Rust toolchain ${toolchain}" >&2
+    exit 1
+fi
 export RUSTUP_TOOLCHAIN="${toolchain}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${here}/target}"
 
@@ -89,12 +93,25 @@ revision="$(git -C "${repo}" rev-parse HEAD)"
 public="https://github.com/AndrejOrsula/pyo3_bindgen.git"
 generator_revision=""
 if [[ -z "$(git -C "${repo}" status --porcelain -- crates Cargo.toml Cargo.lock)" ]]; then
-    while read -r head _; do
-        if git -C "${repo}" merge-base --is-ancestor "${revision}" "${head}" 2>/dev/null; then
-            generator_revision="${revision}"
-            break
+    allow_unpinned="${PLAYGROUND_ALLOW_UNPINNED_GENERATOR:-0}"
+    if remote_heads="$(git -C "${repo}" ls-remote --heads "${public}" 2>&1)"; then
+        while read -r head _; do
+            [[ -n "${head}" ]] || continue
+            if git -C "${repo}" merge-base --is-ancestor "${revision}" "${head}" 2>/dev/null; then
+                generator_revision="${revision}"
+                break
+            fi
+        done <<<"${remote_heads}"
+        # A private or unpublished commit is expected: the starter then names no revision.
+        if [[ -z "${generator_revision}" ]]; then
+            echo "note: public generator branches do not contain ${revision}; the starter crate names no generator revision" >&2
         fi
-    done < <(git ls-remote --heads "${public}" 2>/dev/null || true)
+    elif [[ "${allow_unpinned}" == 1 ]]; then
+        echo "WARNING: cannot query public generator branches; starter crate will use an unpinned generator dependency because PLAYGROUND_ALLOW_UNPINNED_GENERATOR=1: ${remote_heads}" >&2
+    else
+        echo "cannot query public generator branches: ${remote_heads}; set PLAYGROUND_ALLOW_UNPINNED_GENERATOR=1 to continue without a generator revision pin" >&2
+        exit 1
+    fi
 fi
 [[ -z "$(git -C "${repo}" status --porcelain)" ]] || revision="${revision}-dirty"
 generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "${repo}/Cargo.toml")"

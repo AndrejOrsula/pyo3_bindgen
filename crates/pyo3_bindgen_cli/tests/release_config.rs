@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use yaml_rust2::{Yaml, YamlLoader};
 
 fn workspace_root() -> Option<PathBuf> {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -47,27 +48,75 @@ fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
     ]
 }
 
-fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
-    let marker = format!("\n  {name}:");
-    let start = workflow.find(&marker).map_or_else(
-        || panic!("workflow should contain a top-level {name} job"),
-        |index| index + 1,
+fn parse_yaml(name: &str, source: &str) -> Yaml {
+    let mut documents = YamlLoader::load_from_str(source)
+        .unwrap_or_else(|error| panic!("{name} should be valid YAML: {error}"));
+    assert_eq!(
+        documents.len(),
+        1,
+        "{name} should contain one YAML document"
     );
-    let after_header = workflow[start..]
-        .find('\n')
-        .map_or(workflow.len(), |index| start + index + 1);
-    let remainder = &workflow[after_header..];
-    let end = remainder
-        .char_indices()
-        .find_map(|(index, character)| {
-            if character != '\n' {
-                return None;
-            }
-            let next_line = &remainder[index + 1..];
-            (next_line.starts_with("  ") && !next_line.starts_with("   ")).then_some(index)
+    documents.remove(0)
+}
+
+fn workflow_step<'a>(workflow: &'a Yaml, job_name: &str, step_name: &str) -> &'a Yaml {
+    workflow["jobs"][job_name]["steps"]
+        .as_vec()
+        .unwrap_or_else(|| panic!("workflow {job_name} job should have steps"))
+        .iter()
+        .find(|step| step["name"].as_str() == Some(step_name))
+        .unwrap_or_else(|| panic!("workflow {job_name} should contain step {step_name}"))
+}
+
+fn workflow_job<'a>(workflow: &'a Yaml, name: &str) -> &'a Yaml {
+    let job = &workflow["jobs"][name];
+    assert_ne!(
+        job,
+        &Yaml::BadValue,
+        "workflow should contain a top-level {name} job"
+    );
+    job
+}
+
+fn workflow_job_steps(job: &Yaml) -> &[Yaml] {
+    match job["steps"].as_vec() {
+        Some(steps) => steps,
+        None if job["steps"].is_badvalue() => &[],
+        None => panic!("workflow job steps should be a sequence"),
+    }
+}
+
+fn workflow_job_runs(job: &Yaml) -> Vec<&str> {
+    workflow_job_steps(job)
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .collect()
+}
+
+fn workflow_job_uses(job: &Yaml, action: &str) -> bool {
+    workflow_job_steps(job).iter().any(|step| {
+        step["uses"]
+            .as_str()
+            .is_some_and(|uses| uses.starts_with(action))
+    })
+}
+
+fn workflow_job_use_count(job: &Yaml, action_prefix: &str) -> usize {
+    workflow_job_steps(job)
+        .iter()
+        .filter(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with(action_prefix))
         })
-        .unwrap_or(remainder.len());
-    &workflow[start..after_header + end]
+        .count()
+}
+
+fn workflow_job_has_continued_step(job: &Yaml) -> bool {
+    !job["continue-on-error"].is_badvalue()
+        || workflow_job_steps(job)
+            .iter()
+            .any(|step| !step["continue-on-error"].is_badvalue())
 }
 
 const DENY_ADMISSION: &str = "${{ always() }}";
@@ -109,12 +158,19 @@ fn assert_actions_are_sha_pinned(name: &str, workflow: &str) {
     }
 }
 
-fn assert_cache_follows_toolchain(name: &str, workflow_job: &str) {
-    let toolchain_position = workflow_job
-        .rfind("uses: ./.github/actions/setup-rust")
+fn assert_cache_follows_toolchain(name: &str, job: &Yaml) {
+    let steps = workflow_job_steps(job);
+    let toolchain_position = steps
+        .iter()
+        .rposition(|step| step["uses"].as_str() == Some("./.github/actions/setup-rust"))
         .unwrap_or_else(|| panic!("{name} should provision a Rust toolchain"));
-    let cache_position = workflow_job
-        .find("uses: Swatinem/rust-cache@")
+    let cache_position = steps
+        .iter()
+        .position(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("Swatinem/rust-cache@"))
+        })
         .unwrap_or_else(|| panic!("{name} should use the shared Rust cache"));
     assert!(
         toolchain_position < cache_position,
@@ -428,6 +484,185 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
                 && !source_text.contains(&format!(r#"version = "{pyo3_version}""#)),
             "{source} temporary consumers must use the exact workspace PyO3 pin",
         );
+    }
+}
+
+/// The `0.N` or `0.N.M` version literal that directly follows `start`, separated from it
+/// only by punctuation (including string-literal escapes), whitespace, and the words
+/// `version` or `Some`.
+fn pyo3_version_after(line: &str, start: usize) -> Option<&str> {
+    let rest = &line[start..];
+    let index = rest.find("0.")?;
+    let gap = rest[..index].replace("version", "").replace("Some", "");
+    if !gap
+        .chars()
+        .all(|character| " ={}\\\"'-:,()[]".contains(character))
+    {
+        return None;
+    }
+    let literal = &rest[index..];
+    let end = literal
+        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .unwrap_or(literal.len());
+    let literal = literal[..end].trim_end_matches('.');
+    let parts = literal.split('.').collect::<Vec<_>>();
+    ((2..=3).contains(&parts.len()) && parts.iter().all(|part| !part.is_empty())).then_some(literal)
+}
+
+/// Every `PyO3` release named next to a `pyo3`, `pyo3-*`, or `pyo3_version` anchor in a
+/// tracked file, and every `pyo3*` package in a lockfile fixture, must match the workspace
+/// pin, so a `PyO3` upgrade cannot leave a stale copy behind.
+#[test]
+fn every_tracked_pyo3_version_matches_the_workspace_pin() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let version = workspace_pyo3_version(&root);
+    let series = version
+        .rsplit_once('.')
+        .map(|(series, _)| series.to_owned())
+        .expect("the workspace PyO3 pin has three parts");
+    let listing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("git ls-files should run");
+    assert!(listing.status.success(), "git ls-files failed: {listing:?}");
+    let listing = String::from_utf8(listing.stdout).expect("tracked paths should be UTF-8");
+    // History and synthetic-manifest parsers name other PyO3 releases on purpose.
+    let exempt = [
+        "Cargo.lock",
+        "crates/pyo3_bindgen_engine/tests/build_metadata.rs",
+    ];
+    let mut checked = 0_usize;
+    let mut stale = Vec::new();
+    for path in listing
+        .split('\0')
+        .filter(|path| !path.is_empty() && !exempt.contains(path))
+    {
+        let Ok(source) = std::fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let lockfile = path.ends_with("Cargo.lock.fixture");
+        let mut package = "";
+        for (number, line) in source.lines().enumerate() {
+            if lockfile {
+                if let Some(name) = line.strip_prefix("name = \"") {
+                    package = name.trim_end_matches('"');
+                } else if let Some(locked) = line.strip_prefix("version = \"") {
+                    let locked = locked.trim_end_matches('"');
+                    if package == "pyo3" || package.starts_with("pyo3-") {
+                        checked += 1;
+                        if locked != version {
+                            stale.push(format!("{path}:{}: {package} {locked}", number + 1));
+                        }
+                    }
+                }
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            for (start, _) in lower.match_indices("pyo3") {
+                let rest = &lower[start + 4..];
+                let anchor = if rest.starts_with("_version") {
+                    start + 12
+                } else if rest.starts_with('_')
+                    || rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+                {
+                    continue;
+                } else {
+                    start + 4
+                };
+                let Some(found) = pyo3_version_after(line, anchor) else {
+                    continue;
+                };
+                checked += 1;
+                let expected = if found.split('.').count() == 3 {
+                    &version
+                } else {
+                    &series
+                };
+                if found != expected {
+                    stale.push(format!("{path}:{}: {}", number + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 20,
+        "the sweep found only {checked} PyO3 version copies"
+    );
+    assert!(
+        stale.is_empty(),
+        "PyO3 version copies differ from the workspace pin {version}:\n{}",
+        stale.join("\n")
+    );
+}
+
+#[test]
+fn duplicated_pyo3_pins_track_the_workspace_version() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let version = workspace_pyo3_version(&root);
+    let exact_pin = format!(r#"version = "={version}""#);
+
+    for (path, expected) in [
+        (
+            "crates/pyo3_bindgen_engine/tests/fixtures/compile_sweep_consumer/Cargo.toml.fixture",
+            1,
+        ),
+        (
+            "crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml.fixture",
+            1,
+        ),
+        (
+            "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml.fixture",
+            1,
+        ),
+        ("examples/playground/Cargo.toml", 1),
+        ("examples/playground/compiler/Cargo.toml", 1),
+        ("README.md", 3),
+    ] {
+        let source = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
+        assert_eq!(
+            source.matches(&exact_pin).count(),
+            expected,
+            "{path} should contain {expected} exact workspace PyO3 pin(s)"
+        );
+    }
+
+    let workspace = std::fs::read_to_string(root.join("Cargo.toml"))
+        .expect("workspace manifest should be readable");
+    for dependency in ["pyo3", "pyo3-build-config"] {
+        assert!(
+            workspace.contains(&format!(r#"{dependency} = {{ version = "={version}""#)),
+            "workspace {dependency} pin should track PyO3 {version}"
+        );
+    }
+
+    for (path, pin) in [
+        (
+            "examples/playground/build-curated.py",
+            format!(r#"PYO3_VERSION = "{version}""#),
+        ),
+        (
+            "examples/playground/build-compiler.py",
+            format!(r#""pyo3_version": "{version}""#),
+        ),
+        (
+            "examples/playground/site/compiler-worker.js",
+            format!("pyo3_version: '{version}'"),
+        ),
+        (
+            "examples/playground/site/playground.py",
+            format!(r#"or "{version}""#),
+        ),
+    ] {
+        let source = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
+        assert!(source.contains(&pin), "{path} should use PyO3 {version}");
     }
 }
 
@@ -1670,6 +1905,83 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("workspace publisher should exist");
     let release_common = std::fs::read_to_string(root.join("scripts/release-common.sh"))
         .expect("shared release policy should exist");
+    let rust_yaml = parse_yaml("Rust workflow", &rust_workflow);
+    let pre_commit_yaml = parse_yaml("pre-commit workflow", &pre_commit_workflow);
+    let cargo_deny_yaml = parse_yaml("cargo-deny workflow", &cargo_deny_workflow);
+    assert!(rust_yaml["jobs"]["cargo"]["steps"].as_vec().is_some());
+
+    let pypy_ir_run = workflow_step(
+        &rust_yaml,
+        "pypy-external-ir",
+        "Exercise Python-free external IR path",
+    )["run"]
+        .as_str()
+        .expect("PyPy external-IR step should run a shell script");
+    assert!(
+        pypy_ir_run.contains("test -s pypy-bindings.rs")
+            && pypy_ir_run.contains("grep -Fq 'pub mod mymod'")
+            && pypy_ir_run.contains("grep -Fq 'greet'"),
+        "PyPy external-IR run must assert nonempty output with fixture module and item names"
+    );
+
+    for name in ["MSRV | cargo clippy", "MSRV | cargo doc"] {
+        let step = workflow_step(&rust_yaml, "cargo", name);
+        assert_eq!(
+            step["if"].as_str(),
+            Some("${{ matrix.toolchain == 'MSRV' }}")
+        );
+        assert!(
+            step["run"].as_str().is_some(),
+            "{name} should run its check"
+        );
+    }
+    let msrv_clippy = workflow_step(&rust_yaml, "cargo", "MSRV | cargo clippy");
+    assert!(
+        msrv_clippy["run"]
+            .as_str()
+            .is_some_and(|run| run.contains("cargo clippy --workspace --all-targets --all-features --locked --no-deps --verbose -- --deny warnings")),
+        "MSRV Clippy should cover the workspace with warnings denied"
+    );
+    let msrv_doc = workflow_step(&rust_yaml, "cargo", "MSRV | cargo doc");
+    assert_eq!(
+        msrv_doc["env"]["RUSTDOCFLAGS"].as_str(),
+        Some("-D warnings"),
+        "MSRV docs should deny rustdoc warnings"
+    );
+    assert!(
+        msrv_doc["run"].as_str().is_some_and(|run| run.contains(
+            "cargo doc --workspace --all-features --locked --no-deps --document-private-items"
+        )),
+        "MSRV docs should cover the workspace private items"
+    );
+
+    let coverage_steps = rust_yaml["jobs"]["cargo"]["steps"]
+        .as_vec()
+        .expect("Cargo job should have steps");
+    let coverage_upload = coverage_steps
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("codecov/codecov-action@"))
+        })
+        .expect("Cargo job should retain Codecov upload");
+    assert_eq!(
+        coverage_upload["if"].as_str(),
+        Some("${{ matrix.toolchain == 'stable' && env.CODECOV_TOKEN != '' }}")
+    );
+    assert_eq!(
+        coverage_upload["env"]["CODECOV_TOKEN"].as_str(),
+        Some("${{ secrets.CODECOV_TOKEN }}")
+    );
+    assert_eq!(
+        coverage_upload["with"]["token"].as_str(),
+        Some("${{ env.CODECOV_TOKEN }}")
+    );
+    assert_eq!(
+        coverage_upload["with"]["fail_ci_if_error"].as_bool(),
+        Some(true)
+    );
 
     for (name, script) in [
         ("release preflight", release_preflight.as_str()),
@@ -1841,34 +2153,57 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     let cpython_jobs = ["cargo", "compile-sweep", "python-compatibility", "abi3"];
     for job_name in cpython_jobs {
-        let job = workflow_job(&rust_workflow, job_name);
+        let job = workflow_job(&rust_yaml, job_name);
         assert_eq!(
-            job.matches("uses: ./.github/actions/setup-embedded-python")
-                .count(),
+            workflow_job_use_count(job, "./.github/actions/setup-embedded-python"),
             1,
             "Rust {job_name} should use the private embedded Python composite action exactly once"
         );
         assert!(
-            !job.contains("uses: actions/setup-python@"),
+            !workflow_job_uses(job, "actions/setup-python@"),
             "Rust {job_name} should not use the hosted setup-python action"
         );
     }
-    let pypy_job = workflow_job(&rust_workflow, "pypy-external-ir");
+    let pypy_job = workflow_job(&rust_yaml, "pypy-external-ir");
+    let pypy_setup = workflow_job_steps(pypy_job)
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/setup-python@"))
+        })
+        .expect("PyPy job should use hosted setup-python");
     assert!(
-        pypy_job.contains("uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97")
-            && pypy_job.contains("python-version: \"pypy3.11\"")
-            && !pypy_job.contains("./.github/actions/setup-embedded-python"),
+        pypy_setup["uses"].as_str()
+            == Some("actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97")
+            && pypy_setup["with"]["python-version"].as_str() == Some("pypy3.11")
+            && !workflow_job_uses(pypy_job, "./.github/actions/setup-embedded-python"),
         "PyPy must retain the pinned hosted setup-python action"
     );
     assert_eq!(
-        rust_workflow.matches("uses: actions/setup-python@").count(),
+        rust_yaml["jobs"]
+            .as_hash()
+            .expect("workflow jobs should be a mapping")
+            .values()
+            .flat_map(workflow_job_steps)
+            .filter(|step| {
+                step["uses"]
+                    .as_str()
+                    .is_some_and(|uses| uses.starts_with("actions/setup-python@"))
+            })
+            .count(),
         1,
         "Rust workflow should retain hosted setup-python only for PyPy"
     );
     assert!(
-        pre_commit_workflow
-            .contains("uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97")
-            && !pre_commit_workflow.contains("./.github/actions/setup-embedded-python"),
+        workflow_job_use_count(
+            workflow_job(&pre_commit_yaml, "pre-commit"),
+            "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+        ) == 1
+            && !workflow_job_uses(
+                workflow_job(&pre_commit_yaml, "pre-commit"),
+                "./.github/actions/setup-embedded-python"
+            ),
         "pre-commit must retain the pinned hosted setup-python action"
     );
     for job_name in [
@@ -1882,34 +2217,39 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "pypy-external-ir",
         "graalpy-cross-check",
     ] {
-        assert_cache_follows_toolchain(job_name, workflow_job(&rust_workflow, job_name));
+        assert_cache_follows_toolchain(job_name, workflow_job(&rust_yaml, job_name));
     }
-    let cargo_deny_job = workflow_job(&cargo_deny_workflow, "cargo-deny");
-    let normalized_cargo_deny_job = normalize_whitespace(cargo_deny_job);
+    let cargo_deny_job = workflow_job(&cargo_deny_yaml, "cargo-deny");
     assert!(
-        cargo_deny_job.contains("uses: ./.github/actions/setup-rust\n")
-            && cargo_deny_job.contains("          toolchain: stable\n"),
+        workflow_job_steps(cargo_deny_job).iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-rust")
+                && step["with"]["toolchain"].as_str() == Some("stable")
+        }),
         "cargo-deny must use the same isolated stable Rust setup before native checks"
     );
     assert!(
-        cargo_deny_job
-            .contains("uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283")
-            && cargo_deny_job.contains("          tool: cargo-deny@0.20.2\n"),
+        workflow_job_steps(cargo_deny_job).iter().any(|step| {
+            step["uses"].as_str()
+                == Some("taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283")
+                && step["with"]["tool"].as_str() == Some("cargo-deny@0.20.2")
+        }),
         "cargo-deny must use the existing pinned native installer and version"
     );
     assert!(
-        !cargo_deny_job.contains("EmbarkStudios/cargo-deny-action@"),
+        !workflow_job_uses(cargo_deny_job, "EmbarkStudios/cargo-deny-action@"),
         "cargo-deny must not use the Docker-based action"
     );
+    let cargo_deny_runs = workflow_job_runs(cargo_deny_job);
     assert_eq!(
-        cargo_deny_job
-            .matches("cargo deny --manifest-path ")
-            .count(),
+        cargo_deny_runs
+            .iter()
+            .map(|run| run.matches("cargo deny --manifest-path ").count())
+            .sum::<usize>(),
         1,
         "cargo-deny should have exactly one native invocation"
     );
     assert!(
-        normalized_cargo_deny_job.contains(
+        normalize_whitespace(&cargo_deny_runs.join("\n")).contains(
             r#"cargo deny --manifest-path "${{ matrix.manifest }}" --all-features --config deny.toml check --allow license-exception-not-encountered advisories bans licenses sources"#
         ),
         "native cargo-deny invocation must preserve the checked CLI ordering and policy"
@@ -1921,7 +2261,11 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
     ] {
         assert!(
-            cargo_deny_workflow.contains(&format!("manifest: {manifest}")),
+            cargo_deny_job["strategy"]["matrix"]["include"]
+                .as_vec()
+                .is_some_and(|entries| entries
+                    .iter()
+                    .any(|entry| entry["manifest"].as_str() == Some(manifest))),
             "cargo-deny matrix must retain manifest {manifest}"
         );
     }
@@ -1931,42 +2275,54 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && !dependabot_config.to_lowercase().contains("automerge"),
         "Dependabot configuration must not enable auto-merge, bypassing human review"
     );
-    let dependency_policy = workflow_job(&rust_workflow, "dependency-policy");
-    let deny_aggregate = workflow_job(&rust_workflow, "deny");
+    let dependency_policy = workflow_job(&rust_yaml, "dependency-policy");
+    let deny_aggregate = workflow_job(&rust_yaml, "deny");
+    let deny_requirement = workflow_step(&rust_yaml, "deny", "Require dependency policy success");
     assert!(
-        dependency_policy.contains("uses: ./.github/workflows/cargo-deny.yml")
-            && !dependency_policy.contains("runs-on: "),
+        dependency_policy["uses"].as_str() == Some("./.github/workflows/cargo-deny.yml")
+            && dependency_policy["runs-on"].is_badvalue(),
         "dependency-policy must call the reusable workflow without claiming a runner"
     );
     assert!(
-        deny_aggregate.contains("name: deny")
-            && deny_aggregate.contains("needs: dependency-policy")
-            && deny_aggregate.contains(&format!("if: {DENY_ADMISSION}"))
-            && deny_aggregate
-                .contains("DEPENDENCY_POLICY_RESULT: ${{ needs['dependency-policy'].result }}")
-            && deny_aggregate.contains("run: test \"$DEPENDENCY_POLICY_RESULT\" = success")
-            && deny_aggregate.contains("timeout-minutes: 5"),
+        deny_aggregate["name"].as_str() == Some("deny")
+            && deny_aggregate["needs"].as_str() == Some("dependency-policy")
+            && deny_aggregate["if"].as_str() == Some(DENY_ADMISSION)
+            && deny_requirement["env"]["DEPENDENCY_POLICY_RESULT"].as_str()
+                == Some("${{ needs['dependency-policy'].result }}")
+            && workflow_job_runs(deny_aggregate)
+                .iter()
+                .any(|run| run.contains("test \"$DEPENDENCY_POLICY_RESULT\" = success"))
+            && deny_aggregate["timeout-minutes"].as_i64() == Some(5),
         "deny aggregate must preserve the required check and reject non-success results"
     );
     for (name, workflow) in [
-        ("Rust", rust_workflow.as_str()),
-        ("pre-commit", pre_commit_workflow.as_str()),
-        ("cargo-deny", cargo_deny_workflow.as_str()),
+        ("Rust", &rust_yaml),
+        ("pre-commit", &pre_commit_yaml),
+        ("cargo-deny", &cargo_deny_yaml),
     ] {
         assert!(
-            !workflow.contains("runs-on: [self-hosted, Linux, X64]"),
+            workflow["jobs"].as_hash().is_some_and(|jobs| {
+                jobs.values().all(|job| {
+                    // Any literal self-hosted label list would skip the repository guard.
+                    job["runs-on"].as_vec().is_none_or(|labels| {
+                        labels
+                            .iter()
+                            .all(|label| label.as_str() != Some("self-hosted"))
+                    })
+                })
+            }),
             "{name} workflow must not configure self-hosted runners"
         );
     }
 
     for job in [
-        workflow_job(&rust_workflow, "cargo"),
+        workflow_job(&rust_yaml, "cargo"),
         dependency_policy,
         deny_aggregate,
-        workflow_job(&cargo_deny_workflow, "cargo-deny"),
+        workflow_job(&cargo_deny_yaml, "cargo-deny"),
     ] {
         assert!(
-            !job.contains("continue-on-error"),
+            !workflow_job_has_continued_step(job),
             "CI matrix, reusable caller, and deny aggregate must not mask failures"
         );
     }
@@ -1982,7 +2338,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "graalpy-cross-check",
     ] {
         assert!(
-            workflow_job(&rust_workflow, job_name).contains("needs: rustfmt"),
+            workflow_job(&rust_yaml, job_name)["needs"].as_str() == Some("rustfmt"),
             "Rust {job_name} must stay behind the guarded rustfmt job"
         );
     }
@@ -1999,48 +2355,71 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "graalpy-cross-check",
     ] {
         assert!(
-            workflow_job(&rust_workflow, job_name).contains("runs-on: ubuntu-24.04"),
+            workflow_job(&rust_yaml, job_name)["runs-on"].as_str() == Some("ubuntu-24.04"),
             "Rust {job_name} must use the hosted Linux runner"
         );
     }
     assert!(
-        workflow_job(&pre_commit_workflow, "pre-commit").contains("runs-on: ubuntu-24.04")
-            && workflow_job(&cargo_deny_workflow, "cargo-deny").contains("runs-on: ubuntu-24.04"),
+        workflow_job(&pre_commit_yaml, "pre-commit")["runs-on"].as_str() == Some("ubuntu-24.04")
+            && workflow_job(&cargo_deny_yaml, "cargo-deny")["runs-on"].as_str()
+                == Some("ubuntu-24.04"),
         "routine pre-commit and cargo-deny jobs must use the hosted Linux runner"
     );
     assert!(
-        rust_workflow.contains("CARGO_TARGET_DIR: ${{ github.workspace }}/target"),
+        rust_yaml["env"]["CARGO_TARGET_DIR"].as_str() == Some("${{ github.workspace }}/target"),
         "Rust workflow must keep Cargo artifacts under the workspace"
     );
     for job_name in ["cargo", "python-compatibility", "abi3"] {
-        let job = workflow_job(&rust_workflow, job_name);
+        let job = workflow_job(&rust_yaml, job_name);
         assert!(
-            job.contains("cargo test --workspace --lib --bins --tests --examples"),
+            workflow_job_runs(job)
+                .iter()
+                .any(|run| run.contains("cargo test --workspace --lib --bins --tests --examples")),
             "Rust {job_name} runtime tests must enumerate non-benchmark targets explicitly"
         );
     }
-    for line in rust_workflow.lines() {
-        let line = line.trim();
-        let command = line.strip_prefix("run:").unwrap_or(line).trim();
-        if command.starts_with("cargo test ") {
-            assert!(
-                !command.contains("--all-targets"),
-                "Rust test commands must not execute benchmark targets: {command}"
-            );
+    for (job_name, job) in rust_yaml["jobs"]
+        .as_hash()
+        .expect("jobs should be a mapping")
+    {
+        for run in workflow_job_runs(job) {
+            for command in run.lines().map(str::trim) {
+                if command.starts_with("cargo test ") {
+                    assert!(
+                        !command.contains("--all-targets"),
+                        "Rust {} test commands must not execute benchmark targets: {command}",
+                        job_name.as_str().unwrap_or("unknown job")
+                    );
+                }
+            }
         }
     }
     assert!(
-        !rust_workflow.contains("\n  platform-runtime:")
-            && !rust_workflow.contains("\n  native-platforms:"),
+        rust_yaml["jobs"]["platform-runtime"].is_badvalue()
+            && rust_yaml["jobs"]["native-platforms"].is_badvalue(),
         "Rust workflow must not define duplicate Linux or free-threaded runtime jobs"
     );
-    let cargo_job = workflow_job(&rust_workflow, "cargo");
+    let cargo_job = workflow_job(&rust_yaml, "cargo");
+    let cargo_runs = workflow_job_runs(cargo_job);
     assert!(
-        cargo_job.contains("PYO3_BINDGEN_REQUIRE_GYMNASIUM: \"1\"")
-            && cargo_job.contains("gymnasium==1.3.0")
-            && cargo_job.contains("python-version: ${{ env.PYTHON_VERSION }}")
-            && cargo_job.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose")
-            && cargo_job.contains("toolchain:\n          - MSRV\n          - stable\n          - beta"),
+        cargo_job["env"]["PYO3_BINDGEN_REQUIRE_GYMNASIUM"].as_str() == Some("1")
+            && cargo_runs
+                .iter()
+                .any(|run| run.contains("gymnasium==1.3.0"))
+            && workflow_job_steps(cargo_job).iter().any(|step| {
+                step["uses"].as_str() == Some("./.github/actions/setup-embedded-python")
+                    && step["with"]["python-version"].as_str()
+                        == Some("${{ env.PYTHON_VERSION }}")
+            })
+            && cargo_runs.iter().any(|run| run.contains(
+                "cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"
+            ))
+            && cargo_job["strategy"]["matrix"]["toolchain"]
+                .as_vec()
+                .is_some_and(|toolchains| {
+                    toolchains.iter().filter_map(Yaml::as_str).collect::<Vec<_>>()
+                        == ["MSRV", "stable", "beta"]
+                }),
         "Cargo matrix must own required-Gymnasium CPython 3.10 all-feature runtime coverage across MSRV, stable, and beta"
     );
     for required in [
@@ -2054,30 +2433,60 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo test -p pyo3_bindgen_engine --test feature_bindings --features numpy",
     ] {
         assert!(
-            cargo_job.contains(required),
+            cargo_runs.iter().any(|run| run.contains(required)),
             "consolidated Cargo matrix must preserve {required}"
         );
     }
-    let python_compatibility_job = workflow_job(&rust_workflow, "python-compatibility");
+    let python_compatibility_job = workflow_job(&rust_yaml, "python-compatibility");
+    let python_compatibility_runs = workflow_job_runs(python_compatibility_job);
     assert!(
-        python_compatibility_job.contains("          - \"3.9\"")
-            && python_compatibility_job.contains("          - \"3.14\"")
-            && python_compatibility_job.contains("          - \"3.14t\"")
-            && python_compatibility_job.contains("python-version: ${{ matrix.python }}")
-            && python_compatibility_job.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"),
+        python_compatibility_job["strategy"]["matrix"]["python"]
+            .as_vec()
+            .is_some_and(|versions| {
+                ["3.9", "3.14", "3.14t"].iter().all(|required| {
+                    versions
+                        .iter()
+                        .any(|version| version.as_str() == Some(required))
+                })
+            })
+            && workflow_job_steps(python_compatibility_job).iter().any(|step| {
+                step["uses"].as_str() == Some("./.github/actions/setup-embedded-python")
+                    && step["with"]["python-version"].as_str()
+                        == Some("${{ matrix.python }}")
+            })
+            && python_compatibility_runs.iter().any(|run| run.contains(
+                "cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"
+            )),
         "Python compatibility matrix must own full-suite CPython 3.9 (the PyO3 floor), 3.14, and free-threaded 3.14t runtime coverage"
     );
-    let apple_cross_check_job = workflow_job(&rust_workflow, "apple-cross-check");
-    let normalized_apple_cross_check_job = normalize_whitespace(apple_cross_check_job);
+    let apple_cross_check_job = workflow_job(&rust_yaml, "apple-cross-check");
+    let apple_cross_check_runs = workflow_job_runs(apple_cross_check_job);
+    let normalized_apple_cross_check_runs =
+        normalize_whitespace(&apple_cross_check_runs.join("\n"));
     assert!(
-        apple_cross_check_job
-            .contains("          - aarch64-apple-darwin\n          - x86_64-apple-darwin")
-            && apple_cross_check_job
-                .contains("# No Apple SDK, linking, or target runtime is involved in cargo check.")
-            && !apple_cross_check_job.contains("cargo test ")
-            && !apple_cross_check_job.contains("actions/setup-python@")
-            && !apple_cross_check_job.contains("continue-on-error")
-            && apple_cross_check_job.matches("cargo check ").count() == 3,
+        apple_cross_check_job["strategy"]["matrix"]["target"]
+            .as_vec()
+            .is_some_and(|targets| {
+                targets.iter().filter_map(Yaml::as_str).collect::<Vec<_>>()
+                    == ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+            })
+            && apple_cross_check_job["steps"]
+                .as_vec()
+                .is_some_and(|steps| steps
+                    .iter()
+                    .all(|step| step["continue-on-error"].is_badvalue()))
+            && !workflow_job_runs(apple_cross_check_job)
+                .iter()
+                .any(|run| run.contains("cargo test "))
+            && !workflow_job_uses(apple_cross_check_job, "actions/setup-python@")
+            && !workflow_job_has_continued_step(apple_cross_check_job)
+            && apple_cross_check_runs
+                .iter()
+                .map(|run| run.matches("cargo check ").count())
+                .sum::<usize>()
+                == 3
+            && rust_workflow
+                .contains("# No Apple SDK, linking, or target runtime is involved in cargo check."),
         "Apple cross-check must be explicit compile-only assurance"
     );
     for required in [
@@ -2086,7 +2495,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target ${{ matrix.target }}",
     ] {
         assert!(
-            normalized_apple_cross_check_job.contains(required),
+            normalized_apple_cross_check_runs.contains(required),
             "Apple cross-check should contain {required}"
         );
     }
@@ -2129,22 +2538,25 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         ),
         "the compile-sweep warmup must build the committed locked sweep consumer"
     );
-    let windows_msrv_job = workflow_job(&rust_workflow, "windows-msrv-cross-check");
-    let normalized_windows_msrv_job = normalize_whitespace(windows_msrv_job);
-    for required in [
-        "PYO3_CROSS: \"1\"",
-        "PYO3_CROSS_PYTHON_VERSION: \"3.10\"",
-        "RUSTFLAGS: \"-D warnings\"",
-        "toolchain: ${{ env.MSRV }}",
-        "targets: x86_64-pc-windows-gnu",
-    ] {
-        assert!(
-            windows_msrv_job.contains(required),
-            "Windows MSRV cross-check should contain {required}"
-        );
-    }
+    let windows_msrv_job = workflow_job(&rust_yaml, "windows-msrv-cross-check");
+    let windows_msrv_runs = workflow_job_runs(windows_msrv_job);
+    let normalized_windows_msrv_runs = normalize_whitespace(&windows_msrv_runs.join("\n"));
+    assert!(
+        windows_msrv_job["env"]["PYO3_CROSS"].as_str() == Some("1")
+            && windows_msrv_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.10")
+            && windows_msrv_job["env"]["RUSTFLAGS"].as_str() == Some("-D warnings")
+            && workflow_job_steps(windows_msrv_job).iter().any(|step| {
+                step["uses"].as_str() == Some("./.github/actions/setup-rust")
+                    && step["with"]["toolchain"].as_str() == Some("${{ env.MSRV }}")
+                    && step["with"]["targets"].as_str() == Some("x86_64-pc-windows-gnu")
+            }),
+        "Windows MSRV cross-check should configure the expected cross target and toolchain"
+    );
     assert_eq!(
-        windows_msrv_job.matches("cargo check ").count(),
+        windows_msrv_runs
+            .iter()
+            .map(|run| run.matches("cargo check ").count())
+            .sum::<usize>(),
         3,
         "Windows MSRV cross-check should run exactly three scoped cargo checks"
     );
@@ -2154,31 +2566,35 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target x86_64-pc-windows-gnu",
     ] {
         assert!(
-            normalized_windows_msrv_job.contains(required),
+            normalized_windows_msrv_runs.contains(required),
             "Windows MSRV cross-check should contain {required}"
         );
     }
     assert!(
-        !windows_msrv_job.contains("--workspace")
-            && !windows_msrv_job.contains("pyo3_bindgen_macros"),
+        !windows_msrv_runs
+            .iter()
+            .any(|run| { run.contains("--workspace") || run.contains("pyo3_bindgen_macros") }),
         "Windows MSRV cross-check must exclude host-built proc macros"
     );
-    let windows_msvc_job = workflow_job(&rust_workflow, "windows-msvc-cross-check");
-    let normalized_windows_msvc_job = normalize_whitespace(windows_msvc_job);
-    for required in [
-        "PYO3_CROSS: \"1\"",
-        "PYO3_CROSS_PYTHON_VERSION: \"3.10\"",
-        "RUSTFLAGS: \"-D warnings\"",
-        "toolchain: stable",
-        "targets: x86_64-pc-windows-msvc",
-    ] {
-        assert!(
-            windows_msvc_job.contains(required),
-            "Windows MSVC cross-check should contain {required}"
-        );
-    }
+    let windows_msvc_job = workflow_job(&rust_yaml, "windows-msvc-cross-check");
+    let windows_msvc_runs = workflow_job_runs(windows_msvc_job);
+    let normalized_windows_msvc_runs = normalize_whitespace(&windows_msvc_runs.join("\n"));
+    assert!(
+        windows_msvc_job["env"]["PYO3_CROSS"].as_str() == Some("1")
+            && windows_msvc_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.10")
+            && windows_msvc_job["env"]["RUSTFLAGS"].as_str() == Some("-D warnings")
+            && workflow_job_steps(windows_msvc_job).iter().any(|step| {
+                step["uses"].as_str() == Some("./.github/actions/setup-rust")
+                    && step["with"]["toolchain"].as_str() == Some("stable")
+                    && step["with"]["targets"].as_str() == Some("x86_64-pc-windows-msvc")
+            }),
+        "Windows MSVC cross-check should configure the expected cross target and toolchain"
+    );
     assert_eq!(
-        windows_msvc_job.matches("cargo check ").count(),
+        windows_msvc_runs
+            .iter()
+            .map(|run| run.matches("cargo check ").count())
+            .sum::<usize>(),
         3,
         "Windows MSVC cross-check should run exactly three scoped cargo checks"
     );
@@ -2188,39 +2604,45 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target x86_64-pc-windows-msvc",
     ] {
         assert!(
-            normalized_windows_msvc_job.contains(required),
+            normalized_windows_msvc_runs.contains(required),
             "Windows MSVC cross-check should contain {required}"
         );
     }
     assert!(
-        windows_msvc_job.contains("compile-only")
-            || windows_msvc_job.contains("compile only")
-            || windows_msvc_job.contains("compile-only assurance"),
+        workflow_job_steps(windows_msvc_job).iter().any(|step| {
+            step["name"]
+                .as_str()
+                .is_some_and(|name| name.contains("compile-only") || name.contains("compile only"))
+        }) || windows_msvc_runs
+            .iter()
+            .any(|run| run.contains("compile-only") || run.contains("compile-only assurance")),
         "Windows MSVC cross-check should identify compile-only assurance"
     );
     assert!(
-        !windows_msvc_job.contains("cargo test ")
-            && !windows_msvc_job.contains("cargo run ")
-            && !windows_msvc_job.contains("continue-on-error")
-            && !windows_msvc_job.contains("--workspace")
-            && !windows_msvc_job.contains("pyo3_bindgen_macros"),
+        !windows_msvc_runs
+            .iter()
+            .any(|run| run.contains("cargo test ") || run.contains("cargo run "))
+            && !workflow_job_has_continued_step(windows_msvc_job)
+            && !windows_msvc_runs
+                .iter()
+                .any(|run| { run.contains("--workspace") || run.contains("pyo3_bindgen_macros") }),
         "Windows MSVC cross-check must remain scoped compile-only assurance"
     );
-    let graalpy_job = workflow_job(&rust_workflow, "graalpy-cross-check");
-    let normalized_graalpy_job = normalize_whitespace(graalpy_job);
-    for required in [
-        "PYO3_CROSS: \"1\"",
-        "PYO3_CROSS_PYTHON_VERSION: \"3.11\"",
-        "PYO3_CROSS_PYTHON_IMPLEMENTATION: \"GraalVM\"",
-        "RUSTFLAGS: \"-D warnings\"",
-    ] {
-        assert!(
-            graalpy_job.contains(required),
-            "GraalPy job should contain {required}"
-        );
-    }
+    let graalpy_job = workflow_job(&rust_yaml, "graalpy-cross-check");
+    let graalpy_runs = workflow_job_runs(graalpy_job);
+    let normalized_graalpy_runs = normalize_whitespace(&graalpy_runs.join("\n"));
+    assert!(
+        graalpy_job["env"]["PYO3_CROSS"].as_str() == Some("1")
+            && graalpy_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.11")
+            && graalpy_job["env"]["PYO3_CROSS_PYTHON_IMPLEMENTATION"].as_str() == Some("GraalVM")
+            && graalpy_job["env"]["RUSTFLAGS"].as_str() == Some("-D warnings"),
+        "GraalPy job should configure the expected cross environment"
+    );
     assert_eq!(
-        graalpy_job.matches("cargo check ").count(),
+        graalpy_runs
+            .iter()
+            .map(|run| run.matches("cargo check ").count())
+            .sum::<usize>(),
         4,
         "GraalPy cross-check should run exactly four scoped cargo checks"
     );
@@ -2231,7 +2653,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check --locked -p pyo3_bindgen_macros",
     ] {
         assert!(
-            normalized_graalpy_job.contains(required),
+            normalized_graalpy_runs.contains(required),
             "GraalPy job should contain {required}"
         );
     }

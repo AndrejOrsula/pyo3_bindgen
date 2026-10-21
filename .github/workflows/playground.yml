@@ -71,9 +71,18 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
+          components: rustfmt,clippy
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      - name: Check playground Rust formatting
+        run: cargo fmt --manifest-path examples/playground/Cargo.toml --check
+      - name: Check playground Rust lint
+        run: cargo clippy --manifest-path examples/playground/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Check browser compiler Rust formatting
+        run: cargo fmt --manifest-path examples/playground/compiler/Cargo.toml --check
+      - name: Check browser compiler Rust lint
+        run: cargo clippy --manifest-path examples/playground/compiler/Cargo.toml --locked --all-targets -- -D warnings
       - name: Test playground build output guard
         run: python -m unittest discover -s examples/playground/tests -p 'test_build_output.py'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

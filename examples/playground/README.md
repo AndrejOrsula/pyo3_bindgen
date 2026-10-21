@@ -273,6 +273,13 @@ generator's sources (`crates/`, `Cargo.toml`, `Cargo.lock`) are unmodified, the
 commit that the starter crate's README pins. Pyodide itself
 loads from jsDelivr at that version.
 
+When the generator sources are clean, the build queries the public repository's
+branches and pins the current commit in the starter crate only when one of them
+contains it; a private or unpublished commit leaves the starter without a
+revision pin. A failed query stops the build, so a network or authentication
+failure cannot silently drop the pin. Set `PLAYGROUND_ALLOW_UNPINNED_GENERATOR=1`
+to continue past a failed query with a warning and no revision pin.
+
 To try it locally, serve the output under the same paths as on GitHub Pages. This
 uses a fresh system temporary directory, copies the root redirect template and
 built site into it, and leaves existing preview files alone:

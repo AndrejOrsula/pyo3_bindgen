@@ -60,6 +60,7 @@ tree-sitter-python = { version = "=0.25.0" }
 typed-builder = { version = "0.22" }
 unicode-normalization = { version = "0.1" }
 windows-sys = { version = "0.61" }
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 # Keep modern edition idioms and redundant syntax out of handwritten sources.

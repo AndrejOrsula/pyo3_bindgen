@@ -1,5 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use yaml_rust2::{Yaml, YamlLoader};
 
 #[cfg(unix)]
 #[path = "support/owned_temp.rs"]
@@ -14,6 +18,71 @@ fn workspace_root() -> PathBuf {
         })
         .expect("CLI crate should be nested below the workspace root")
         .to_path_buf()
+}
+
+fn parse_workflow(path: &Path) -> Yaml {
+    let source = fs::read_to_string(path).expect("workflow should be readable");
+    YamlLoader::load_from_str(&source)
+        .expect("workflow should be valid YAML")
+        .into_iter()
+        .next()
+        .expect("workflow should contain a YAML document")
+}
+
+fn yaml_get<'a>(value: &'a Yaml, key: &str) -> &'a Yaml {
+    yaml_get_opt(value, key).unwrap_or_else(|| panic!("YAML mapping should contain `{key}`"))
+}
+
+fn yaml_get_opt<'a>(value: &'a Yaml, key: &str) -> Option<&'a Yaml> {
+    value
+        .as_hash()
+        .and_then(|mapping| mapping.get(&Yaml::String(key.to_owned())))
+}
+
+fn yaml_string<'a>(value: &'a Yaml, context: &str) -> &'a str {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("{context} should be a string"))
+}
+
+fn workflow_step_by_name<'a>(steps: &'a Yaml, name: &str) -> (&'a Yaml, usize) {
+    steps
+        .as_vec()
+        .unwrap_or_else(|| panic!("workflow steps for `{name}` should be a sequence"))
+        .iter()
+        .enumerate()
+        .find(|(_, step)| {
+            step.as_hash()
+                .and_then(|mapping| mapping.get(&Yaml::String("name".to_owned())))
+                .and_then(Yaml::as_str)
+                == Some(name)
+        })
+        .map_or_else(
+            || panic!("workflow should define the `{name}` step"),
+            |(index, step)| (step, index),
+        )
+}
+
+fn workflow_step_by_field<'a>(steps: &'a Yaml, field: &str, expected: &str) -> (&'a Yaml, usize) {
+    steps
+        .as_vec()
+        .unwrap_or_else(|| panic!("workflow steps should be a sequence"))
+        .iter()
+        .enumerate()
+        .find(|(_, step)| {
+            step.as_hash()
+                .and_then(|mapping| mapping.get(&Yaml::String(field.to_owned())))
+                .and_then(Yaml::as_str)
+                == Some(expected)
+        })
+        .map_or_else(
+            || panic!("workflow should contain `{field}: {expected}"),
+            |(index, step)| (step, index),
+        )
+}
+
+fn workflow_step_run<'a>(step: &'a Yaml, label: &str) -> &'a str {
+    yaml_string(yaml_get(step, "run"), label)
 }
 
 #[test]
@@ -49,11 +118,12 @@ fn cli_analysis_run_span_fields_are_cataloged() {
 fn rust_2024_edition_and_msrv_are_consistent() {
     let root = workspace_root();
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    for required in [
-        "edition = \"2024\"",
-        "rust-version = \"1.85\"",
-        "resolver = \"3\"",
-    ] {
+    let workspace_msrv = manifest
+        .split_once("rust-version = \"")
+        .and_then(|(_, version)| version.split_once('"'))
+        .map(|(version, _)| version)
+        .expect("workspace rust-version should be declared");
+    for required in ["edition = \"2024\"", "resolver = \"3\""] {
         assert!(
             manifest.contains(required),
             "workspace must declare {required}"
@@ -73,8 +143,92 @@ fn rust_2024_edition_and_msrv_are_consistent() {
             "{package}"
         );
     }
-    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml")).unwrap();
-    assert!(workflow.contains("MSRV: \"1.85\""));
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
+    assert_eq!(
+        yaml_string(
+            yaml_get(yaml_get(&workflow, "env"), "MSRV"),
+            "rust.yml MSRV"
+        ),
+        workspace_msrv
+    );
+    let ir_service = parse_workflow(&root.join(".github/workflows/ir-service.yml"));
+    let steps = yaml_get(yaml_get(yaml_get(&ir_service, "jobs"), "portable"), "steps");
+    let rust_setup = workflow_step_by_field(steps, "uses", "./.github/actions/setup-rust").0;
+    let toolchain = yaml_get(yaml_get(rust_setup, "with"), "toolchain");
+    assert_eq!(
+        yaml_string(toolchain, "IR service Rust toolchain"),
+        workspace_msrv
+    );
+}
+
+#[test]
+fn workspace_dependencies_follow_the_recorded_architecture() {
+    let root = workspace_root();
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .current_dir(&root)
+        .output()
+        .expect("cargo metadata should start");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata should return valid JSON");
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("metadata should list workspace packages");
+    let expected = [
+        ("pyo3_bindgen_cli", "pyo3_bindgen", "normal"),
+        ("pyo3_bindgen_cli", "pyo3_bindgen", "dev"),
+        ("pyo3_bindgen", "pyo3_bindgen_engine", "normal"),
+        ("pyo3_bindgen", "pyo3_bindgen_macros", "normal"),
+        ("pyo3_bindgen_macros", "pyo3_bindgen_engine", "normal"),
+        ("pyo3_bindgen_examples", "pyo3_bindgen", "normal"),
+        ("pyo3_bindgen_examples", "pyo3_bindgen", "build"),
+    ];
+    let workspace_names = [
+        "pyo3_bindgen_cli",
+        "pyo3_bindgen",
+        "pyo3_bindgen_engine",
+        "pyo3_bindgen_macros",
+        "pyo3_bindgen_examples",
+    ];
+    let mut actual = Vec::new();
+    for package in packages {
+        let from = package["name"]
+            .as_str()
+            .expect("workspace package should have a name");
+        assert!(
+            workspace_names.contains(&from),
+            "unexpected workspace package {from}"
+        );
+        for dependency in package["dependencies"]
+            .as_array()
+            .expect("package dependencies should be an array")
+        {
+            let to = dependency["name"]
+                .as_str()
+                .expect("dependency should have a name");
+            if workspace_names.contains(&to) {
+                actual.push((from, to, dependency["kind"].as_str().unwrap_or("normal")));
+            }
+        }
+    }
+    actual.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "workspace dependency direction changed");
 }
 
 /// A source-responsibility gate, not a restriction on public direct-writer capabilities.
@@ -168,70 +322,188 @@ fn production_cli_leaves_delivery_state_inside_the_facade_session() {
     }
 }
 
-fn pre_commit_ci_version(workflow: &str) -> &str {
-    workflow
-        .lines()
-        .map(str::trim)
-        .find_map(|line| {
-            line.strip_prefix("run: python -m pip install \"pre-commit==")
+fn pre_commit_ci_version(workflow: &Yaml) -> &str {
+    let steps = yaml_get(workflow_job(workflow, "pre-commit"), "steps");
+    steps
+        .as_vec()
+        .expect("pre-commit job steps should be a sequence")
+        .iter()
+        .filter_map(|step| {
+            step.as_hash()?
+                .get(&Yaml::String("run".to_owned()))?
+                .as_str()
+        })
+        .find_map(|run| {
+            run.strip_prefix("python -m pip install \"pre-commit==")
                 .and_then(|version| version.strip_suffix('\"'))
         })
         .expect("pre-commit workflow should install a pinned version")
 }
 
+fn workflow_job<'a>(workflow: &'a Yaml, name: &str) -> &'a Yaml {
+    yaml_get(yaml_get(workflow, "jobs"), name)
+}
+
+fn workflow_step<'a>(job: &'a Yaml, name: &str) -> &'a Yaml {
+    let steps = yaml_get(job, "steps");
+    workflow_step_by_name(steps, name).0
+}
+
+fn workflow_dispatch_input<'a>(workflow: &'a Yaml, name: &str) -> &'a Yaml {
+    yaml_get(
+        yaml_get(
+            yaml_get(yaml_get(workflow, "on"), "workflow_dispatch"),
+            "inputs",
+        ),
+        name,
+    )
+}
+
+fn workflow_job_steps(job: &Yaml) -> &[Yaml] {
+    yaml_get(job, "steps")
+        .as_vec()
+        .expect("workflow job steps should be a sequence")
+}
+
+fn yaml_has_field(value: &Yaml, field: &str) -> bool {
+    value
+        .as_hash()
+        .is_some_and(|mapping| mapping.contains_key(&Yaml::String(field.to_owned())))
+}
+
+fn yaml_value_string<'a>(value: &'a Yaml, field: &str, context: &str) -> &'a str {
+    yaml_string(yaml_get(value, field), context)
+}
+
+fn workflow_run<'a>(step: &'a Yaml, context: &str) -> &'a str {
+    yaml_value_string(step, "run", context)
+}
+
+fn workflow_run_strings(workflow: &Yaml) -> Vec<&str> {
+    yaml_get(workflow, "jobs")
+        .as_hash()
+        .expect("workflow jobs should be a mapping")
+        .values()
+        .filter_map(|job| yaml_get_opt(job, "steps").and_then(Yaml::as_vec))
+        .flat_map(|steps| steps.iter())
+        .filter_map(|step| yaml_get_opt(step, "run").and_then(Yaml::as_str))
+        .collect()
+}
+
+fn yaml_contains_key_recursive(value: &Yaml, key: &str) -> bool {
+    match value {
+        Yaml::Hash(mapping) => {
+            mapping.contains_key(&Yaml::String(key.to_owned()))
+                || mapping
+                    .values()
+                    .any(|value| yaml_contains_key_recursive(value, key))
+        }
+        Yaml::Array(values) => values
+            .iter()
+            .any(|value| yaml_contains_key_recursive(value, key)),
+        _ => false,
+    }
+}
+
 #[test]
 fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_guards() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should exist");
-    let build_position = workflow
-        .find("name: Build the playground")
-        .expect("playground build step should exist");
-    let root_position = workflow
-        .find("name: Stage the curated site root")
-        .expect("site root should be staged");
-    let corpus_position = workflow
-        .find("name: Test the corpus on Pyodide")
-        .expect("corpus test step should exist");
-    let ui_position = workflow
-        .find("name: Test the page in a browser")
-        .expect("UI test step should exist");
-    let curated_position = workflow
-        .find("name: Test the curated page in a browser")
-        .expect("curated test step should exist");
-    assert!(build_position < root_position && root_position < corpus_position);
-    assert!(root_position < ui_position && root_position < curated_position);
-    assert!(workflow.contains(
-        "run: cp examples/playground/site/root.html \"${PLAYGROUND_WORK}/pages/index.html\""
-    ));
-    assert!(workflow.contains("PLAYGROUND_PAGES_ROOT: ${{ env.PLAYGROUND_WORK }}/pages"));
-    assert!(!workflow.contains("name: Add the site root"));
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
+    let build = workflow_job(&workflow, "build");
+    let steps = yaml_get(build, "steps");
+    let (_, build_index) = workflow_step_by_name(steps, "Build the playground");
+    let (stage_root, root_index) = workflow_step_by_name(steps, "Stage the curated site root");
+    let (_, corpus_index) = workflow_step_by_name(steps, "Test the corpus on Pyodide");
+    let (_, ui_index) = workflow_step_by_name(steps, "Test the page in a browser");
+    let (_, curated_index) = workflow_step_by_name(steps, "Test the curated page in a browser");
+    assert!(build_index < root_index && root_index < corpus_index);
+    assert!(root_index < ui_index && root_index < curated_index);
+    assert_eq!(
+        workflow_run(stage_root, "site root staging"),
+        "cp examples/playground/site/root.html \"${PLAYGROUND_WORK}/pages/index.html\""
+    );
+    assert!(!workflow_job_steps(build).iter().any(|step| {
+        step.as_hash()
+            .and_then(|mapping| mapping.get(&Yaml::String("name".to_owned())))
+            .and_then(Yaml::as_str)
+            == Some("Add the site root")
+    }));
+    let runner = yaml_string(yaml_get(build, "runs-on"), "playground runner");
 
-    assert!(workflow.contains("fromJSON('[\"GitHub-hosted runner\", \"Linux\", \"X64\"]')"));
-    assert!(workflow.contains("Enforce public main Pages source"));
-    assert!(workflow.contains("Enforce public main Pages deployment"));
-    assert!(workflow.contains("github-pages"));
-    assert!(workflow.contains("actions: read"));
-    assert!(workflow.contains("pages: write"));
-    assert!(workflow.contains("id-token: write"));
+    assert!(runner.contains("fromJSON('[\"GitHub-hosted runner\", \"Linux\", \"X64\"]')"));
+    assert_eq!(
+        yaml_string(
+            yaml_get(
+                workflow_step(build, "Enforce public main Pages source"),
+                "name"
+            ),
+            "Pages source guard name"
+        ),
+        "Enforce public main Pages source"
+    );
+    assert_eq!(
+        yaml_string(
+            yaml_get(
+                workflow_step(
+                    workflow_job(&workflow, "deploy"),
+                    "Enforce public main Pages deployment"
+                ),
+                "name"
+            ),
+            "Pages deployment guard name"
+        ),
+        "Enforce public main Pages deployment"
+    );
+    assert_eq!(
+        yaml_string(
+            yaml_get(
+                yaml_get(workflow_job(&workflow, "deploy"), "environment"),
+                "name"
+            ),
+            "Pages environment"
+        ),
+        "github-pages"
+    );
+    let permissions = yaml_get(&workflow, "permissions");
+    assert_eq!(
+        yaml_string(yaml_get(permissions, "contents"), "contents permission"),
+        "read"
+    );
+    let deploy_permissions = yaml_get(workflow_job(&workflow, "deploy"), "permissions");
+    assert_eq!(
+        yaml_string(
+            yaml_get(deploy_permissions, "actions"),
+            "actions permission"
+        ),
+        "read"
+    );
+    assert_eq!(
+        yaml_string(yaml_get(deploy_permissions, "pages"), "Pages permission"),
+        "write"
+    );
+    assert_eq!(
+        yaml_string(yaml_get(deploy_permissions, "id-token"), "OIDC permission"),
+        "write"
+    );
 }
 
 #[test]
 fn playground_requires_the_real_rust_runner_and_state_suites() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
     let build_step = workflow_step(build, "Build the playground");
-    let runner = workflow_step(build, "Test the Rust runner in a browser");
-    let runner_state = workflow_step(build, "Test Rust runner state in a browser");
+    let steps = yaml_get(build, "steps");
+    let (runner, runner_index) = workflow_step_by_name(steps, "Test the Rust runner in a browser");
+    let (runner_state, state_index) =
+        workflow_step_by_name(steps, "Test Rust runner state in a browser");
 
     assert!(
-        build.contains("timeout-minutes: 150"),
+        yaml_get(build, "timeout-minutes").as_i64() == Some(150),
         "the bounded build job must allow the real compiler suite to finish"
     );
     assert!(
-        build_step.contains("examples/playground/build.sh")
+        workflow_run(build_step, "playground build").contains("examples/playground/build.sh")
             && fs::read_to_string(root.join("examples/playground/build.sh"))
                 .expect("playground build script should exist")
                 .contains("build-compiler.py"),
@@ -241,155 +513,160 @@ fn playground_requires_the_real_rust_runner_and_state_suites() {
         ("runner", runner, "test:runner"),
         ("runner state", runner_state, "test:runner-state"),
     ] {
+        let env = yaml_get(step, "env");
         assert!(
-            step.contains("PLAYGROUND_REQUIRE_COMPILER: \"1\"")
-                && step.contains("PLAYGROUND_SITE: ${{ env.PLAYGROUND_WORK }}/pages/playground")
-                && step.contains(&format!("run: npm run {script}")),
+            yaml_string(
+                yaml_get(env, "PLAYGROUND_REQUIRE_COMPILER"),
+                "required compiler flag"
+            ) == "1"
+                && yaml_string(yaml_get(env, "PLAYGROUND_SITE"), "playground test site")
+                    == "${{ env.PLAYGROUND_WORK }}/pages/playground"
+                && workflow_run(step, "playground browser suite") == format!("npm run {script}"),
             "the required {name} suite must target the built site with compiler assets"
         );
         assert!(
-            !step.contains("continue-on-error"),
+            !yaml_has_field(step, "continue-on-error"),
             "the required {name} suite must fail CI on a missing asset or test failure"
         );
     }
-
-    let build_position = build.find("name: Build the playground").unwrap();
-    let runner_position = build
-        .find("name: Test the Rust runner in a browser")
-        .unwrap();
-    let state_position = build
-        .find("name: Test Rust runner state in a browser")
-        .unwrap();
-    assert!(build_position < runner_position && runner_position < state_position);
+    let (_, build_index) = workflow_step_by_name(steps, "Build the playground");
+    assert!(build_index < runner_index && runner_index < state_index);
 }
 
 #[test]
 fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
     let install = workflow_step(build, "Install test dependencies");
+    let install_run = workflow_run(install, "browser test dependency install");
 
     assert!(
-        install.contains("if browser=\"$(command -v google-chrome)\"; then")
-            && install.contains("echo \"PLAYGROUND_BROWSER=${browser}\" >> \"${GITHUB_ENV}\""),
+        install_run.contains("if browser=\"$(command -v google-chrome)\"; then")
+            && install_run.contains("echo \"PLAYGROUND_BROWSER=${browser}\" >> \"${GITHUB_ENV}\""),
         "the installed Chrome path should keep setting PLAYGROUND_BROWSER"
     );
     assert!(
-        install.contains(
+        install_run.contains(
             "node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell"
         ),
         "the pinned Playwright CLI fallback should load the scoped IPv4 preload"
     );
     assert!(
-        install.contains("npm ci --ignore-scripts --no-audit --no-fund")
-            && install.contains("set -euo pipefail")
-            && !install.contains("continue-on-error")
-            && !install.contains("|| true"),
+        install_run.contains("npm ci --ignore-scripts --no-audit --no-fund")
+            && install_run.contains("set -euo pipefail")
+            && !yaml_has_field(install, "continue-on-error")
+            && !install_run.contains("|| true"),
         "dependency install and browser fallback must remain required"
     );
+    let jobs = yaml_get(&workflow, "jobs");
+    let preload_count = jobs
+        .as_hash()
+        .expect("workflow jobs should be a mapping")
+        .values()
+        .map(workflow_job_steps)
+        .flat_map(|steps| steps.iter())
+        .filter_map(|step| {
+            step.as_hash()?
+                .get(&Yaml::String("run".to_owned()))?
+                .as_str()
+        })
+        .map(|run| run.matches("playwright-install-ipv4.cjs").count())
+        .sum::<usize>();
+    // A textual check covers workflow-, job-, and step-level `env` alike.
+    let has_node_options = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should be readable")
+        .contains("NODE_OPTIONS");
     assert!(
-        !workflow.contains("NODE_OPTIONS")
-            && workflow.matches("playwright-install-ipv4.cjs").count() == 1,
+        !has_node_options && preload_count == 1,
         "the preload must not leak into browser runtime or corpus steps"
     );
-}
-
-fn workflow_line_start(source: &str, marker: &str) -> Option<usize> {
-    source.match_indices(marker).find_map(|(start, _)| {
-        (start == 0 || source.as_bytes().get(start - 1) == Some(&b'\n')).then_some(start)
-    })
-}
-
-fn workflow_step<'a>(job: &'a str, name: &str) -> &'a str {
-    let marker = format!("      - name: {name}\n");
-    let start = workflow_line_start(job, &marker)
-        .unwrap_or_else(|| panic!("playground build job should define the {name} step"));
-    let body = &job[start + marker.len()..];
-    body.match_indices("\n      - ")
-        .next()
-        .map_or(body, |(end, _)| &body[..end])
-}
-
-fn workflow_mapping_entry<'a>(mapping: &'a str, indent: usize, name: &str) -> &'a str {
-    let marker = format!("{}{name}:\n", " ".repeat(indent));
-    let start = workflow_line_start(mapping, &marker)
-        .unwrap_or_else(|| panic!("workflow mapping should define {name}"));
-    let body = &mapping[start + marker.len()..];
-    let mut offset = 0;
-    for line in body.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']);
-        let leading_spaces = content.len() - content.trim_start_matches(' ').len();
-        if !content.trim().is_empty() && leading_spaces <= indent {
-            return &body[..offset];
-        }
-        offset += line.len();
-    }
-    body
-}
-
-fn workflow_dispatch_input<'a>(workflow: &'a str, name: &str) -> &'a str {
-    let events = workflow
-        .split_once("on:\n")
-        .map(|(_, body)| body)
-        .expect("playground workflow should define event triggers");
-    let dispatch = workflow_mapping_entry(events, 2, "workflow_dispatch");
-    let inputs = workflow_mapping_entry(dispatch, 4, "inputs");
-    workflow_mapping_entry(inputs, 6, name)
 }
 
 #[test]
 fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
     let deploy = workflow_job(&workflow, "deploy");
 
     let deploy_input = workflow_dispatch_input(&workflow, "deploy");
     assert!(
-        deploy_input.contains("type: boolean") && deploy_input.contains("default: false"),
+        yaml_string(yaml_get(deploy_input, "type"), "deploy input type") == "boolean"
+            && yaml_get(deploy_input, "default").as_bool() == Some(false),
         "Pages deployment must remain an opt-in manual input"
     );
     assert!(
-        deploy.contains(
-            "if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}"
-        ) && !deploy
-            .split_once("    steps:")
-            .expect("deploy job should define steps")
-            .0
-            .contains("continue-on-error"),
+        yaml_string(yaml_get(deploy, "if"), "deploy job condition")
+            == "${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}"
+            && !yaml_has_field(deploy, "continue-on-error"),
         "Pages deployment must require explicit dispatch and propagate job failure"
     );
 
     let upload_artifacts = workflow_dispatch_input(&workflow, "upload_artifacts");
     assert!(
-        upload_artifacts.contains("type: boolean") && upload_artifacts.contains("default: false"),
+        yaml_string(
+            yaml_get(upload_artifacts, "type"),
+            "upload artifacts input type"
+        ) == "boolean"
+            && yaml_get(upload_artifacts, "default").as_bool() == Some(false),
         "review artifact uploads must be an opt-in manual input"
     );
 
     let screenshots = workflow_step(build, "Upload screenshots");
-    assert!(screenshots.contains("id: screenshots"));
-    assert!(screenshots.contains(
-        "if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}"
-    ));
-    assert!(screenshots.contains("continue-on-error: true"));
+    assert_eq!(
+        yaml_string(yaml_get(screenshots, "id"), "screenshots step id"),
+        "screenshots"
+    );
+    assert_eq!(
+        yaml_string(yaml_get(screenshots, "if"), "screenshots upload condition"),
+        "${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}"
+    );
+    assert_eq!(
+        yaml_get(screenshots, "continue-on-error").as_bool(),
+        Some(true)
+    );
 
     let site = workflow_step(build, "Upload the site");
-    assert!(site.contains("id: site_artifact"));
-    assert!(site.contains(
-        "if: ${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}"
-    ));
-    assert!(site.contains("continue-on-error: ${{ !inputs.deploy }}"));
-    assert!(site.contains("if-no-files-found: error"));
+    assert_eq!(
+        yaml_string(yaml_get(site, "id"), "site upload step id"),
+        "site_artifact"
+    );
+    assert_eq!(
+        yaml_string(yaml_get(site, "if"), "site upload condition"),
+        "${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}"
+    );
+    assert_eq!(
+        yaml_string(
+            yaml_get(site, "continue-on-error"),
+            "site upload failure policy"
+        ),
+        "${{ !inputs.deploy }}"
+    );
+    assert_eq!(
+        yaml_string(
+            yaml_get(yaml_get(site, "with"), "if-no-files-found"),
+            "site artifact missing-file policy"
+        ),
+        "error"
+    );
 
     let upload_report = workflow_step(build, "Report optional artifact upload failures");
-    assert!(upload_report.contains(
-        "if: ${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}"
-    ));
-    assert!(upload_report.contains("DEPLOY_REQUESTED: ${{ inputs.deploy }}"));
-    assert!(upload_report.contains(
+    assert_eq!(
+        yaml_string(
+            yaml_get(upload_report, "if"),
+            "artifact failure report condition"
+        ),
+        "${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}"
+    );
+    assert_eq!(
+        yaml_string(
+            yaml_get(yaml_get(upload_report, "env"), "DEPLOY_REQUESTED"),
+            "deploy requested environment"
+        ),
+        "${{ inputs.deploy }}"
+    );
+    assert!(workflow_run(upload_report, "artifact failure reporting script").contains(
         "if [[ \"${SITE_ARTIFACT_OUTCOME}\" == failure && \"${DEPLOY_REQUESTED}\" != true ]]; then"
     ));
 
@@ -402,33 +679,36 @@ fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
         "Verify and reproduce curated starters",
     ] {
         assert!(
-            !workflow_step(build, name).contains("continue-on-error"),
+            !yaml_has_field(workflow_step(build, name), "continue-on-error"),
             "required functional step {name} must fail the build"
         );
     }
     assert!(
-        !build
-            .split_once("    steps:")
-            .expect("build job should define steps")
-            .0
-            .contains("continue-on-error"),
+        !yaml_has_field(build, "continue-on-error"),
         "the required build job must not mask failures"
     );
 
-    assert!(deploy.contains("needs: build"));
-    assert!(deploy.contains("Enforce public main Pages deployment"));
-    assert!(deploy.contains("name: playground-site"));
-    assert!(deploy.contains("uses: actions/download-artifact@"));
-}
-
-fn workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
-    let marker = format!("  {name}:\n");
-    let start = workflow_line_start(workflow, &marker)
-        .unwrap_or_else(|| panic!("Rust workflow should define the {name} job"));
-    let body = &workflow[start + marker.len()..];
-    body.match_indices("\n  ")
-        .find(|(index, _)| body.as_bytes().get(index + 3) != Some(&b' '))
-        .map_or(body, |(end, _)| &body[..end])
+    assert_eq!(
+        yaml_string(yaml_get(deploy, "needs"), "deploy prerequisite"),
+        "build"
+    );
+    let deployment_guard = workflow_step(deploy, "Enforce public main Pages deployment");
+    assert!(workflow_run(deployment_guard, "deployment guard").contains("GITHUB_EVENT_NAME"));
+    let download = workflow_job_steps(deploy)
+        .iter()
+        .find(|step| {
+            yaml_get_opt(step, "uses")
+                .and_then(Yaml::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/download-artifact@"))
+        })
+        .expect("deploy job should download the site artifact");
+    assert_eq!(
+        yaml_string(
+            yaml_get(yaml_get(download, "with"), "name"),
+            "download artifact name"
+        ),
+        "playground-site"
+    );
 }
 
 const HOSTED_LINUX_RUNNER: &str = "ubuntu-24.04";
@@ -437,12 +717,9 @@ const DENY_ADMISSION: &str = "${{ always() }}";
 #[test]
 fn all_linux_ci_jobs_use_supported_hosted_runners() {
     let root = workspace_root();
-    let rust_workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
-    let pre_commit_workflow = fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
-        .expect("pre-commit workflow should exist");
-    let cargo_deny_workflow = fs::read_to_string(root.join(".github/workflows/cargo-deny.yml"))
-        .expect("cargo-deny workflow should exist");
+    let rust_workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
+    let pre_commit_workflow = parse_workflow(&root.join(".github/workflows/pre-commit.yml"));
+    let cargo_deny_workflow = parse_workflow(&root.join(".github/workflows/cargo-deny.yml"));
     let rust_jobs = [
         "rustfmt",
         "cargo",
@@ -460,40 +737,45 @@ fn all_linux_ci_jobs_use_supported_hosted_runners() {
         let job = workflow_job(&rust_workflow, job_name);
         if job_name == "deny" {
             assert!(
-                job.contains("runs-on: "),
+                yaml_get_opt(job, "runs-on").is_some(),
                 "deny aggregate should execute its success assertion"
             );
         }
         assert!(
-            job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+            yaml_string(yaml_get(job, "runs-on"), "Rust job runner") == HOSTED_LINUX_RUNNER,
             "Rust {job_name} must use the GitHub-hosted Linux runner"
         );
     }
     let dependency_policy = workflow_job(&rust_workflow, "dependency-policy");
     assert!(
-        dependency_policy.contains("uses: ./.github/workflows/cargo-deny.yml"),
+        yaml_string(
+            yaml_get(dependency_policy, "uses"),
+            "dependency-policy workflow"
+        ) == "./.github/workflows/cargo-deny.yml",
         "dependency-policy must remain the reusable cargo-deny caller"
     );
     assert!(
-        !dependency_policy.contains("runs-on: "),
+        yaml_get_opt(dependency_policy, "runs-on").is_none(),
         "reusable dependency-policy caller must not claim a runner"
     );
 
     let pre_commit_job = workflow_job(&pre_commit_workflow, "pre-commit");
     assert!(
-        pre_commit_job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+        yaml_string(yaml_get(pre_commit_job, "runs-on"), "pre-commit runner")
+            == HOSTED_LINUX_RUNNER,
         "pre-commit must use the GitHub-hosted Linux runner"
     );
     let cargo_deny_job = workflow_job(&cargo_deny_workflow, "cargo-deny");
     assert!(
-        cargo_deny_job.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}")),
+        yaml_string(yaml_get(cargo_deny_job, "runs-on"), "cargo-deny runner")
+            == HOSTED_LINUX_RUNNER,
         "reusable cargo-deny must use the GitHub-hosted Linux runner"
     );
 
     let aggregate = workflow_job(&rust_workflow, "deny");
     assert!(
-        aggregate.contains(&format!("if: {DENY_ADMISSION}"))
-            && aggregate.contains("timeout-minutes: 5"),
+        yaml_string(yaml_get(aggregate, "if"), "deny aggregate admission") == DENY_ADMISSION
+            && yaml_get(aggregate, "timeout-minutes").as_i64() == Some(5),
         "deny aggregate must retain the workflow condition and bounded timeout"
     );
     for job in [
@@ -503,14 +785,26 @@ fn all_linux_ci_jobs_use_supported_hosted_runners() {
         cargo_deny_job,
     ] {
         assert!(
-            !job.contains("continue-on-error"),
+            !yaml_contains_key_recursive(job, "continue-on-error"),
             "CI matrix, reusable caller, and deny aggregate must not mask failures"
         );
     }
     for workflow in [&rust_workflow, &pre_commit_workflow, &cargo_deny_workflow] {
+        let jobs = yaml_get(workflow, "jobs")
+            .as_hash()
+            .expect("workflow jobs should be a mapping");
         assert!(
-            workflow.contains("runs-on: ubuntu-24.04"),
-            "Linux hosted runner behavior must require hosted runner coverage"
+            jobs.values().all(|job| {
+                yaml_get_opt(job, "runs-on")
+                    .and_then(Yaml::as_vec)
+                    .is_none_or(|labels| {
+                        labels.len() != 3
+                            || labels[0].as_str() != Some("GitHub-hosted runner")
+                            || labels[1].as_str() != Some("Linux")
+                            || labels[2].as_str() != Some("X64")
+                    })
+            }),
+            "persistent runner labels must not bypass the workflow conditions"
         );
     }
 }
@@ -521,25 +815,37 @@ fn deny_aggregate_preserves_required_context_and_rejects_non_success_results() {
     use std::process::Command;
 
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
     let dependency_policy = workflow_job(&workflow, "dependency-policy");
     let aggregate = workflow_job(&workflow, "deny");
 
     assert!(
-        dependency_policy.contains("uses: ./.github/workflows/cargo-deny.yml")
-            && aggregate.contains("name: deny")
-            && aggregate.contains("needs: dependency-policy")
-            && aggregate.contains(&format!("if: {DENY_ADMISSION}")),
+        yaml_string(
+            yaml_get(dependency_policy, "uses"),
+            "dependency-policy workflow"
+        ) == "./.github/workflows/cargo-deny.yml"
+            && yaml_string(yaml_get(&workflow, "name"), "workflow name") == "Rust"
+            && yaml_string(yaml_get(aggregate, "needs"), "deny prerequisite")
+                == "dependency-policy"
+            && yaml_string(yaml_get(aggregate, "if"), "deny aggregate condition") == DENY_ADMISSION,
         "deny must remain a public aggregate over the reusable dependency-policy job"
     );
     assert!(
-        aggregate.contains("DEPENDENCY_POLICY_RESULT: ${{ needs['dependency-policy'].result }}"),
+        yaml_string(
+            yaml_get(
+                yaml_get(
+                    workflow_step(aggregate, "Require dependency policy success"),
+                    "env"
+                ),
+                "DEPENDENCY_POLICY_RESULT",
+            ),
+            "dependency-policy result environment"
+        ) == "${{ needs['dependency-policy'].result }}",
         "deny aggregate must pass the reusable result through an environment variable"
     );
-    let run_command = aggregate
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("run:").map(str::trim))
+    let run_command = workflow_job_steps(aggregate)
+        .iter()
+        .find_map(|step| yaml_get_opt(step, "run").and_then(Yaml::as_str))
         .expect("deny aggregate should contain a run assertion");
     assert_eq!(run_command, r#"test "$DEPENDENCY_POLICY_RESULT" = success"#);
     for result in ["success", "failure", "skipped", "cancelled", ""] {
@@ -563,8 +869,7 @@ fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
         .expect("hook installer should exist");
     let config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
-    let workflow = fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
-        .expect("pre-commit workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/pre-commit.yml"));
     let version = pre_commit_ci_version(&workflow);
 
     assert_eq!(version, "4.6.0");
@@ -606,33 +911,40 @@ fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
 #[test]
 fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
     let rustfmt = workflow_job(&workflow, "rustfmt");
-    let setup_rust = rustfmt
-        .find("uses: ./.github/actions/setup-rust")
-        .expect("rustfmt should set up Rust before dependency auditing");
-    let install_audit = rustfmt
-        .find("uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283")
-        .expect("rustfmt should install cargo-machete through the pinned installer");
-    let audit = rustfmt
-        .find("run: cargo machete --skip-target-dir . examples/playground examples/playground/compiler examples/ir_service")
-        .expect("rustfmt should audit each workspace explicitly");
-    let format = rustfmt
-        .find("run: cargo fmt --all --check --verbose")
-        .expect("rustfmt should retain its format check");
+    let steps = yaml_get(rustfmt, "steps");
+    let (_, setup_rust) = workflow_step_by_field(steps, "uses", "./.github/actions/setup-rust");
+    let (install_step, install_audit) = workflow_step_by_field(
+        steps,
+        "uses",
+        "taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283",
+    );
+    let (_, audit) = workflow_step_by_field(
+        steps,
+        "run",
+        "cargo machete --skip-target-dir . examples/playground examples/playground/compiler examples/ir_service",
+    );
+    let (_, format) = workflow_step_by_field(steps, "run", "cargo fmt --all --check --verbose");
 
     assert!(
         setup_rust < install_audit && install_audit < audit && audit < format,
         "pinned dependency audit must follow Rust setup and precede formatting and dependent build jobs"
     );
     assert!(
-        rustfmt.contains("tool: cargo-machete@0.9.2")
-            && rustfmt.matches("cargo machete ").count() == 1
-            && !rustfmt.contains("--fix")
-            && !rustfmt.contains("--with-metadata")
-            && !rustfmt.contains("continue-on-error")
-            && workflow.matches("cargo machete ").count() == 1,
+        yaml_string(
+            yaml_get(yaml_get(install_step, "with"), "tool"),
+            "pinned dependency audit tool"
+        ) == "cargo-machete@0.9.2"
+            && workflow_run_strings(&workflow)
+                .iter()
+                .map(|run| run.matches("cargo machete ").count())
+                .sum::<usize>()
+                == 1
+            && workflow_run_strings(&workflow)
+                .iter()
+                .all(|run| !run.contains("--fix") && !run.contains("--with-metadata"))
+            && !yaml_contains_key_recursive(rustfmt, "continue-on-error"),
         "dependency audit must be pinned, read-only, and run once across the root and three standalone workspaces"
     );
 }
@@ -640,27 +952,49 @@ fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
 #[test]
 fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/ir-service.yml"))
-        .expect("IR service workflow should exist");
-    let portable = workflow_job(&workflow, "portable");
-    let setup_node = portable
-        .find("uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1")
-        .expect("portable lane should set up the pinned Node action");
-    let syntax_check = portable
-        .find("run: node --check examples/ir_service/site/app.js")
-        .expect("portable lane should parse the IR service browser script");
-    let backend_test = portable
-        .find("run: cargo test --locked --manifest-path examples/ir_service/Cargo.toml --lib --test worker_protocol")
-        .expect("portable protocol tests should remain in the CI lane");
-
+    let workflow_path = root.join(".github/workflows/ir-service.yml");
+    let workflow = parse_workflow(&workflow_path);
+    let portable = yaml_get(yaml_get(&workflow, "jobs"), "portable");
+    let steps = yaml_get(portable, "steps");
+    let (node_setup, node_index) = workflow_step_by_field(
+        steps,
+        "uses",
+        "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+    );
+    let (syntax_step, syntax_index) =
+        workflow_step_by_name(steps, "Check client JavaScript syntax (syntax-only)");
+    let (backend_step, backend_index) =
+        workflow_step_by_name(steps, "Test portable protocol and service behavior");
+    let node_version = yaml_string(
+        yaml_get(yaml_get(node_setup, "with"), "node-version"),
+        "IR service Node version",
+    );
+    let env_node_version = yaml_string(
+        yaml_get(yaml_get(&workflow, "env"), "NODE_VERSION"),
+        "workflow Node version",
+    );
+    let no_continue_on_error = steps
+        .as_vec()
+        .expect("portable steps should be a sequence")
+        .iter()
+        .all(|step| {
+            step.as_hash().is_some_and(|mapping| {
+                !mapping.contains_key(&Yaml::String("continue-on-error".to_owned()))
+            })
+        });
     assert!(
-        workflow.contains("NODE_VERSION: \"24\"")
-            && portable.contains("node-version: ${{ env.NODE_VERSION }}")
-            && portable.contains("Check client JavaScript syntax (syntax-only)")
-            && setup_node < syntax_check
-            && syntax_check < backend_test
-            && !portable.contains("continue-on-error")
-            && !portable.contains("npm run"),
+        env_node_version == "24"
+            && node_version == "${{ env.NODE_VERSION }}"
+            && workflow_step_run(syntax_step, "JavaScript syntax check")
+                == "node --check examples/ir_service/site/app.js"
+            && workflow_step_run(backend_step, "IR service backend tests")
+                == "cargo test --locked --manifest-path examples/ir_service/Cargo.toml --lib --test worker_protocol"
+            && node_index < syntax_index
+            && syntax_index < backend_index
+            && no_continue_on_error
+            && workflow_run_strings(&workflow)
+                .iter()
+                .all(|run| !run.contains("npm run")),
         "IR service CI should pin Node 24 and limit this UI gate to syntax while preserving protocol tests"
     );
 }
@@ -668,14 +1002,16 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
 #[test]
 fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
+    let runs = workflow_run_strings(&workflow);
     assert!(
-        workflow.contains("scripts/compile-sweep.sh --tier all --require-heavy"),
+        runs.iter()
+            .any(|run| run.contains("scripts/compile-sweep.sh --tier all --require-heavy")),
         "CI must use the same explicit heavy-target contract as local runs"
     );
     assert!(
-        !workflow.contains("--test compile_sweep --locked --verbose"),
+        runs.iter()
+            .all(|run| !run.contains("--test compile_sweep --locked --verbose")),
         "CI must not bypass the wrapper's zero-match guard"
     );
 }
@@ -683,25 +1019,53 @@ fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
 #[test]
 fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
     let root = workspace_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
     let pypy_external_ir = workflow_job(&workflow, "pypy-external-ir");
 
     let cargo = workflow_job(&workflow, "cargo");
     let python_compatibility = workflow_job(&workflow, "python-compatibility");
+    let cargo_all_features_test = workflow_step(cargo, "cargo test (all features)");
+    let python_runs: Vec<_> = workflow_job_steps(python_compatibility)
+        .iter()
+        .filter_map(|step| yaml_get_opt(step, "run").and_then(Yaml::as_str))
+        .collect();
     assert!(
-        !workflow.contains("\n  platform-runtime:")
-            && !workflow.contains("\n  native-platforms:")
-            && cargo.contains("PYO3_BINDGEN_REQUIRE_GYMNASIUM: \"1\"")
-            && cargo.contains("gymnasium==1.3.0")
-            && cargo.contains("python-version: ${{ env.PYTHON_VERSION }}")
-            && cargo.contains("matrix.toolchain == 'stable'")
-            && cargo.contains("cargo test (all features)")
-            && python_compatibility.contains("          - \"3.9\"")
-            && python_compatibility.contains("          - \"3.14\"")
-            && python_compatibility.contains("          - \"3.14t\"")
-            && python_compatibility.contains("python-version: ${{ matrix.python }}")
-            && python_compatibility.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"),
+        yaml_get_opt(yaml_get(&workflow, "jobs"), "platform-runtime").is_none()
+            && yaml_get_opt(yaml_get(&workflow, "jobs"), "native-platforms").is_none()
+            && yaml_string(
+                yaml_get(yaml_get(cargo, "env"), "PYO3_BINDGEN_REQUIRE_GYMNASIUM"),
+                "Gymnasium runtime requirement",
+            ) == "1"
+            && workflow_run_strings(&workflow)
+                .iter()
+                .any(|run| run.contains("gymnasium==1.3.0"))
+            && workflow_job_steps(cargo).iter().any(|step| {
+                yaml_get_opt(yaml_get_opt(step, "with").unwrap_or(&Yaml::BadValue), "python-version")
+                    .and_then(Yaml::as_str)
+                    == Some("${{ env.PYTHON_VERSION }}")
+            })
+            && workflow_job_steps(cargo).iter().any(|step| {
+                yaml_get_opt(step, "if")
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|condition| condition.contains("matrix.toolchain == 'stable'"))
+            })
+            && workflow_run(cargo_all_features_test, "all-features cargo test")
+                .contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose")
+            && yaml_get(yaml_get(python_compatibility, "strategy"), "matrix")["python"]
+                .as_vec()
+                .is_some_and(|versions| {
+                    ["3.9", "3.14", "3.14t"].iter().all(|required| {
+                        versions.iter().any(|version| version.as_str() == Some(required))
+                    })
+                })
+            && workflow_job_steps(python_compatibility).iter().any(|step| {
+                yaml_get_opt(yaml_get_opt(step, "with").unwrap_or(&Yaml::BadValue), "python-version")
+                    .and_then(Yaml::as_str)
+                    == Some("${{ matrix.python }}")
+            })
+            && python_runs.iter().any(|run| {
+                run.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose")
+            }),
         "Cargo and Python compatibility matrices must own the Linux CPython 3.10 and CPython/free-threaded runtime lanes"
     );
     for job_name in [
@@ -711,22 +1075,50 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
     ] {
         let cross_check = workflow_job(&workflow, job_name);
         assert!(
-            cross_check.contains(&format!("runs-on: {HOSTED_LINUX_RUNNER}"))
-                && cross_check.contains("PYO3_CROSS: \"1\"")
-                && cross_check.contains("cargo check ")
-                && !cross_check.contains("cargo test ")
-                && !cross_check.contains("continue-on-error"),
+            yaml_string(yaml_get(cross_check, "runs-on"), "cross-check runner")
+                == HOSTED_LINUX_RUNNER
+                && yaml_string(
+                    yaml_get(yaml_get(cross_check, "env"), "PYO3_CROSS"),
+                    "cross compilation flag",
+                ) == "1"
+                && workflow_job_steps(cross_check).iter().any(|step| {
+                    yaml_get_opt(step, "run")
+                        .and_then(Yaml::as_str)
+                        .is_some_and(|run| run.contains("cargo check "))
+                })
+                && workflow_job_steps(cross_check).iter().all(|step| {
+                    yaml_get_opt(step, "run")
+                        .and_then(Yaml::as_str)
+                        .is_none_or(|run| !run.contains("cargo test "))
+                })
+                && !yaml_contains_key_recursive(cross_check, "continue-on-error"),
             "{job_name} should retain required compile-only target coverage, not claim native execution"
         );
     }
     assert!(
-        pypy_external_ir.contains("python-version: \"pypy3.11\"")
-            && pypy_external_ir.contains("crates/pyo3_bindgen_cli/tests/fixtures/minimal_ir.json")
-            && pypy_external_ir.contains("cargo run --locked -p pyo3_bindgen_cli --"),
+        workflow_job_steps(pypy_external_ir).iter().any(|step| {
+            yaml_get_opt(
+                yaml_get_opt(step, "with").unwrap_or(&Yaml::BadValue),
+                "python-version",
+            )
+            .and_then(Yaml::as_str)
+                == Some("pypy3.11")
+        }) && workflow_job_steps(pypy_external_ir).iter().any(|step| {
+            yaml_get_opt(step, "run")
+                .and_then(Yaml::as_str)
+                .is_some_and(|run| {
+                    run.contains("crates/pyo3_bindgen_cli/tests/fixtures/minimal_ir.json")
+                        && run.contains("cargo run --locked -p pyo3_bindgen_cli --")
+                })
+        }),
         "PyPy coverage should remain the scoped Python-free external-IR lane"
     );
     assert!(
-        !pypy_external_ir.contains("cargo test --workspace"),
+        workflow_job_steps(pypy_external_ir).iter().all(|step| {
+            yaml_get_opt(step, "run")
+                .and_then(Yaml::as_str)
+                .is_none_or(|run| !run.contains("cargo test --workspace"))
+        }),
         "the PyPy external-IR lane must not run embedded/full workspace tests"
     );
 }
