@@ -35,8 +35,11 @@ confidence-threshold = 0.925
 allow = [
     "Apache-2.0 WITH LLVM-exception", # https://spdx.org/licenses/LLVM-exception.html
     "Apache-2.0",                     # https://spdx.org/licenses/Apache-2.0.html
+    "BSD-3-Clause",                   # https://spdx.org/licenses/BSD-3-Clause.html
     "MIT",                            # https://spdx.org/licenses/MIT.html
+    "MIT-0",                          # https://spdx.org/licenses/MIT-0.html
     "Unicode-3.0",                    # https://spdx.org/licenses/Unicode-3.0.html
+    "Zlib",                           # https://spdx.org/licenses/Zlib.html
 ]
 # The `numpy` crate is BSD-2-Clause. The workspace graph does not contain it, but the
 # locked `numpy_consumer` fixture that CI checks against this policy does.

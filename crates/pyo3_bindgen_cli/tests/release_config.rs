@@ -1916,6 +1916,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     for manifest in [
         "Cargo.toml",
+        "examples/ir_service/Cargo.toml",
         "crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
         "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
     ] {

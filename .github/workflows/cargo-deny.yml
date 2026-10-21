@@ -17,6 +17,8 @@ jobs:
         include:
           - manifest: Cargo.toml
             fixture_dir: ""
+          - manifest: examples/ir_service/Cargo.toml
+            fixture_dir: ""
           - manifest: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml
             fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
           - manifest: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
