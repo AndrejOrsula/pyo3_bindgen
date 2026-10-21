@@ -273,7 +273,7 @@ fn typed_numpy_scalar_survives_local_primitive_collision() {
         fs::write(
             consumer.path().join("Cargo.toml"),
             format!(
-                "[package]\nname = \"generated_numpy_support_hygiene\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={pyo3_version}\", features = [\"auto-initialize\"] }}\nnumpy = \"0.29\"\n"
+                "[package]\nname = \"generated_numpy_support_hygiene\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={pyo3_version}\", features = [\"auto-initialize\"] }}\nnumpy = \"0.30\"\n"
             ),
         )
         .unwrap();

@@ -80,7 +80,7 @@ fn facade_proc_macro_rejects_invalid_input_deterministically() {
 fn write_consumer_manifest(path: &Path, root: &Path, name: &str, edition: &str) {
     let facade_path = root.join("crates/pyo3_bindgen");
     let manifest = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.3\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?}, features = [\"macros\"] }}\n",
+        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.30.1\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?}, features = [\"macros\"] }}\n",
         facade_path.to_string_lossy().to_string(),
     );
     std::fs::write(path.join("Cargo.toml"), manifest).expect("macro consumer manifest writable");

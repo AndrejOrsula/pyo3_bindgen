@@ -284,7 +284,7 @@ fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
     fs::create_dir(root.join("src")).expect("create consumer source directory");
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"async_declaring_scope_consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\npyo3 = { version = \"=0.29.3\", features = [\"auto-initialize\"] }\n",
+        "[package]\nname = \"async_declaring_scope_consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\npyo3 = { version = \"=0.30.1\", features = [\"auto-initialize\"] }\n",
     )
     .expect("write consumer manifest");
     fs::write(root.join("src/lib.rs"), source).expect("write generated consumer source");

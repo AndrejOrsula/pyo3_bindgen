@@ -16,7 +16,7 @@ import zipfile
 
 
 PYTHON_VERSION = "3.14.2"
-PYO3_VERSION = "0.29.3"
+PYO3_VERSION = "0.30.1"
 STARTER_VERSION = "0.1.0"
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 LOCK_TEMPLATE = Path(__file__).resolve().parent / "curated" / "Cargo.lock"

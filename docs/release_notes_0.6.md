@@ -1,6 +1,6 @@
 # pyo3_bindgen 0.6 Release Notes
 
-Version 0.6 restores the generator around PyO3 0.29, makes generated artifacts
+Version 0.6 restores the generator around PyO3 0.30, makes generated artifacts
 and reports reproducible, and adds an external-IR input path that executes no
 Python. It also adds environment diagnosis, type explanations and precision
 policy, optional call builders, trusted capture/replay, and symbol selection.
@@ -9,12 +9,14 @@ path retains the generator's ordinary PyO3 build/link requirements.
 
 ## Compatibility
 
-- Generated bindings target the PyO3 `0.29` API and the workspace pins
-  `pyo3 = 0.29.3`.
+- Generated bindings target the PyO3 `0.30` API and the workspace pins
+  `pyo3 = 0.30.1`. A crate that depends on `pyo3_bindgen` (the facade or the
+  macro) shares one PyO3 with it, because PyO3 links Python once per build graph.
 - All workspace crates use Rust edition 2024. The Rust MSRV is 1.85 (raised from
   1.83); CI also checks stable and beta.
-- The live-introspection surface targets CPython 3.8 through 3.14; Linux CI
-  configures 3.8, 3.10, 3.14, and free-threaded 3.14. Windows and macOS are checked by
+- The live-introspection surface targets CPython 3.9 through 3.14; Linux CI
+  configures 3.9, 3.10, 3.14, and free-threaded 3.14. Python 3.8 support is dropped,
+  because PyO3 0.30 requires Python 3.9. Windows and macOS are checked by
   cross-compilation only; native Windows/macOS/UNC path, ACL, locking,
   replacement, and durability behavior is unverified.
 - Python 3.14 deferred annotations use public `annotationlib.Format.STRING`
@@ -65,7 +67,7 @@ The [README](../README.md) has executable tutorials for each workflow; the
 `PyBindgenError` gains the `ResourceLimitExceeded` and `ResourceMeasurementUnavailable`
 variants; exhaustive matches must add both arms.
 
-The output now follows PyO3 0.29's `Bound`, `Borrowed`, `FromPyObject`, and
+The output now follows PyO3 0.30's `Bound`, `Borrowed`, `FromPyObject`, and
 `IntoPyObject` APIs. Regeneration can therefore change imports, conversion impls,
 method signatures, helper names, enum types, and formatted bytes. Treat a
 regenerated diff as an API migration and compile downstream crates before
@@ -88,7 +90,7 @@ declaring traits; generic calls with colliding trait methods may require UFCS.
 External IR always uses the deduplicated hierarchy.
 
 Fixed tuple annotations with more than 12 elements now use checked Python tuple
-handles because PyO3 0.29.3 has no native tuple conversion for that arity. Arity
+handles because PyO3 0.30.1 has no native tuple conversion for that arity. Arity
 2–12 remains native; empty, singleton, and variadic tuples keep their existing
 handle mapping. Oversized tuple elements and lengths are opaque to the generated
 signature. Inspect the handle explicitly when an application needs those checks.
@@ -126,7 +128,7 @@ Each generated Python class is an owning newtype around `Py<PyAny>`.
 return `PyTypeError` on mismatch. `bind`/`as_any` borrow the object under a
 `Python<'py>` token, `clone_ref` performs an explicit Python reference-counted
 clone, and `into_py_any` transfers ownership. Owned and borrowed wrappers
-implement PyO3 0.29 `IntoPyObject`; generated constructors, methods, and property
+implement PyO3 0.30 `IntoPyObject`; generated constructors, methods, and property
 accessors preserve Python exceptions as `PyResult` instead of hiding failures.
 Descriptor inspection preserves instance, static, and class-method semantics,
 including built-in class-method descriptors. External IR uses Python's bound
@@ -241,8 +243,8 @@ occurs.
 Opaque live annotation objects lower to the untyped fallback instead of
 injecting address-bearing `repr` text; real Python types, strings, `typing`, and
 PEP 585/604 annotations keep structural lowering. Bare `typing` collection
-aliases normalize to untyped containers consistently across CPython 3.8 and
-newer instead of exposing 3.8's synthetic `~T` parameter.
+aliases normalize to untyped containers consistently across supported CPython
+versions instead of exposing a synthetic `~T` parameter.
 
 Python `bytes` is hashable in typed external-IR containers. `dict[bytes, V]`
 therefore lowers to `HashMap<Vec<u8>, V>` when `V` is typed, and `set[bytes]`

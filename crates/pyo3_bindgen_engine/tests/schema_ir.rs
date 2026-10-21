@@ -5661,7 +5661,7 @@ fn external_ir_codegen_contract_is_frozen() {
 /// to `Other(...)` → `Bound<PyAny>` before the `IpV4Addr` / `IpV6Addr` variants were wired.
 ///
 /// Return position (owned/extraction direction) lowers to the shared `::std::net::IpAddr`,
-/// not the family-specific `Ipv4Addr`/`Ipv6Addr` structs: pyo3 0.29 only implements
+/// not the family-specific `Ipv4Addr`/`Ipv6Addr` structs: pyo3 0.30 only implements
 /// `FromPyObject` for the combined `IpAddr` enum, so a bare `Ipv4Addr`/`Ipv6Addr` return
 /// type would fail to compile. Parameter position (borrowed/into-python direction) keeps
 /// the precise `Ipv4Addr`/`Ipv6Addr` type, since `IntoPyObject` IS implemented for both.

@@ -2059,12 +2059,12 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     }
     let python_compatibility_job = workflow_job(&rust_workflow, "python-compatibility");
     assert!(
-        python_compatibility_job.contains("          - \"3.8\"")
+        python_compatibility_job.contains("          - \"3.9\"")
             && python_compatibility_job.contains("          - \"3.14\"")
             && python_compatibility_job.contains("          - \"3.14t\"")
             && python_compatibility_job.contains("python-version: ${{ matrix.python }}")
             && python_compatibility_job.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose"),
-        "Python compatibility matrix must own full-suite CPython 3.8, 3.14, and free-threaded 3.14t runtime coverage"
+        "Python compatibility matrix must own full-suite CPython 3.9 (the PyO3 floor), 3.14, and free-threaded 3.14t runtime coverage"
     );
     let apple_cross_check_job = workflow_job(&rust_workflow, "apple-cross-check");
     let normalized_apple_cross_check_job = normalize_whitespace(apple_cross_check_job);
@@ -2098,7 +2098,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "x86_64-pc-windows-msvc",
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
-        "\"3.8\"",
+        "\"3.9\"",
         "\"3.14\"",
         "\"3.14t\"",
         "pypy3.11",

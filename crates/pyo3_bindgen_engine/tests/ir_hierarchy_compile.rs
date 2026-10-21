@@ -921,7 +921,7 @@ fn dict_degraded_module() -> ModuleIr {
 /// `&HashMap<Enum, V>` argument, `HashMap<Enum, V>` return, `Option<HashMap<Enum, V>>`
 /// argument, and a `HashMap<Enum, V>` literal built from mirror-enum keys. If either the
 /// return (`K: FromPyObjectOwned + Eq + Hash`) or argument (`&K: IntoPyObject + Eq + Hash`)
-/// bound failed to resolve for the generated enum under pyo3 0.29, this fails to compile.
+/// bound failed to resolve for the generated enum under pyo3 0.30, this fails to compile.
 const DICT_ENUM_CONSUMER: &str = "
 pub mod __dict_enum_probe {
     use super::m;
@@ -962,7 +962,7 @@ pub mod __dict_enum_probe {
 /// `dict[Enum, V]` lowers to the typed `HashMap<Enum, V>` in both argument and return
 /// position (mirroring the shipped `set[Enum]` → `HashSet<Enum>` fix). The typed argument
 /// path drops the `IntoPyDict::into_py_dict` preconversion, and the compile oracle proves
-/// the pyo3 0.29 conversion bounds resolve for the generated enum in both directions.
+/// the pyo3 0.30 conversion bounds resolve for the generated enum in both directions.
 #[test]
 fn external_ir_dict_enum_key_lowers_to_hashmap_both_positions() {
     let generated = Codegen::new(Config::default())

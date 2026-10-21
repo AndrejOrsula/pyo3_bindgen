@@ -469,17 +469,10 @@ fn live_quoted_and_forward_ref_annotations_resolve_local_class() {
             def nested(value: Optional[ForwardRef("User")]) -> Optional[ForwardRef("User")]:
                 return value
 
-            if hasattr(typing, "Annotated"):
-                Annotated = typing.Annotated
+            Annotated = typing.Annotated
 
-                def annotated(value: Annotated[User, "metadata"]) -> Annotated[User, "metadata"]:
-                    return value
-            else:
-                # `typing.Annotated` was added in CPython 3.9. Keep the workspace's
-                # CPython 3.8 compatibility lane meaningful without requiring the
-                # optional `typing_extensions` package.
-                def annotated(value: User) -> User:
-                    return value
+            def annotated(value: Annotated[User, "metadata"]) -> Annotated[User, "metadata"]:
+                return value
         "# },
         "mod_forward_refs",
     );

@@ -334,7 +334,7 @@ fn consumer_manifest(root: &Path, name: &str) -> String {
     // Deliberate backward-edition coverage; external IR is also compiled with edition 2024.
     let facade_path = root.join("crates/pyo3_bindgen");
     format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.29.3\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?} }}\n",
+        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.30.1\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?} }}\n",
         facade_path.to_string_lossy().to_string(),
     )
 }

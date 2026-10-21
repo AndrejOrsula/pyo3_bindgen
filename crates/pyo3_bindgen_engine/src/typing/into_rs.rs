@@ -450,7 +450,7 @@ impl Type {
             }
 
             // Additional types - std
-            // pyo3 0.29 only implements `FromPyObject` for the combined
+            // pyo3 0.30 only implements `FromPyObject` for the combined
             // `::std::net::IpAddr` enum (see `pyo3::conversions::std::ipaddr`), not for
             // `Ipv4Addr`/`Ipv6Addr` individually, so an owned/return-position type of a
             // bare `Ipv4Addr`/`Ipv6Addr` would fail to compile wherever it is extracted

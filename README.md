@@ -75,7 +75,7 @@ This project is intended to simplify the integration or transition of existing P
 On its own, the generated Rust code does not provide any performance benefits over using the Python code. However, it can be used as a starting point for further optimization if you decide to rewrite performance-critical parts of your codebase in pure Rust.
 
 > [!NOTE]
-> Version `0.6` of `pyo3_bindgen` targets the `pyo3` `0.29` API, including `pyo3::Bound<'py, T>`, `IntoPyObject`, and `Python::attach`. Use version `0.4` of `pyo3_bindgen` if you require the old "GIL Refs" API.
+> Version `0.6` of `pyo3_bindgen` targets the `pyo3` `0.30` API, including `pyo3::Bound<'py, T>`, `IntoPyObject`, and `Python::attach`. Use version `0.4` of `pyo3_bindgen` if you require the old "GIL Refs" API.
 
 ## Overview
 
@@ -105,8 +105,8 @@ bindings must therefore declare the corresponding runtime dependencies directly:
 
 ```toml
 [dependencies]
-pyo3 = { version = "0.29", features = ["auto-initialize", "num-complex"] }
-numpy = "0.29"       # required by generated `numpy` mappings
+pyo3 = { version = "0.30", features = ["auto-initialize", "num-complex"] }
+numpy = "0.30"       # required by generated `numpy` mappings
 num-complex = "0.4"  # required by generated `num-complex` mappings
 ```
 
@@ -166,7 +166,7 @@ dependency. The examples below use the workspace's compatible PyO3 version.
 pyo3_bindgen = "=0.6.0"
 
 [dependencies]
-pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
+pyo3 = { version = "=0.30.1", features = ["auto-initialize"] }
 ```
 
 Create `tutorial.py` beside `Cargo.toml`:
@@ -505,7 +505,7 @@ As an alternative to build scripts, you can use procedural macros to generate th
 
 ```toml
 [dependencies]
-pyo3 = { version = "0.29", features = ["auto-initialize"] }
+pyo3 = { version = "0.30", features = ["auto-initialize"] }
 pyo3_bindgen = { version = "0.6", features = ["macros"] }
 ```
 
@@ -622,7 +622,7 @@ In a new Rust binary crate using edition 2021 or 2024, add:
 
 ```toml
 [dependencies]
-pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
+pyo3 = { version = "=0.30.1", features = ["auto-initialize"] }
 ```
 
 Create `captured_tutorial.py` beside `Cargo.toml`:
@@ -742,7 +742,7 @@ pyo3_bindgen = "=0.6.0"
 serde_json = "1"
 
 [dependencies]
-pyo3 = { version = "=0.29.3", features = ["auto-initialize"] }
+pyo3 = { version = "=0.30.1", features = ["auto-initialize"] }
 ```
 
 Save this reviewed interface as `schema.json` beside the manifest. The producer

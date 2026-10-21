@@ -697,7 +697,7 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
             && cargo.contains("python-version: ${{ env.PYTHON_VERSION }}")
             && cargo.contains("matrix.toolchain == 'stable'")
             && cargo.contains("cargo test (all features)")
-            && python_compatibility.contains("          - \"3.8\"")
+            && python_compatibility.contains("          - \"3.9\"")
             && python_compatibility.contains("          - \"3.14\"")
             && python_compatibility.contains("          - \"3.14t\"")
             && python_compatibility.contains("python-version: ${{ matrix.python }}")

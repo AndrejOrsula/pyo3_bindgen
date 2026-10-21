@@ -4,7 +4,6 @@
 //! acquisition path separately; live and IR provenance/hierarchy need not be identical.
 //! Python 3.14 STRING inspection currently loses the renamed live annotation's owner; its
 //! distinct goldens retain that precision gap without weakening the older typed API oracle.
-//! Python 3.8 spells the postponed Literal tuple differently in the imported model hash.
 //! Golden mismatches retain newly generated files in a system temporary directory for review.
 //! Copy a reviewed file from there to update a fixture; tests never overwrite their oracles.
 #![allow(clippy::unwrap_used)]
@@ -128,8 +127,7 @@ fn acquisition_paths_preserve_canonical_bytes_reports_and_identities() {
         assert_eq!(generated.artifact.as_ref(), repeated.artifact.as_ref());
         assert_eq!(generated.report, repeated.report);
         assert_eq!(generated.work, repeated.work);
-        let (deferred_alias, legacy_literal) =
-            Python::attach(|py| (py.version_info() >= (3, 14), py.version_info() < (3, 9)));
+        let deferred_alias = Python::attach(|py| py.version_info() >= (3, 14));
         let rust_name = if deferred_alias && !matches!(acquisition, Acquisition::ExternalIr) {
             format!("python314/{}.rs", acquisition.name())
         } else {
@@ -137,8 +135,6 @@ fn acquisition_paths_preserve_canonical_bytes_reports_and_identities() {
         };
         let report_name = if deferred_alias && matches!(acquisition, Acquisition::Imported) {
             "python314/imported.report.json".to_owned()
-        } else if legacy_literal && matches!(acquisition, Acquisition::Imported) {
-            "python38/imported.report.json".to_owned()
         } else {
             format!("{}.report.json", acquisition.name())
         };

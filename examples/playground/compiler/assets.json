@@ -368,46 +368,46 @@
   ],
   "cargo_notices": [
     {
-      "crate": "pyo3-0.29.3",
+      "crate": "pyo3-0.30.1",
       "file": "LICENSE-APACHE",
       "sha256": "32c76dbe0e73d79100d5ece77c158399f2e2541bc5c78548a4ba45c1cb53c5c9",
       "bytes": 9807,
-      "destination": "notices/cargo-pyo3-0.29.3-LICENSE-APACHE"
+      "destination": "notices/cargo-pyo3-0.30.1-LICENSE-APACHE"
     },
     {
-      "crate": "pyo3-0.29.3",
+      "crate": "pyo3-0.30.1",
       "file": "LICENSE-MIT",
       "sha256": "afcbe3b2e6b37172b5a9ca869ee4c0b8cdc09316e5d4384864154482c33e5af6",
       "bytes": 1107,
-      "destination": "notices/cargo-pyo3-0.29.3-LICENSE-MIT"
+      "destination": "notices/cargo-pyo3-0.30.1-LICENSE-MIT"
     },
     {
-      "crate": "pyo3-ffi-0.29.3",
+      "crate": "pyo3-ffi-0.30.1",
       "file": "LICENSE-APACHE",
       "sha256": "32c76dbe0e73d79100d5ece77c158399f2e2541bc5c78548a4ba45c1cb53c5c9",
       "bytes": 9807,
-      "destination": "notices/cargo-pyo3-ffi-0.29.3-LICENSE-APACHE"
+      "destination": "notices/cargo-pyo3-ffi-0.30.1-LICENSE-APACHE"
     },
     {
-      "crate": "pyo3-ffi-0.29.3",
+      "crate": "pyo3-ffi-0.30.1",
       "file": "LICENSE-MIT",
       "sha256": "afcbe3b2e6b37172b5a9ca869ee4c0b8cdc09316e5d4384864154482c33e5af6",
       "bytes": 1107,
-      "destination": "notices/cargo-pyo3-ffi-0.29.3-LICENSE-MIT"
+      "destination": "notices/cargo-pyo3-ffi-0.30.1-LICENSE-MIT"
     },
     {
-      "crate": "pyo3-build-config-0.29.3",
+      "crate": "pyo3-build-config-0.30.1",
       "file": "LICENSE-APACHE",
       "sha256": "32c76dbe0e73d79100d5ece77c158399f2e2541bc5c78548a4ba45c1cb53c5c9",
       "bytes": 9807,
-      "destination": "notices/cargo-pyo3-build-config-0.29.3-LICENSE-APACHE"
+      "destination": "notices/cargo-pyo3-build-config-0.30.1-LICENSE-APACHE"
     },
     {
-      "crate": "pyo3-build-config-0.29.3",
+      "crate": "pyo3-build-config-0.30.1",
       "file": "LICENSE-MIT",
       "sha256": "afcbe3b2e6b37172b5a9ca869ee4c0b8cdc09316e5d4384864154482c33e5af6",
       "bytes": 1107,
-      "destination": "notices/cargo-pyo3-build-config-0.29.3-LICENSE-MIT"
+      "destination": "notices/cargo-pyo3-build-config-0.30.1-LICENSE-MIT"
     },
     {
       "crate": "libc-0.2.190",

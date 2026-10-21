@@ -43,7 +43,7 @@ edition = "{edition}"
 publish = false
 [workspace]
 [dependencies]
-pyo3 = {{ version = "=0.29.3", features = ["auto-initialize"] }}
+pyo3 = {{ version = "=0.30.1", features = ["auto-initialize"] }}
 [build-dependencies]
 pyo3_bindgen = {{ path = {:?}, default-features = false }}
 serde_json = "1"

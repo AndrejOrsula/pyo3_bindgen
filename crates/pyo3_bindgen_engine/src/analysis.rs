@@ -826,7 +826,9 @@ pub(crate) fn effective_features() -> Vec<&'static str> {
         ("pypy", cfg!(PyPy)),
         ("graalpy", cfg!(GraalPy)),
         ("free-threaded", cfg!(Py_GIL_DISABLED)),
-        ("python>=3.8", cfg!(Py_3_8)),
+        // PyO3 0.30 requires Python 3.9 and no longer emits `Py_3_8`; every supported
+        // interpreter satisfies this historical feature, which manifests still record.
+        ("python>=3.8", true),
         ("python>=3.9", cfg!(Py_3_9)),
         ("python>=3.10", cfg!(Py_3_10)),
         ("python>=3.11", cfg!(Py_3_11)),
