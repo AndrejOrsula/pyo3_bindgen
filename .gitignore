@@ -19,6 +19,19 @@ target/
 .env/
 .venv/
 
+## Build and CI outputs (coverage and the PyPy lane write into the checkout)
+lcov.info
+**/*.profraw
+**/*.profdata
+/pypy-bindings.rs
+
+## Temporary files, including interrupted atomic-publication staging files
+**/.pyo3-bindgen.*.tmp
+**/*.tmp
+**/*.swp
+**/*~
+**/.DS_Store
+
 ## VS Code
 .vscode/*
 !.vscode/extensions.json
@@ -30,3 +43,9 @@ target/
 ## Secrets and local environment files
 .env
 .env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+.netrc
+.pypirc
