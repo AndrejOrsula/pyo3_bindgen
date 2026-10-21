@@ -75,8 +75,8 @@ explicit empty conflict or dependency entry.
 | CLI-039 | cli-flag | `--nested-classes` | none | Preserve nested Python owners and emit wrappers in a companion Rust namespace. | `pyo3_bindgen_cli::args::CliArgs` | `false` | both | none | none |
 | MACRO-001 | macro-policy | `feature:macros` | none | When enabled, re-export `import_python!` from the facade; the feature does not expose any `Config` controls through the macro. | `pyo3_bindgen::Cargo.toml` | disabled | n/a | none | none |
 | MACRO-002 | macro-policy | `import_python!("module")` | none | Accept exactly one string literal and introspect that module at compile time with `Codegen::default`; this executes trusted Python imports and introspection with compiler-process privileges, so use it only for trusted environments; failures become a call-site `compile_error!`, and the invocation has no external-IR mode or Config override. | `pyo3_bindgen_macros::import_python` | not invoked | live | requires `feature:macros` | generated output still requires the consumer dependency rows below |
-| DEP-001 | consumer-dependency | `generated ::pyo3` | none | Generated bindings always reference the consumer's `pyo3` crate directly, so the consumer declares the compatible `pyo3` dependency itself. | `pyo3_bindgen_engine::syntax` | required | both | none | `pyo3 = "0.29"` directly in the consumer |
-| DEP-002 | consumer-dependency | `feature:numpy -> ::numpy::PyUntypedArray` | none | With generator feature `numpy`, map unknown-dtype `numpy.ndarray` annotations to `::numpy::PyUntypedArray`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `numpy = "0.29"` directly in the consumer |
+| DEP-001 | consumer-dependency | `generated ::pyo3` | none | Generated bindings always reference the consumer's `pyo3` crate directly, so the consumer declares the compatible `pyo3` dependency itself. | `pyo3_bindgen_engine::syntax` | required | both | none | `pyo3 = "0.30"` directly in the consumer |
+| DEP-002 | consumer-dependency | `feature:numpy -> ::numpy::PyUntypedArray` | none | With generator feature `numpy`, map unknown-dtype `numpy.ndarray` annotations to `::numpy::PyUntypedArray`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `numpy = "0.30"` directly in the consumer |
 | DEP-003 | consumer-dependency | `feature:num-complex -> ::num_complex::Complex64` | none | With generator feature `num-complex`, map Python `complex` annotations to `::num_complex::Complex64`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `num-complex = "0.4"` directly in the consumer and PyO3 feature `num-complex` |
 | INT-001 | workspace-internal | `feature:internal-test-hooks` | none | Workspace-internal only, and unsupported for consumers: it exposes publication fault injection and the lock-owner counter, so enabling it lets a caller fail the next real publication on its thread. A default build compiles neither the hooks nor their state. The CLI requests it through a dev-dependency on the facade, which keeps it out of the binary the CLI publishes. | `pyo3_bindgen_engine::publication`; re-exported by `pyo3_bindgen` | feature disabled | both | none | none; never enable it in a consumer |
 
@@ -787,8 +787,14 @@ The private parser accepts `--module-name`/`-m`, `--output`/`-o`, `--check`,
 `--write-if-changed`, `--allow-partial`, `--max-capture-bytes`, repeated
 `--distribution NAME`, repeated `--provenance KEY=VALUE`, `--include-private`,
 `--no-traverse-submodules`, repeated `--blocklist-name NAME`,
-`--generate-dependencies`, and `--no-docstrings`, plus help/version. Check and
-conditional modes require an explicit output file and conflict with each other.
+`--generate-dependencies`, `--no-docstrings`, `--typed-numpy`, `--literal-unions`,
+`--overloads`, `--async-adapters`, `--flag-enum-values`, `--open-enum-values`,
+`--enum-alias-identity`, and `--nested-classes`, plus help/version. Each of the last
+eight retains the matching annotation or ownership fact during acquisition, as the
+top-level flag of the same name does; `--open-enum-values` retains only open integer
+enum values, because open string enum mappings are selected during external-IR
+generation. Check and conditional modes require an explicit output file and conflict
+with each other.
 No output means JSON on stdout. Generation/report/analysis flags do not belong
 to this command. Ordinary generation remains the top-level invocation.
 

@@ -3,8 +3,9 @@
 `GenerationBudget` bounds the canonical generation phase reached by terminal
 `Codegen::generate`, `generate_with_report`, `build`, `build_with_report`, or `capture`. It does not bound the
 whole `build` call: publication planning, path validation, and publication-session lock acquisition
-(including lock wait) happen before budget tracking, while output and any report-file filesystem
-delivery happen after generation. Pre-generation source acquisition and parser/materialization are
+happen before budget tracking, while output and any report-file filesystem delivery happen after
+generation. Lock acquisition never waits: a build whose output, report, or IR artifact is locked by
+another active publication fails at once with an "is locked by active process" error. Pre-generation source acquisition and parser/materialization are
 also outside the budget; live work performed inside terminal generation falls within the measured
 phase and its cooperative checks. Select it with `Codegen::with_budget`; it is intentionally
 separate from `Config` and has no CLI flag.
@@ -97,7 +98,7 @@ does not prove that total process memory stayed below the configured delta.
 | Normalized model nodes | 1,000,000 | Domain entities and type-relation nodes in the complete raw or normalized graph; field labels and string bytes are not nodes. |
 | Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes from the single normalized model, or capture's compact JSON envelope including its newline. Oversize fails the operation. |
 | Wall time | 300 s | Cooperative elapsed time checked at validation, lowering, the terminal live dependency/context checkpoint, normalization, and emission seams. Initial source acquisition/registration precedes this timer. |
-| Peak RSS delta | 2 GiB | Increase in process high-water RSS after the terminal-generation baseline, using `getrusage` on supported Unix targets and `K32GetProcessMemoryInfo` on Windows. |
+| Peak RSS delta | 2 GiB | Increase in process high-water RSS after the terminal-generation baseline, using `getrusage` on supported Unix targets (Linux, Android, macOS, and the BSDs) and `K32GetProcessMemoryInfo` on Windows. On any other target the default is `None`, so peak RSS is unbounded there. |
 
 Structural limits are measured by iterative graph walks, without serializing or recursively cloning
 the graph. Here, "raw external IR" means the already-materialized `SchemaIr`, not its JSON bytes or

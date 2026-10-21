@@ -8,6 +8,7 @@ use std::{
 };
 
 const MATRIX: &str = include_str!("../../../docs/CONFIG_CLI_POLICY_MATRIX.md");
+const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
 const CONFIG_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/config.rs");
 const FACADE_MANIFEST: &str = include_str!("../../pyo3_bindgen/Cargo.toml");
 const ENGINE_MANIFEST: &str = include_str!("../../pyo3_bindgen_engine/Cargo.toml");
@@ -978,6 +979,119 @@ fn indexed_check_requirement_is_exercised_for_both_sources() {
             diagnostics.contains("--check requires --output or --output-dir"),
             "--check's semantic requirement changed in {} mode:\n{diagnostics}",
             mode.label()
+        );
+    }
+}
+
+/// The `major.minor` series of the workspace's exact `PyO3` pin.
+fn workspace_pyo3_series() -> String {
+    let line = WORKSPACE_MANIFEST
+        .lines()
+        .find(|line| line.starts_with("pyo3 = "))
+        .expect("the workspace manifest pins pyo3");
+    let version = line
+        .split("version = \"=")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the workspace pyo3 pin is an exact version");
+    let mut parts = version.split('.');
+    let major = parts.next().expect("pyo3 version has a major part");
+    let minor = parts.next().expect("pyo3 version has a minor part");
+    format!("{major}.{minor}")
+}
+
+#[test]
+fn consumer_dependency_rows_match_the_workspace_pyo3_series() {
+    let rows = parse_matrix();
+    let series = workspace_pyo3_series();
+    // `numpy` releases track PyO3's minor series, and `pyo3-ffi` links `python`, so a
+    // consumer can only combine a `numpy` and `pyo3` of the same series.
+    for (index, dependency) in [("DEP-001", "pyo3"), ("DEP-002", "numpy")] {
+        let row = rows
+            .iter()
+            .find(|row| row.get("Index") == index)
+            .unwrap_or_else(|| panic!("{index} must exist"));
+        let expected = format!("`{dependency} = \"{series}\"`");
+        assert!(
+            row.get("Generated consumer dependency").contains(&expected),
+            "{index} must tell consumers {expected}, matching the workspace pin"
+        );
+    }
+}
+
+/// The policy-matrix section that documents each subcommand's flags.
+fn subcommand_sections() -> Vec<(&'static str, &'static str)> {
+    let mut sections = vec![
+        ("compare", "### Semantic comparison"),
+        ("capture", "### Capture process controls"),
+        ("doctor", "### Environment diagnosis"),
+    ];
+    if cfg!(feature = "stubs") {
+        sections.push(("stub", "## Static stub command"));
+    }
+    sections
+}
+
+fn matrix_section(heading: &str) -> &'static str {
+    let level = heading
+        .split(' ')
+        .next()
+        .expect("heading has a marker")
+        .len();
+    let start = MATRIX
+        .find(&format!("\n{heading}\n"))
+        .unwrap_or_else(|| panic!("{heading} must exist"))
+        + heading.len()
+        + 2;
+    let body = &MATRIX[start..];
+    let end = body
+        .match_indices("\n#")
+        .find(|(offset, _)| {
+            let marker = body[offset + 1..]
+                .chars()
+                .take_while(|character| *character == '#')
+                .count();
+            marker <= level && body[offset + 1 + marker..].starts_with(' ')
+        })
+        .map_or(body.len(), |(offset, _)| offset);
+    &body[..end]
+}
+
+#[test]
+fn every_subcommand_help_flag_is_documented() {
+    for (subcommand, heading) in subcommand_sections() {
+        let output = cargo_bin_cmd!("pyo3_bindgen")
+            .args([subcommand, "--help"])
+            .output()
+            .expect("subcommand --help should execute");
+        assert!(
+            output.status.success(),
+            "{subcommand} --help failed: {output:?}"
+        );
+        let help = String::from_utf8(output.stdout).expect("subcommand help must be UTF-8");
+        let flags = help
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('-'))
+            .flat_map(str::split_whitespace)
+            .map(|token| token.trim_end_matches(','))
+            .filter(|token| token.starts_with("--") && !matches!(*token, "--help" | "--version"))
+            .collect::<BTreeSet<_>>();
+        assert!(!flags.is_empty(), "{subcommand} --help lists no flags");
+        let section = matrix_section(heading);
+        let undocumented = flags
+            .iter()
+            .filter(|flag| {
+                // A flag is documented as a whole code token, such as `--flag`, `--flag NAME`,
+                // or `--flag=VALUE`, so a longer flag cannot document a shorter prefix.
+                ["`", " ", "="]
+                    .iter()
+                    .all(|end| !section.contains(&format!("`{flag}{end}")))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            undocumented.is_empty(),
+            "{subcommand} flags missing from the policy matrix section {heading}: {undocumented:?}"
         );
     }
 }
