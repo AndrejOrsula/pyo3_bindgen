@@ -371,6 +371,33 @@ describe('playground', () => {
     await context.close();
   });
 
+  it('closes the header with the scheme toggle and shares the portfolio social card', async () => {
+    const { context, page, problems } = await openPlayground();
+    assert.deepEqual(await page.evaluate(() => {
+      const bar = document.querySelector('header.bar');
+      const toggle = bar.querySelector('.demo-theme-toggle');
+      const inner = bar.getBoundingClientRect().right - parseFloat(getComputedStyle(bar).paddingRight);
+      return { last: bar.lastElementChild === toggle, flush: Math.abs(inner - toggle.getBoundingClientRect().right) <= 1 };
+    }), { last: true, flush: true }, 'the toggle closes the header at its right edge, as in the other demos');
+    assert.deepEqual(await page.evaluate(() => Object.fromEntries([...document.head.querySelectorAll('meta[property^="og:"], meta[name^="twitter:"], link[rel="canonical"]')]
+      .map((element) => [element.getAttribute('property') ?? element.getAttribute('name') ?? 'canonical', element.getAttribute('content') ?? element.getAttribute('href')]))), {
+      'og:type': 'website',
+      'og:site_name': 'pyo3_bindgen',
+      'og:url': 'https://andrejorsula.github.io/pyo3_bindgen/playground/',
+      'og:title': 'pyo3_bindgen playground',
+      'og:description': 'Generate Rust bindings to any Python module in your browser with pyo3_bindgen, then download them as a ready-to-run crate.',
+      'og:image': 'https://andrejorsula.github.io/img/social-cards/pyo3_bindgen.webp',
+      'og:image:type': 'image/webp',
+      'og:image:width': '1200',
+      'og:image:height': '630',
+      'og:image:alt': 'A Python orbit module beside the Rust bindings that pyo3_bindgen generates for it',
+      'twitter:card': 'summary_large_image',
+      canonical: 'https://andrejorsula.github.io/pyo3_bindgen/playground/',
+    }, 'link previews use the portfolio social card and the public page URL');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
   for (const [saved, expected] of [
     [null, 'dark'],
     ['light', 'light'],

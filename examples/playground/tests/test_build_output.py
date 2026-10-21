@@ -28,6 +28,14 @@ ROOT_FILES = (
     "theme.js",
     "worker.js",
 )
+# The portfolio's demo kit v1 (`static/demo-kit/v1/MANIFEST.json` in the
+# AndrejOrsula.github.io repository) and the Inter font that `tokens.css` loads. The
+# playground keeps byte-identical copies, so a drifted copy fails here.
+DEMO_KIT_V1 = {
+    "theme.js": (3858, "f4fbec7f0ac721f498451ed395ae8d8d553711e0731e99313b750146879bbc3f"),
+    "tokens.css": (4639, "ce241c3377d7c6803a9489c1c2b035af7e855caabfdb69a70b0d5bae2688d5d2"),
+    "fonts/Inter4.woff2": (167128, "90db58a72bb3f1db0fa52b78ea9db30932153807159b78453e664e99f1ded8d8"),
+}
 PREPARE_VM = PLAYGROUND / "compiler" / "prepare-vm.py"
 PREPARE_VM_SPEC = importlib.util.spec_from_file_location("prepare_vm", PREPARE_VM)
 assert PREPARE_VM_SPEC is not None and PREPARE_VM_SPEC.loader is not None
@@ -310,6 +318,15 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertTrue(output_link.is_symlink())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep this file\n")
+
+
+class DemoKitParityTests(unittest.TestCase):
+    def test_kit_copies_match_the_reviewed_release(self) -> None:
+        for name, expected in DEMO_KIT_V1.items():
+            with self.subTest(asset=name):
+                data = (PLAYGROUND / "site" / name).read_bytes()
+                self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), expected)
+
 
 
 class VmBuildEnvironmentTests(unittest.TestCase):
