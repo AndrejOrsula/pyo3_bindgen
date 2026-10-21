@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen::{
     ArtifactStatus, Codegen, ExitClass,
     analysis::{AnalysisOutput, AnalysisOutputOptions},

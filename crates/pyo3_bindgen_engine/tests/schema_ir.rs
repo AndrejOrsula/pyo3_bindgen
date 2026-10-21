@@ -1,4 +1,5 @@
 //! Tests for the external schema-source (IR) seam.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr,

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #[path = "support/owned_temp.rs"]
 mod owned_temp;
 

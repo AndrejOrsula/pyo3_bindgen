@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3::types::{PyAnyMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config};
 

@@ -1291,7 +1291,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     assert_actions_are_sha_pinned("setup-rust", &action);
     for required in [
         "using: composite",
-        "uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c",
+        "uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable",
         "cargo_home=\"${CARGO_HOME:-$HOME/.cargo}\"",
         "for proxy in cargo rustc rustup; do",
         "for proxy in rustc rustdoc cargo rust-lldb rust-gdb rust-gdbgui rls cargo-clippy clippy-driver cargo-miri rust-analyzer rustfmt cargo-fmt; do",
@@ -1893,7 +1893,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     assert!(
         cargo_deny_job
-            .contains("uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf")
+            .contains("uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283")
             && cargo_deny_job.contains("          tool: cargo-deny@0.20.2\n"),
         "cargo-deny must use the existing pinned native installer and version"
     );
@@ -2503,7 +2503,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         security_workflow.contains("schedule:")
             && cargo_deny_workflow
-                .contains("taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf",)
+                .contains("taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283",)
             && !cargo_deny_workflow.contains("cargo-deny-action@"),
         "security workflow should refresh advisory evidence on a schedule"
     );
@@ -2512,7 +2512,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
         "Cargo.toml.fixture",
         "Cargo.lock.fixture",
-        "taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-deny",
+        "taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29",
         "tool: cargo-deny@0.20.2",
         "--all-features --config deny.toml",
         "check --allow license-exception-not-encountered advisories bans licenses sources",

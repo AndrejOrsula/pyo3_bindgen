@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
 use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile, produce_stubs};

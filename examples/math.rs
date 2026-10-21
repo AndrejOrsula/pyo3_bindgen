@@ -9,6 +9,7 @@
 //! assert python_pi == 3.141592653589793
 //! print(f"Python Pi: {python_pi}")
 //! ```
+#![allow(clippy::unwrap_used)]
 
 pyo3_bindgen::import_python!("math");
 

@@ -1,4 +1,5 @@
 //! Capture has its own lifecycle, independent of Rust generation events.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, Config, capture::CaptureOptions};
 use std::{

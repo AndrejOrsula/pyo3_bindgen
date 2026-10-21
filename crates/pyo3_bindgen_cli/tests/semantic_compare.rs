@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::{Value, json};
 use std::{fs, time::Duration};

@@ -9,6 +9,7 @@ use crate::analysis::AnalysisOutput;
 use std::{fs::File, io::Write, path::PathBuf};
 
 /// A command request extended with a required analysis-file destination.
+#[derive(Debug)]
 pub struct AnalysisRequest {
     base: Request,
     analysis: PathBuf,
@@ -152,6 +153,7 @@ impl AnalysisCheck {
 
 /// A single paired delivery/check attempt, with the engine's full lock set held.
 /// Failed actual attempts are retained automatically; wrong-mode/repeated calls preserve them.
+#[derive(Debug)]
 pub struct AnalysisSession {
     base: Session,
     analysis: AnalysisDeliveryState,

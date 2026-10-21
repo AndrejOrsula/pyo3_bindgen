@@ -1,4 +1,5 @@
 //! Isolate the thread-local tracing subscriber from other integration binaries.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, SchemaIr, analysis::PrecisionPolicy};
 use std::{

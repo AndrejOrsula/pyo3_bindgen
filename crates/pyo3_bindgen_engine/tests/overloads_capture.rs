@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3::{exceptions::PyModuleNotFoundError, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationBudget, GenerationOptions, PyBindgenError,

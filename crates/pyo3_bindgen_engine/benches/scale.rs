@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
 use pyo3_bindgen_engine::Codegen;
 use std::time::Duration;

@@ -9,6 +9,7 @@ use typed_wrapper::WalletMethods;
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+#[derive(Debug)]
 pub struct Wallet {
     inner: typed_wrapper::Wallet,
 }

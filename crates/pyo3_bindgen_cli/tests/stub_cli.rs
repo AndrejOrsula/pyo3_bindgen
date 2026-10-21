@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
 #[path = "support/owned_temp.rs"]

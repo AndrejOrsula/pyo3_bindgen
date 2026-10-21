@@ -372,6 +372,7 @@ impl PublicationPolicy {
 
 /// A planned, identity-frozen publication request.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct PublicationPlan {
     policy: PublicationPolicy,
     paths: ArtifactPaths,
@@ -418,6 +419,7 @@ impl PublicationPlan {
 
 /// An identity-frozen publication request with its ordered locks held.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct PublicationSession {
     policy: PublicationPolicy,
     paths: ArtifactPaths,
@@ -873,6 +875,7 @@ impl ArtifactPathKind {
 /// Production publication operations accept only their owning plan/session; the snapshot fields
 /// remain private so callers cannot forge or retarget an operation identity.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ArtifactPath {
     kind: ArtifactPathKind,
     argument: &'static str,
@@ -1029,6 +1032,7 @@ pub fn artifact_revalidation_identity_matches(snapshot: &Path, current: &Path) -
 ///
 /// `PublicationPlan` and `PublicationSession` are the production owners of this value.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ArtifactPaths {
     ir: Option<ArtifactPath>,
     output: Option<ArtifactPath>,
@@ -2019,6 +2023,7 @@ pub static LOCK_OWNER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Ordered cross-process locks for a complete output/report write set.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ArtifactLockSet {
     // Field order releases the locks before the filesystem objects can be recycled.
     _locks: Vec<ArtifactLock>,
@@ -2113,6 +2118,7 @@ pub fn artifact_lock_keys(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
     artifact_lock_keys_inner(path)
 }
 
+#[derive(Debug)]
 struct ArtifactLock {
     file: File,
     #[cfg(unix)]

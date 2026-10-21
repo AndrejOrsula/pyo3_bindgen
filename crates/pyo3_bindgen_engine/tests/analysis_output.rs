@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{
     Codegen, SchemaIr,
     analysis::{AnalysisOutputFailureKind, AnalysisOutputOptions, PrecisionPolicy},

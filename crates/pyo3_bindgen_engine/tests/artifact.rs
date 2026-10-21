@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #[cfg(windows)]
 use pyo3_bindgen_engine::TextArtifact;
 use pyo3_bindgen_engine::{

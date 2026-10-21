@@ -13,13 +13,16 @@ all-features = true
 # Considered when running `cargo deny check advisories`
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 ignore = []
 
 # Considered when running `cargo deny check bans`
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
 deny = []
 skip = []
 skip-tree = []
@@ -28,7 +31,7 @@ skip-tree = []
 # https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
 [licenses]
 private = { ignore = true }
-confidence-threshold = 0.9
+confidence-threshold = 0.925
 allow = [
     "Apache-2.0 WITH LLVM-exception", # https://spdx.org/licenses/LLVM-exception.html
     "Apache-2.0",                     # https://spdx.org/licenses/Apache-2.0.html
@@ -46,3 +49,4 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr,
     SchemaIr,

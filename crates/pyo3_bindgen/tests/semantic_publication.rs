@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen::{
     ArtifactStatus, Codegen, DeliveryState, ExitClass,
     analysis::AnalysisOutputOptions,
@@ -84,7 +85,7 @@ fn every_requested_role_must_be_distinct() {
             .with_semantic_manifest(paths[3].clone())
             .with_analysis(paths[4].clone())
             .start();
-            let error = result.err().expect("aliased roles were accepted");
+            let error = result.expect_err("aliased roles were accepted");
             assert_eq!(
                 error.failure().unwrap().primary().code().as_str(),
                 "unsafe_artifact_path"
@@ -419,8 +420,7 @@ fn sharing_only_the_manifest_still_contends_until_the_session_drops() {
     };
     let failure = second()
         .start()
-        .err()
-        .expect("shared manifest lock was ignored");
+        .expect_err("shared manifest lock was ignored");
     assert_eq!(
         failure.failure().unwrap().primary().code().as_str(),
         "artifact_lock_failed"

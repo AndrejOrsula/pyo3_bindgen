@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::capture::CaptureOptions;
 use pyo3_bindgen_engine::{

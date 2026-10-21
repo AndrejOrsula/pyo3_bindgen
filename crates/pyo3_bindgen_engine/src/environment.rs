@@ -146,6 +146,7 @@ pub fn initialize_probe_python() -> bool {
 
 /// Internal CLI transport for supported pre-initialization C metadata.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct LinkedPythonMetadata {
     pub version: Option<String>,
     pub build: Option<String>,

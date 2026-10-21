@@ -7,6 +7,7 @@
 //! Python 3.8 spells the postponed Literal tuple differently in the imported model hash.
 //! Golden mismatches retain newly generated files in a system temporary directory for review.
 //! Copy a reviewed file from there to update a fixture; tests never overwrite their oracles.
+#![allow(clippy::unwrap_used)]
 
 use pyo3::{prelude::*, types::PyModule};
 use pyo3_bindgen_engine::{Codegen, Config, GeneratedArtifact, SchemaIr};

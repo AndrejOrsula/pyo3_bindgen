@@ -137,7 +137,7 @@
 //! pyo3_bindgen -m os sys numpy -o bindings.rs
 //! ```
 
-#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
+#![warn(clippy::panic, clippy::unreachable)]
 
 // Public re-export of PyO3 for convenience
 pub use pyo3;

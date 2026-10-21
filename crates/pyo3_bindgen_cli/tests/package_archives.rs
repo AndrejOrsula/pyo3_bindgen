@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;

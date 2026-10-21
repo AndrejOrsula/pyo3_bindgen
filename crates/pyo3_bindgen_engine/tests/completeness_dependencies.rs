@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3::{
     exceptions::PyModuleNotFoundError,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods},

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use std::{fs, path::Path, process::Command};
 

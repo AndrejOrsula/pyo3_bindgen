@@ -1,6 +1,6 @@
 //! CLI tool for automatic generation of Rust FFI bindings to Python modules.
 
-#![warn(clippy::panic, clippy::unreachable, clippy::unwrap_used)]
+#![warn(clippy::panic, clippy::unreachable)]
 
 mod analysis_outcome;
 mod analysis_run;
@@ -1614,8 +1614,7 @@ mod tests {
         let requested = Path::new(r"\\.\NUL");
         let invocation_directory = std::env::current_dir().unwrap();
         let error = ArtifactPath::snapshot(ArtifactPathKind::Ir, requested, &invocation_directory)
-            .err()
-            .expect("the device namespace must be rejected");
+            .expect_err("the device namespace must be rejected");
 
         assert!(
             error.contains("unsupported Windows path namespace"),
@@ -2008,8 +2007,7 @@ mod tests {
         let ir_path = directory.join("schema.json");
 
         let directory_error = ArtifactPath::snapshot(ArtifactPathKind::Ir, &directory, &directory)
-            .err()
-            .expect("a directory must not be accepted as IR");
+            .expect_err("a directory must not be accepted as IR");
         assert!(
             directory_error.contains("does not resolve to a regular file"),
             "unexpected error: {directory_error}"
@@ -2053,8 +2051,7 @@ mod tests {
         // SAFETY: `fifo_c` is a NUL-terminated path and the mode is valid.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let error = ArtifactPath::snapshot(ArtifactPathKind::Ir, &fifo, &directory)
-            .err()
-            .expect("a FIFO must not be accepted as IR");
+            .expect_err("a FIFO must not be accepted as IR");
         assert!(
             error.contains("does not resolve to a regular file"),
             "unexpected error: {error}"

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #![cfg(any(feature = "num-complex", feature = "numpy"))]
 
 use pyo3_bindgen_engine::{

@@ -1,4 +1,5 @@
 //! Keep serialization event assertions isolated from other tracing integration binaries.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, SchemaIr, analysis::AnalysisOutputOptions};
 use std::{

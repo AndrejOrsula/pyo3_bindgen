@@ -69,6 +69,7 @@ trivial_casts = "warn"
 trivial_numeric_casts = "warn"
 unused_lifetimes = "warn"
 unused_qualifications = "warn"
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 # Enable the production-ready broad group, then name the measured compatibility,
@@ -101,11 +102,14 @@ unneeded_field_pattern = "warn"
 use_self = "warn"
 useless_let_if_seq = "warn"
 
-# Unfinished implementation markers never ship. Library and binary roots also
-# warn on `panic`, `unreachable`, and `unwrap_used`: impossible states are
-# restructured away, returned as errors, or stated as `expect("<invariant>")`.
+# Unfinished implementation markers never ship, and `unwrap` does not either:
+# impossible states are restructured away, returned as errors, or stated as
+# `expect("<invariant>")`. Integration-test, bench and example modules that
+# unwrap allow it at the top of the file. Library and binary roots also warn on
+# `panic` and `unreachable`.
 # `expect_used`, `indexing_slicing`, and `string_slice` stay off by design:
 # they reject idiomatic invariant checks and guarded indexing/slicing without a
 # better alternative, which is why Clippy keeps them in the restriction group.
 todo = "warn"
 unimplemented = "warn"
+unwrap_used = "warn"

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use std::{fs, path::Path, process::Command};
 
 #[path = "../test_support/bounded_consumer.rs"]

@@ -19,6 +19,7 @@
 //! `--test-threads=1` is mandatory: every batch spawns a `cargo check` against the same
 //! shared target directory, so concurrent batches would serialize on the cargo lock while
 //! stacking peak rustc memory.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, Config};
 use std::fmt::Write as _;

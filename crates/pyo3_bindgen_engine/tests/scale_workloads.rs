@@ -2,6 +2,7 @@
 //!
 //! Run with:
 //! `cargo test -p pyo3_bindgen_engine --test scale_workloads -- --ignored --exact isolated_scale_resource_matrix --nocapture`
+#![allow(clippy::unwrap_used)]
 
 use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{

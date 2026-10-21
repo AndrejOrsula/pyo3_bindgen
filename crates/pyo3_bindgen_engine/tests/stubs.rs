@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
 use std::fmt::Write as _;

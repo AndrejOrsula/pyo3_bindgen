@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::analysis::{AnalyzedArtifact, RustScope};
 use quote::ToTokens;
 use std::collections::BTreeMap;

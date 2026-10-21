@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use std::fmt::Write as _;
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;

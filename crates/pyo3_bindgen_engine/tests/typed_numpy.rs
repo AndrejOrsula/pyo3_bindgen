@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 #[cfg(feature = "numpy")]
 use serde_json::Value;

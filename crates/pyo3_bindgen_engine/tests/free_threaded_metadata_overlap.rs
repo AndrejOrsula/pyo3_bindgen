@@ -1,5 +1,6 @@
 //! Keep report metadata acquisition and process-global stream
 //! suppression/restoration live at the same time on a free-threaded interpreter.
+#![allow(clippy::unwrap_used)]
 
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyTypeMethods};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationReport};

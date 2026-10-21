@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::selection::{ReferencedTypes, SelectionOptions};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, SchemaIr};
 use serde_json::Value;

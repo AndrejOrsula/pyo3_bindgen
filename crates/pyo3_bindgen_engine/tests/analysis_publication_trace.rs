@@ -1,4 +1,5 @@
 //! Publication event coverage in its own binary, independent of other subscribers.
+#![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{
     Codegen, PublicationPlan, PublicationPolicy, analysis::AnalysisOutputOptions,

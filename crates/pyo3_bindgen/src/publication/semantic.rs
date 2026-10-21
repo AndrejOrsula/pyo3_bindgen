@@ -10,6 +10,7 @@ use crate::selection::SelectionOutput;
 use std::{fs::File, io::Write, path::PathBuf};
 
 /// A command request extended with a required semantic-file destination.
+#[derive(Debug)]
 pub struct SemanticRequest {
     base: Request,
     semantic: PathBuf,
@@ -214,6 +215,7 @@ impl SemanticCheck {
 
 /// A single coordinated delivery/check attempt, with the engine's full lock set held.
 /// Failed actual attempts are retained automatically; wrong-mode/repeated calls preserve them.
+#[derive(Debug)]
 pub struct SemanticSession {
     base: Session,
     semantic: SemanticDeliveryState,

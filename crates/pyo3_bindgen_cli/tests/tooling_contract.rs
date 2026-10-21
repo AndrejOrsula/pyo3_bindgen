@@ -613,7 +613,7 @@ fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
         .find("uses: ./.github/actions/setup-rust")
         .expect("rustfmt should set up Rust before dependency auditing");
     let install_audit = rustfmt
-        .find("uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf")
+        .find("uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283")
         .expect("rustfmt should install cargo-machete through the pinned installer");
     let audit = rustfmt
         .find("run: cargo machete --skip-target-dir . examples/playground examples/playground/compiler examples/ir_service")

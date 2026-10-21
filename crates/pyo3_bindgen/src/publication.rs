@@ -25,6 +25,7 @@ pub use semantic::{
 };
 
 /// An owned command request, before path validation or lock acquisition.
+#[derive(Debug)]
 pub struct Request {
     ir: Option<PathBuf>,
     output: Option<PathBuf>,
@@ -202,6 +203,7 @@ fn frozen_state(plan: &engine::PublicationPlan, check: bool) -> engine::RunState
 }
 
 /// Owned diagnostic information about the input captured by a request.
+#[derive(Debug)]
 pub struct IrTarget {
     requested: PathBuf,
     was_present: bool,
@@ -222,6 +224,7 @@ impl IrTarget {
 ///
 /// Perform one primary output/check attempt in the requested mode. A repeated or wrong-mode
 /// operation fails without replacing the retained delivery evidence. Report recovery may repeat.
+#[derive(Debug)]
 pub struct Session {
     inner: engine::PublicationSession,
     state: engine::RunState,
