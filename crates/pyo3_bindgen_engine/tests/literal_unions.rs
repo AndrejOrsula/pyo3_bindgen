@@ -92,6 +92,171 @@ fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
 }
 
 #[test]
+fn literal_forward_reference_text_is_preserved_for_live_and_external_ir() {
+    let options = GenerationOptions::new().with_literal_unions(true);
+    let live = Codegen::default()
+        .with_generation_options(options.clone())
+        .module_from_str(
+            "from typing import Literal\nclass Color: pass\ndef echo(value: Literal[\"Color\"]) -> Literal[\"Color\"]: return value\n",
+            "literal_color",
+        )
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let schema = serde_json::from_str::<SchemaIr>(
+        r#"{"modules":[{"name":"literal_color","is_package":false,
+        "classes":[{"name":"literal_color.Color","methods":[],"properties":[]}],
+        "functions":[{"name":"literal_color.echo","kind":"Function","params":[
+          {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal[\"Color\"]","has_default":false}],
+          "return_type":"Literal[\"Color\"]"}]}]}"#,
+    )
+    .unwrap();
+    let external = Codegen::default()
+        .with_generation_options(options)
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let live_rust = live.artifact.contents();
+    let external_rust = external.artifact.contents();
+    assert!(
+        live_rust.contains("p_value: &Pyo3BindgenLiteralUnion")
+            && external_rust.contains("p_value: &Pyo3BindgenLiteralUnion"),
+        "live and external IR must lower to the same literal helper type"
+    );
+    assert_eq!(literal_helpers(live_rust), literal_helpers(external_rust));
+    for (source, rust) in [("live", live_rust), ("external IR", external_rust)] {
+        assert!(
+            rust.contains("p_value: &Pyo3BindgenLiteralUnion"),
+            "{source} lowering did not use the literal helper: {rust}"
+        );
+        assert!(
+            rust.contains("if extracted == \"Color\""),
+            "{source} literal helper changed the quoted forward reference: {rust}"
+        );
+    }
+}
+
+#[test]
+fn external_ir_triple_quoted_literal_values_keep_quotes_and_local_type_names() {
+    let annotation = r#"Literal["""a "Color" b""", 'Color']"#;
+    let schema = serde_json::from_value::<SchemaIr>(serde_json::json!({
+        "modules": [{
+            "name": "literal_color",
+            "is_package": false,
+            "classes": [{"name": "literal_color.Color", "methods": [], "properties": []}],
+            "functions": [{
+                "name": "literal_color.echo",
+                "kind": "Function",
+                "params": [{
+                    "name": "value",
+                    "kind": "PositionalOrKeyword",
+                    "annotation": annotation,
+                    "has_default": false
+                }],
+                "return_type": annotation
+            }]
+        }]
+    }))
+    .unwrap();
+    let rust = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .contents()
+        .to_owned();
+    assert!(
+        rust.contains("p_value: &Pyo3BindgenLiteralUnion"),
+        "triple-quoted literal values must lower to the literal helper: {rust}"
+    );
+    assert!(
+        rust.contains(r#"if extracted == "a \"Color\" b""#)
+            && rust.contains(r#"if extracted == "Color""#),
+        "literal helper must keep both exact string values: {rust}"
+    );
+    assert!(
+        rust.contains("-> ::pyo3::PyResult<Pyo3BindgenLiteralUnion>"),
+        "quoted literal values must not resolve to the local Color class: {rust}"
+    );
+}
+
+#[test]
+fn external_ir_quoted_forward_references_outside_literal_name_local_types() {
+    let schema = serde_json::from_value::<SchemaIr>(serde_json::json!({
+        "modules": [{
+            "name": "forward_color",
+            "is_package": true,
+            "submodules": [{
+            "name": "forward_color.paint",
+            "is_package": false,
+            "classes": [{"name": "forward_color.paint.Color", "methods": [], "properties": []}],
+            "functions": [{
+                "name": "forward_color.paint.pick",
+                "kind": "Function",
+                "params": [{
+                    "name": "value",
+                    "kind": "PositionalOrKeyword",
+                    "annotation": "Optional[\"Color\"]",
+                    "has_default": false
+                }],
+                "return_type": "'Color'"
+            }, {
+                "name": "forward_color.paint.many",
+                "kind": "Function",
+                "params": [{
+                    "name": "value",
+                    "kind": "PositionalOrKeyword",
+                    "annotation": "list[\"Color\"]",
+                    "has_default": false
+                }, {
+                    "name": "other",
+                    "kind": "PositionalOrKeyword",
+                    "annotation": "dict[str, \"forward_color.paint.Color\"]",
+                    "has_default": false
+                }],
+                "return_type": "tuple['Color', \"Color\"]"
+            }]
+            }]
+        }]
+    }))
+    .unwrap();
+    let rust = Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .contents()
+        .to_owned();
+    assert!(
+        rust.contains("p_value: ::std::option::Option<Color>,"),
+        "a quoted forward reference inside Optional must name the local Color class: {rust}"
+    );
+    assert!(
+        rust.contains(") -> ::pyo3::PyResult<Color> {"),
+        "a quoted return annotation must name the local Color class: {rust}"
+    );
+    assert!(
+        rust.contains("p_value: &[Color],")
+            && rust
+                .contains("p_other: &::std::collections::HashMap<::std::string::String, Color>,")
+            && rust.contains(") -> ::pyo3::PyResult<(Color, Color)> {"),
+        "quoted names nested in containers must name the local Color class: {rust}"
+    );
+}
+
+fn literal_helpers(rust: &str) -> &str {
+    let start = rust
+        .find("    #[derive(Debug, Clone, PartialEq)]\n    pub enum Pyo3BindgenLiteralUnion {")
+        .expect("literal helper enum");
+    &rust[start..]
+}
+
+#[test]
 fn zero_only_decimal_literals_lower_at_the_external_ir_codegen_seam() {
     let schema = serde_json::from_str::<SchemaIr>(
         r#"{"modules":[{"name":"zero_literals","is_package":false,"functions":[
@@ -235,8 +400,15 @@ fn capture_keeps_static_literal_annotation_for_ir_replay() {
         .capture()
         .unwrap();
     let function = &captured.schema().modules[0].functions[0];
-    assert_eq!(function.params[0].annotation, "Literal['ready', 1, True]");
-    assert_eq!(function.return_type, "Literal['ready', 1, True]");
+    // Python 3.14 captures the deferred STRING annotation, which qualifies module-global
+    // typing names; earlier interpreters render the evaluated `Literal` object.
+    let expected = if pyo3::Python::attach(|py| py.version_info() >= (3, 14)) {
+        "typing.Literal['ready', 1, True]"
+    } else {
+        "Literal['ready', 1, True]"
+    };
+    assert_eq!(function.params[0].annotation, expected);
+    assert_eq!(function.return_type, expected);
     let replay = Codegen::default()
         .with_generation_options(options)
         .modules_from_ir(captured.schema().clone())
@@ -335,8 +507,9 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
         .capture()
         .unwrap();
     let string_function = &string_captured.schema().modules[0].functions[0];
-    assert_eq!(string_function.params[0].annotation, "Literal[1.5]");
-    assert_eq!(string_function.return_type, "Literal[1.5]");
+    // String annotations qualify names bound in the module globals.
+    assert_eq!(string_function.params[0].annotation, "typing.Literal[1.5]");
+    assert_eq!(string_function.return_type, "typing.Literal[1.5]");
     assert!(
         !string_captured
             .manifest()

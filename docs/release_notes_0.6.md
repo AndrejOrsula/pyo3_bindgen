@@ -91,9 +91,33 @@ External IR always uses the deduplicated hierarchy.
 
 Fixed tuple annotations with more than 12 elements now use checked Python tuple
 handles because PyO3 0.30.1 has no native tuple conversion for that arity. Arity
-2–12 remains native; empty, singleton, and variadic tuples keep their existing
-handle mapping. Oversized tuple elements and lengths are opaque to the generated
-signature. Inspect the handle explicitly when an application needs those checks.
+2–12 remains native; empty, singleton, variadic, and PEP 646 unpacked tuples use
+the tuple handle mapping. Oversized tuple elements and lengths are opaque to the
+generated signature. Inspect the handle explicitly when an application needs
+those checks.
+
+Dict handle parameters (untyped dictionaries, or ones whose key or value type has
+no Rust mapping) and their property setters now accept
+`impl ::pyo3::IntoPyObject<'py, Target = ::pyo3::types::PyDict>` instead of
+`impl IntoPyDict<'py>`, and no longer copy their argument. Passing a
+`Bound<PyDict>` preserves the caller's dictionary identity, so Python-side
+mutations remain visible; `HashMap` and `BTreeMap` continue to convert, while
+sequences of pairs no longer satisfy the bound. Optional dict handles keep their
+`Option<Bound<PyDict>>` shape and `None` behavior and now pass the caller's
+dictionary through as well. Typed `HashMap` parameters and synthetic `**kwargs`
+are unchanged. This is a generated consumer API change.
+
+Live `Annotated[T, ...]` containers now lower as `T`, and postponed annotations resolve imported
+names such as `pathlib.Path` and bare `typing.List`, `Dict`, and `Tuple` from the module namespace
+without evaluating annotation strings. `typing.AbstractSet` remains a standard-library type even
+when the Python module defines a local `Set`. String values inside `Literal[...]` are treated as
+literal data, not annotation expressions. A postponed annotation that names a module-global type is
+captured and lowered under that type's qualified path, such as `typing.Literal[...]` or the origin
+class of a renamed import, so capture text and report identities change for those modules. On
+Python 3.14 a renamed imported class annotation therefore keeps its typed wrapper instead of
+degrading to `Bound<PyAny>`. Overload entry points for Python attributes that are not Rust
+identifiers use the sanitized member name, such as `f_my_f_overload_0`, and stub import aliases no
+longer rewrite dotted attribute segments, so `torch.Tensor` stays `torch.Tensor`.
 
 Generated callables declare `<'py>` only when a parameter or result type also borrows the
 interpreter lifetime; otherwise they take `Python<'_>`. Both spellings declare the same

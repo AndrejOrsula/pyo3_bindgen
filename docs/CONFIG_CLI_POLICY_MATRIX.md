@@ -87,7 +87,9 @@ The engine and facade expose `selection::SelectionOptions::new(roots)` and
 inclusion default; `roots()` and `referenced_types()` inspect the requested values.
 `Codegen::with_selection(options)` must precede **all** source registration,
 including external IR. Replacing options before registration is allowed; late
-activation fails. Root validation and metering occur during terminal generation.
+activation fails. `capture()` rejects configured selection before acquisition,
+because capture retains the acquired interface rather than applying selection.
+Root validation and metering occur during terminal generation.
 The process CLI uses repeatable `--root` and `--referenced-types include|dynamic`.
 Macros always generate the full surface.
 
@@ -313,6 +315,10 @@ format. Family records and locations count against the analysis model budget.
 Each `rust_locations` list sorts and deduplicates emitted locations containing
 `bound_symbol`, `rust_module`, `scope`, and Rust `member`.
 
+Observation-dependent options must be enabled before live source registration.
+Reapplying unchanged `GenerationOptions` after registration is allowed; enabling
+an observation-dependent option only after registration remains an error.
+
 Only an explicit `None` declaration maps to Rust unit. A unit argument passes
 Python `None`; a declared-`None` result succeeds only when the actual result is
 Python `None`, otherwise returning `PyTypeError`. This check applies to ordinary
@@ -338,6 +344,8 @@ remain distinct. Exact runtime type checks prevent Python's bool-as-int subtype
 relation from choosing an integer branch. Overlapping literal/broad branches
 and unsupported types retain a dynamic mapping with an ambiguity or unsupported
 mapping explanation; generation never guesses the caller's intended branch.
+Literal arguments are values, not type expressions; a string such as `"don't"` remains a
+literal string and is not parsed as an annotation name.
 
 Each supported normalized mapping has a deterministic generated enum with
 conversion in both directions. Literal variants admit only their fixed values;
@@ -392,6 +400,9 @@ instance, class, or static dispatch. Live overload inspection is requested befor
 acquisition and uses available `typing.get_overloads` or `typing_extensions`
 metadata without evaluating annotation strings. Unavailable inspection retains
 the ordinary callable with an explicit explanation.
+The generated Rust identifier for each overload entry point follows the same `rust_ident`
+normalization and collision planning as ordinary generated members, including when its Python
+attribute name contains punctuation such as `-`.
 On Python 3.14, deferred overload declarations retain STRING introspection.
 For an exact Python function whose `__annotate__` is `None`, the collector may
 retain its already materialized annotation values instead of accepting formatted
@@ -539,7 +550,9 @@ before new Literal helpers are emitted.
 `GenerationOptions::new()` and `default()` disable call builders.
 `with_call_builders(true)` enables them; `call_builders()` reads the flag.
 `Codegen::with_generation_options(options)` selects this emission policy without
-changing `Config` or reacquiring inputs. The engine and facade expose the same
+changing `Config` or reacquiring inputs. Reapplying the effective options after
+live registration is allowed; newly enabling an observation-dependent option
+after registration is an error. The engine and facade expose the same
 option type; the macro cannot enable builders.
 
 CLI `--call-builders` selects the same option for generation, analysis and

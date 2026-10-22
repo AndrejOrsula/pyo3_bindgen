@@ -321,42 +321,15 @@ impl Function {
         let mut previous_character = None;
         let mut previous_non_whitespace = None;
         let mut changed = false;
-        let mut quote = None;
-        let mut escaped = false;
         let continues_identifier = |character: char| {
             character == '_' || character.is_alphanumeric() || !character.is_ascii()
         };
         while index < bytes.len() {
-            if let Some(active_quote) = quote {
-                let character = annotation[index..]
-                    .chars()
-                    .next()
-                    .expect("the index is a character boundary inside the annotation");
-                rewritten.push(character);
-                index += character.len_utf8();
-                if escaped {
-                    escaped = false;
-                } else if character == '\\' {
-                    escaped = true;
-                } else if character == active_quote {
-                    quote = None;
-                }
-                previous_character = Some(character);
-                if !character.is_whitespace() {
-                    previous_non_whitespace = Some(character);
-                }
-                continue;
-            }
-            if bytes[index] == b'\'' || bytes[index] == b'"' {
-                let character = annotation[index..]
-                    .chars()
-                    .next()
-                    .expect("the index is a character boundary inside the annotation");
-                quote = Some(character);
-                rewritten.push(character);
-                index += character.len_utf8();
-                previous_character = Some(character);
-                previous_non_whitespace = Some(character);
+            if let Some(end) = crate::lexical::quoted_span_end(annotation, index) {
+                rewritten.push_str(&annotation[index..end]);
+                previous_character = annotation[index..end].chars().last();
+                previous_non_whitespace = previous_character;
+                index = end;
                 continue;
             }
             if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
@@ -387,9 +360,7 @@ impl Function {
                 // already parses as a custom type and must stay untouched; importantly,
                 // this also preserves wrapper syntax such as `ForwardRef("User")` when
                 // `ForwardRef` is the imported typing class.
-                let replacement = if is_unqualified_token
-                    && Self::is_shadowable_annotation_name(token)
-                {
+                let replacement = if is_unqualified_token && token != "ForwardRef" {
                     globals.get_item(token)?.and_then(|binding| {
                         if let Some(path) = Self::exact_typing_annotation_path(token, &binding) {
                             return Some(path);
@@ -397,10 +368,40 @@ impl Function {
                         if !binding.is_instance_of::<PyType>() {
                             return None;
                         }
-                        Some(
-                            Self::exact_builtin_annotation_name(&binding)
-                                .map_or_else(|| format!("{module_name}.{token}"), str::to_owned),
-                        )
+                        if let Some(builtin) = Self::exact_builtin_annotation_name(&binding) {
+                            return Some(builtin.to_owned());
+                        }
+                        let module = binding
+                            .getattr(pyo3::intern!(py, "__module__"))
+                            .ok()
+                            .and_then(|module| module.extract::<String>().ok())
+                            .filter(|module| !module.is_empty())
+                            .unwrap_or_else(|| module_name.clone());
+                        let module = if matches!(module.as_str(), "typing" | "typing_extensions") {
+                            // Writable metadata alone cannot make a local class a
+                            // canonical typing export; the identity check above must pass.
+                            module_name.clone()
+                        } else {
+                            module
+                        };
+                        let is_local_module = module == module_name
+                            || module
+                                .strip_prefix(module_name.as_str())
+                                .is_some_and(|suffix| suffix.starts_with('.'));
+                        if is_local_module {
+                            // A module global can be an alias for a local type
+                            // (for example `from .child import Mode as child`).
+                            // Keep the visible alias address so selection can
+                            // resolve it to the registered declaration identity.
+                            return Some(format!("{module_name}.{token}"));
+                        }
+                        let qualname = binding
+                            .getattr(pyo3::intern!(py, "__qualname__"))
+                            .ok()
+                            .and_then(|qualname| qualname.extract::<String>().ok())
+                            .filter(|qualname| !qualname.is_empty())
+                            .unwrap_or_else(|| token.to_owned());
+                        Some(format!("{module}.{qualname}"))
                     })
                 } else {
                     None
@@ -428,60 +429,6 @@ impl Function {
         }
 
         Ok(changed.then_some(rewritten))
-    }
-
-    /// Names with special meaning to [`Type::parse_str`] when unqualified.
-    ///
-    /// Capitalized builtin aliases are included only in their subscripted form by that
-    /// parser, but rewriting the bare token here is harmless and lets the same lexical
-    /// pass handle both `List` and `List[T]`.
-    fn is_shadowable_annotation_name(name: &str) -> bool {
-        matches!(
-            name,
-            "Any"
-                | "Annotated"
-                | "Array"
-                | "Callable"
-                | "Collection"
-                | "Dict"
-                | "Ellipsis"
-                | "FrozenSet"
-                | "Iterable"
-                | "Iterator"
-                | "List"
-                | "Mapping"
-                | "NoneType"
-                | "Optional"
-                | "Sequence"
-                | "Set"
-                | "Tuple"
-                | "Type"
-                | "Union"
-                | "bool"
-                | "bytearray"
-                | "bytes"
-                | "callable"
-                | "capsule"
-                | "cfunction"
-                | "code"
-                | "complex"
-                | "dict"
-                | "float"
-                | "frame"
-                | "frozenset"
-                | "function"
-                | "int"
-                | "list"
-                | "module"
-                | "set"
-                | "slice"
-                | "str"
-                | "super"
-                | "timedelta"
-                | "traceback"
-                | "tuple"
-                | "type"
-        ) || crate::config::FORBIDDEN_TYPE_NAMES.contains(&name)
     }
 
     /// Return the parser's canonical spelling for a known exact Python type.
@@ -672,4 +619,85 @@ fn is_annotation_identifier_start(byte: u8) -> bool {
 
 fn is_annotation_identifier_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_annotations_use_qualified_global_type_bindings() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals
+                .set_item("__name__", "annotation_resolution_test")
+                .unwrap();
+            globals
+                .set_item(
+                    "Path",
+                    py.import("pathlib").unwrap().getattr("Path").unwrap(),
+                )
+                .unwrap();
+            let typing = py.import("typing").unwrap();
+            for name in ["List", "Dict", "Tuple"] {
+                globals
+                    .set_item(name, typing.getattr(name).unwrap())
+                    .unwrap();
+            }
+
+            for (spelling, expected) in [
+                ("Path", Type::Path),
+                ("List", Type::PyList(Box::new(Type::Unknown))),
+                (
+                    "Dict",
+                    Type::PyDict {
+                        key_type: Box::new(Type::Unknown),
+                        value_type: Box::new(Type::Unknown),
+                    },
+                ),
+                ("Tuple", Type::PyTuple(vec![Type::Unknown])),
+            ] {
+                let annotation = PyString::new(py, spelling).into_any();
+                assert_eq!(
+                    Function::parse_live_annotation_with_typed_numpy(
+                        annotation,
+                        Some(&globals),
+                        &mut ParseFacts::default(),
+                        false,
+                    )
+                    .unwrap(),
+                    expected,
+                    "{spelling}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn string_annotations_keep_local_import_alias_paths() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals
+                .set_item("__name__", "annotation_resolution_test")
+                .unwrap();
+            let alias = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "type('Mode', (), {'__module__': 'annotation_resolution_test.child'})"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            globals.set_item("child", alias).unwrap();
+            assert_eq!(
+                Function::rewrite_shadowed_builtin_annotation(py, "child", &globals)
+                    .unwrap()
+                    .as_deref(),
+                Some("annotation_resolution_test.child")
+            );
+        });
+    }
 }

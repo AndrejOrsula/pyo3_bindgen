@@ -34,7 +34,7 @@ pyo3_bindgen_macros = { path = "crates/pyo3_bindgen_macros", version = "0.6.0" }
 
 assert_cmd = { version = "=2.2.2" }
 clap = { version = ">=4.6, <4.7", features = ["derive"] }
-criterion = { version = "0.5" }
+criterion = { version = "0.7" }
 indoc = { version = "2" }
 itertools = { version = "0.15" }
 jsonschema = { version = "=0.59.0", default-features = false, features = ["arbitrary-precision"] }

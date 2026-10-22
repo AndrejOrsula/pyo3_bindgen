@@ -560,24 +560,25 @@ fn parse_python_integer(source: &str) -> Result<i64, FallbackReason> {
     }
 }
 
-/// Decode Python's non-raw, single-quoted string subset without asking Rust to
-/// interpret Python syntax. Unknown escapes and malformed Unicode escapes are
+/// Decode Python's non-raw string subset without asking Rust to interpret Python
+/// syntax. Single-quoted strings reject bare quotes and line breaks; triple-quoted
+/// strings may contain both. Unknown escapes and malformed Unicode escapes are
 /// rejected rather than silently changing the declared value.
 fn parse_python_string(source: &str) -> Result<String, FallbackReason> {
-    let bytes = source.as_bytes();
-    if bytes.len() < 2
-        || (bytes[0] != b'\'' && bytes[0] != b'"')
-        || bytes[bytes.len() - 1] != bytes[0]
+    let width = crate::lexical::quote_width(source, 0).ok_or(FallbackReason::UnsupportedSyntax)?;
+    if crate::lexical::quoted_span(source, 0) != Some((source.len(), true))
+        || source.len() < 2 * width
     {
         return Err(FallbackReason::UnsupportedSyntax);
     }
-    let quote = bytes[0];
-    let body = &source[1..source.len() - 1];
+    let triple = width == 3;
+    let quote = source.as_bytes()[0];
+    let body = &source[width..source.len() - width];
     let mut chars = body.chars().peekable();
     let mut result = String::new();
     while let Some(character) = chars.next() {
         if character != '\\' {
-            if character == quote as char || character == '\n' || character == '\r' {
+            if !triple && (character == quote as char || character == '\n' || character == '\r') {
                 return Err(FallbackReason::UnsupportedSyntax);
             }
             result.push(character);
@@ -636,21 +637,9 @@ fn parse_hex_escape(
 /// parsing or repeated outer-parenthesis scans begin.
 fn validate_structure(source: &str) -> Result<(), FallbackReason> {
     let mut delimiters = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for character in source.chars() {
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active_quote {
-                quote = None;
-            }
-            continue;
-        }
+    let mut characters = crate::lexical::unquoted_chars(source);
+    for (_, character) in characters.by_ref() {
         match character {
-            '\'' | '"' => quote = Some(character),
             '[' | '(' => {
                 delimiters.push(character);
                 if delimiters.len() > MAX_ANNOTATION_DEPTH {
@@ -666,7 +655,7 @@ fn validate_structure(source: &str) -> Result<(), FallbackReason> {
             _ => {}
         }
     }
-    if quote.is_some() || !delimiters.is_empty() {
+    if characters.unterminated() || !delimiters.is_empty() {
         return Err(FallbackReason::UnsupportedSyntax);
     }
     Ok(())
@@ -675,22 +664,10 @@ fn validate_structure(source: &str) -> Result<(), FallbackReason> {
 fn split_top_level(source: &str, separator: char) -> Result<Vec<&str>, FallbackReason> {
     let mut output = Vec::new();
     let mut delimiters = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
     let mut start = 0usize;
-    for (index, character) in source.char_indices() {
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active_quote {
-                quote = None;
-            }
-            continue;
-        }
+    let mut characters = crate::lexical::unquoted_chars(source);
+    for (index, character) in characters.by_ref() {
         match character {
-            '\'' | '"' => quote = Some(character),
             '[' | '(' => {
                 delimiters.push(character);
                 if delimiters.len() > MAX_ANNOTATION_DEPTH {
@@ -710,7 +687,7 @@ fn split_top_level(source: &str, separator: char) -> Result<Vec<&str>, FallbackR
             _ => {}
         }
     }
-    if quote.is_some() || !delimiters.is_empty() {
+    if characters.unterminated() || !delimiters.is_empty() {
         return Err(FallbackReason::UnsupportedSyntax);
     }
     output.push(source[start..].trim());
@@ -813,6 +790,29 @@ fn broad_parts(scalar: ScalarType) -> (syn::Ident, TokenStream, TokenStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triple_quoted_values_keep_internal_quotes_and_escapes() {
+        assert_eq!(
+            parse_python_string(r#""""a "Color" b""""#).unwrap(),
+            r#"a "Color" b"#
+        );
+        assert_eq!(parse_python_string(r"'''it's\tx'''").unwrap(), "it's\tx");
+        assert_eq!(
+            parse_python_string("'''two\nlines'''").unwrap(),
+            "two\nlines"
+        );
+        assert!(parse_python_string("'it's'").is_err());
+        assert!(parse_python_string("'two\nlines'").is_err());
+        assert!(parse_python_string("'''open'").is_err());
+
+        let parsed = parse_static(r#"Literal["""a "Color" b""", '''it's''']"#).unwrap();
+        let values = format!("{parsed:?}");
+        assert!(
+            values.contains(r#"a \"Color\" b"#) && values.contains("it's"),
+            "{values}"
+        );
+    }
 
     #[test]
     fn canonicalizes_branch_order_and_duplicate_values() {

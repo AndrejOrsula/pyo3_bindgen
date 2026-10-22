@@ -1301,24 +1301,9 @@ fn validate_external_callable_annotations(
     const CALLABLE: &[u8] = b"Callable";
     let bytes = annotation.as_bytes();
     let mut index = 0;
-    let mut quote = None;
-    let mut escaped = false;
     while index < bytes.len() {
-        if let Some(quote_character) = quote {
-            if escaped {
-                escaped = false;
-            } else if bytes[index] == b'\\' {
-                escaped = true;
-            } else if bytes[index] == quote_character {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-
-        if matches!(bytes[index], b'\'' | b'"') {
-            quote = Some(bytes[index]);
-            index += 1;
+        if let Some(end) = crate::lexical::quoted_span_end(annotation, index) {
+            index = end;
             continue;
         }
 
@@ -1390,27 +1375,12 @@ fn is_standard_callable_path(
 }
 
 fn callable_arguments(annotation: &str, open: usize) -> Option<&str> {
-    let bytes = annotation.as_bytes();
     let mut depth = 0_usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for index in open..bytes.len() {
-        let character = bytes[index];
-        if let Some(quote_character) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == b'\\' {
-                escaped = true;
-            } else if character == quote_character {
-                quote = None;
-            }
-            continue;
-        }
-
+    for (offset, character) in crate::lexical::unquoted_chars(annotation.get(open..)?) {
+        let index = open + offset;
         match character {
-            b'\'' | b'"' => quote = Some(character),
-            b'[' => depth += 1,
-            b']' => {
+            '[' => depth += 1,
+            ']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(&annotation[open + 1..index]);
@@ -1464,29 +1434,14 @@ fn valid_callable_arguments(arguments: &str) -> bool {
 }
 
 fn split_annotation_arguments(arguments: &str) -> Vec<&str> {
-    let bytes = arguments.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
     let mut depth = 0_usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, &character) in bytes.iter().enumerate() {
-        if let Some(quote_character) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == b'\\' {
-                escaped = true;
-            } else if character == quote_character {
-                quote = None;
-            }
-            continue;
-        }
-
+    for (index, character) in crate::lexical::unquoted_chars(arguments) {
         match character {
-            b'\'' | b'"' => quote = Some(character),
-            b'[' | b'(' | b'{' => depth += 1,
-            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
                 parts.push(&arguments[start..index]);
                 start = index + 1;
             }

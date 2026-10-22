@@ -311,6 +311,36 @@ fn live_builtin_subclass_annotations_keep_custom_identity() {
 
 #[cfg(not(Py_LIMITED_API))]
 #[test]
+fn qualified_typing_names_do_not_resolve_to_a_local_class() {
+    for (header, module_name) in [
+        ("", "mod_local_set_shadow"),
+        (
+            "from __future__ import annotations\n",
+            "mod_local_set_shadow_string",
+        ),
+    ] {
+        let generated = generate_bindings(
+            &format!(
+                "{header}import typing\n\nclass Set:\n    pass\n\n\
+                 def count(values: typing.AbstractSet[int]) -> int:\n    return len(values)\n"
+            ),
+            module_name,
+        );
+        let signature = generated
+            .lines()
+            .skip_while(|line| !line.contains("pub fn count"))
+            .take_while(|line| !line.contains('{'))
+            .collect::<String>();
+        assert!(
+            signature.contains("p_values") && !signature.contains("Set"),
+            "typing.AbstractSet must not lower to the local Set class: {signature}\n{generated}"
+        );
+    }
+}
+
+// The limited API exposes no datetime types, so abi3 builds keep the dynamic fallback.
+#[cfg(not(Py_LIMITED_API))]
+#[test]
 fn live_datetime_annotation_is_not_flattened_to_date() {
     let generated = generate_bindings(
         indoc::indoc! { "
@@ -966,13 +996,13 @@ fn bindgen_property() {
                 pub fn pyo3_embed_python_source_code(
                     py: ::pyo3::marker::Python<'_>,
                 ) -> ::pyo3::PyResult<()> {
-                    pyo3::types::PyAnyMethods::set_item(
-                        &pyo3::types::PyAnyMethods::getattr(
-                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                            pyo3::intern!(py, "modules"),
+                    ::pyo3::types::PyAnyMethods::set_item(
+                        &::pyo3::types::PyAnyMethods::getattr(
+                            py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                            ::pyo3::intern!(py, "modules"),
                         )?,
                         "mod_bindgen_property",
-                        pyo3::types::PyModule::from_code(
+                        ::pyo3::types::PyModule::from_code(
                             py,
                             ::pyo3::ffi::c_str!("my_property: float = 0.42\n"),
                             ::pyo3::ffi::c_str!("mod_bindgen_property/__init__.py"),
@@ -1035,13 +1065,13 @@ fn bindgen_function() {
                 pub fn pyo3_embed_python_source_code(
                     py: ::pyo3::marker::Python<'_>,
                 ) -> ::pyo3::PyResult<()> {
-                    pyo3::types::PyAnyMethods::set_item(
-                        &pyo3::types::PyAnyMethods::getattr(
-                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                            pyo3::intern!(py, "modules"),
+                    ::pyo3::types::PyAnyMethods::set_item(
+                        &::pyo3::types::PyAnyMethods::getattr(
+                            py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                            ::pyo3::intern!(py, "modules"),
                         )?,
                         "mod_bindgen_function",
-                        pyo3::types::PyModule::from_code(
+                        ::pyo3::types::PyModule::from_code(
                             py,
                             ::pyo3::ffi::c_str!(
                                 "def my_function(my_arg1: str) -> int:\n    \"\"\"My docstring for `my_function`\"\"\"\n    ...\n"

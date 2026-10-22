@@ -68,6 +68,13 @@ definitions that annotations can reference. A missing parent package stub is
 allowed for namespace packages; unsafe, ambiguous, or unreadable parent sources
 remain errors. Parent acquisition uses the same source and resource limits.
 
+When resolving imported annotation names, the producer rewrites only the leading identifier
+segment of a dotted name bound by an import. For example, `torch.Tensor` can resolve through
+`import torch` alongside `from torch import Tensor`, without rewriting the suffix as another
+module name. Quoted string literals remain literal values during this rewrite: an annotation
+`Literal["torch.Tensor"]` keeps its string unchanged. Rewriting is token-aware: only whole
+identifiers match, so names that merely contain the alias stay unchanged.
+
 Class bases must be nominal names or dotted nominal paths in the supported
 subset. Parameterized bases such as `Base[int]`, dynamic base expressions, and
 unsupported class-header arguments produce diagnostics. Strict production refuses

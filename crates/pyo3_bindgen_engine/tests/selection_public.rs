@@ -55,6 +55,119 @@ fn public_selection_returns_bound_manifest_without_initializing_python() {
     assert_eq!(document["rust"]["bytes"], rust.len());
 }
 
+#[test]
+fn selected_overloads_keep_ordinary_callable_parameters_and_all_rust_surfaces() {
+    let schema: SchemaIr = serde_json::from_value(serde_json::json!({
+        "modules": [{
+            "name": "selected",
+            "is_package": false,
+            "functions": [{
+                "name": "selected.choose",
+                "kind": "Function",
+                "params": [{
+                    "name": "value",
+                    "annotation": "int",
+                    "kind": "PositionalOrKeyword"
+                }],
+                "return_type": "int"
+            }]
+        }]
+    }))
+    .unwrap();
+    let schema_bytes = serde_json::to_vec(&schema).unwrap();
+    let extension = serde_json::json!({
+        "pyo3_bindgen.overloads": {
+            "schema_identity": {
+                "algorithm": "pyo3_bindgen.schema_ir.serde_json",
+                "sha256": format!("{:x}", Sha256::digest(&schema_bytes)),
+                "bytes": schema_bytes.len()
+            },
+            "groups": [{
+                "path": "selected.choose",
+                "kind": "Function",
+                "signatures": [
+                    {
+                        "parameters": [{
+                            "name": "text",
+                            "kind": "positional_or_keyword",
+                            "annotation": "str",
+                            "has_default": false
+                        }],
+                        "return_type": "str"
+                    },
+                    {
+                        "parameters": [{
+                            "name": "flag",
+                            "kind": "positional_or_keyword",
+                            "annotation": "bool",
+                            "has_default": false
+                        }],
+                        "return_type": "bool"
+                    }
+                ]
+            }]
+        }
+    });
+    let metadata = pyo3_bindgen_engine::ExternalIrMetadata::from_extensions_json(
+        &schema,
+        &serde_json::to_vec(&extension).unwrap(),
+    )
+    .unwrap();
+    let output = Codegen::new(Config::default())
+        .with_generation_options(GenerationOptions::new().with_overloads(true))
+        .with_external_ir_metadata(metadata)
+        .unwrap()
+        .with_selection(SelectionOptions::new(["selected.choose"]))
+        .unwrap()
+        .modules_from_ir(schema)
+        .unwrap()
+        .generate_artifact_with_selection()
+        .unwrap();
+    let document: Value = serde_json::from_slice(output.manifest_artifact().bytes()).unwrap();
+    let callable = document["callables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|callable| callable["python_path"] == "selected.choose")
+        .unwrap();
+    // Pin every serialized `PythonParameter` field of the ordinary signature, not of an
+    // overload signature.
+    assert_eq!(
+        callable["parameters"],
+        serde_json::json!([{
+            "ordinal": 0,
+            "original_ordinal": 0,
+            "python_name": "value",
+            "rust_name": "p_value",
+            "kind": "PositionalOrKeyword",
+            "has_default": false
+        }])
+    );
+    assert_eq!(callable["rust_paths"].as_array().unwrap().len(), 3);
+    assert_eq!(callable["exposures"], serde_json::json!(["module"]));
+    assert!(
+        callable["rust_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "selected::choose")
+    );
+    assert!(
+        callable["rust_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "selected::choose_overload_1")
+    );
+    assert!(
+        callable["rust_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "selected::choose_overload_2")
+    );
+}
+
 fn validate_manifest(document: &Value) {
     let schema: Value =
         serde_json::from_str(include_str!("../../../schemas/semantic_manifest.json")).unwrap();

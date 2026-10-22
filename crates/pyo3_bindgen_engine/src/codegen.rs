@@ -305,6 +305,8 @@ pub struct Codegen {
     /// A generation run has exactly one source adapter. Mixing live Python objects
     /// with external IR would apply one global import strategy to incompatible modules.
     source_mode: SourceMode,
+    /// Effective options when the first live source registration began.
+    live_registration_options: Option<GenerationOptions>,
     late_explicit_none: bool,
     late_typed_numpy: bool,
     late_literal_unions: bool,
@@ -451,6 +453,9 @@ impl Codegen {
         match self.source_mode {
             SourceMode::Unset => {
                 self.source_mode = requested;
+                if requested == SourceMode::Live {
+                    self.live_registration_options = Some(self.generation_options.clone());
+                }
                 Ok(())
             }
             current if current == requested => Ok(()),
@@ -636,20 +641,25 @@ impl Codegen {
     #[must_use]
     pub fn with_generation_options(mut self, options: GenerationOptions) -> Self {
         if self.source_mode == SourceMode::Live {
-            self.late_explicit_none = options.explicit_none;
-            self.late_typed_numpy = cfg!(feature = "numpy") && options.typed_numpy;
-            self.late_literal_unions = options.literal_unions;
-            self.late_overloads = options.overloads;
-            self.late_async_adapters = options.async_adapters;
+            let registered = self
+                .live_registration_options
+                .as_ref()
+                .unwrap_or(&self.generation_options);
+            self.late_explicit_none = options.explicit_none && !registered.explicit_none;
+            self.late_typed_numpy =
+                cfg!(feature = "numpy") && options.typed_numpy && !registered.typed_numpy;
+            self.late_literal_unions = options.literal_unions && !registered.literal_unions;
+            self.late_overloads = options.overloads && !registered.overloads;
+            self.late_async_adapters = options.async_adapters && !registered.async_adapters;
             self.annotation_facts
                 .set_async_normalization(options.async_adapters);
             self.annotation_facts
                 .set_enum_alias_identity(options.enum_alias_identity);
-            self.late_enum_alias_identity = options.enum_alias_identity;
-            self.late_flag_enum_values = options.flag_enum_values;
-            self.late_open_enum_values = options.open_enum_values;
-            self.late_nested_classes |=
-                self.generation_options.nested_classes || options.nested_classes;
+            self.late_enum_alias_identity =
+                options.enum_alias_identity && !registered.enum_alias_identity;
+            self.late_flag_enum_values = options.flag_enum_values && !registered.flag_enum_values;
+            self.late_open_enum_values = options.open_enum_values && !registered.open_enum_values;
+            self.late_nested_classes |= options.nested_classes != registered.nested_classes;
         } else if self.source_mode == SourceMode::Unset {
             self.annotation_facts
                 .set_typed_numpy_normalization(cfg!(feature = "numpy") && options.typed_numpy);
@@ -763,6 +773,12 @@ impl Codegen {
                 )
                 .into());
             }
+            if self.selection_request.is_some() {
+                return Err(PyBindgenError::CodegenError(
+                    "capture does not support configured semantic selection".into(),
+                )
+                .into());
+            }
             self.validate_generation_option_timing()?;
             let options = self.capture_options.take().ok_or_else(|| {
                 PyBindgenError::CodegenError(
@@ -813,19 +829,16 @@ impl Codegen {
                 &mut self.modules,
                 &mut self.annotation_facts,
             );
-            let nested_owners = if self.nested_classes_active() {
-                Some(
-                    crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(
-                        |error| {
-                            PyBindgenError::CodegenError(format!(
-                                "live nested class ownership is invalid: {error}"
-                            ))
-                        },
-                    )?,
-                )
-            } else {
-                None
-            };
+            let nested_owners = self
+                .nested_classes_active()
+                .then(|| {
+                    crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
+                        PyBindgenError::CodegenError(format!(
+                            "live nested class ownership is invalid: {error}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let projection = crate::syntax::capture::project_metered_with_nested(
                 &self.modules,
                 &self.annotation_facts,
@@ -1805,19 +1818,17 @@ impl Codegen {
                     registrations,
                 );
                 let _entered = phase.enter();
-                let nested_owner_validation = if self.generation_options.nested_classes() {
-                    Some(
-                        crate::nested_metadata::derive_owner_map(state.schema()).map_err(
-                            |error| {
-                                PyBindgenError::CodegenError(format!(
-                                    "external IR nested class ownership is invalid: {error}"
-                                ))
-                            },
-                        )?,
-                    )
-                } else {
-                    None
-                };
+                let nested_owner_validation = self
+                    .generation_options
+                    .nested_classes()
+                    .then(|| {
+                        crate::nested_metadata::derive_owner_map(state.schema()).map_err(|error| {
+                            PyBindgenError::CodegenError(format!(
+                                "external IR nested class ownership is invalid: {error}"
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 budget.check_structure(
                     ResourcePhase::Validation,
                     state.resources_with_nested(nested_owner_validation.as_ref()),
@@ -2866,17 +2877,16 @@ impl Codegen {
             self.modules.extend(acquired.modules);
             self.dependency_diagnostics.extend(acquired.diagnostics);
         }
-        let nested_owners = if self.nested_classes_active() {
-            Some(
+        let nested_owners = self
+            .nested_classes_active()
+            .then(|| {
                 crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
                     PyBindgenError::CodegenError(format!(
                         "live nested class ownership is invalid: {error}"
                     ))
-                })?,
-            )
-        } else {
-            None
-        };
+                })
+            })
+            .transpose()?;
         crate::syntax::capture::project_metered_with_nested(
             &self.modules,
             &self.annotation_facts,

@@ -239,15 +239,21 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 | `set[T]` where `T` is hashable, including `bytes` and a **mirror enum** | `HashSet<T>` | `&HashSet<T>` |
 | `set[T]` where `T` is a class / non-hashable | `Bound<'py, PySet>` | `&Bound<'py, PySet>` |
 | `dict[K, V]`, `K` hashable (including `bytes`) or a **mirror enum**, & `V` typed | `HashMap<K, V>` | `&HashMap<K, V>` |
-| `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `impl IntoPyDict<'py>` |
+| `dict[K, V]` otherwise (non-hashable/class key, or `V` untyped) | `Bound<'py, PyDict>` | `impl ::pyo3::IntoPyObject<'py, Target = ::pyo3::types::PyDict>` |
 | `tuple[...]` (2–12 fixed elements) | `(T0, T1, …)` | ditto |
-| other tuples (empty, singleton, variadic, or more than 12 fixed elements) | `Bound<'py, PyTuple>` | `&Bound<'py, PyTuple>` |
+| other tuples (empty, singleton, variadic, containing an unpacked PEP 646 element, or more than 12 fixed elements) | `Bound<'py, PyTuple>` | `&Bound<'py, PyTuple>` |
 | `Collection[T]` (IR-only) | lazy opaque `PyCollection<T>` view | `&PyCollection<T>` |
 | `Array[T; d1, d2, …]` (IR-only) | `[T; d1]` / nested `[[T; d2]; d1]` | ditto |
 | a **mirror-enum** reference | the mirror `enum` type | `&` the mirror `enum` type |
 | a **class** reference (in the IR) | that class newtype | `&` that class newtype |
 | a reference to a type **omitted from the IR** | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
 | `Union[...]`, `Any`, unresolved | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
+
+`Annotated[T, ...]` is transparent for type lowering and uses the mapping for `T`; its metadata
+does not become a nested container type. This applies to live annotations and parsed annotation
+strings. Postponed names bound in the module namespace are resolved from those bindings without
+evaluating annotation text. Standard-library names retain their qualified identity unless the
+annotation parser recognizes the exact spelling as a supported alias.
 
 **Omitted types degrade, never dangle:** an annotation naming a type absent from the IR lowers to
 `Bound<'py, PyAny>` (not `Py<PyAny>`), so producers may prune types freely without breaking the build.
@@ -257,6 +263,20 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 `&HashMap<String, i64>`; byte keys and set items are owned `Vec<u8>`. Direct class and mirror-enum
 parameters borrow their generated type (`&Class` or `&Enum`); returned values remain owned.
 `bytearray` stays unhashable for typed containers.
+
+A dict handle parameter (`Bound<'py, PyDict>` when owned) takes
+`impl ::pyo3::IntoPyObject<'py, Target = ::pyo3::types::PyDict>` and is passed to Python without a
+copy: a `Bound<PyDict>` or `&Bound<PyDict>` argument reaches the callee as the same object, so its
+mutations remain visible to the caller. `HashMap` and `BTreeMap` arguments convert to a new
+dictionary; sequences of pairs are not accepted. Ordinary dict property setters use the same
+input. An optional dict handle stays `Option<Bound<'py, PyDict>>`: `None` reaches Python as
+`None`, and `Some` passes the caller's dictionary through. Typed dicts keep `&HashMap<K, V>` (or
+`Option<HashMap<K, V>>`). The synthetic `**kwargs` parameter keeps
+`Option<Bound<'py, PyDict>>` and copies it into a fresh keyword dictionary, empty for `None`.
+
+Any tuple annotation containing a PEP 646 unpacked element uses the opaque tuple handle mapping,
+even when its unpacked tail is nested inside an otherwise fixed tuple. This preserves runtime tuple
+identity and avoids an incorrect fixed Rust tuple extraction.
 
 Fixed tuples above PyO3 0.30.1's supported native conversion arity retain their
 Python tuple identity through the existing tuple-handle mapping. Their elements

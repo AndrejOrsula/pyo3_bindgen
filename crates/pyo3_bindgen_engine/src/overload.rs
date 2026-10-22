@@ -102,10 +102,31 @@ pub(crate) fn allocate_overload_name(
     ordinal: usize,
     names: &mut crate::syntax::naming::NameAllocator,
 ) -> syn::Ident {
-    names.allocate(&format!(
-        "{}_overload_{ordinal}",
-        function.name.name().as_py()
-    ))
+    allocate_overload_name_for_python_name(function.name.name(), ordinal, names)
+}
+
+fn allocate_overload_name_for_python_name(
+    function_name: &crate::syntax::Ident,
+    ordinal: usize,
+    names: &mut crate::syntax::naming::NameAllocator,
+) -> syn::Ident {
+    // The suffix makes a keyword base valid, so a raw `r#` escape is dropped.
+    let base_name = crate::syntax::naming::rust_ident(
+        function_name,
+        crate::syntax::naming::SymbolKind::Function,
+    )
+    .map_or_else(
+        || {
+            format!(
+                "f_{}",
+                function_name
+                    .as_py()
+                    .replace(|character: char| !character.is_ascii_alphanumeric(), "_")
+            )
+        },
+        |ident| syn::ext::IdentExt::unraw(&ident).to_string(),
+    );
+    names.allocate(&format!("{base_name}_overload_{ordinal}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1388,6 +1409,25 @@ mod tests {
         assert_eq!(
             OverloadMetadata::parse_associated_manifest(&mismatch, &schema),
             Err(OverloadError::SchemaMismatch)
+        );
+    }
+
+    #[test]
+    fn overload_name_sanitizes_hyphenated_python_attribute() {
+        let name = crate::syntax::Ident::from_py("my-f");
+        let mut names = crate::syntax::naming::NameAllocator::default();
+        assert_eq!(
+            allocate_overload_name_for_python_name(&name, 0, &mut names).to_string(),
+            "f_my_f_overload_0"
+        );
+        assert_eq!(
+            allocate_overload_name_for_python_name(
+                &crate::syntax::Ident::from_py("type"),
+                1,
+                &mut names
+            )
+            .to_string(),
+            "type_overload_1"
         );
     }
 }

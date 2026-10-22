@@ -3045,38 +3045,102 @@ fn replace_identifier_bounded(
         return Some(source.to_owned());
     }
     let mut output_len = source.len();
-    for (start, _) in source.match_indices(identifier) {
-        let end = start.checked_add(identifier.len())?;
-        let before = source[..start].chars().next_back();
-        let after = source[end..].chars().next();
-        let boundary = !before.is_some_and(is_identifier_continue)
-            && !after.is_some_and(is_identifier_continue);
-        if boundary {
-            output_len = output_len
-                .checked_sub(identifier.len())?
-                .checked_add(replacement.len())?;
-            if output_len > max_output_bytes {
-                return None;
-            }
-        }
+    for_each_annotation_identifier(source, identifier, |_, _| {
+        output_len = output_len
+            .checked_sub(identifier.len())?
+            .checked_add(replacement.len())?;
+        (output_len <= max_output_bytes).then_some(())
+    })?;
+    if output_len > max_output_bytes {
+        return None;
     }
     let mut result = String::with_capacity(output_len);
     let mut cursor = 0;
-    for (start, _) in source.match_indices(identifier) {
-        let end = start + identifier.len();
-        let before = source[..start].chars().next_back();
-        let after = source[end..].chars().next();
-        let boundary = !before.is_some_and(is_identifier_continue)
-            && !after.is_some_and(is_identifier_continue);
-        if boundary {
-            result.push_str(&source[cursor..start]);
-            result.push_str(replacement);
-            cursor = end;
-        }
-    }
+    for_each_annotation_identifier(source, identifier, |start, end| {
+        result.push_str(&source[cursor..start]);
+        result.push_str(replacement);
+        cursor = end;
+        Some(())
+    })?;
     result.push_str(&source[cursor..]);
     debug_assert_eq!(result.len(), output_len);
     Some(result)
+}
+
+fn for_each_annotation_identifier(
+    source: &str,
+    identifier: &str,
+    mut visit: impl FnMut(usize, usize) -> Option<()>,
+) -> Option<()> {
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    let mut previous_significant = None;
+    while index < bytes.len() {
+        if matches!(bytes[index], b'\'' | b'"') {
+            let quote = bytes[index];
+            let triple = bytes.get(index..index + 3) == Some(&[quote, quote, quote]);
+            index += if triple { 3 } else { 1 };
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += source[index..].chars().next()?.len_utf8();
+                    }
+                } else if triple && bytes.get(index..index + 3) == Some(&[quote, quote, quote]) {
+                    index += 3;
+                    break;
+                } else if !triple && bytes[index] == quote {
+                    index += 1;
+                    break;
+                } else {
+                    let character = source[index..].chars().next()?;
+                    index += character.len_utf8();
+                }
+            }
+            // A string is an opaque annotation atom. Its contents cannot be alias names.
+            previous_significant = Some(' ');
+            continue;
+        }
+
+        if bytes[index] == b'#' {
+            // A comment inside a parenthesized annotation is not significant text.
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+
+        let character = source[index..].chars().next()?;
+        // Numeric literals are consumed whole too, so `1e5` cannot expose `e5`.
+        if is_identifier_continue(character) {
+            let start = index;
+            index += character.len_utf8();
+            while index < bytes.len() {
+                let next = source[index..].chars().next()?;
+                if !is_identifier_continue(next) {
+                    break;
+                }
+                index += next.len_utf8();
+            }
+            let token = &source[start..index];
+            let string_prefix = matches!(
+                token.to_ascii_lowercase().as_str(),
+                "r" | "u" | "b" | "f" | "br" | "rb" | "fr" | "rf"
+            ) && bytes
+                .get(index)
+                .is_some_and(|byte| matches!(byte, b'\'' | b'"'));
+            if previous_significant != Some('.') && !string_prefix && token == identifier {
+                visit(start, index)?;
+            }
+            previous_significant = Some(if string_prefix { ' ' } else { '_' });
+        } else {
+            index += character.len_utf8();
+            if !character.is_whitespace() {
+                previous_significant = Some(character);
+            }
+        }
+    }
+    Some(())
 }
 
 fn is_identifier_continue(character: char) -> bool {
@@ -3208,7 +3272,7 @@ fn parse_string_value(node: Node<'_>, source: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::retain_later;
+    use super::{replace_identifier_bounded, retain_later};
     use std::{cell::Cell, collections::BTreeMap};
 
     thread_local! {
@@ -3272,5 +3336,26 @@ mod tests {
         );
         assert_eq!(replaced, [false, false, true, false, true, true]);
         assert_eq!(probes, 6);
+    }
+
+    #[test]
+    fn annotation_alias_replacement_skips_dotted_segments_and_string_literals() {
+        assert_eq!(
+            replace_identifier_bounded(
+                "torch.Tensor | Tensor | Literal['Tensor'] | r\"Tensor\"",
+                "Tensor",
+                "torch.Tensor",
+                128,
+            ),
+            Some("torch.Tensor | torch.Tensor | Literal['Tensor'] | r\"Tensor\"".to_owned())
+        );
+        assert_eq!(
+            replace_identifier_bounded("ÑTensor | Tensoré | Tensor", "Tensor", "torch.Tensor", 128),
+            Some("ÑTensor | Tensoré | torch.Tensor".to_owned())
+        );
+        assert_eq!(
+            replace_identifier_bounded("(pkg. # Tensor\n Tensor)", "Tensor", "other.Type", 128),
+            Some("(pkg. # Tensor\n Tensor)".to_owned())
+        );
     }
 }

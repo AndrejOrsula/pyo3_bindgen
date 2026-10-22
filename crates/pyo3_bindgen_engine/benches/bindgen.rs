@@ -24,8 +24,8 @@ fn bench_from_str(crit: &mut criterion::Criterion) {
                     b.iter(|| {
                         pyo3_bindgen_engine::Codegen::default()
                         .module_from_str(
-                            criterion::black_box(CODE_PY),
-                            criterion::black_box(concat!("bench_mod_", stringify!($bench_name)))
+                            std::hint::black_box(CODE_PY),
+                            std::hint::black_box(concat!("bench_mod_", stringify!($bench_name)))
                         )
                         .unwrap()
                         .generate()
@@ -92,7 +92,7 @@ fn bench_mod(crit: &mut criterion::Criterion) {
                 b.iter(|| {
                     pyo3_bindgen_engine::Codegen::default()
                     .module_name(
-                        criterion::black_box($module_name)
+                        std::hint::black_box($module_name)
                     )
                     .unwrap()
                     .generate()

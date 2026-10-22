@@ -1615,8 +1615,10 @@ fn collect_callables(
                     crate::analysis::canonical_member(facts, observed, &value.source_member).0
                 });
             }
-            if let Some(observation) = observation {
-                entry.parameters = python_parameters(observation, signature, meter)?;
+            if signature.signature_ordinal.is_none() {
+                if let Some(observation) = observation {
+                    entry.parameters = python_parameters(observation, signature, meter)?;
+                }
             }
         }
     }

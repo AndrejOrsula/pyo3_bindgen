@@ -2,8 +2,8 @@
 //!
 //! The maintained Python and IR are independent inputs. Rust/report fixtures freeze each
 //! acquisition path separately; live and IR provenance/hierarchy need not be identical.
-//! Python 3.14 STRING inspection currently loses the renamed live annotation's owner; its
-//! distinct goldens retain that precision gap without weakening the older typed API oracle.
+//! Python 3.14 STRING inspection resolves the renamed live annotation through the module
+//! globals, so the live goldens are shared across interpreters; only the eager report differs.
 //! Golden mismatches retain newly generated files in a system temporary directory for review.
 //! Copy a reviewed file from there to update a fixture; tests never overwrite their oracles.
 #![allow(clippy::unwrap_used)]
@@ -127,20 +127,15 @@ fn acquisition_paths_preserve_canonical_bytes_reports_and_identities() {
         assert_eq!(generated.artifact.as_ref(), repeated.artifact.as_ref());
         assert_eq!(generated.report, repeated.report);
         assert_eq!(generated.work, repeated.work);
-        let deferred_alias = Python::attach(|py| py.version_info() >= (3, 14));
-        let rust_name = if deferred_alias && !matches!(acquisition, Acquisition::ExternalIr) {
-            format!("python314/{}.rs", acquisition.name())
-        } else {
-            format!("{}.rs", acquisition.name())
-        };
-        let report_name = if deferred_alias && matches!(acquisition, Acquisition::Imported) {
-            "python314/imported.report.json".to_owned()
-        } else {
-            format!("{}.report.json", acquisition.name())
-        };
         files.extend([
-            (rust_name, generated.artifact.as_ref().to_owned()),
-            (report_name, report_template(&generated, acquisition)),
+            (
+                format!("{}.rs", acquisition.name()),
+                generated.artifact.as_ref().to_owned(),
+            ),
+            (
+                format!("{}.report.json", acquisition.name()),
+                report_template(&generated, acquisition),
+            ),
         ]);
     }
     assert_goldens(files);
@@ -366,9 +361,6 @@ publish = false
 
 [workspace]
 
-[features]
-deferred-annotations = []
-
 [dependencies]
 pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
@@ -381,9 +373,6 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
             .args(["test", "--offline", "--quiet"])
             .current_dir(consumer.path())
             .env("CARGO_TARGET_DIR", consumer.path().join("target"));
-        if Python::attach(|py| py.version_info() >= (3, 14)) {
-            command.args(["--features", "deferred-annotations"]);
-        }
         let output = consumer
             .run(&mut command, bounded_consumer::cargo_command_timeout())
             .unwrap_or_else(|error| {

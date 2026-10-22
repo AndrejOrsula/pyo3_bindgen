@@ -494,6 +494,69 @@ fn capture_preparation_rejects_nonlive_input_and_missing_opt_in() {
 }
 
 #[test]
+fn live_option_timing_compares_against_registration_snapshot() {
+    let options = GenerationOptions::new()
+        .with_nested_classes(true)
+        .with_explicit_none(true)
+        .with_literal_unions(true);
+    let source = "from typing import Literal, Optional\nclass Outer:\n    class Inner:\n        pass\ndef pick(value: Optional[Literal['a', 'b']] = None) -> None:\n    pass\n";
+    let control = Codegen::new(config())
+        .with_generation_options(options.clone())
+        .module_from_str(source, "generation_nested_options")
+        .unwrap();
+    let control_bytes = control
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .contents()
+        .to_owned();
+    let reapplied_bytes = Codegen::new(config())
+        .with_generation_options(options.clone())
+        .module_from_str(source, "generation_nested_options")
+        .unwrap()
+        .with_generation_options(options)
+        .generate_artifact_with_report()
+        .unwrap()
+        .artifact
+        .contents()
+        .to_owned();
+    assert_eq!(reapplied_bytes, control_bytes);
+
+    let mut codegen = capture_codegen(config())
+        .module_from_str("def value(): return 1\n", "capture_late_options")
+        .unwrap();
+    codegen = codegen.with_generation_options(GenerationOptions::new().with_nested_classes(true));
+    assert!(
+        codegen
+            .validate_generation_option_timing()
+            .expect_err("new nested-class observations require reacquisition")
+            .to_string()
+            .contains("nested classes must be enabled before source registration")
+    );
+}
+
+#[test]
+fn capture_rejects_semantic_selection_before_capture_acquisition() {
+    let codegen = Codegen::new(config())
+        .with_capture(crate::capture::CaptureOptions::default())
+        .unwrap()
+        .with_selection(crate::selection::SelectionOptions::new(["value"]))
+        .unwrap()
+        .module_from_str("def value(): return 1\n", "capture_selected")
+        .unwrap();
+    let failure = codegen
+        .capture()
+        .expect_err("capture cannot encode configured semantic selection");
+    assert_eq!(failure.kind(), crate::capture::CaptureFailureKind::Engine);
+    assert_eq!(failure.code(), "capture_failed");
+    assert!(matches!(
+        failure.error(),
+        Some(PyBindgenError::CodegenError(message))
+            if message == "capture does not support configured semantic selection"
+    ));
+}
+
+#[test]
 fn capture_discovery_diagnostics_are_stable_counted_and_private() {
     use crate::report::DomainDiagnostic;
     let cfg = config();
@@ -1506,30 +1569,10 @@ fn capture_cross_module_imports_and_nominal_annotations_remain_linked() {
         .module_from_str("class Item:\n    def __init__(self): pass\ndef echo(value: Item) -> Item: return value\n", "capture_imports_origin").unwrap()
         .module_from_str("from capture_imports_origin import Item as Alias, echo as repeat\n__all__ = ['Alias', 'repeat', 'local']\ndef local(value: Alias) -> Alias: return value\n", "capture_imports_target").unwrap();
     let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
-    // Python 3.14's retained STRING annotations preserve the alias spelling.
-    // The existing live adapter does not resolve this imported alias to Item.
-    // Capture must expose that loss instead of silently improving replay's ABI.
-    let expected_annotation = if cfg!(Py_3_14) {
-        assert_eq!(
-            captured.losses,
-            [
-                Loss {
-                    symbol: "capture_imports_target.local".into(),
-                    position: Position::Parameter(0),
-                    reason: LossReason::AnnotationNotRepresentable
-                },
-                Loss {
-                    symbol: "capture_imports_target.local".into(),
-                    position: Position::Return,
-                    reason: LossReason::AnnotationNotRepresentable
-                },
-            ]
-        );
-        "typing.Any"
-    } else {
-        assert_eq!(captured.losses, []);
-        "capture_imports_origin.Item"
-    };
+    // Python 3.14 retains the alias spelling as a STRING annotation; the module globals
+    // resolve it to the origin class, so neither interpreter loses the annotation.
+    assert_eq!(captured.losses, []);
+    let expected_annotation = "capture_imports_origin.Item";
     let module = captured
         .schema
         .modules

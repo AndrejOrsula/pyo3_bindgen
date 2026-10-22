@@ -164,13 +164,13 @@ pub mod compatibility {
     pub fn pyo3_embed_python_source_code(
         py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
-        pyo3::types::PyAnyMethods::set_item(
-            &pyo3::types::PyAnyMethods::getattr(
-                py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                pyo3::intern!(py, "modules"),
+        ::pyo3::types::PyAnyMethods::set_item(
+            &::pyo3::types::PyAnyMethods::getattr(
+                py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                ::pyo3::intern!(py, "modules"),
             )?,
             "compatibility",
-            pyo3::types::PyModule::from_code(
+            ::pyo3::types::PyModule::from_code(
                 py,
                 ::pyo3::ffi::c_str!(
                     "from __future__ import annotations\n\nfrom enum import Enum as _Enum\nimport typing\n\n\ndef absent(value):\n    return value\n\n\ndef choose(value: int | str) -> int | str:\n    return value\n\n\ndef configured(count: int = 1, *, label: str = \"default\") -> str:\n    return f\"{count}:{label}\"\n\n\nasync def fetch(value: int) -> str:\n    return str(value)\n\n\ndef gen(value: int) -> int:\n    return value + 1\n\n\ndef intentional(value: typing.Any) -> typing.Any:\n    return value\n\n\ndef kinds(first: int, second: int = 2, /, named: int = 3, *items: int,\n          required_label: str, label: str = \"default\", **extras: int) -> str:\n    return f\"{first}:{second}:{named}:{items}:{required_label}:{label}:{sorted(extras.items())}\"\n\n\ndef literal(value: typing.Literal[\"a\", \"b\"]) -> typing.Literal[\"a\", \"b\"]:\n    return value\n\n\ndef optional_value(value: str | None = None) -> None:\n    return None\n\n\ndef paint(value: Color) -> Color:\n    return value\n\n\ndef unresolved(value: MissingType) -> MissingType:\n    return value\n\n\nasync def values(value: int):\n    yield value\n\n\ncount = 7\n\n\nclass Base:\n    value: int\n\n    def __init__(self, value: int = 5):\n        self.value = value\n\n    def method(self, extra: int = 1) -> int:\n        return self.value + extra\n\n    @property\n    def text(self) -> str:\n        return str(self.value)\n\n    @text.setter\n    def text(self, value: int):\n        self.value = value\n\n    @property\n    def double(self) -> int:\n        return 2 * self.value\n\n\nclass Child(Base):\n    pass\n\n\nclass Color(_Enum):\n    \"\"\"Compatibility colors.\"\"\"\n\n    BLUE = \"blue\"\n    RED = \"red\"\n"
@@ -982,13 +982,13 @@ pub mod compatibility_alias {
     pub fn pyo3_embed_python_source_code(
         py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
-        pyo3::types::PyAnyMethods::set_item(
-            &pyo3::types::PyAnyMethods::getattr(
-                py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                pyo3::intern!(py, "modules"),
+        ::pyo3::types::PyAnyMethods::set_item(
+            &::pyo3::types::PyAnyMethods::getattr(
+                py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                ::pyo3::intern!(py, "modules"),
             )?,
             "compatibility_alias",
-            pyo3::types::PyModule::from_code(
+            ::pyo3::types::PyModule::from_code(
                 py,
                 ::pyo3::ffi::c_str!(
                     "from compatibility import Base as Renamed\n\n\ndef roundtrip(value: Renamed) -> Renamed:\n    return value\n"

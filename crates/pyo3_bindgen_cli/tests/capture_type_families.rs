@@ -247,13 +247,22 @@ fn literal_union_flag_preserves_runtime_annotation_in_capture() {
         ],
     );
     let captured = envelope(&output);
+    let probe: Value =
+        serde_json::from_slice(&fs::read(directory.join(RUNTIME_PROBE)).unwrap()).unwrap();
+    // Python 3.14 keeps annotations as strings, so capture qualifies the module-bound
+    // `Literal` name through the module globals.
+    let expected = if probe["version"][0] == 3 && probe["version"][1].as_u64() >= Some(14) {
+        "typing.Literal['red', 'blue']"
+    } else {
+        "Literal['red', 'blue']"
+    };
     assert_eq!(
         captured["schema"]["modules"][0]["functions"][0]["params"][0]["annotation"],
-        "Literal['red', 'blue']"
+        expected
     );
     assert_eq!(
         captured["schema"]["modules"][0]["functions"][0]["return_type"],
-        "Literal['red', 'blue']"
+        expected
     );
 }
 

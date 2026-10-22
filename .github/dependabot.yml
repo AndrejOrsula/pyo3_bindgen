@@ -5,10 +5,31 @@ updates:
     schedule:
       interval: "weekly"
 
+  # Every directory with its own Cargo.toml and Cargo.lock. The release_config
+  # test `dependabot_covers_every_cargo_lockfile` keeps this list complete.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/examples/ir_service"
+      - "/examples/playground"
+      - "/examples/playground/compiler"
     schedule:
       interval: "weekly"
+    # Ignore majors that need a newer Rust than the 1.85 MSRV. Remove each entry
+    # when the MSRV allows the release.
+    ignore:
+      # 0.23 uses `let` chains, which Rust 1.85 rejects.
+      - dependency-name: "typed-builder"
+        versions: [">= 0.23"]
+      # 0.8 needs Rust 1.86; 0.7 is the newest release within the MSRV.
+      - dependency-name: "criterion"
+        versions: [">= 0.8"]
+      # 0.11 may raise its MSRV in patch releases (0.11.1 needs Rust 1.88).
+      - dependency-name: "sha2"
+        versions: [">= 0.11"]
+      # 0.27 needs Rust 1.90.
+      - dependency-name: "tree-sitter"
+        versions: [">= 0.27"]
 
   - package-ecosystem: "npm"
     directory: "/examples/playground"

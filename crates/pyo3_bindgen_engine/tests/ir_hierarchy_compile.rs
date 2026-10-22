@@ -999,7 +999,8 @@ fn external_ir_dict_enum_key_lowers_to_hashmap_both_positions() {
 /// The enum-key widening must not spill: a class-newtype key stays `Bound<PyDict>`, and a
 /// `dict[Enum, Any]` / `dict[Enum, <omitted>]` value still degrades the whole dict (the
 /// `contains_py_any` value-position guard is preserved). None of these may lower to a typed
-/// `HashMap`, and the degraded argument path keeps its `into_py_dict` preconversion.
+/// `HashMap`. A degraded dict argument takes a `PyDict`-targeted `IntoPyObject` and passes a
+/// caller's dictionary through without copying it.
 #[test]
 fn external_ir_dict_degrades_on_class_key_and_pyany_value() {
     let generated = Codegen::new(Config::default())
@@ -1021,10 +1022,14 @@ fn external_ir_dict_degrades_on_class_key_and_pyany_value() {
         !generated.contains("HashMap"),
         "a class-key or PyAny-value dict must not lower to a typed HashMap:\n{generated}"
     );
-    // The degraded argument path keeps the IntoPyDict::into_py_dict preconversion.
+    // A degraded dict argument passes the caller's dictionary through.
     assert!(
-        generated.contains("into_py_dict"),
-        "a degraded dict argument must still materialize a PyDict via into_py_dict:\n{generated}"
+        generated.contains("IntoPyObject < 'py , Target = :: pyo3 :: types :: PyDict >"),
+        "a degraded dict argument must use the PyDict-targeted IntoPyObject bound:\n{generated}"
+    );
+    assert!(
+        !generated.contains("into_py_dict"),
+        "a degraded dict argument must not be copied through into_py_dict:\n{generated}"
     );
 }
 

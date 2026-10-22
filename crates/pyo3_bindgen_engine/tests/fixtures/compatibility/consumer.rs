@@ -22,25 +22,6 @@ mod tests {
         types::{PyDict, PyTuple},
     };
 
-    macro_rules! alias_roundtrip {
-        (live, $bindings:ident, $py:ident, $base:ident) => {{
-            #[cfg(feature = "deferred-annotations")]
-            let result: pyo3::Bound<'_, pyo3::types::PyAny> =
-                $bindings::compatibility_alias::roundtrip($py, &$base)?;
-            #[cfg(feature = "deferred-annotations")]
-            let typed = $bindings::compatibility::Base::from_py_any(result)?;
-            #[cfg(not(feature = "deferred-annotations"))]
-            let typed: $bindings::compatibility::Base =
-                $bindings::compatibility_alias::roundtrip($py, &$base)?;
-            typed
-        }};
-        (ir, $bindings:ident, $py:ident, $base:ident) => {{
-            let typed: $bindings::compatibility::Base =
-                $bindings::compatibility_alias::roundtrip($py, &$base)?;
-            typed
-        }};
-    }
-
     macro_rules! check_calls {
         ($bindings:ident, $py:ident, $source:ident) => {{
             #[allow(unused_imports)]
@@ -99,7 +80,8 @@ mod tests {
             assert_eq!(base.text($py)?, "9");
             base.set_value($py, 11)?;
             assert_eq!(base.value($py)?, 11);
-            let renamed = alias_roundtrip!($source, $bindings, $py, base);
+            let renamed: $bindings::compatibility::Base =
+                $bindings::compatibility_alias::roundtrip($py, &base)?;
             assert_eq!(renamed.value($py)?, 11);
             let child = c::Child::from_py_any(module.getattr("Child")?.call1((8,))?)?;
             assert_eq!(child.method($py, 3)?, 11);

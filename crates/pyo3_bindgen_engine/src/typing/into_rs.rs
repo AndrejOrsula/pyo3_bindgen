@@ -363,7 +363,7 @@ impl Type {
                 } else {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyDict>),
-                        quote!(impl ::pyo3::types::IntoPyDict<'py>),
+                        quote!(impl ::pyo3::IntoPyObject<'py, Target = ::pyo3::types::PyDict>),
                     )
                     .with_argument_impl_trait()
                     .with_mapping(Mapping::DictionaryHandle {
@@ -428,6 +428,7 @@ impl Type {
                 if inner_types.len() < 2
                     || inner_types.len() > 12
                     || (inner_types.len() == 2 && inner_types.last() == Some(&Self::PyEllipsis))
+                    || inner_types.iter().any(is_unpacked_tuple_segment)
                 {
                     OutputType::new(
                         quote!(::pyo3::Bound<'py, ::pyo3::types::PyTuple>),
@@ -854,11 +855,27 @@ impl Type {
     }
 }
 
+/// A PEP 646 unpacked tuple element as the string parser keeps it, `*tuple[T, ...]` or
+/// `Unpack[...]`. A plain nested `tuple[T, ...]` element is an ordinary tuple member, and
+/// a user type whose name merely ends in `Unpack` is not an unpacking form.
+pub(crate) fn is_unpacked_tuple_segment(ty: &Type) -> bool {
+    let Type::Other(spelling) = ty else {
+        return false;
+    };
+    let spelling = spelling.trim_start();
+    spelling.starts_with('*')
+        || ["Unpack[", "typing.Unpack[", "typing_extensions.Unpack["]
+            .iter()
+            .any(|prefix| spelling.starts_with(prefix))
+}
+
 impl TypeDecision {
     /// Emit the final selected decision's parameter preconversion. This deliberately reads only
     /// the final mapping: original erased children must explain dependencies, but must not cause
-    /// a conversion for a selected dynamic handle. `is_var_keyword` preserves the synthetic
-    /// `**kwargs` empty-dict behavior; ordinary optional dictionaries preserve `None`.
+    /// a conversion for a selected dynamic handle. Ordinary dictionary handles pass through
+    /// unchanged, so the callee receives the caller's dictionary; only the synthetic
+    /// `**kwargs` parameter (`is_var_keyword`) materializes a fresh dictionary, empty for
+    /// `None`.
     pub(crate) fn preprocess_borrowed(
         &self,
         ident: &syn::Ident,
@@ -873,27 +890,17 @@ impl TypeDecision {
             Type::PyNone if matches!(self.resolution.mapping, Mapping::Direct) => quote! {
                 let #ident = py.None();
             },
-            Type::PyDict { .. } if dictionary_handle(&self.resolution) => quote! {
-                let #ident = ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?;
-            },
-            Type::Optional(inner) if matches!(inner.as_ref(), Type::PyDict { .. }) => {
-                if !needs_optional_dict(&self.resolution) {
-                    return proc_macro2::TokenStream::new();
-                }
-                if is_var_keyword {
-                    quote! {
-                        let #ident = if let ::core::option::Option::Some(#ident) = #ident {
-                            ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
-                        } else {
-                            ::pyo3::types::PyDict::new(py)
-                        };
-                    }
-                } else {
-                    quote! {
-                        let #ident = #ident
-                            .map(|#ident| ::pyo3::types::IntoPyDict::into_py_dict(#ident, py))
-                            .transpose()?;
-                    }
+            Type::Optional(inner)
+                if is_var_keyword
+                    && matches!(inner.as_ref(), Type::PyDict { .. })
+                    && needs_optional_dict(&self.resolution) =>
+            {
+                quote! {
+                    let #ident = if let ::core::option::Option::Some(#ident) = #ident {
+                        ::pyo3::types::IntoPyDict::into_py_dict(#ident, py)?
+                    } else {
+                        ::pyo3::types::PyDict::new(py)
+                    };
                 }
             }
             _ => proc_macro2::TokenStream::new(),
@@ -1456,6 +1463,47 @@ mod decision_tests {
         let variadic =
             Type::PyTuple(vec![Type::PyInt, Type::PyEllipsis]).into_rs_owned_observed(&types);
         assert_eq!(variadic.decision.resolution.mapping, Mapping::TupleHandle);
+        let nested_variadic = Type::PyTuple(vec![
+            Type::PyInt,
+            Type::PyTuple(vec![Type::PyString, Type::PyEllipsis]),
+        ])
+        .into_rs_owned_observed(&types);
+        assert_ne!(
+            nested_variadic.decision.resolution.mapping,
+            Mapping::TupleHandle,
+            "a nested variadic tuple member is not an unpacked segment"
+        );
+        let spelled_unpacked = Type::PyTuple(vec![
+            Type::PyInt,
+            Type::Other("*tuple[str, ...]".to_owned()),
+        ])
+        .into_rs_owned_observed(&types);
+        assert_eq!(
+            spelled_unpacked.decision.resolution.mapping,
+            Mapping::TupleHandle
+        );
+        for spelling in [
+            "Unpack[tuple[str, ...]]",
+            "typing_extensions.Unpack[tuple[str, ...]]",
+        ] {
+            let unpacked = Type::PyTuple(vec![Type::PyInt, Type::Other(spelling.to_owned())])
+                .into_rs_owned_observed(&types);
+            assert_eq!(
+                unpacked.decision.resolution.mapping,
+                Mapping::TupleHandle,
+                "{spelling}"
+            );
+        }
+        let user_named = Type::PyTuple(vec![
+            Type::PyInt,
+            Type::Other("pkg.NotUnpack[str]".to_owned()),
+        ])
+        .into_rs_owned_observed(&types);
+        assert_ne!(
+            user_named.decision.resolution.mapping,
+            Mapping::TupleHandle,
+            "a user type whose name ends in Unpack is an ordinary tuple member"
+        );
         let empty = Type::PyTuple(vec![]).into_rs_owned_observed(&types);
         assert_eq!(empty.decision.resolution.mapping, Mapping::TupleHandle);
         let set = Type::PySet(Box::new(Type::Other("numpy.ndarray".into())))
@@ -1844,8 +1892,8 @@ mod decision_tests {
             dictionary
                 .decision
                 .preprocess_borrowed(&ident, false)
-                .to_string()
-                .contains("IntoPyDict")
+                .is_empty(),
+            "ordinary dict arguments must pass through without copying"
         );
         let optional = Type::Optional(Box::new(Type::PyDict {
             key_type: Box::new(Type::Other("Key".into())),
@@ -1856,15 +1904,16 @@ mod decision_tests {
             optional
                 .decision
                 .preprocess_borrowed(&ident, false)
-                .to_string()
-                .contains("transpose")
+                .is_empty(),
+            "ordinary optional dict arguments must pass through without copying"
         );
+        let keywords = optional
+            .decision
+            .preprocess_borrowed(&ident, true)
+            .to_string();
         assert!(
-            optional
-                .decision
-                .preprocess_borrowed(&ident, true)
-                .to_string()
-                .contains("PyDict :: new")
+            keywords.contains("IntoPyDict :: into_py_dict") && keywords.contains("PyDict :: new"),
+            "**kwargs must materialize a fresh dictionary, empty for None: {keywords}"
         );
     }
 }

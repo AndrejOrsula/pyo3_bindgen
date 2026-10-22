@@ -1,5 +1,5 @@
 {
-  "operation_id": "op:fnv1a64:ec71df6e3942df0b",
+  "operation_id": "op:fnv1a64:bcf8f13345caedb7",
   "complete": true,
   "generator": {
     "name": "pyo3_bindgen",
@@ -11,7 +11,7 @@
     {
       "name": "compatibility",
       "input_kind": "imported_module",
-      "input_hash": "fnv1a64:6c249d46de631016",
+      "input_hash": "fnv1a64:56b642b76638dcf6",
       "source_hash": null,
       "enums": [
         {

@@ -358,7 +358,22 @@ impl Function {
         };
         let continues_qualified_path =
             |character: char| character == '.' || continues_identifier(character);
+        // One entry per open bracket: whether it holds `Literal` arguments, whose quoted
+        // values are data. Quoted text elsewhere is a forward reference and still resolves.
+        let mut literal_brackets: Vec<bool> = Vec::new();
         while index < bytes.len() {
+            let in_literal = literal_brackets.last() == Some(&true);
+            if let Some(end) = in_literal
+                .then(|| crate::lexical::quoted_span_end(annotation, index))
+                .flatten()
+            {
+                rewritten.push_str(&annotation[index..end]);
+                previous_character = annotation[index..end].chars().last();
+                previous_non_whitespace = previous_character;
+                index = end;
+                continue;
+            }
+
             // Only candidates whose own first byte matches can apply here, so the
             // prepared table hands back exactly that bucket, still longest-first.
             let mapped = local_annotation_types
@@ -428,6 +443,15 @@ impl Function {
                     .chars()
                     .next()
                     .expect("the index is a character boundary inside the annotation");
+                if character == '[' {
+                    let head = rewritten.trim_end();
+                    let opens_literal = head.strip_suffix("Literal").is_some_and(|prefix| {
+                        !prefix.chars().next_back().is_some_and(continues_identifier)
+                    });
+                    literal_brackets.push(opens_literal);
+                } else if character == ']' {
+                    literal_brackets.pop();
+                }
                 rewritten.push(character);
                 index += character.len_utf8();
                 previous_character = Some(character);
@@ -453,5 +477,52 @@ impl Function {
                     "Invalid external-IR annotation {annotation:?}: {detail}"
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_with(annotation: &str, mapped: bool) -> Type {
+        let mut local_mapping = rustc_hash::FxHashMap::default();
+        if mapped {
+            local_mapping.insert("Color".to_owned(), "literal_color.Color".to_owned());
+        }
+        let local_types = crate::syntax::IrAnnotationTypes::new(local_mapping);
+        Function::parse_ir_annotation_with_facts(
+            annotation,
+            &local_types,
+            &mut ParseFacts::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn literal_values_are_not_rewritten_as_local_type_paths() {
+        for annotation in [
+            "Literal[\"Color\"]",
+            "typing.Literal['Color', \"it's\"]",
+            "Optional[Literal[\"Color\"]]",
+            r#"Literal["""a "Color" b"""]"#,
+            "Literal['''it's Color''']",
+        ] {
+            assert_eq!(
+                parse_with(annotation, true),
+                parse_with(annotation, false),
+                "{annotation}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_forward_references_still_resolve_to_local_types() {
+        for annotation in ["Optional[\"Color\"]", "\"Color\"", "MyLiteral[\"Color\"]"] {
+            assert_ne!(
+                parse_with(annotation, true),
+                parse_with(annotation, false),
+                "{annotation}"
+            );
+        }
     }
 }

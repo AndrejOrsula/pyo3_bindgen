@@ -619,7 +619,16 @@ impl Type {
         let py = value.py();
         debug_assert!(is_genuine_typing_runtime(&value));
 
-        if has_runtime_type(&value, "typing", "ForwardRef") {
+        if has_runtime_type(&value, "typing", "_AnnotatedAlias") {
+            // `Annotated[T, ...]` stores its wrapped annotation in `__origin__`,
+            // while `__args__` contains only `(T,)`. Parsing that tuple as the
+            // wrapped type adds an erroneous collection layer for generic aliases.
+            Self::from_python(value.getattr(pyo3::intern!(py, "__origin__"))?, facts)
+        } else if has_genuine_typing_alias_origin(&value, "Literal") {
+            // The `__args__` of a Literal are values (which can be arbitrary and
+            // need not even be valid type spellings), so never parse them recursively.
+            Ok(Self::PyAny)
+        } else if has_runtime_type(&value, "typing", "ForwardRef") {
             let forward_arg = value
                 .getattr(pyo3::intern!(py, "__forward_arg__"))?
                 .extract::<String>()?;
@@ -652,6 +661,14 @@ impl Type {
         };
         if inner_types.is_empty() {
             return Ok(wrapping_type);
+        }
+
+        // Rust fixed tuples cannot represent a PEP 646 unpacked segment. Preserve
+        // the Python tuple handle whenever any argument is `Unpack[...]`.
+        if matches!(wrapping_type, Self::PyTuple(..))
+            && inner_types.iter().any(|item| is_unpacked_type(&item))
+        {
+            return Ok(Self::PyTuple(vec![Self::Unknown]));
         }
 
         // Runtime aliases can be mutated after construction, so their `__args__`
@@ -773,6 +790,26 @@ impl Type {
     }
 }
 
+fn is_unpacked_type(value: &Bound<'_, PyAny>) -> bool {
+    if has_genuine_typing_alias_origin(value, "Unpack") {
+        return true;
+    }
+    // Python 3.14 represents `*tuple[T, ...]` inside `tuple.__args__` as a
+    // plain `types.GenericAlias` and exposes unpacking through `__unpacked__`.
+    // Restrict this metadata check to the canonical alias type; ordinary aliases
+    // report `False`, and older Python versions simply do not expose the field.
+    if has_runtime_type(value, "types", "GenericAlias") {
+        let py = value.py();
+        return value
+            .getattr(pyo3::intern!(py, "__unpacked__"))
+            .ok()
+            .filter(PyAnyMethods::is_exact_instance_of::<pyo3::types::PyBool>)
+            .and_then(|flag| flag.extract::<bool>().ok())
+            .unwrap_or(false);
+    }
+    false
+}
+
 impl std::str::FromStr for Type {
     type Err = PyBindgenError;
     fn from_str(value: &str) -> Result<Self> {
@@ -809,6 +846,12 @@ impl Type {
                 )));
             }
             return Self::parse_str(&annotated_args[0], facts);
+        }
+
+        // Literal arguments are values, not annotation expressions. Keep the
+        // result dynamic without parsing strings, numbers, or enums as Python types.
+        if value.starts_with("Literal[") && value.ends_with(']') {
+            return Ok(Self::PyAny);
         }
 
         Ok(match value {
@@ -1157,35 +1200,49 @@ impl Type {
                     .expect("the match guard checked the prefix"),
                 facts,
             )?,
-            typing if typing.starts_with("typing.") => Self::parse_str(
-                typing
+            typing if typing.starts_with("typing.") => {
+                let suffix = typing
                     .strip_prefix("typing.")
-                    .expect("the match guard checked the prefix"),
-                facts,
-            )?,
+                    .expect("the match guard checked the prefix");
+                if is_known_prefixed_type("typing", suffix) {
+                    Self::parse_str(suffix, facts)?
+                } else {
+                    Self::Other(typing.to_owned())
+                }
+            }
             typing_extensions if typing_extensions.starts_with("typing_extensions.") => {
-                Self::parse_str(
-                    typing_extensions
-                        .strip_prefix("typing_extensions.")
-                        .expect("the match guard checked the prefix"),
-                    facts,
-                )?
+                let suffix = typing_extensions
+                    .strip_prefix("typing_extensions.")
+                    .expect("the match guard checked the prefix");
+                if is_known_prefixed_type("typing_extensions", suffix) {
+                    Self::parse_str(suffix, facts)?
+                } else {
+                    Self::Other(typing_extensions.to_owned())
+                }
             }
 
             // collections.abc
-            collections_abc if collections_abc.starts_with("collections.abc.") => Self::parse_str(
-                collections_abc
+            collections_abc if collections_abc.starts_with("collections.abc.") => {
+                let suffix = collections_abc
                     .strip_prefix("collections.abc.")
-                    .expect("the match guard checked the prefix"),
-                facts,
-            )?,
+                    .expect("the match guard checked the prefix");
+                if is_known_prefixed_type("collections.abc", suffix) {
+                    Self::parse_str(suffix, facts)?
+                } else {
+                    Self::Other(collections_abc.to_owned())
+                }
+            }
             // collections
-            collections if collections.starts_with("collections.") => Self::parse_str(
-                collections
+            collections if collections.starts_with("collections.") => {
+                let suffix = collections
                     .strip_prefix("collections.")
-                    .expect("the match guard checked the prefix"),
-                facts,
-            )?,
+                    .expect("the match guard checked the prefix");
+                if is_known_prefixed_type("collections", suffix) {
+                    Self::parse_str(suffix, facts)?
+                } else {
+                    Self::Other(collections.to_owned())
+                }
+            }
 
             // Forbidden types
             forbidden if crate::config::FORBIDDEN_TYPE_NAMES.contains(&forbidden) => {
@@ -1199,23 +1256,75 @@ impl Type {
     }
 }
 
+fn is_known_prefixed_type(namespace: &str, spelling: &str) -> bool {
+    let mut namespace = namespace;
+    let mut spelling = spelling;
+    loop {
+        let prefixed = [
+            ("typing", spelling.strip_prefix("typing.")),
+            (
+                "typing_extensions",
+                spelling.strip_prefix("typing_extensions."),
+            ),
+            ("collections.abc", spelling.strip_prefix("collections.abc.")),
+            ("collections", spelling.strip_prefix("collections.")),
+        ]
+        .into_iter()
+        .find_map(|(nested_namespace, suffix)| suffix.map(|suffix| (nested_namespace, suffix)));
+        let Some((nested_namespace, suffix)) = prefixed else {
+            break;
+        };
+        namespace = nested_namespace;
+        spelling = suffix;
+    }
+    let name = spelling.split(['[', '.']).next().unwrap_or(spelling);
+    match namespace {
+        "typing" | "typing_extensions" => matches!(
+            name,
+            "Annotated"
+                | "Any"
+                | "Callable"
+                | "Collection"
+                | "Dict"
+                | "FrozenSet"
+                | "Iterable"
+                | "Iterator"
+                | "List"
+                | "Literal"
+                | "Mapping"
+                | "Optional"
+                | "Sequence"
+                | "Set"
+                | "Tuple"
+                | "Type"
+                | "Union"
+                | "bool"
+                | "bytearray"
+                | "bytes"
+                | "complex"
+                | "dict"
+                | "float"
+                | "frozenset"
+                | "int"
+                | "list"
+                | "set"
+                | "str"
+                | "tuple"
+                | "type"
+        ),
+        "collections.abc" => matches!(
+            name,
+            "Callable" | "Collection" | "Iterable" | "Iterator" | "Mapping" | "Sequence"
+        ),
+        _ => false,
+    }
+}
+
 fn validate_balanced_brackets(value: &str) -> Result<()> {
     let mut delimiters = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for character in value.chars() {
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
-            continue;
-        }
+    let mut characters = crate::lexical::unquoted_chars(value);
+    for (_, character) in characters.by_ref() {
         match character {
-            '\'' | '"' => quote = Some(character),
             '[' | '(' | '{' => delimiters.push(character),
             ']' | ')' | '}' => {
                 let expected = match character {
@@ -1232,7 +1341,7 @@ fn validate_balanced_brackets(value: &str) -> Result<()> {
             _ => {}
         }
     }
-    if quote.is_some() {
+    if characters.unterminated() {
         Err(PyBindgenError::CodegenError(format!(
             "Unbalanced quotes in type annotation '{value}'"
         )))
@@ -1252,26 +1361,9 @@ fn validate_balanced_brackets(value: &str) -> Result<()> {
 /// matching quote inside also prevents `ForwardRef('X', module='m')` from being partially
 /// unwrapped as the nonsensical type `X', module='m`.
 fn strip_exact_quoted_payload(value: &str) -> Option<&str> {
-    let bytes = value.as_bytes();
-    if bytes.len() < 2 {
-        return None;
-    }
-    let quote = *bytes.first()?;
-    if !matches!(quote, b'\'' | b'"') || bytes.last() != Some(&quote) {
-        return None;
-    }
-
-    let mut escaped = false;
-    for byte in &bytes[1..bytes.len() - 1] {
-        if escaped {
-            escaped = false;
-        } else if *byte == b'\\' {
-            escaped = true;
-        } else if *byte == quote {
-            return None;
-        }
-    }
-    (!escaped).then_some(&value[1..value.len() - 1])
+    let width = crate::lexical::quote_width(value, 0)?;
+    let (end, closed) = crate::lexical::quoted_span(value, 0)?;
+    (closed && end == value.len()).then(|| &value[width..end - width])
 }
 
 /// Unwrap the textual spellings emitted for a `typing.ForwardRef` without evaluating
@@ -1311,21 +1403,8 @@ fn strip_named_generic<'a>(value: &'a str, names: &[&str]) -> Option<&'a str> {
 /// top-level union operator.
 fn has_top_level(s: &str, sep: char) -> bool {
     let mut depth: isize = 0;
-    let mut quote = None;
-    let mut escaped = false;
-    for c in s.chars() {
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == delimiter {
-                quote = None;
-            }
-            continue;
-        }
+    for (_, c) in crate::lexical::unquoted_chars(s) {
         match c {
-            '\'' | '"' => quote = Some(c),
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth -= 1,
             _ if c == sep && depth == 0 => return true,
@@ -1342,42 +1421,19 @@ fn has_top_level(s: &str, sep: char) -> bool {
 fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth: isize = 0;
-    let mut quote = None;
-    let mut escaped = false;
-    let mut current = String::new();
-    for c in s.chars() {
-        if let Some(delimiter) = quote {
-            current.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == delimiter {
-                quote = None;
-            }
-            continue;
-        }
+    let mut start = 0;
+    for (index, c) in crate::lexical::unquoted_chars(s) {
         match c {
-            '\'' | '"' => {
-                quote = Some(c);
-                current.push(c);
-            }
-            '[' | '(' | '{' => {
-                depth += 1;
-                current.push(c);
-            }
-            ']' | ')' | '}' => {
-                depth -= 1;
-                current.push(c);
-            }
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
             _ if c == sep && depth == 0 => {
-                parts.push(current.trim().to_owned());
-                current = String::new();
+                parts.push(s[start..index].trim().to_owned());
+                start = index + c.len_utf8();
             }
-            _ => current.push(c),
+            _ => {}
         }
     }
-    parts.push(current.trim().to_owned());
+    parts.push(s[start..].trim().to_owned());
     parts
 }
 
@@ -1661,6 +1717,122 @@ mod tests {
             parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').Optional[int]")),
             Type::Optional(Box::new(Type::PyInt))
         );
+    }
+
+    #[test]
+    fn live_annotated_containers_keep_the_wrapped_type() {
+        for (expression, expected) in [
+            (
+                "__import__('typing').Annotated[list[int], 'm']",
+                Type::PyList(Box::new(Type::PyInt)),
+            ),
+            (
+                "__import__('typing').Annotated[dict[str, int], 'm']",
+                Type::PyDict {
+                    key_type: Box::new(Type::PyString),
+                    value_type: Box::new(Type::PyInt),
+                },
+            ),
+            (
+                "__import__('typing').Annotated[tuple[int, str], 'm']",
+                Type::PyTuple(vec![Type::PyInt, Type::PyString]),
+            ),
+        ] {
+            let annotation =
+                parsed_python_annotation(std::ffi::CString::new(expression).unwrap().as_c_str());
+            assert_eq!(annotation, expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn literal_values_are_not_parsed_as_type_expressions() {
+        let mut facts = ParseFacts::default();
+        assert_eq!(
+            Type::parse_str(r#"Literal["don't"]"#, &mut facts).unwrap(),
+            Type::PyAny
+        );
+        assert_eq!(facts, ParseFacts::default());
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').Literal[\"don't\"]")),
+            Type::PyAny
+        );
+    }
+
+    #[test]
+    fn triple_quoted_literal_values_parse_as_one_string() {
+        for annotation in [
+            r#"Literal["""a "Color" b"""]"#,
+            r#"Literal['''it's''', "x"]"#,
+            r#"Optional[Literal['''a, "b"]''']]"#,
+        ] {
+            assert!(
+                Type::parse_str(annotation, &mut ParseFacts::default()).is_ok(),
+                "{annotation}"
+            );
+        }
+        let error = Type::parse_str("Literal['''open]", &mut ParseFacts::default()).unwrap_err();
+        assert!(error.to_string().contains("Unbalanced quotes"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_qualified_typing_names_keep_their_absolute_path() {
+        assert_eq!(
+            Type::parse_str("typing.AbstractSet[int]", &mut ParseFacts::default()).unwrap(),
+            Type::Other("typing.AbstractSet[int]".to_owned())
+        );
+        assert_eq!(
+            Type::parse_str("collections.abc.Set", &mut ParseFacts::default()).unwrap(),
+            Type::Other("collections.abc.Set".to_owned())
+        );
+        let runtime =
+            parsed_python_annotation(pyo3::ffi::c_str!("__import__('typing').AbstractSet[int]"));
+        assert_eq!(runtime, Type::Other("collections.abc.Set".to_owned()));
+    }
+
+    #[test]
+    fn unpacked_tuple_alias_is_kept_dynamic() {
+        Python::initialize();
+        let supports_unpack = Python::attach(|py| {
+            py.eval(
+                pyo3::ffi::c_str!("__import__('sys').version_info >= (3, 11)"),
+                None,
+                None,
+            )?
+            .extract::<bool>()
+        })
+        .unwrap();
+        if !supports_unpack {
+            eprintln!("skipping unpacked tuple assertion: embedded Python is older than 3.11");
+            return;
+        }
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("tuple[int, *tuple[str, ...]]")),
+            Type::PyTuple(vec![Type::Unknown])
+        );
+        assert_eq!(
+            parsed_python_annotation(pyo3::ffi::c_str!("tuple[int, tuple[str, ...]]")),
+            Type::PyTuple(vec![
+                Type::PyInt,
+                Type::PyTuple(vec![Type::PyString, Type::PyEllipsis]),
+            ])
+        );
+    }
+
+    #[test]
+    fn spelled_unpacked_tuple_keeps_the_segment_for_tuple_handle_lowering() {
+        for spelling in [
+            "tuple[int, *tuple[str, ...]]",
+            "tuple[int, typing.Unpack[tuple[str, ...]]]",
+        ] {
+            let parsed = Type::parse_str(spelling, &mut ParseFacts::default()).unwrap();
+            let Type::PyTuple(items) = &parsed else {
+                panic!("{spelling} should parse as a tuple: {parsed:?}");
+            };
+            assert!(
+                matches!(items.last(), Some(Type::Other(segment)) if segment.starts_with('*') || segment.contains("Unpack[")),
+                "{spelling} should keep its unpacked segment: {parsed:?}"
+            );
+        }
     }
 
     #[test]
@@ -2108,7 +2280,7 @@ mod tests {
     fn fixed_array_separator_ignores_nested_and_quoted_semicolons() {
         assert_eq!(
             Type::from_str(r#"Array[Literal[";"]; 2]"#).unwrap(),
-            Type::FixedArray(Box::new(Type::Other(r#"Literal[";"]"#.to_owned())), vec![2],)
+            Type::FixedArray(Box::new(Type::PyAny), vec![2],)
         );
         assert!(Type::from_str("Array[int; 2; 3]").is_err());
     }

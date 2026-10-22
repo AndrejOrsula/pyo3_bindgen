@@ -22,13 +22,13 @@ pub mod compatibility_default {
     pub fn pyo3_embed_python_source_code(
         py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
-        pyo3::types::PyAnyMethods::set_item(
-            &pyo3::types::PyAnyMethods::getattr(
-                py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                pyo3::intern!(py, "modules"),
+        ::pyo3::types::PyAnyMethods::set_item(
+            &::pyo3::types::PyAnyMethods::getattr(
+                py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                ::pyo3::intern!(py, "modules"),
             )?,
             "compatibility_default",
-            pyo3::types::PyModule::from_code(
+            ::pyo3::types::PyModule::from_code(
                 py,
                 ::pyo3::ffi::c_str!(
                     "def echo(value: int = 1) -> int:\n    return value\n"

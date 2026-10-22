@@ -1579,6 +1579,9 @@ fn type_requires_annotation_scope(ty: &Type) -> bool {
         Type::PyTuple(inner_types) => {
             if inner_types.len() < 2
                 || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
+                || inner_types
+                    .iter()
+                    .any(crate::typing::into_rs::is_unpacked_tuple_segment)
             {
                 false
             } else {
@@ -1652,6 +1655,11 @@ fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
                 || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
             {
                 false
+            } else if inner_types
+                .iter()
+                .any(crate::typing::into_rs::is_unpacked_tuple_segment)
+            {
+                true
             } else {
                 inner_types.iter().any(guaranteed_dynamic_mapping)
             }
@@ -1993,5 +2001,32 @@ mod selection_annotation_scope_tests {
             ),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn unpacked_tuple_mapping_discards_segment_scopes_and_dict_children() {
+        let unpacked = Type::PyTuple(vec![
+            Type::Other("pkg.Fixed".to_owned()),
+            Type::Other("*tuple[pkg.Variadic, ...]".to_owned()),
+        ]);
+        assert!(!type_requires_annotation_scope(&unpacked));
+        assert!(guaranteed_dynamic_mapping(&unpacked));
+        assert!(dictionary_lowering_erases_children(
+            &Type::PyString,
+            &unpacked
+        ));
+
+        let spelled_unpack = Type::PyTuple(vec![
+            Type::PyInt,
+            Type::Other("*tuple[str, ...]".to_owned()),
+        ]);
+        assert!(!type_requires_annotation_scope(&spelled_unpack));
+        assert!(guaranteed_dynamic_mapping(&spelled_unpack));
+
+        let nested_variadic = Type::PyTuple(vec![
+            Type::PyInt,
+            Type::PyTuple(vec![Type::PyString, Type::PyEllipsis]),
+        ]);
+        assert!(!guaranteed_dynamic_mapping(&nested_variadic));
     }
 }

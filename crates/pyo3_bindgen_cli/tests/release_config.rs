@@ -599,6 +599,94 @@ fn every_tracked_pyo3_version_matches_the_workspace_pin() {
     );
 }
 
+/// Dependabot must update every directory that has its own Cargo manifest and lockfile, and
+/// hold each major that needs a newer Rust than the workspace MSRV, so example lockfiles do
+/// not drift unseen and held majors do not keep reopening pull requests.
+#[test]
+fn dependabot_covers_every_cargo_lockfile_and_holds_msrv_majors() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let listing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("git ls-files should run");
+    assert!(listing.status.success(), "git ls-files failed: {listing:?}");
+    let listing = String::from_utf8(listing.stdout).expect("tracked paths should be UTF-8");
+    // A lockfile without a manifest beside it is a template, such as the playground's
+    // curated lock, which Dependabot cannot update.
+    let mut lock_directories = listing
+        .split('\0')
+        .filter_map(|path| path.strip_suffix("Cargo.lock"))
+        .filter(|directory| directory.is_empty() || directory.ends_with('/'))
+        .filter(|directory| root.join(directory).join("Cargo.toml").is_file())
+        .map(|directory| format!("/{}", directory.trim_end_matches('/')))
+        .collect::<Vec<_>>();
+    lock_directories.sort();
+
+    let config = std::fs::read_to_string(root.join(".github/dependabot.yml"))
+        .expect("Dependabot configuration should exist");
+    let config = parse_yaml("Dependabot configuration", &config);
+    let cargo_updates = config["updates"]
+        .as_vec()
+        .expect("Dependabot configuration should list updates")
+        .iter()
+        .filter(|update| update["package-ecosystem"].as_str() == Some("cargo"))
+        .collect::<Vec<_>>();
+    let mut covered = cargo_updates
+        .iter()
+        .flat_map(|update| {
+            update["directory"].as_str().into_iter().chain(
+                update["directories"]
+                    .as_vec()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Yaml::as_str),
+            )
+        })
+        .collect::<Vec<_>>();
+    covered.sort_unstable();
+    assert_eq!(
+        covered, lock_directories,
+        "Dependabot Cargo updates must cover exactly the directories with a manifest and lockfile"
+    );
+
+    let manifest =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
+    let msrv = manifest
+        .split_once("rust-version = \"")
+        .and_then(|(_, version)| version.split_once('"'))
+        .map(|(version, _)| version)
+        .expect("workspace rust-version should be declared");
+    // Review these version holds when the workspace MSRV changes.
+    assert_eq!(
+        msrv, "1.85",
+        "the Dependabot holds were chosen for Rust 1.85; recheck them for the new MSRV"
+    );
+    let holds = [
+        ("typed-builder", ">= 0.23"),
+        ("criterion", ">= 0.8"),
+        ("sha2", ">= 0.11"),
+        ("tree-sitter", ">= 0.27"),
+    ];
+    for update in cargo_updates {
+        let ignored = update["ignore"].as_vec().map_or(&[][..], Vec::as_slice);
+        for (dependency, versions) in holds {
+            assert!(
+                ignored.iter().any(|entry| {
+                    entry["dependency-name"].as_str() == Some(dependency)
+                        && entry["versions"].as_vec().is_some_and(|ranges| {
+                            ranges.iter().any(|range| range.as_str() == Some(versions))
+                        })
+                }),
+                "Dependabot Cargo updates must ignore {dependency} {versions}, held by the MSRV"
+            );
+        }
+    }
+}
+
 #[test]
 fn duplicated_pyo3_pins_track_the_workspace_version() {
     let Some(root) = workspace_root() else {

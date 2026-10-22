@@ -78,6 +78,49 @@ fn dotted_static_import_acquires_existing_parent_package_stubs() {
 }
 
 #[test]
+fn dotted_import_alias_does_not_rewrite_attribute_segments() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_dotted_alias").unwrap();
+    fs::create_dir_all(root.path().join("torch")).unwrap();
+    fs::write(
+        root.path().join("torch/__init__.pyi"),
+        "class Tensor: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("host.pyi"),
+        "import torch\nfrom torch import Tensor\ndef accept(value: torch.Tensor) -> Tensor: ...\n",
+    )
+    .unwrap();
+
+    let output = produce_stubs(options(&root, "host")).unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let host = output
+        .schema()
+        .modules
+        .iter()
+        .find(|module| module.name == "host")
+        .unwrap();
+    assert_eq!(host.functions[0].params[0].annotation, "torch.Tensor");
+    assert_eq!(host.functions[0].return_type, "torch.Tensor");
+
+    let generated = Codegen::default()
+        .modules_from_stub(output)
+        .unwrap()
+        .generate()
+        .unwrap()
+        .to_string();
+    assert!(
+        generated.contains("p_value : & super :: torch :: Tensor"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains(":: pyo3 :: PyResult < super :: torch :: Tensor >"),
+        "{generated}"
+    );
+    assert!(!generated.contains("torch :: torch"), "{generated}");
+}
+
+#[test]
 fn missing_parent_initializer_is_allowed_for_namespace_packages() {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_namespace_parent").unwrap();
     fs::create_dir_all(root.path().join("ns")).unwrap();

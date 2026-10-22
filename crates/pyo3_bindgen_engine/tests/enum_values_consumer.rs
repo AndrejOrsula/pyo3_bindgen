@@ -327,20 +327,9 @@ fn generated_modes() -> (String, String, String) {
         .collect();
     assert_eq!(alias_source_hashes, baseline_source_hashes);
     assert_ne!(live.artifact.bytes(), baseline.artifact.bytes());
-    let preserves_imported_aliases = pyo3::Python::attach(|py| {
-        py.import("sys")
-            .expect("sys module")
-            .getattr("version_info")
-            .expect("sys.version_info")
-            .get_item(1)
-            .expect("Python minor version")
-            .extract::<u8>()
-            .expect("extract Python minor version")
-            >= 14
-    });
-    if preserves_imported_aliases {
-        assert_ne!(alias_identity.artifact.bytes(), baseline.artifact.bytes());
-    }
+    // String annotations resolve imported aliases to their origin through the module
+    // globals on every interpreter, so alias identity changes only the operation.
+    assert_eq!(alias_identity.artifact.bytes(), baseline.artifact.bytes());
     assert_ne!(
         alias_identity.report.operation_id,
         baseline.report.operation_id

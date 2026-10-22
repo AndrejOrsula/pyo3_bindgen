@@ -996,7 +996,6 @@ mod replace_failure_tests {
     #[test]
     fn known_windows_partial_replace_is_typed_as_possibly_published() {
         let staged = staged_file("typed_partial_1176");
-        let expected_staged = staged.clone();
 
         let failure = ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1176))
             .into_failure(&staged);
@@ -1004,7 +1003,7 @@ mod replace_failure_tests {
         match failure {
             ArtifactWriteFailure::PossiblyPublished { error, staged_path } => {
                 assert!(error.to_string().contains("destination may be absent"));
-                assert_eq!(staged_path, expected_staged);
+                assert_eq!(staged_path, staged);
             }
             ArtifactWriteFailure::NotPublished(_) => {
                 panic!("known partial replacement must be possibly published")

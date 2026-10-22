@@ -5377,8 +5377,8 @@ fn var_args_ir_matches_live_forced_types() {
         .to_string();
 
     // The synthetic `**kwargs` param must still MATERIALIZE to a real dict
-    // (`PyDict::new(py)`), NOT receive the Optional-preserving `.transpose()` treatment
-    // that genuine `Optional[dict]` params now get — its call path forwards a plain dict.
+    // (`PyDict::new(py)`), unlike a genuine `Optional[dict]` param, which passes the
+    // caller's `Option` through unchanged; its call path forwards a plain dict.
     assert!(
         ir_tokens.contains("PyDict :: new (py)"),
         "**kwargs must still materialize to a PyDict, got: {ir_tokens}"
@@ -6018,16 +6018,21 @@ fn tokens_for_param_annotation(annotation: &str) -> String {
         .to_string()
 }
 
-/// An `Optional[dict[str, Any]]` parameter must forward a caller `None` as Python
-/// `None`, not materialize it into an empty `{}`. The generated preprocessing must keep
-/// the `Option` wrapper (`.transpose()`) rather than the old `if let Some .. else
-/// PyDict::new(py)` collapse that turned every `None` into an empty dict.
+/// An `Optional[dict[str, Any]]` parameter must forward a caller `None` as
+/// Python `None`, not materialize it into an empty `{}`, and must pass a supplied
+/// dictionary through without copying it, so the callee's mutations reach the caller.
 #[test]
 fn optional_dict_param_preserves_none() {
     let tokens = tokens_for_param_annotation("dict[str, Any] | None");
     assert!(
-        tokens.contains("transpose"),
-        "Optional[dict] must keep the Option (via `.transpose()`), got: {tokens}"
+        tokens.contains(
+            "p_x : :: std :: option :: Option < :: pyo3 :: Bound < 'py , :: pyo3 :: types :: PyDict > >"
+        ),
+        "Optional[dict] must keep its Option<Bound<PyDict>> parameter, got: {tokens}"
+    );
+    assert!(
+        !tokens.contains("into_py_dict") && !tokens.contains("transpose"),
+        "Optional[dict] must pass the caller's dictionary through, got: {tokens}"
     );
     assert!(
         !tokens.contains("PyDict :: new (py)"),
@@ -6550,10 +6555,13 @@ fn dict_value_named_pyanything_remains_typed() {
 fn dict_with_nested_any_value_uses_py_dict() {
     let tokens = tokens_for_param_annotation("dict[str, list[Any]]");
 
-    assert!(tokens.contains("IntoPyDict < 'py >"), "{tokens}");
     assert!(
-        tokens.contains("IntoPyDict :: into_py_dict (p_x"),
-        "nested PyAny must retain PyDict preprocessing: {tokens}"
+        tokens.contains("IntoPyObject < 'py , Target = :: pyo3 :: types :: PyDict >"),
+        "a dynamic dict input must accept any PyDict-targeted conversion: {tokens}"
+    );
+    assert!(
+        !tokens.contains("into_py_dict"),
+        "a dynamic dict input must pass the caller's dictionary through: {tokens}"
     );
     assert!(!tokens.contains("HashMap"), "{tokens}");
 }

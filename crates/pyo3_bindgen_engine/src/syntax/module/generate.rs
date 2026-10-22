@@ -14,6 +14,35 @@ use crate::{
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+fn embedded_source_code_fn(
+    source_code: Option<&str>,
+    module_name: &str,
+) -> proc_macro2::TokenStream {
+    let Some(source_code) = source_code else {
+        return proc_macro2::TokenStream::new();
+    };
+    let file_name = format!("{module_name}/__init__.py");
+    quote::quote! {
+        /// Embed the Python source code of the module into the Python interpreter
+        /// in order to enable the use of the generated Rust bindings.
+        pub fn pyo3_embed_python_source_code(py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<()> {
+            ::pyo3::types::PyAnyMethods::set_item(
+                &::pyo3::types::PyAnyMethods::getattr(
+                    py.import(::pyo3::intern!(py, "sys"))?.as_any(),
+                    ::pyo3::intern!(py, "modules"),
+                )?,
+                #module_name,
+                ::pyo3::types::PyModule::from_code(
+                    py,
+                    ::pyo3::ffi::c_str!(#source_code),
+                    ::pyo3::ffi::c_str!(#file_name),
+                    ::pyo3::ffi::c_str!(#module_name),
+                )?,
+            )
+        }
+    }
+}
+
 #[derive(Default)]
 struct NestedRustModule {
     items: Vec<proc_macro2::TokenStream>,
@@ -759,31 +788,8 @@ impl Module {
         }
 
         // Embed the source code if the module was parsed directly from source code
-        let embed_source_code_fn = if let Some(source_code) = &self.source_code {
-            let module_name = self.name.to_py();
-            let file_name = format!("{module_name}/__init__.py");
-            quote::quote! {
-                /// Embed the Python source code of the module into the Python interpreter
-                /// in order to enable the use of the generated Rust bindings.
-                pub fn pyo3_embed_python_source_code(py: ::pyo3::marker::Python<'_>) -> ::pyo3::PyResult<()> {
-                    pyo3::types::PyAnyMethods::set_item(
-                        &pyo3::types::PyAnyMethods::getattr(
-                            py.import(pyo3::intern!(py, "sys"))?.as_any(),
-                            pyo3::intern!(py, "modules"),
-                        )?,
-                        #module_name,
-                        pyo3::types::PyModule::from_code(
-                            py,
-                            ::pyo3::ffi::c_str!(#source_code),
-                            ::pyo3::ffi::c_str!(#file_name),
-                            ::pyo3::ffi::c_str!(#module_name),
-                        )?,
-                    )
-                }
-            }
-        } else {
-            proc_macro2::TokenStream::new()
-        };
+        let embed_source_code_fn =
+            embedded_source_code_fn(self.source_code.as_deref(), &self.name.to_py());
         let provenance = if cfg.generate_provenance {
             let generator_version = env!("CARGO_PKG_VERSION");
             let module_name = self.name.to_py();
@@ -1353,5 +1359,18 @@ impl Module {
         );
 
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::embedded_source_code_fn;
+
+    #[test]
+    fn embedded_source_uses_fully_qualified_pyo3_paths() {
+        let generated = embedded_source_code_fn(Some("pass"), "test_module").to_string();
+        let pyo3_paths = generated.matches("pyo3 ::").count();
+        let absolute_pyo3_paths = generated.matches(":: pyo3 ::").count();
+        assert_eq!(pyo3_paths, absolute_pyo3_paths, "{generated}");
     }
 }

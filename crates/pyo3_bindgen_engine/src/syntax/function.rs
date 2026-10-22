@@ -65,22 +65,10 @@ pub(crate) fn literal_spelling_has_local_shadow(
     local_types: &super::LocalTypes,
 ) -> bool {
     let mut chars = spelling.char_indices().peekable();
-    let mut quote = None;
-    let mut escaped = false;
     let mut previous_non_whitespace = None;
     while let Some((index, character)) = chars.next() {
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active_quote {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(character, '\'' | '"') {
-            quote = Some(character);
+        if let Some(end) = crate::lexical::quoted_span_end(spelling, index) {
+            while chars.next_if(|(next_index, _)| *next_index < end).is_some() {}
             previous_non_whitespace = Some(character);
             continue;
         }
