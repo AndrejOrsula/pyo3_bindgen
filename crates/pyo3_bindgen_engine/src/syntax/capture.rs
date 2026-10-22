@@ -987,32 +987,33 @@ impl Projector<'_> {
         // Resolve against the complete candidate first so valid chains and
         // synthetic parents do not depend on module or import iteration order.
         let mut missing_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut pending = schema.modules.iter().collect::<Vec<_>>();
-        while let Some(module) = pending.pop() {
-            self.tick()?;
-            // Missing edges may be omitted; malformed paths and duplicate prelude
-            // entries must not disappear before the final validator sees them.
-            crate::schema_validation::validate_capture_edges(module)?;
-            for import in &module.imports {
+        {
+            let budget = self.budget;
+            let mut resolver =
+                crate::schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
+            let mut pending = schema.modules.iter().collect::<Vec<_>>();
+            while let Some(module) = pending.pop() {
                 self.tick()?;
-                if !crate::schema_validation::resolves_schema_path(
-                    &schema.modules,
-                    &import.origin,
-                    cfg,
-                )? {
-                    self.loss(
-                        &import.target,
-                        Position::Import(import.origin.clone()),
-                        LossReason::MissingImport,
-                    )?;
-                    self.reserve(1)?;
-                    missing_imports
-                        .entry(import.origin.clone())
-                        .or_default()
-                        .insert(import.target.clone());
+                // Missing edges may be omitted; malformed paths and duplicate prelude
+                // entries must not disappear before the final validator sees them.
+                crate::schema_validation::validate_capture_edges(module)?;
+                for import in &module.imports {
+                    self.tick()?;
+                    if !resolver.resolves(&import.origin)? {
+                        self.loss(
+                            &import.target,
+                            Position::Import(import.origin.clone()),
+                            LossReason::MissingImport,
+                        )?;
+                        self.reserve(1)?;
+                        missing_imports
+                            .entry(import.origin.clone())
+                            .or_default()
+                            .insert(import.target.clone());
+                    }
                 }
+                pending.extend(&module.submodules);
             }
-            pending.extend(&module.submodules);
         }
         let mut pending = schema.modules.iter_mut().collect::<Vec<_>>();
         while let Some(module) = pending.pop() {
@@ -1026,22 +1027,27 @@ impl Projector<'_> {
         }
 
         let mut missing_preludes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut pending = schema.modules.iter().collect::<Vec<_>>();
-        while let Some(module) = pending.pop() {
-            self.tick()?;
-            for name in &module.prelude {
+        {
+            let budget = self.budget;
+            let mut resolver =
+                crate::schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
+            let mut pending = schema.modules.iter().collect::<Vec<_>>();
+            while let Some(module) = pending.pop() {
                 self.tick()?;
-                let path = format!("{}.{name}", module.name);
-                if !crate::schema_validation::resolves_schema_path(&schema.modules, &path, cfg)? {
-                    self.loss(&path, Position::Prelude, LossReason::MissingPrelude)?;
-                    self.reserve(1)?;
-                    missing_preludes
-                        .entry(module.name.clone())
-                        .or_default()
-                        .insert(name.clone());
+                for name in &module.prelude {
+                    self.tick()?;
+                    let path = format!("{}.{name}", module.name);
+                    if !resolver.resolves(&path)? {
+                        self.loss(&path, Position::Prelude, LossReason::MissingPrelude)?;
+                        self.reserve(1)?;
+                        missing_preludes
+                            .entry(module.name.clone())
+                            .or_default()
+                            .insert(name.clone());
+                    }
                 }
+                pending.extend(&module.submodules);
             }
-            pending.extend(&module.submodules);
         }
         let mut pending = schema.modules.iter_mut().collect::<Vec<_>>();
         while let Some(module) = pending.pop() {

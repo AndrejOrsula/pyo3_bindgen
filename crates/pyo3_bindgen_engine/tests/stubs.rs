@@ -1647,6 +1647,58 @@ fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
 }
 
 #[test]
+fn large_stub_with_many_unreferenced_imports_does_not_exhaust_alias_budget() {
+    let root =
+        bounded_consumer::OwnedTempDir::allocate("stub_unreferenced_import_aliases").unwrap();
+    let mut source = String::new();
+    for index in 0..200 {
+        writeln!(source, "from typing import Any as Unused{index}").unwrap();
+    }
+    for index in 0..20 {
+        writeln!(source, "def function_{index}(value: int) -> str: ...").unwrap();
+    }
+    assert!(source.len() < 32 * 1024, "{} bytes", source.len());
+    assert_eq!(source.matches("from typing import").count(), 200);
+    fs::write(root.path().join("many_imports.pyi"), source).unwrap();
+
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root.path())
+            .with_module_name("many_imports")
+            .with_limits(StubLimits::default().with_max_total_bytes(32 * 1024)),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let module = module(output.schema(), "many_imports");
+    assert_eq!(module.functions.len(), 20);
+    assert_eq!(module.imports, vec![]);
+    assert!(module.functions.iter().all(|function| {
+        function.params[0].annotation == "int" && function.return_type == "str"
+    }));
+}
+
+#[test]
+fn import_origins_are_not_reresolved_through_other_local_imports() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_import_origin_once").unwrap();
+    let source = "import a.b as x\nimport q as a\ndef f(value: x.Foo) -> x.Foo: ...\n";
+    fs::write(root.path().join("origins.pyi"), source).unwrap();
+    fs::create_dir(root.path().join("a")).unwrap();
+    fs::write(root.path().join("a/__init__.pyi"), "").unwrap();
+    fs::write(root.path().join("a/b.pyi"), "class Foo: ...\n").unwrap();
+    fs::write(root.path().join("q.pyi"), "").unwrap();
+
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(root.path())
+            .with_module_name("origins"),
+    )
+    .unwrap();
+    let function = &module(output.schema(), "origins").functions[0];
+    assert_eq!(function.params[0].annotation, "a.b.Foo");
+    assert_eq!(function.return_type, "a.b.Foo");
+}
+
+#[test]
 fn aggregate_source_overflow_keeps_limit_failure_and_diagnostic() {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_aggregate_read_limit").unwrap();
     let source = "import child\n";

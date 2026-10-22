@@ -4,7 +4,9 @@ use crate::{
     Args, CliOperationCode, CliOperationFailure, CliOutcome, OperationCode, OperationFailure,
     args::AnalysisArgs,
     input::{self, ExternalIrSnapshot, IrInputSession},
-    reports::{apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warnings},
+    reports::{
+        apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warning_summary,
+    },
 };
 use pyo3_bindgen::{
     ArtifactStatus, Codegen, GeneratedArtifact, GenerationReport, IrArtifactOpenError,
@@ -266,7 +268,7 @@ struct InputContext {
     bytes: usize,
     sha256: String,
     byte_limit: usize,
-    warnings: Vec<String>,
+    warnings: input::BareWarningSummary,
     capture_metadata: input::CaptureMetadata,
     stub_metadata: input::StubMetadata,
 }
@@ -306,7 +308,7 @@ impl InputContext {
 fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>) {
     if let Some(input) = input {
         attach_external_ir_provenance(report, input.bytes, &input.sha256, input.byte_limit);
-        attach_external_ir_warnings(report, &input.warnings);
+        attach_external_ir_warning_summary(report, &input.warnings);
         input.capture_metadata.attach(report);
         input.stub_metadata.attach(report);
     }
@@ -484,7 +486,11 @@ fn run_inner(
     }
     let mut input = None;
     if let Some(target) = publication.ir_target() {
-        let snapshot = match input::read_external_schema_snapshot(&publication, max_ir_bytes) {
+        let snapshot = match input::read_external_schema_snapshot_with_policy(
+            &publication,
+            max_ir_bytes,
+            args.deny_warnings,
+        ) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
                 return publication.finish_failure(failure.operation.into(), *failure.report);
@@ -509,7 +515,7 @@ fn run_inner(
             raw_bytes,
             sha256,
             byte_limit,
-            compatibility_warnings,
+            warning_summary,
             capture_metadata,
             stub_metadata,
             ..
@@ -518,7 +524,7 @@ fn run_inner(
             bytes: raw_bytes.len(),
             sha256,
             byte_limit,
-            warnings: compatibility_warnings,
+            warnings: warning_summary,
             capture_metadata,
             stub_metadata,
         });

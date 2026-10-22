@@ -36,8 +36,58 @@ pub(crate) fn attach_external_ir_warnings(report: &mut GenerationReport, paths: 
         }));
 }
 
+const BARE_WARNING_SUMMARY_CODE: &str = "ir_bare_unknown_field_summary";
+
+pub(crate) fn attach_external_ir_warning_summary(
+    report: &mut GenerationReport,
+    summary: &crate::input::BareWarningSummary,
+) {
+    attach_external_ir_warnings(report, &summary.paths);
+    // Untruncated inputs keep their pre-cap report bytes; only a truncated warning set
+    // records the exact count beside the retained prefix.
+    if summary.truncated {
+        report.diagnostics.push(GenerationDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: BARE_WARNING_SUMMARY_CODE.to_owned(),
+            path: None,
+            message: format!(
+                "count={};retained={};truncated={}",
+                summary.count,
+                summary.paths.len(),
+                summary.truncated
+            ),
+        });
+    }
+}
+
+/// Bare unknown-field warnings counted but not retained, read back from the one summary
+/// diagnostic [`attach_external_ir_warning_summary`] writes for a truncated warning set.
+fn untracked_bare_warnings(report: &GenerationReport) -> usize {
+    report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == BARE_WARNING_SUMMARY_CODE)
+        .filter_map(|diagnostic| {
+            let mut fields = diagnostic.message.split(';');
+            let count = fields
+                .next()?
+                .strip_prefix("count=")?
+                .parse::<usize>()
+                .ok()?;
+            let retained = fields
+                .next()?
+                .strip_prefix("retained=")?
+                .parse::<usize>()
+                .ok()?;
+            Some(count.saturating_sub(retained))
+        })
+        .fold(0, usize::saturating_add)
+}
+
 pub(crate) fn apply_warning_policy(args: &Args, report: &mut GenerationReport, failed: &mut bool) {
-    let warning_count = report.warning_count();
+    let warning_count = report
+        .warning_count()
+        .saturating_add(untracked_bare_warnings(report));
     if args.deny_warnings && warning_count > 0 {
         tracing::warn!(
             warning_count,

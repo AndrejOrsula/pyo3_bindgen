@@ -4,7 +4,8 @@
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, EnumAliasIr, EnumIr, EnumKindIr, EnumVariantIr,
     ExternalIrSourceContext, FunctionIr, FunctionKindIr, GenerationBudget, ImportIr, MethodKindIr,
-    ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
+    ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, PyBindgenError, ResourceKind,
+    ResourcePhase, SchemaIr,
 };
 use std::process::Command;
 
@@ -2597,6 +2598,33 @@ fn external_ir_import_cycle_is_rejected_cleanly() {
         error.to_string().contains("import cycle"),
         "cycles must return a codegen error rather than recurse indefinitely: {error}"
     );
+}
+
+#[test]
+fn unresolved_import_resolution_is_indexed_and_metered() {
+    let mut app = empty_module("app", true);
+    app.imports = (0..600)
+        .map(|index| ImportIr {
+            origin: format!("missing.origin_{index}"),
+            target: format!("app.alias_{index}"),
+        })
+        .collect();
+    let error = Codegen::new(Config::default())
+        .with_budget(GenerationBudget {
+            max_model_nodes: 1_000,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(SchemaIr { modules: vec![app] })
+        .expect("schema registration remains structural")
+        .generate()
+        .expect_err("import index construction and resolution must share the model-node budget");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed import-resolution resource limit, got {error}");
+    };
+    assert_eq!(error.kind, ResourceKind::ModelNodes);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 1_001);
+    assert_eq!(error.limit, 1_000);
 }
 
 #[test]

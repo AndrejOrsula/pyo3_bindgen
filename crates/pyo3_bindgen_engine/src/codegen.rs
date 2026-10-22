@@ -2196,12 +2196,13 @@ impl Codegen {
                     }
                 }
                 let finish = if self.selection_request.is_some() {
-                    let (finish, (inventory, enum_sources)) = state.finish_observed_fallible_with_metadata(
+                    let (finish, (inventory, enum_sources)) = state.finish_observed_fallible_with_metadata_and_budget(
                         &self.cfg,
                         true,
                         &self.generation_options,
                         async_metadata_facts.as_ref(),
                         &enum_value_entries,
+                        &budget,
                         |validated| {
                             let mut meter = crate::selection::meter::SelectionMeter::new(
                                 &budget, ResourcePhase::Validation,
@@ -2230,12 +2231,13 @@ impl Codegen {
                     finish
                 } else {
                     state
-                        .finish_observed_fallible_with_metadata(
+                        .finish_observed_fallible_with_metadata_and_budget(
                             &self.cfg,
                             false,
                             &self.generation_options,
                             async_metadata_facts.as_ref(),
                             &enum_value_entries,
+                            &budget,
                             |_| Ok(()),
                         )?
                         .0

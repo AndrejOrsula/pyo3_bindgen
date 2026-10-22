@@ -61,7 +61,8 @@ use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
 #[cfg(all(test, unix))]
 use reports::revalidate_ir_artifacts_for_read;
 use reports::{
-    apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warnings, check_output,
+    apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warning_summary,
+    check_output,
 };
 #[cfg(test)]
 use reports::{
@@ -307,11 +308,16 @@ fn run_inner(
             raw_bytes,
             sha256,
             byte_limit,
-            compatibility_warnings,
+            warning_summary,
             capture_metadata,
             stub_metadata,
             accepted_envelope,
-        } = match input::load_external_schema_snapshot(&mut publication, max_ir_bytes) {
+            ..
+        } = match input::load_external_schema_snapshot(
+            &mut publication,
+            max_ir_bytes,
+            args.deny_warnings,
+        ) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
                 return publication.finish(vec![failure.operation]);
@@ -328,7 +334,7 @@ fn run_inner(
             raw_bytes,
             sha256,
             byte_limit,
-            compatibility_warnings,
+            warning_summary,
             capture_metadata,
             stub_metadata,
         ));
@@ -363,7 +369,7 @@ fn run_inner(
                     raw_bytes,
                     sha256,
                     byte_limit,
-                    compatibility_warnings,
+                    warning_summary,
                     capture_metadata,
                     stub_metadata,
                 ) = external_ir_source
@@ -376,7 +382,7 @@ fn run_inner(
                     sha256,
                     *byte_limit,
                 );
-                attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
+                attach_external_ir_warning_summary(&mut failure_report, warning_summary);
                 capture_metadata.attach(&mut failure_report);
                 stub_metadata.attach(&mut failure_report);
                 return finish_failure_report(
@@ -416,7 +422,7 @@ fn run_inner(
                 raw_bytes,
                 sha256,
                 byte_limit,
-                compatibility_warnings,
+                warning_summary,
                 capture_metadata,
                 stub_metadata,
             )) = external_ir_source.as_ref()
@@ -427,7 +433,7 @@ fn run_inner(
                     sha256,
                     *byte_limit,
                 );
-                attach_external_ir_warnings(&mut failure_report, compatibility_warnings);
+                attach_external_ir_warning_summary(&mut failure_report, warning_summary);
                 capture_metadata.attach(&mut failure_report);
                 stub_metadata.attach(&mut failure_report);
             }
@@ -454,17 +460,11 @@ fn run_inner(
     );
 
     let mut report = generated.report;
-    if let Some((
-        raw_bytes,
-        sha256,
-        byte_limit,
-        compatibility_warnings,
-        capture_metadata,
-        stub_metadata,
-    )) = external_ir_source.as_ref()
+    if let Some((raw_bytes, sha256, byte_limit, warning_summary, capture_metadata, stub_metadata)) =
+        external_ir_source.as_ref()
     {
         attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256, *byte_limit);
-        attach_external_ir_warnings(&mut report, compatibility_warnings);
+        attach_external_ir_warning_summary(&mut report, warning_summary);
         capture_metadata.attach(&mut report);
         stub_metadata.attach(&mut report);
         tracing::debug!(bytes = raw_bytes.len(), sha256 = %sha256, "external IR provenance attached");

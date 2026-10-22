@@ -22,6 +22,15 @@ use std::{
     io::{self, Read},
 };
 
+pub(crate) const BARE_WARNING_PATH_LIMIT: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BareWarningSummary {
+    pub(crate) paths: Vec<String>,
+    pub(crate) count: usize,
+    pub(crate) truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalIrSnapshot {
     pub(crate) schema: pyo3_bindgen::SchemaIr,
@@ -29,6 +38,7 @@ pub(crate) struct ExternalIrSnapshot {
     pub(crate) sha256: String,
     pub(crate) byte_limit: usize,
     pub(crate) compatibility_warnings: Vec<String>,
+    pub(crate) warning_summary: BareWarningSummary,
     pub(crate) capture_metadata: CaptureMetadata,
     pub(crate) stub_metadata: StubMetadata,
     pub(crate) accepted_envelope: bool,
@@ -58,6 +68,7 @@ pub(crate) enum ExternalIrInputError {
     Parse(serde_json::Error),
     UnknownField { path: String },
     InvalidEnvelope { reason: String },
+    BareWarningPolicy { path: String },
 }
 
 impl ExternalIrInputError {
@@ -68,12 +79,13 @@ impl ExternalIrInputError {
             Self::Parse(_) => "ir_parse_failed",
             Self::UnknownField { .. } => "ir_unknown_field",
             Self::InvalidEnvelope { .. } => "ir_invalid_envelope",
+            Self::BareWarningPolicy { .. } => "warning_policy",
         }
     }
 
     fn report_path(&self) -> Option<String> {
         match self {
-            Self::UnknownField { path } => Some(path.clone()),
+            Self::UnknownField { path } | Self::BareWarningPolicy { path } => Some(path.clone()),
             Self::Read(_)
             | Self::TooLarge { .. }
             | Self::Parse(_)
@@ -99,6 +111,10 @@ impl fmt::Display for ExternalIrInputError {
             Self::InvalidEnvelope { reason } => {
                 write!(formatter, "invalid external IR envelope: {reason}")
             }
+            Self::BareWarningPolicy { path } => write!(
+                formatter,
+                "bare external IR contains an unknown field at {path}, but --deny-warnings is set"
+            ),
         }
     }
 }
@@ -115,9 +131,18 @@ impl std::error::Error for ExternalIrInputError {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read_external_ir_snapshot<R: Read>(
     reader: R,
     limit: usize,
+) -> Result<ExternalIrSnapshot, ExternalIrInputError> {
+    read_external_ir_snapshot_with_policy(reader, limit, false)
+}
+
+fn read_external_ir_snapshot_with_policy<R: Read>(
+    reader: R,
+    limit: usize,
+    deny_warnings: bool,
 ) -> Result<ExternalIrSnapshot, ExternalIrInputError> {
     let mut raw_bytes = Vec::new();
     reader
@@ -128,8 +153,8 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         return Err(ExternalIrInputError::TooLarge { limit });
     }
 
-    let (schema, compatibility_warnings, capture_metadata, stub_metadata, accepted_envelope) =
-        decode_wire_document(&raw_bytes)?;
+    let (schema, warning_summary, capture_metadata, stub_metadata, accepted_envelope) =
+        decode_wire_document(&raw_bytes, deny_warnings)?;
     let digest = Sha256::digest(&raw_bytes);
     let sha256 = format!("sha256:{digest:x}");
 
@@ -138,7 +163,8 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
         raw_bytes,
         sha256,
         byte_limit: limit,
-        compatibility_warnings,
+        compatibility_warnings: warning_summary.paths.clone(),
+        warning_summary,
         capture_metadata,
         stub_metadata,
         accepted_envelope,
@@ -147,10 +173,11 @@ pub(crate) fn read_external_ir_snapshot<R: Read>(
 
 fn decode_wire_document(
     raw_bytes: &[u8],
+    deny_warnings: bool,
 ) -> Result<
     (
         pyo3_bindgen::SchemaIr,
-        Vec<String>,
+        BareWarningSummary,
         CaptureMetadata,
         StubMetadata,
         bool,
@@ -160,7 +187,7 @@ fn decode_wire_document(
     let mut document =
         serde_json::from_slice::<Value>(raw_bytes).map_err(ExternalIrInputError::Parse)?;
     let Some(object) = document.as_object() else {
-        return decode_bare_schema(raw_bytes);
+        return decode_bare_schema(raw_bytes, deny_warnings);
     };
 
     // Preserve raw root-value fields and duplicate keys so envelope extension payloads
@@ -172,7 +199,7 @@ fn decode_wire_document(
     // `"schema"` wrapper is present.
     let (Some(schema), Some(schema_raw)) = (object.get("schema"), raw_object.fields.get("schema"))
     else {
-        return decode_bare_schema(raw_bytes);
+        return decode_bare_schema(raw_bytes, deny_warnings);
     };
     if raw_object.duplicates.contains("schema") {
         return Err(ExternalIrInputError::InvalidEnvelope {
@@ -221,7 +248,13 @@ fn decode_wire_document(
     } else {
         StubMetadata::read(raw_extensions, &schema)
     };
-    Ok((schema, Vec::new(), capture_metadata, stub_metadata, true))
+    Ok((
+        schema,
+        BareWarningSummary::default(),
+        capture_metadata,
+        stub_metadata,
+        true,
+    ))
 }
 
 pub(super) fn has_duplicate_keys(raw: &RawValue) -> Result<bool, serde_json::Error> {
@@ -423,10 +456,11 @@ fn json_unsigned_integer(raw: &str) -> Option<u64> {
 
 fn decode_bare_schema(
     raw_bytes: &[u8],
+    deny_warnings: bool,
 ) -> Result<
     (
         pyo3_bindgen::SchemaIr,
-        Vec<String>,
+        BareWarningSummary,
         CaptureMetadata,
         StubMetadata,
         bool,
@@ -435,12 +469,24 @@ fn decode_bare_schema(
 > {
     reject_duplicate_keys(raw_bytes, "")?;
     let mut deserializer = serde_json::Deserializer::from_slice(raw_bytes);
-    let mut warnings = Vec::new();
+    let mut warnings = BareWarningSummary::default();
+    let mut first_warning = None;
     let schema = serde_ignored::deserialize(&mut deserializer, |path| {
-        warnings.push(path.to_string());
+        warnings.count = warnings.count.saturating_add(1);
+        if deny_warnings {
+            if first_warning.is_none() {
+                first_warning = Some(path.to_string());
+            }
+        } else if warnings.paths.len() < BARE_WARNING_PATH_LIMIT {
+            warnings.paths.push(path.to_string());
+        }
     })
     .map_err(ExternalIrInputError::Parse)?;
     deserializer.end().map_err(ExternalIrInputError::Parse)?;
+    if let Some(path) = first_warning {
+        return Err(ExternalIrInputError::BareWarningPolicy { path });
+    }
+    warnings.truncated = warnings.count > warnings.paths.len();
     Ok((
         schema,
         warnings,
@@ -767,17 +813,19 @@ fn ir_open_failure(
 pub(crate) fn load_external_schema_snapshot(
     publication: &mut publication::Session,
     limit: usize,
+    deny_warnings: bool,
 ) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
-    let result = read_external_schema_snapshot(publication, limit);
+    let result = read_external_schema_snapshot_with_policy(publication, limit, deny_warnings);
     if let Err(failure) = &result {
         publication.publish_report_recovery(&failure.report);
     }
     result
 }
 
-pub(crate) fn read_external_schema_snapshot(
+pub(crate) fn read_external_schema_snapshot_with_policy(
     publication: &impl IrInputSession,
     limit: usize,
+    deny_warnings: bool,
 ) -> Result<ExternalIrSnapshot, ExternalIrLoadFailure> {
     let Some(ir_target) = publication.ir_target() else {
         let message = "publication request has no IR path".to_owned();
@@ -836,51 +884,59 @@ pub(crate) fn read_external_schema_snapshot(
     }
 
     let absolute_path = ir_path;
-    let snapshot = read_external_ir_snapshot(ir_file, limit).map_err(|error| {
-        let (operation_code, diagnostic_code, path, message) = match error {
-            ExternalIrInputError::Read(error) => (
-                OperationCode::InputReadFailed,
-                "ir_read_failed",
-                None,
-                format!(
-                    "Failed to read IR file {}: {error}",
-                    absolute_path.display()
-                ),
-            ),
-            ExternalIrInputError::TooLarge { limit } => (
-                OperationCode::InputLimitExceeded,
-                "ir_input_too_large",
-                None,
-                format!(
-                    "IR file {} exceeds the configured limit of {limit} bytes",
-                    absolute_path.display()
-                ),
-            ),
-            ExternalIrInputError::Parse(error) => (
-                OperationCode::InputParseFailed,
-                "ir_parse_failed",
-                None,
-                format!(
-                    "Failed to parse IR file {}: {error}",
-                    absolute_path.display()
-                ),
-            ),
-            error => {
-                let code = error.code();
-                let path = error.report_path();
-                (
-                    OperationCode::InputContractFailed,
-                    code,
-                    path,
+    let snapshot =
+        read_external_ir_snapshot_with_policy(ir_file, limit, deny_warnings).map_err(|error| {
+            let (operation_code, diagnostic_code, path, message) = match error {
+                ExternalIrInputError::Read(error) => (
+                    OperationCode::InputReadFailed,
+                    "ir_read_failed",
+                    None,
                     format!(
-                        "Failed to decode IR file {}: {error}",
+                        "Failed to read IR file {}: {error}",
                         absolute_path.display()
                     ),
-                )
-            }
-        };
-        external_ir_failure(operation_code, diagnostic_code, path, message)
-    })?;
+                ),
+                ExternalIrInputError::TooLarge { limit } => (
+                    OperationCode::InputLimitExceeded,
+                    "ir_input_too_large",
+                    None,
+                    format!(
+                        "IR file {} exceeds the configured limit of {limit} bytes",
+                        absolute_path.display()
+                    ),
+                ),
+                ExternalIrInputError::Parse(error) => (
+                    OperationCode::InputParseFailed,
+                    "ir_parse_failed",
+                    None,
+                    format!(
+                        "Failed to parse IR file {}: {error}",
+                        absolute_path.display()
+                    ),
+                ),
+                ExternalIrInputError::BareWarningPolicy { path } => (
+                    OperationCode::WarningPolicyFailed,
+                    "warning_policy",
+                    Some(path),
+                    "bare external IR contains unknown fields, but --deny-warnings is set"
+                        .to_owned(),
+                ),
+                error => {
+                    let code = error.code();
+                    let path = error.report_path();
+                    (
+                        OperationCode::InputContractFailed,
+                        code,
+                        path,
+                        format!(
+                            "Failed to decode IR file {}: {error}",
+                            absolute_path.display()
+                        ),
+                    )
+                }
+            };
+            external_ir_failure(operation_code, diagnostic_code, path, message)
+        })?;
     for path in snapshot.warnings() {
         tracing::warn!(
             code = "ir_bare_unknown_field",
@@ -948,6 +1004,41 @@ mod tests {
             snapshot.warnings(),
             ["modules.0.classes.0.bare_typo".to_owned()]
         );
+    }
+
+    #[test]
+    fn bare_unknown_field_warnings_retain_a_bounded_prefix_and_an_exact_count() {
+        let unknown_fields = (0..(BARE_WARNING_PATH_LIMIT + 17))
+            .map(|index| format!(r#""bare_{index}":true"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw_bytes = format!(r#"{{"modules":[],{unknown_fields}}}"#);
+
+        let snapshot =
+            read_external_ir_snapshot(Cursor::new(raw_bytes.as_bytes()), raw_bytes.len())
+                .expect("bare unknown fields beyond the retention cap remain compatible");
+
+        let summary = &snapshot.warning_summary;
+        assert_eq!(summary.count, BARE_WARNING_PATH_LIMIT + 17);
+        assert_eq!(summary.paths.len(), BARE_WARNING_PATH_LIMIT);
+        assert!(summary.truncated);
+        assert_eq!(summary.paths[0], "bare_0");
+        assert_eq!(snapshot.warnings().len(), BARE_WARNING_PATH_LIMIT);
+    }
+
+    #[test]
+    fn deny_warnings_stops_bare_input_before_generation() {
+        let raw_bytes = br#"{"modules":[],"bare_typo":true}"#;
+
+        let error =
+            read_external_ir_snapshot_with_policy(Cursor::new(raw_bytes), raw_bytes.len(), true)
+                .expect_err("deny-warnings must reject bare input during decoding");
+
+        assert!(matches!(
+            error,
+            ExternalIrInputError::BareWarningPolicy { ref path }
+                if path == "bare_typo"
+        ));
     }
 
     #[test]

@@ -2168,6 +2168,139 @@ class Permission(Flag):
                 .iter()
                 .any(|diagnostic| diagnostic["code"] == "warning_policy")
         );
+
+        let denied_analysis = temp_dir.join("denied-analysis.json");
+        let denied_analysis_output = temp_dir.join("denied-analysis.rs");
+        let denied_analysis_report = temp_dir.join("denied-analysis-report.json");
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--deny-warnings")
+            .arg("--analysis")
+            .arg(&denied_analysis)
+            .arg("--output")
+            .arg(&denied_analysis_output)
+            .arg("--report")
+            .arg(&denied_analysis_report)
+            .assert()
+            .failure();
+        assert!(!denied_analysis_output.exists());
+        assert!(!denied_analysis.exists());
+        let denied_analysis_report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&denied_analysis_report).unwrap()).unwrap();
+        assert!(
+            denied_analysis_report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "warning_policy")
+        );
+    }
+
+    #[test]
+    fn test_cli_bare_unknown_field_warning_retention_is_bounded() {
+        const WARNING_PATH_LIMIT: usize = 256;
+
+        let temp_dir = temp_dir("bare_unknown_field_warning_retention");
+        let ir_path = temp_dir.join("bare.json");
+        let output_path = temp_dir.join("bindings.rs");
+        let report_path = temp_dir.join("report.json");
+        let mut bare: serde_json::Value = serde_json::from_str(&minimal_ir_json()).unwrap();
+        let class = bare["modules"][0]["classes"][0].as_object_mut().unwrap();
+        for index in 0..(WARNING_PATH_LIMIT + 17) {
+            class.insert(format!("bare_typo_{index:03}"), serde_json::json!(true));
+        }
+        fs::write(&ir_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--output")
+            .arg(&output_path)
+            .arg("--report")
+            .arg(&report_path)
+            .assert()
+            .success();
+        assert!(
+            output_path.exists(),
+            "truncated bare warnings must not stop generation"
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        let warnings: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic["code"] == "ir_bare_unknown_field")
+            .collect();
+        assert_eq!(warnings.len(), WARNING_PATH_LIMIT);
+        assert!(warnings.iter().all(|warning| warning["path"].is_string()));
+        let summary = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "ir_bare_unknown_field_summary")
+            .expect("bounded warning summary must be reported");
+        assert_eq!(summary["message"], "count=273;retained=256;truncated=true");
+
+        // The warning budget sees all 273 warnings, not only the 256 retained paths.
+        for (budget, accepted) in [(272, false), (273, true)] {
+            let budget_output = temp_dir.join(format!("budget-{budget}.rs"));
+            let budget_report = temp_dir.join(format!("budget-{budget}.json"));
+            let assert = cli_command()
+                .arg("--ir")
+                .arg(&ir_path)
+                .arg("--warning-budget")
+                .arg(budget.to_string())
+                .arg("--output")
+                .arg(&budget_output)
+                .arg("--report")
+                .arg(&budget_report)
+                .assert();
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(&budget_report).unwrap()).unwrap();
+            let exceeded = report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "warning_budget_exceeded");
+            if accepted {
+                assert.success();
+                assert!(!exceeded, "budget {budget} must accept 273 warnings");
+            } else {
+                assert.failure();
+                assert!(exceeded, "budget {budget} must reject 273 warnings");
+            }
+        }
+
+        // Analysis applies the same total.
+        let analysis_path = temp_dir.join("budget-analysis.json");
+        let analysis_output = temp_dir.join("budget-analysis.rs");
+        let analysis_report = temp_dir.join("budget-analysis-report.json");
+        cli_command()
+            .arg("--ir")
+            .arg(&ir_path)
+            .arg("--warning-budget")
+            .arg("272")
+            .arg("--analysis")
+            .arg(&analysis_path)
+            .arg("--output")
+            .arg(&analysis_output)
+            .arg("--report")
+            .arg(&analysis_report)
+            .assert()
+            .failure();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&analysis_report).unwrap()).unwrap();
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "warning_budget_exceeded"),
+            "analysis budget 272 must reject 273 warnings: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "ir_bare_unknown_field_summary")
+        );
     }
 
     #[test]

@@ -18,6 +18,12 @@ The boundaries are:
   maximum; an oversized input can be retained transiently with that one sentinel byte. This
   transport check does not bound parser working memory or the decoded graph. `BindingSource` has
   no transport receipt or transport-byte budget.
+- **Bare IR warnings:** Unknown-field warnings from bare CLI IR input retain the
+  first 256 paths in encounter order and keep an exact aggregate warning count; further paths are
+  counted but never stored. When the count exceeds the retained paths, the report adds one
+  `ir_bare_unknown_field_summary` diagnostic (`count=N;retained=256;truncated=true`) and
+  generation continues. With `--deny-warnings`, decoding retains only the first unknown-field
+  path, and the CLI rejects the input after decoding and before normalization or generation.
 - **Parser and materialization:** Decoding can hold raw bytes, parser values, and the resulting
   `SchemaIr` at the same time, so materialized memory can exceed the raw-byte cap. Programmatic
   callers and `BindingSource` adapters provide an already-materialized source; source construction,
@@ -29,6 +35,29 @@ The boundaries are:
   overhead. With nested classes enabled, recursion depth includes the real module path,
   the companion namespace, and each class-owner namespace segment. Check this depth before
   constructing the recursive Rust namespace tree; flat `ClassIr` records do not bypass it.
+  External-IR C3 validation charges every linearization node (each class and its ancestors) to
+  `ModelNodes` in the `Validation` phase and checks wall time and RSS at each C3 work charge
+  that reaches a new multiple of 256 cumulative work units while building and merging
+  linearizations. C3 work units and retained bytes are also capped, at the `ModelNodes` limit
+  and 256 times it; exhausting either is reported as `ModelNodes` in `Validation`, so a wide
+  multiple-inheritance schema can stop before its linearizations reach the node count. This
+  charge is separate from the later normalized-graph check. A schema with
+  only single inheritance skips C3 linearization, because it is always consistent. Validation
+  also checks wall time and RSS after every 256 model nodes it charges and, as a separate
+  cumulative count, at each new multiple of 256 traversal units. One unit is counted per
+  visited module (including the submodule-depth preflight and the root-support scans), class,
+  method, function, property, enum, type variable, import, prelude name, direct base, callable
+  parameter, inheritance-graph entry, and inheritance-traversal step; each prelude name also
+  counts the declarations and imports of its module that it scans. Some counts are charged as
+  one batch before the scan they measure (a callable's parameters, a class's direct bases, a
+  module's imports or prelude, a prelude name's declarations, a C3 merge sequence); a batch that spans several
+  multiples of 256 checks once, before its scan. Every check is cooperative, not a hard
+  deadline. Sorting the inheritance roots and deriving nested-class owners (bounded by the fixed
+  nested-metadata ceilings) are each followed by one check. Scans of one annotation's text are
+  linear in that text and are not counted. Import resolution builds one schema-wide index of
+  definition paths and import prefixes, charging index construction and each traversed
+  import-chain step to validation work. Resolution preserves longest-prefix, ambiguity, cycle, and
+  chain-depth semantics instead of rescanning the complete schema at each lookup.
 - **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes from
   the single normalized model. An oversized result fails generation; no alternate model is tried.
 - **Optional call builders:** One builder per callable (not per optional-argument subset), one
@@ -55,9 +84,10 @@ The boundaries are:
   completeness, inside the same terminal-generation tracker. `max_model_nodes` also
   bounds this derived graph independently of the raw/normalized checks: one node per
   canonical position, contextual mapping, retained component, emitted location and
-  explicit export edge. Annotation fields, reason flags, strings and enum labels do
-  not add nodes. Check before appending each entity, with cooperative wall/RSS checks
-  at entry, every 128 entities and completion. Failures use `ModelNodes` at `Emission`.
+  explicit export edge. Overload source locations are sorted and deduplicated before they
+  are charged, matching enum-mapping location accounting. Annotation fields, reason flags,
+  strings and enum labels do not add nodes. Check before appending each entity, with cooperative
+  wall/RSS checks at entry, every 128 entities and completion. Failures use `ModelNodes` at `Emission`.
   This is a work/shape limit, not a byte cap or allocator accounting.
 - **Precision policy:** Filter state is checked against `max_model_nodes` before allocation; scoped
   projection uses the ordinary derived-graph count. Matching and assessment share the terminal
@@ -73,7 +103,12 @@ The boundaries are:
 - **Selected generation:** Selection retains all ordinary definition/depth/model checks. Roots,
   derived inventories, the selected projection, closure states, reference edges, and predecessor
   explanations have independent `max_model_nodes` accounting, checked before insertion, with
-  wall/RSS checkpoints at entry, every 128 visits, and completion. The selected projection shares
+  wall/RSS checkpoints at entry, every 128 visits, and completion. Blocked-availability lookup
+  probes the requested path and its ancestors in the blocked-prefix index, charging each prefix
+  probe as selection work; it does not scan every blocked fact per declaration. Inherited-scope
+  lookup paths are indexed once while inherited declarations are built. Charge each index insertion
+  and each resulting scope-member edge to selection accounting instead of rescanning all
+  declarations for every class. The selected projection shares
   the terminal wall/RSS tracker; structural, output, wall/RSS, and measurement-unavailable failures
   fail the operation. Counters measure cumulative work, not peak live allocation. The semantic result's
   compact JSON has an independent inclusive 64 MiB ceiling, checked before buffer growth, with
@@ -94,7 +129,7 @@ does not prove that total process memory stayed below the configured delta.
 | Resource | Default | Measurement |
 |---|---:|---|
 | Definitions | 100,000 | Modules, classes, enums, enum variants/aliases, functions, properties, and type variables in the complete graph. Imports and preludes are references, not definitions. |
-| Recursion depth | 32 | Maximum explicit module nesting or dotted-path expansion, parsed type-relation depth, and class-inheritance chain in external IR or live acquisition with inherited-member deduplication enabled. Non-deduplicated live acquisition retains direct-base identity but does not materialize a transitive hierarchy for this limit. Existing parser hard guards remain last-resort ceilings above this default. |
+| Recursion depth | 32 | Maximum explicit module nesting or dotted-path expansion, parsed type-relation depth, and class-inheritance chain in external IR or live acquisition with inherited-member deduplication enabled. Dotted module paths and explicit submodule nesting share the same 256-level hard ceiling, even when this configurable limit is raised. Non-deduplicated live acquisition retains direct-base identity but does not materialize a transitive hierarchy for this limit. Existing parser hard guards remain last-resort ceilings above this default. |
 | Normalized model nodes | 1,000,000 | Domain entities and type-relation nodes in the complete raw or normalized graph; field labels and string bytes are not nodes. |
 | Canonical output | 512 MiB | Exact `prettyplease`-formatted Rust bytes from the single normalized model, or capture's compact JSON envelope including its newline. Oversize fails the operation. |
 | Wall time | 300 s | Cooperative elapsed time checked at validation, lowering, the terminal live dependency/context checkpoint, normalization, and emission seams. Initial source acquisition/registration precedes this timer. |
@@ -106,6 +141,10 @@ parser representation. The raw graph is checked before recursive validation and 
 module names are recursively canonicalized, then again against the normalized candidate set. Raw
 metering combines each dotted or explicitly nested module depth with its direct member/type depth;
 neither dimension can hide an over-limit combined shape until normalization.
+The dotted-segment depth check is iterative and applies the 256-level hard ceiling before recursive
+canonicalization, using `RecursionDepth` in `Validation`; the configurable recursion limit remains
+effective below that ceiling. Explicit nesting and dotted segments use the same depth convention,
+including the root module level.
 Raw annotation node metering is conservative: delimiters and element separators
 account for tuple/callable width, array dimensions, and PEP-604 branches before
 type lowering. Punctuation inside opaque metadata may be overcounted; normalized
@@ -154,16 +193,21 @@ JSON Schema oracles check closed structure and character-count ceilings; readers
 add the UTF-8 byte limits, canonical identity checks, and cross-record semantics
 that the schema alone does not establish.
 Analysis charges every retained enum mapping, enum mapping Rust location, and
-enum-reference record as a model node. Path-component indices and strings remain
+enum-reference record as a model node. Overload Rust locations are sorted and
+deduplicated before model-node charging, so duplicate input locations add no
+retained-location nodes. Path-component indices and strings remain
 subject to their existing field/output limits rather than adding separate nodes.
 
 ## Static stub acquisition
 
 The total-source byte limit separately caps cumulative bytes scanned and positive
-growth when expanding annotation aliases. Resolve alias cycles explicitly and compute replacement sizes
-before allocation; limit exhaustion is a hard producer error even in partial mode.
-Alias dependency discovery tokenizes references once and uses bounded graph walks;
-it must not scan every alias spelling for every definition. Retained diagnostics
+growth when expanding annotation aliases. Expansion bytes charge only positive growth in emitted
+annotation text; a missing alias or lookup alone consumes no expansion-byte allowance. Resolve
+alias cycles explicitly and compute replacement sizes before allocation; limit exhaustion is a hard
+producer error even in partial mode. Tokenized alias lookup has a separate bounded work allowance
+charged by identifier-token lookups and graph visits, not by scanning every alias spelling for every
+definition. Alias dependency discovery tokenizes references once and uses bounded graph walks.
+Retained diagnostics
 have a hard cap of 100,000 records and a separate cumulative UTF-8 text-byte cap
 equal to `max_total_bytes`; either cap is a hard producer error in partial mode too.
 

@@ -20,13 +20,33 @@ pub(crate) struct C3Limits {
 /// Failure while validating or linearizing a direct-base graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum C3Error {
-    Inconsistent { class: String },
-    Cycle { class: String, base: String },
-    DuplicateBase { class: String, base: String },
-    MissingBase { class: String, base: String },
-    WorkLimitExceeded { limit: usize },
-    RetainedBytesLimitExceeded { limit: usize },
+    Inconsistent {
+        class: String,
+    },
+    Cycle {
+        class: String,
+        base: String,
+    },
+    DuplicateBase {
+        class: String,
+        base: String,
+    },
+    MissingBase {
+        class: String,
+        base: String,
+    },
+    WorkLimitExceeded {
+        limit: usize,
+    },
+    RetainedBytesLimitExceeded {
+        limit: usize,
+    },
+    /// The caller's cooperative checkpoint asked linearization to stop.
+    Interrupted,
 }
+
+/// Work units between cooperative checkpoints.
+const CHECKPOINT_WORK_INTERVAL: usize = 256;
 
 /// Compute C3 MROs, including each class itself, in canonical path order.
 ///
@@ -37,10 +57,32 @@ pub(crate) fn c3_linearizations(
     direct_bases: &BTreeMap<String, Vec<String>>,
     limits: Option<C3Limits>,
 ) -> Result<BTreeMap<String, Vec<String>>, C3Error> {
+    linearize(direct_bases, limits, None)
+}
+
+/// [`c3_linearizations`] that calls `checkpoint` at each work charge reaching a new
+/// multiple of 256 cumulative work units; a `false` return stops with
+/// [`C3Error::Interrupted`], so callers can enforce wall-time and RSS budgets during long
+/// merges.
+pub(crate) fn c3_linearizations_with_checkpoint(
+    direct_bases: &BTreeMap<String, Vec<String>>,
+    limits: Option<C3Limits>,
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<BTreeMap<String, Vec<String>>, C3Error> {
+    linearize(direct_bases, limits, Some(checkpoint))
+}
+
+fn linearize(
+    direct_bases: &BTreeMap<String, Vec<String>>,
+    limits: Option<C3Limits>,
+    checkpoint: Option<&mut dyn FnMut() -> bool>,
+) -> Result<BTreeMap<String, Vec<String>>, C3Error> {
     let mut budget = Budget {
         limits,
         work: 0,
         retained_bytes: 0,
+        checkpoint,
+        since_checkpoint: 0,
     };
 
     for (class, bases) in direct_bases {
@@ -152,7 +194,7 @@ pub(crate) fn c3_linearizations(
 fn merge(
     mut sequences: Vec<Vec<String>>,
     class: &str,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
 ) -> Result<Vec<String>, C3Error> {
     let mut result_capacity = 0usize;
     for sequence in &sequences {
@@ -204,14 +246,28 @@ fn merge(
     }
 }
 
-struct Budget {
+struct Budget<'a> {
     limits: Option<C3Limits>,
     work: usize,
     retained_bytes: usize,
+    checkpoint: Option<&'a mut dyn FnMut() -> bool>,
+    since_checkpoint: usize,
 }
 
-impl Budget {
+impl Budget<'_> {
     fn work(&mut self, amount: usize) -> Result<(), C3Error> {
+        if let Some(checkpoint) = self.checkpoint.as_mut() {
+            self.since_checkpoint = self.since_checkpoint.saturating_add(amount);
+            if self.since_checkpoint >= CHECKPOINT_WORK_INTERVAL {
+                // Carry the remainder so checks stay on multiples of the interval in
+                // cumulative work; a charge spanning several multiples checks once,
+                // before the work it charges runs.
+                self.since_checkpoint %= CHECKPOINT_WORK_INTERVAL;
+                if !checkpoint() {
+                    return Err(C3Error::Interrupted);
+                }
+            }
+        }
         let Some(limits) = self.limits else {
             self.work = self.work.saturating_add(amount);
             return Ok(());
@@ -399,5 +455,84 @@ mod tests {
             ),
             Err(C3Error::WorkLimitExceeded { limit: 1 })
         ));
+    }
+
+    fn wide_diamond(width: usize) -> BTreeMap<String, Vec<String>> {
+        let mut graph = BTreeMap::new();
+        graph.insert("root".to_owned(), Vec::new());
+        let mids = (0..width)
+            .map(|index| format!("mid{index:03}"))
+            .collect::<Vec<_>>();
+        for mid in &mids {
+            graph.insert(mid.clone(), vec!["root".to_owned()]);
+        }
+        graph.insert("leaf".to_owned(), mids);
+        graph
+    }
+
+    #[test]
+    fn checkpoint_runs_periodically_and_can_interrupt_linearization() {
+        let graph = wide_diamond(64);
+        let mut calls = 0_usize;
+        let result = c3_linearizations_with_checkpoint(&graph, None, &mut || {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(result, c3_linearizations(&graph, None).unwrap());
+        assert!(
+            calls > 1,
+            "a wide merge must reach several checkpoints, saw {calls}"
+        );
+
+        let mut calls_before_stop = 0_usize;
+        assert_eq!(
+            c3_linearizations_with_checkpoint(&graph, None, &mut || {
+                calls_before_stop += 1;
+                calls_before_stop < 2
+            }),
+            Err(C3Error::Interrupted)
+        );
+        assert_eq!(calls_before_stop, 2);
+    }
+
+    #[test]
+    fn checkpoint_cadence_is_exactly_every_256_work_units() {
+        let mut calls = 0_usize;
+        let mut checkpoint = || {
+            calls += 1;
+            true
+        };
+        {
+            let mut budget = Budget {
+                limits: None,
+                work: 0,
+                retained_bytes: 0,
+                checkpoint: Some(&mut checkpoint),
+                since_checkpoint: 0,
+            };
+            for _ in 0..255 {
+                budget.work(1).unwrap();
+            }
+            assert_eq!(budget.since_checkpoint, 255);
+            budget.work(1).unwrap();
+            assert_eq!(budget.since_checkpoint, 0);
+            for _ in 0..767 {
+                budget.work(1).unwrap();
+            }
+            assert_eq!(budget.since_checkpoint, 255);
+            // A batched charge crossing the interval checkpoints once and carries the
+            // remainder, so the next check stays on the next multiple of 256.
+            budget.work(300).unwrap();
+            assert_eq!(budget.work, 1_323);
+            assert_eq!(budget.since_checkpoint, 1_323 % 256);
+            for _ in 0..(1_536 - 1_323 - 1) {
+                budget.work(1).unwrap();
+            }
+            assert_eq!(budget.since_checkpoint, 255);
+            budget.work(1).unwrap();
+            assert_eq!(budget.since_checkpoint, 0);
+        }
+        assert_eq!(calls, 1 + 2 + 1 + 1);
     }
 }

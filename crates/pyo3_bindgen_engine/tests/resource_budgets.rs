@@ -309,6 +309,32 @@ fn deeply_dotted_module_name_is_bounded_before_recursive_canonicalization() {
 }
 
 #[test]
+fn dotted_module_name_obeys_the_hard_validation_depth_ceiling() {
+    let mut input = schema();
+    input.modules[0].name = (0..257)
+        .map(|index| format!("segment_{index}"))
+        .collect::<Vec<_>>()
+        .join(".");
+
+    let error = Codegen::default()
+        .with_budget(GenerationBudget {
+            max_recursion_depth: 1_024,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(input)
+        .unwrap()
+        .generate()
+        .expect_err("dotted paths must obey the hard depth ceiling");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed hard depth limit, got {error}");
+    };
+    assert_eq!(error.kind, ResourceKind::RecursionDepth);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 257);
+    assert_eq!(error.limit, 256);
+}
+
+#[test]
 fn combined_dotted_module_and_annotation_depth_is_bounded_before_lowering() {
     let mut input = schema();
     let module_name = (0..6)

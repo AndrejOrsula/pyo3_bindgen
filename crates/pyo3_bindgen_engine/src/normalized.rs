@@ -593,6 +593,22 @@ pub(crate) fn normalize(
         live_parents,
     } = input;
     let source = acquisition.kind();
+    if source == SourceKind::ExternalIr {
+        let mut pending = modules.iter().collect::<Vec<_>>();
+        while let Some(module) = pending.pop() {
+            let dotted_depth = module.name.to_py().split('.').count();
+            if dotted_depth > crate::schema_validation::MAX_SUBMODULE_DEPTH {
+                return Err(crate::ResourceLimitExceeded {
+                    kind: crate::ResourceKind::RecursionDepth,
+                    phase: crate::ResourcePhase::Validation,
+                    observed: dotted_depth as u128,
+                    limit: crate::schema_validation::MAX_SUBMODULE_DEPTH as u128,
+                }
+                .into());
+            }
+            pending.extend(&module.submodules);
+        }
+    }
     budget.check_structure(
         crate::ResourcePhase::Normalization,
         structural_resources(&modules),
@@ -1059,11 +1075,13 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
             C3Error::MissingBase { class, base } => crate::PyBindgenError::CodegenError(format!(
                 "base '{base}' of class '{class}' was not found in the class graph"
             )),
-            // Unlimited linearization never reports these; keep them as ordinary errors.
+            // Unlimited, checkpoint-free linearization never reports these; keep them as
+            // ordinary errors.
             error @ (C3Error::WorkLimitExceeded { .. }
-            | C3Error::RetainedBytesLimitExceeded { .. }) => crate::PyBindgenError::CodegenError(
-                format!("unlimited class hierarchy linearization reported {error:?}"),
-            ),
+            | C3Error::RetainedBytesLimitExceeded { .. }
+            | C3Error::Interrupted) => crate::PyBindgenError::CodegenError(format!(
+                "unlimited class hierarchy linearization reported {error:?}"
+            )),
         }
     })?;
 

@@ -2073,31 +2073,16 @@ impl ModuleContext<'_> {
         let mut exceeded = false;
         for _ in 0..=substitutions {
             let before = resolved.clone();
-            for (alias, target) in &self.aliases {
-                if is_identifier(alias) {
-                    let Some(work_after_scan) =
-                        work_remaining.checked_sub(resolved.len().saturating_mul(2))
-                    else {
-                        exceeded = true;
-                        break;
-                    };
-                    work_remaining = work_after_scan;
-                    if let Some(next) = replace_identifier_bounded(
-                        &resolved,
-                        alias,
-                        target,
-                        resolved.len().saturating_add(remaining),
-                    ) {
-                        remaining =
-                            remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
-                        resolved = next;
-                    } else {
-                        exceeded = true;
-                        break;
-                    }
-                }
-            }
-            if exceeded {
+            if let Some(next) = replace_annotation_tokens(
+                &resolved,
+                &self.aliases,
+                resolved.len().checked_add(remaining),
+                &mut work_remaining,
+            ) {
+                remaining = remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
+                resolved = next;
+            } else {
+                exceeded = true;
                 break;
             }
             if resolved == before || !seen.insert(resolved.clone()) {
@@ -2105,26 +2090,18 @@ impl ModuleContext<'_> {
             }
         }
         if !exceeded {
-            for (alias, target) in &self.imports {
-                let Some(work_after_scan) =
-                    work_remaining.checked_sub(resolved.len().saturating_mul(2))
-                else {
-                    exceeded = true;
-                    break;
-                };
-                work_remaining = work_after_scan;
-                if let Some(next) = replace_identifier_bounded(
-                    &resolved,
-                    alias,
-                    target,
-                    resolved.len().saturating_add(remaining),
-                ) {
-                    remaining = remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
-                    resolved = next;
-                } else {
-                    exceeded = true;
-                    break;
-                }
+            // Imports bind local names to absolute origins, so one simultaneous pass is
+            // final: an origin such as `a.b` must not be re-read through a local `a`.
+            if let Some(next) = replace_annotation_tokens(
+                &resolved,
+                &self.imports,
+                resolved.len().checked_add(remaining),
+                &mut work_remaining,
+            ) {
+                remaining = remaining.saturating_sub(next.len().saturating_sub(resolved.len()));
+                resolved = next;
+            } else {
+                exceeded = true;
             }
         }
         self.alias_expansion.remaining = remaining;
@@ -3035,28 +3012,54 @@ fn is_identifier(name: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn replace_identifier_bounded(
     source: &str,
     identifier: &str,
     replacement: &str,
     max_output_bytes: usize,
 ) -> Option<String> {
-    if identifier.is_empty() {
-        return Some(source.to_owned());
-    }
-    let mut output_len = source.len();
-    for_each_annotation_identifier(source, identifier, |_, _| {
-        output_len = output_len
-            .checked_sub(identifier.len())?
-            .checked_add(replacement.len())?;
-        (output_len <= max_output_bytes).then_some(())
+    let replacements = BTreeMap::from([(identifier.to_owned(), replacement.to_owned())]);
+    let mut work_remaining = usize::MAX;
+    replace_annotation_tokens(
+        source,
+        &replacements,
+        Some(max_output_bytes),
+        &mut work_remaining,
+    )
+}
+
+fn replace_annotation_tokens(
+    source: &str,
+    replacements: &BTreeMap<String, String>,
+    max_output_bytes: Option<usize>,
+    work_remaining: &mut usize,
+) -> Option<String> {
+    let mut output_len = 0usize;
+    let mut previous_end = 0usize;
+    for_each_annotation_identifier(source, |_, start, end| {
+        *work_remaining = work_remaining.checked_sub(1)?;
+        output_len = output_len.checked_add(start.checked_sub(previous_end)?)?;
+        if let Some(replacement) = replacements.get(&source[start..end]) {
+            output_len = output_len.checked_add(replacement.len())?;
+        } else {
+            output_len = output_len.checked_add(end.checked_sub(start)?)?;
+        }
+        previous_end = end;
+        max_output_bytes
+            .is_some_and(|limit| output_len <= limit)
+            .then_some(())
     })?;
-    if output_len > max_output_bytes {
+    output_len = output_len.checked_add(source.len().checked_sub(previous_end)?)?;
+    if max_output_bytes.is_none_or(|limit| output_len > limit) {
         return None;
     }
     let mut result = String::with_capacity(output_len);
     let mut cursor = 0;
-    for_each_annotation_identifier(source, identifier, |start, end| {
+    for_each_annotation_identifier(source, |token, start, end| {
+        let Some(replacement) = replacements.get(token) else {
+            return Some(());
+        };
         result.push_str(&source[cursor..start]);
         result.push_str(replacement);
         cursor = end;
@@ -3069,8 +3072,7 @@ fn replace_identifier_bounded(
 
 fn for_each_annotation_identifier(
     source: &str,
-    identifier: &str,
-    mut visit: impl FnMut(usize, usize) -> Option<()>,
+    mut visit: impl FnMut(&str, usize, usize) -> Option<()>,
 ) -> Option<()> {
     let bytes = source.as_bytes();
     let mut index = 0;
@@ -3129,8 +3131,8 @@ fn for_each_annotation_identifier(
             ) && bytes
                 .get(index)
                 .is_some_and(|byte| matches!(byte, b'\'' | b'"'));
-            if previous_significant != Some('.') && !string_prefix && token == identifier {
-                visit(start, index)?;
+            if previous_significant != Some('.') && !string_prefix {
+                visit(token, start, index)?;
             }
             previous_significant = Some(if string_prefix { ' ' } else { '_' });
         } else {

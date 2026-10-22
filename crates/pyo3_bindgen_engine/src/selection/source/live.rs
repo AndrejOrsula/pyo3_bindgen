@@ -17,24 +17,25 @@ impl LiveInventory {
         path: &Path,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<Option<Availability>, SelectionResourceError> {
-        let mut best: Option<(&Path, &BlockedLookup)> = None;
-        for (blocked, fact) in &self.facts.blocked {
-            // This lookup is repeated for every projected declaration. Charge each entry so a
-            // large blocked sidecar cannot hide unbounded prefix work behind one declaration.
+        let mut candidate = Some(path.clone());
+        while let Some(prefix) = candidate {
+            // Probe the exact path and each ancestor. The deepest matching prefix preserves the
+            // previous longest-prefix rule while keeping work bounded by path depth.
             meter.visit()?;
-            if (blocked == path || (fact.descendants && path.starts_with(blocked)))
-                && best.is_none_or(|(best_path, _)| blocked.len() > best_path.len())
-            {
-                best = Some((blocked, fact));
+            if let Some(fact) = self.facts.blocked.get(&prefix) {
+                if prefix == *path || fact.descendants {
+                    return Ok(Some(match fact.kind {
+                        BlockedKind::Disabled if prefix == *path => Availability::Disabled,
+                        BlockedKind::Unsupported if prefix == *path => Availability::Unsupported,
+                        BlockedKind::Disabled
+                        | BlockedKind::Unacquired
+                        | BlockedKind::Unsupported => Availability::Unacquired,
+                    }));
+                }
             }
+            candidate = prefix.parent();
         }
-        Ok(best.map(|(blocked, fact)| match fact.kind {
-            BlockedKind::Disabled if blocked == path => Availability::Disabled,
-            BlockedKind::Unsupported if blocked == path => Availability::Unsupported,
-            BlockedKind::Disabled | BlockedKind::Unacquired | BlockedKind::Unsupported => {
-                Availability::Unacquired
-            }
-        }))
+        Ok(None)
     }
 }
 

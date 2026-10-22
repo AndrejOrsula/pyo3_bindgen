@@ -6,7 +6,8 @@
 
 use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
-    Codegen, GeneratedArtifact, GenerationReport, GenerationWork, SchemaIr, stable_hash,
+    ClassIr, Codegen, GeneratedArtifact, GenerationBudget, GenerationReport, GenerationWork,
+    PyBindgenError, ResourceKind, ResourcePhase, SchemaIr, stable_hash,
 };
 use std::{
     fmt::{self, Debug, Display},
@@ -211,6 +212,57 @@ fn installed_numpy_version() -> String {
 fn numpy_oracle_rejects_an_unpinned_dependency_version() {
     assert!(validate_numpy_oracle_version("2.2.4").is_ok());
     assert!(validate_numpy_oracle_version("2.2.5").is_err());
+}
+
+#[test]
+fn external_ir_c3_validation_obeys_model_node_budget() {
+    let mut module = scale_fixtures::empty_module("scale_c3_budget");
+    module.classes = (0..100)
+        .map(|index| ClassIr {
+            name: format!("scale_c3_budget.Class{index}"),
+            base_classes: match index {
+                0 | 1 => Vec::new(),
+                _ => vec![
+                    format!("scale_c3_budget.Class{}", index - 1),
+                    format!("scale_c3_budget.Class{}", index - 2),
+                ],
+            },
+            docstring: None,
+            methods: Vec::new(),
+            properties: Vec::new(),
+        })
+        .collect();
+    let schema = SchemaIr {
+        modules: vec![module],
+    };
+    let error = Codegen::default()
+        .with_budget(GenerationBudget {
+            max_model_nodes: 1_000,
+            max_recursion_depth: 256,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(schema.clone())
+        .expect("schema registration remains structural")
+        .generate()
+        .expect_err("retained C3 ancestors must obey the validation node budget");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed C3 resource limit, got {error}");
+    };
+    assert_eq!(error.kind, ResourceKind::ModelNodes);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 1_001);
+    assert_eq!(error.limit, 1_000);
+
+    Codegen::default()
+        .with_budget(GenerationBudget {
+            max_model_nodes: 1_000_000,
+            max_recursion_depth: 256,
+            ..GenerationBudget::default()
+        })
+        .modules_from_ir(schema)
+        .expect("the schema registers under its larger budget")
+        .generate()
+        .expect("C3 validation must accept a workload below its model-node budget");
 }
 
 fn parse_field<T>(key: &str, value: &str) -> T

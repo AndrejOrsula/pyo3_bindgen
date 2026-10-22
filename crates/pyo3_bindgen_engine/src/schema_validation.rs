@@ -1,5 +1,218 @@
 use crate::{PyBindgenError, Result, schema::SchemaIr};
 
+struct ValidationMeter<'a> {
+    budget: &'a crate::resource::BudgetTracker,
+    nodes: usize,
+    steps: usize,
+}
+
+impl ValidationMeter<'_> {
+    fn charge(&mut self) -> Result<()> {
+        self.nodes = self.nodes.checked_add(1).ok_or_else(|| {
+            PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
+                kind: crate::ResourceKind::ModelNodes,
+                phase: crate::ResourcePhase::Validation,
+                observed: u128::MAX,
+                limit: crate::GenerationBudget::default().max_model_nodes as u128,
+            })
+        })?;
+        self.budget.check_whole_resource(
+            crate::ResourceKind::ModelNodes,
+            crate::ResourcePhase::Validation,
+            self.nodes as u128,
+        )?;
+        if self.nodes % VALIDATION_CHECKPOINT_INTERVAL == 0 {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Count one unit of validation traversal that is not a model node.
+    fn step(&mut self) -> Result<()> {
+        self.advance(1)
+    }
+
+    /// Count `amount` units of validation traversal that are not model nodes, and check
+    /// wall time and peak RSS whenever the cumulative count reaches a new multiple of 256.
+    fn advance(&mut self, amount: usize) -> Result<()> {
+        let before = self.steps / VALIDATION_CHECKPOINT_INTERVAL;
+        self.steps = self.steps.saturating_add(amount);
+        if self.steps / VALIDATION_CHECKPOINT_INTERVAL != before {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        self.budget
+            .checkpoint_wall(crate::ResourcePhase::Validation)?;
+        self.budget
+            .checkpoint_peak_rss_delta(crate::ResourcePhase::Validation)
+    }
+}
+
+const VALIDATION_CHECKPOINT_INTERVAL: usize = 256;
+
+struct SchemaResolutionIndex<'a> {
+    definitions: rustc_hash::FxHashMap<String, DefinitionKind>,
+    imports_by_target: rustc_hash::FxHashMap<String, Vec<&'a crate::schema::ImportIr>>,
+}
+
+impl<'a> SchemaResolutionIndex<'a> {
+    fn build(
+        modules: &'a [crate::schema::ModuleIr],
+        cfg: &crate::Config,
+        meter: &mut ValidationMeter<'_>,
+    ) -> Result<Self> {
+        fn collect<'a>(
+            modules: &'a [crate::schema::ModuleIr],
+            cfg: &crate::Config,
+            parent_emitted: bool,
+            top_level: bool,
+            definitions: &mut rustc_hash::FxHashMap<String, DefinitionKind>,
+            imports: &mut rustc_hash::FxHashMap<String, Vec<&'a crate::schema::ImportIr>>,
+            meter: &mut ValidationMeter<'_>,
+        ) -> Result<()> {
+            for module in modules {
+                let emitted = parent_emitted
+                    && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
+                let root_only = parent_emitted
+                    && top_level
+                    && module.name.contains('.')
+                    && !cfg.traverse_submodules;
+                if !emitted && !root_only {
+                    continue;
+                }
+                let name = module.name.as_str();
+                let mut prefixes = name
+                    .match_indices('.')
+                    .map(|(index, _)| &name[..index])
+                    .collect::<Vec<_>>();
+                prefixes.push(name);
+                for prefix in prefixes {
+                    if prefix == name.split('.').next().unwrap_or(name) || emitted {
+                        meter.charge()?;
+                        definitions
+                            .entry(prefix.to_owned())
+                            .or_insert(DefinitionKind::Module);
+                    }
+                }
+                if !emitted {
+                    continue;
+                }
+                for (enabled, paths, kind) in [
+                    (
+                        cfg.generate_classes,
+                        module
+                            .classes
+                            .iter()
+                            .map(|item| item.name.as_str())
+                            .collect::<Vec<_>>(),
+                        DefinitionKind::Class,
+                    ),
+                    (
+                        cfg.generate_enums,
+                        module
+                            .enums
+                            .iter()
+                            .map(|item| item.name.as_str())
+                            .collect::<Vec<_>>(),
+                        DefinitionKind::Enum,
+                    ),
+                    (
+                        cfg.generate_functions,
+                        module
+                            .functions
+                            .iter()
+                            .map(|item| item.name.as_str())
+                            .collect::<Vec<_>>(),
+                        DefinitionKind::Function,
+                    ),
+                    (
+                        cfg.generate_properties,
+                        module
+                            .properties
+                            .iter()
+                            .map(|item| item.name.as_str())
+                            .collect::<Vec<_>>(),
+                        DefinitionKind::Property,
+                    ),
+                    (
+                        cfg.generate_type_vars,
+                        module
+                            .type_vars
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                        DefinitionKind::TypeVar,
+                    ),
+                ] {
+                    if enabled {
+                        for path in paths {
+                            meter.charge()?;
+                            definitions.entry(path.to_owned()).or_insert(kind);
+                        }
+                    }
+                }
+                for import in &module.imports {
+                    if import.origin != import.target {
+                        meter.charge()?;
+                        imports
+                            .entry(import.target.clone())
+                            .or_default()
+                            .push(import);
+                    }
+                }
+                if cfg.traverse_submodules {
+                    collect(
+                        &module.submodules,
+                        cfg,
+                        emitted,
+                        false,
+                        definitions,
+                        imports,
+                        meter,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        let mut index = Self {
+            definitions: rustc_hash::FxHashMap::default(),
+            imports_by_target: rustc_hash::FxHashMap::default(),
+        };
+        collect(
+            modules,
+            cfg,
+            true,
+            true,
+            &mut index.definitions,
+            &mut index.imports_by_target,
+            meter,
+        )?;
+        Ok(index)
+    }
+
+    fn matching_imports<'b>(
+        &'b self,
+        path: &str,
+        meter: &mut ValidationMeter<'_>,
+    ) -> Result<Option<&'b [&'a crate::schema::ImportIr]>> {
+        let mut end = path.len();
+        loop {
+            meter.charge()?;
+            if let Some(imports) = self.imports_by_target.get(&path[..end]) {
+                return Ok(Some(imports));
+            }
+            let Some(index) = path[..end].rfind('.') else {
+                return Ok(None);
+            };
+            end = index;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DefinitionKind {
     Module,
@@ -26,101 +239,11 @@ impl DefinitionKind {
     }
 }
 
-fn emitted_definition_kind(
-    module: &crate::schema::ModuleIr,
-    path: &str,
-    cfg: &crate::Config,
-) -> Option<DefinitionKind> {
-    if module.name == path {
-        return Some(DefinitionKind::Module);
-    }
-    if cfg.generate_classes && module.classes.iter().any(|item| item.name == path) {
-        return Some(DefinitionKind::Class);
-    }
-    if cfg.generate_enums && module.enums.iter().any(|item| item.name == path) {
-        return Some(DefinitionKind::Enum);
-    }
-    if cfg.generate_functions && module.functions.iter().any(|item| item.name == path) {
-        return Some(DefinitionKind::Function);
-    }
-    if cfg.generate_properties && module.properties.iter().any(|item| item.name == path) {
-        return Some(DefinitionKind::Property);
-    }
-    if cfg.generate_type_vars && module.type_vars.iter().any(|item| item == path) {
-        return Some(DefinitionKind::TypeVar);
-    }
-    cfg.traverse_submodules.then(|| {
-        module
-            .submodules
-            .iter()
-            .find_map(|submodule| emitted_definition_kind(submodule, path, cfg))
-    })?
-}
-
-fn emitted_definition_kind_in_schema(
-    modules: &[crate::schema::ModuleIr],
-    path: &str,
-    cfg: &crate::Config,
-) -> Option<DefinitionKind> {
-    fn contains_module_path_or_descendant(modules: &[crate::schema::ModuleIr], path: &str) -> bool {
-        modules.iter().any(|module| {
-            dotted_path_suffix(&module.name, path).is_some()
-                || contains_module_path_or_descendant(&module.submodules, path)
-        })
-    }
-
-    // Canonicalization synthesizes every missing parent of a dotted module. The root
-    // is always emitted; deeper synthetic parents are emitted when traversal is on.
-    if (!path.contains('.') || cfg.traverse_submodules)
-        && contains_module_path_or_descendant(modules, path)
-    {
-        return Some(DefinitionKind::Module);
-    }
-    modules
-        .iter()
-        // Flat dotted top-level modules are canonicalized below a synthetic root.
-        // With traversal disabled that child namespace is structural input only,
-        // matching `validate_modules`/generation rather than pretending its members
-        // are available import origins.
-        .filter(|module| !module.name.contains('.') || cfg.traverse_submodules)
-        .find_map(|module| emitted_definition_kind(module, path, cfg))
-}
-
 fn dotted_path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if path == prefix {
         Some("")
     } else {
         path.strip_prefix(prefix)?.strip_prefix('.')
-    }
-}
-
-fn collect_emitted_imports_matching<'a>(
-    modules: &'a [crate::schema::ModuleIr],
-    path: &str,
-    cfg: &crate::Config,
-    parent_emitted: bool,
-    top_level: bool,
-    imports: &mut Vec<&'a crate::schema::ImportIr>,
-) {
-    for module in modules {
-        let emitted =
-            parent_emitted && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
-        if !emitted {
-            continue;
-        }
-        imports.extend(module.imports.iter().filter(|import| {
-            import.origin != import.target && dotted_path_suffix(path, &import.target).is_some()
-        }));
-        if cfg.traverse_submodules {
-            collect_emitted_imports_matching(
-                &module.submodules,
-                path,
-                cfg,
-                emitted,
-                false,
-                imports,
-            );
-        }
     }
 }
 
@@ -130,15 +253,17 @@ fn collect_emitted_imports_matching<'a>(
 /// origin) keeps schema validation aligned with generation for chained re-exports.
 /// Ambiguous aliases and cycles are rejected before lowering can silently drop them.
 fn resolve_emitted_definition_kind_in_schema(
-    modules: &[crate::schema::ModuleIr],
+    index: &SchemaResolutionIndex<'_>,
     path: &str,
     cfg: &crate::Config,
     resolving: &mut Vec<String>,
     applied_targets: &mut Vec<String>,
+    meter: &mut ValidationMeter<'_>,
 ) -> Result<Option<DefinitionKind>> {
     const MAX_IMPORT_CHAIN: usize = 256;
-    if let Some(kind) = emitted_definition_kind_in_schema(modules, path, cfg) {
-        return Ok(Some(kind));
+    meter.charge()?;
+    if let Some(kind) = index.definitions.get(path) {
+        return Ok(Some(*kind));
     }
     if !cfg.generate_imports {
         return Ok(None);
@@ -158,15 +283,10 @@ fn resolve_emitted_definition_kind_in_schema(
         )));
     }
 
-    let mut imports = Vec::new();
-    collect_emitted_imports_matching(modules, path, cfg, true, true, &mut imports);
-    let longest_target = imports.iter().map(|import| import.target.len()).max();
-    if let Some(longest_target) = longest_target {
-        imports.retain(|import| import.target.len() == longest_target);
-    } else {
-        imports.clear();
-    }
-    match imports.as_slice() {
+    let Some(imports) = index.matching_imports(path, meter)? else {
+        return Ok(None);
+    };
+    match imports {
         [] => Ok(None),
         [import] => {
             let suffix = dotted_path_suffix(path, &import.target)
@@ -191,11 +311,12 @@ fn resolve_emitted_definition_kind_in_schema(
             resolving.push(path.to_owned());
             applied_targets.push(import.target.clone());
             let resolved = resolve_emitted_definition_kind_in_schema(
-                modules,
+                index,
                 &rewritten,
                 cfg,
                 resolving,
                 applied_targets,
+                meter,
             );
             applied_targets.pop();
             resolving.pop();
@@ -212,14 +333,39 @@ fn resolve_emitted_definition_kind_in_schema(
     }
 }
 
-/// Share the validator's import-chain semantics with capture repair.
-pub(crate) fn resolves_schema_path(
-    modules: &[crate::schema::ModuleIr],
-    path: &str,
-    cfg: &crate::Config,
-) -> Result<bool> {
-    resolve_emitted_definition_kind_in_schema(modules, path, cfg, &mut Vec::new(), &mut Vec::new())
+/// Reusable schema-wide import resolver for validation and capture repair.
+pub(crate) struct SchemaPathResolver<'schema, 'budget> {
+    index: SchemaResolutionIndex<'schema>,
+    cfg: &'budget crate::Config,
+    meter: ValidationMeter<'budget>,
+}
+
+impl<'schema, 'budget> SchemaPathResolver<'schema, 'budget> {
+    pub(crate) fn new(
+        modules: &'schema [crate::schema::ModuleIr],
+        cfg: &'budget crate::Config,
+        budget: &'budget crate::resource::BudgetTracker,
+    ) -> Result<Self> {
+        let mut meter = ValidationMeter {
+            budget,
+            nodes: 0,
+            steps: 0,
+        };
+        let index = SchemaResolutionIndex::build(modules, cfg, &mut meter)?;
+        Ok(Self { index, cfg, meter })
+    }
+
+    pub(crate) fn resolves(&mut self, path: &str) -> Result<bool> {
+        resolve_emitted_definition_kind_in_schema(
+            &self.index,
+            path,
+            self.cfg,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut self.meter,
+        )
         .map(|kind| kind.is_some())
+    }
 }
 
 /// Check fields that capture repair may remove before whole-schema validation.
@@ -278,12 +424,33 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     options: &crate::GenerationOptions,
     enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
 ) -> Result<ValidatedSchema<'a>> {
+    let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+    validate_schema_with_enum_values_and_budget(schema, cfg, options, enum_values, &budget)
+}
+
+/// Validate an external schema while charging validation work to the generation budget.
+pub(crate) fn validate_schema_with_enum_values_and_budget<'a>(
+    schema: &'a SchemaIr,
+    cfg: &crate::Config,
+    options: &crate::GenerationOptions,
+    enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    budget: &crate::resource::BudgetTracker,
+) -> Result<ValidatedSchema<'a>> {
+    let mut meter = ValidationMeter {
+        budget,
+        nodes: 0,
+        steps: 0,
+    };
     let nested = if options.nested_classes() {
-        crate::nested_metadata::derive_owner_map(schema).map_err(|error| {
+        // Owner derivation is bounded by the fixed nested-metadata ceilings, so one
+        // checkpoint after it is enough.
+        let nested = crate::nested_metadata::derive_owner_map(schema).map_err(|error| {
             PyBindgenError::CodegenError(format!(
                 "external IR nested class ownership is invalid: {error}"
             ))
-        })?
+        })?;
+        meter.checkpoint()?;
+        nested
     } else {
         crate::nested_metadata::NestedOwnerValidation {
             owners: crate::nested_metadata::NestedOwners::new(),
@@ -298,6 +465,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         .map(|module| (module, 0))
         .collect::<Vec<_>>();
     while let Some((module, depth)) = pending.pop() {
+        meter.step()?;
         if depth > MAX_SUBMODULE_DEPTH {
             return Err(PyBindgenError::CodegenError(format!(
                 "external IR submodule nesting exceeds the supported depth ({MAX_SUBMODULE_DEPTH})"
@@ -305,6 +473,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         }
         pending.extend(module.submodules.iter().map(|child| (child, depth + 1)));
     }
+    let resolution_index = SchemaResolutionIndex::build(&schema.modules, cfg, &mut meter)?;
     let mut module_paths = rustc_hash::FxHashSet::default();
     let mut definition_paths = rustc_hash::FxHashMap::default();
     let mut class_paths = rustc_hash::FxHashSet::default();
@@ -313,7 +482,8 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
     validate_modules(
         &schema.modules,
-        &schema.modules,
+        &resolution_index,
+        &mut meter,
         &schema_annotations,
         None,
         cfg,
@@ -353,6 +523,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         _ => true,
     };
     for canonical_module_path in &emitted_canonical_module_paths {
+        meter.step()?;
         if let Some(kind) = definition_paths
             .get(canonical_module_path)
             .filter(|kind| **kind != "module")
@@ -365,7 +536,8 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     }
     validate_canonical_module_import_collisions(
         &schema.modules,
-        &schema.modules,
+        &resolution_index,
+        &mut meter,
         cfg,
         &emitted_canonical_module_paths,
         true,
@@ -374,7 +546,8 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     if cfg.generate_preludes {
         validate_prelude_targets(
             &schema.modules,
-            &schema.modules,
+            &resolution_index,
+            &mut meter,
             cfg,
             &canonical_module_paths,
             true,
@@ -383,7 +556,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     }
 
     let mut root_type_symbols = crate::syntax::naming::SymbolTable::new("type");
-    if schema_requires_root_support(&schema.modules, &schema_annotations, cfg) {
+    if schema_requires_root_support(&schema.modules, &schema_annotations, cfg, &mut meter)? {
         for generated_name in [
             crate::syntax::class::ROOT_TRAIT_NAME,
             crate::syntax::class::PY_TYPE_MARKER_NAME,
@@ -399,7 +572,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         // and the conditional `generate_collection_wrapper` emission. Reserving it for
         // every class-bearing schema would falsely reject a class-only IR that defines a
         // user type literally named `PyCollection`.
-        if schema_mentions_collection(&schema.modules, &schema_annotations, cfg) {
+        if schema_mentions_collection(&schema.modules, &schema_annotations, cfg, &mut meter)? {
             register_rust_type_symbol(
                 &mut root_type_symbols,
                 crate::syntax::class::COLLECTION_WRAPPER_NAME,
@@ -409,6 +582,7 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
     }
     let mut root_modules = rustc_hash::FxHashSet::default();
     for module in &schema.modules {
+        meter.step()?;
         let root = module
             .name
             .split_once('.')
@@ -428,8 +602,8 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
         })?;
         register_rust_type_symbol(&mut root_type_symbols, &rust_ident.to_string(), root)?;
     }
-    validate_class_bases(&schema.modules, &class_paths)?;
-    validate_inheritance(&schema.modules)?;
+    validate_class_bases(&schema.modules, &class_paths, &mut meter)?;
+    validate_inheritance(&schema.modules, &mut meter)?;
     Ok(ValidatedSchema {
         schema,
         nested_owners: nested.owners,
@@ -438,28 +612,32 @@ pub(crate) fn validate_schema_with_enum_values<'a>(
 
 fn validate_canonical_module_import_collisions(
     modules: &[crate::schema::ModuleIr],
-    all_modules: &[crate::schema::ModuleIr],
+    index: &SchemaResolutionIndex<'_>,
+    meter: &mut ValidationMeter<'_>,
     cfg: &crate::Config,
     canonical_module_paths: &rustc_hash::FxHashSet<String>,
     parent_emitted: bool,
     top_level: bool,
 ) -> Result<()> {
     for module in modules {
+        meter.step()?;
         let emitted =
             parent_emitted && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
         if !emitted {
             continue;
         }
         if cfg.generate_imports {
+            meter.advance(module.imports.len())?;
             for import in module.imports.iter().filter(|import| {
                 import.origin != import.target && canonical_module_paths.contains(&import.target)
             }) {
                 if resolve_emitted_definition_kind_in_schema(
-                    all_modules,
+                    index,
                     &import.origin,
                     cfg,
                     &mut Vec::new(),
                     &mut Vec::new(),
+                    meter,
                 )?
                 .is_some()
                 {
@@ -472,7 +650,8 @@ fn validate_canonical_module_import_collisions(
         }
         validate_canonical_module_import_collisions(
             &module.submodules,
-            all_modules,
+            index,
+            meter,
             cfg,
             canonical_module_paths,
             emitted && cfg.traverse_submodules,
@@ -522,43 +701,70 @@ fn scan_root_support(
     parent_emitted: bool,
     top_level: bool,
     count_classes: bool,
-) -> bool {
-    modules.iter().any(|module| {
+    meter: &mut ValidationMeter<'_>,
+) -> Result<bool> {
+    for module in modules {
+        meter.step()?;
         let emits_namespace = !top_level || !module.name.contains('.') || cfg.traverse_submodules;
         let emitted = parent_emitted && emits_namespace;
-        let local_annotation_types = crate::syntax::IrAnnotationTypes::new(
-            crate::syntax::Module::ir_annotation_types(module, schema_annotations),
-        );
-        (emitted
-            && ((count_classes && cfg.generate_classes && !module.classes.is_empty())
-                || (cfg.generate_functions
-                    && module.functions.iter().any(|function| {
-                        function_mentions_collection(function, &local_annotation_types)
-                    }))
-                || (cfg.generate_properties
-                    && module.properties.iter().any(|property| {
-                        property_mentions_collection(property, &local_annotation_types)
-                    }))
-                || (cfg.generate_classes
-                    && module.classes.iter().any(|class| {
-                        (cfg.generate_functions
-                            && class.methods.iter().any(|function| {
-                                function_mentions_collection(function, &local_annotation_types)
-                            }))
-                            || (cfg.generate_properties
-                                && class.properties.iter().any(|property| {
-                                    property_mentions_collection(property, &local_annotation_types)
-                                }))
-                    }))))
-            || scan_root_support(
-                &module.submodules,
-                schema_annotations,
-                cfg,
-                emitted && cfg.traverse_submodules,
-                false,
-                count_classes,
-            )
-    })
+        if emitted {
+            if count_classes && cfg.generate_classes && !module.classes.is_empty() {
+                return Ok(true);
+            }
+            let local_annotation_types = crate::syntax::IrAnnotationTypes::new(
+                crate::syntax::Module::ir_annotation_types(module, schema_annotations),
+            );
+            if cfg.generate_functions {
+                for function in &module.functions {
+                    meter.advance(1usize.saturating_add(function.params.len()))?;
+                    if function_mentions_collection(function, &local_annotation_types) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if cfg.generate_properties {
+                for property in &module.properties {
+                    meter.step()?;
+                    if property_mentions_collection(property, &local_annotation_types) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if cfg.generate_classes {
+                for class in &module.classes {
+                    meter.step()?;
+                    if cfg.generate_functions {
+                        for function in &class.methods {
+                            meter.advance(1usize.saturating_add(function.params.len()))?;
+                            if function_mentions_collection(function, &local_annotation_types) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    if cfg.generate_properties {
+                        for property in &class.properties {
+                            meter.step()?;
+                            if property_mentions_collection(property, &local_annotation_types) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if scan_root_support(
+            &module.submodules,
+            schema_annotations,
+            cfg,
+            emitted && cfg.traverse_submodules,
+            false,
+            count_classes,
+            meter,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the crate needs the root trait + type marker: any emitted class or any used
@@ -567,8 +773,9 @@ fn schema_requires_root_support(
     modules: &[crate::schema::ModuleIr],
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     cfg: &crate::Config,
-) -> bool {
-    scan_root_support(modules, schema_annotations, cfg, true, true, true)
+    meter: &mut ValidationMeter<'_>,
+) -> Result<bool> {
+    scan_root_support(modules, schema_annotations, cfg, true, true, true, meter)
 }
 
 /// Whether the crate actually uses a collection type (so the `PyCollection` wrapper is
@@ -577,14 +784,16 @@ fn schema_mentions_collection(
     modules: &[crate::schema::ModuleIr],
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     cfg: &crate::Config,
-) -> bool {
-    scan_root_support(modules, schema_annotations, cfg, true, true, false)
+    meter: &mut ValidationMeter<'_>,
+) -> Result<bool> {
+    scan_root_support(modules, schema_annotations, cfg, true, true, false, meter)
 }
 
 #[expect(clippy::too_many_arguments)]
 fn validate_modules(
     modules: &[crate::schema::ModuleIr],
-    all_modules: &[crate::schema::ModuleIr],
+    index: &SchemaResolutionIndex<'_>,
+    meter: &mut ValidationMeter<'_>,
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     parent_module: Option<&str>,
     cfg: &crate::Config,
@@ -606,6 +815,7 @@ fn validate_modules(
         )));
     }
     for module in modules {
+        meter.step()?;
         // Flat dotted top-level IR is canonicalized under a synthetic root before
         // generation. With traversal disabled, that authored child is structural
         // input only and contributes no Rust namespace.
@@ -614,6 +824,7 @@ fn validate_modules(
         let mut rust_type_symbols = crate::syntax::naming::SymbolTable::new("type");
         let mut rust_value_symbols = crate::syntax::naming::SymbolTable::new("value");
         validate_dotted_path("module", &module.name)?;
+        meter.advance(module.prelude.len())?;
         validate_prelude(&module.name, &module.prelude)?;
         if let Some(parent_module) = parent_module {
             validate_owner("module", &module.name, "module", parent_module)?;
@@ -629,6 +840,7 @@ fn validate_modules(
             crate::syntax::Module::ir_annotation_types(module, schema_annotations),
         );
         for class in &module.classes {
+            meter.step()?;
             let mut rust_value_symbols = crate::syntax::naming::SymbolTable::new("value");
             validate_dotted_path("class", &class.name)?;
             if nested_owners.contains_key(&class.name) {
@@ -675,6 +887,7 @@ fn validate_modules(
                 )?;
             }
             for method in &class.methods {
+                meter.step()?;
                 if !matches!(method.kind, crate::schema::FunctionKindIr::Method { .. }) {
                     return Err(PyBindgenError::CodegenError(format!(
                         "external IR class member '{}' must use FunctionKindIr::Method",
@@ -682,6 +895,7 @@ fn validate_modules(
                     )));
                 }
                 let method_path = owned_member_path("method", &method.name, &class.name)?;
+                meter.advance(method.params.len())?;
                 validate_function_annotations(
                     &method_path,
                     &method.params,
@@ -721,6 +935,7 @@ fn validate_modules(
                 }
             }
             for property in &class.properties {
+                meter.step()?;
                 let property_path = owned_member_path("property", &property.name, &class.name)?;
                 validate_property_annotations(
                     &property_path,
@@ -749,6 +964,7 @@ fn validate_modules(
             }
         }
         for py_enum in &module.enums {
+            meter.step()?;
             validate_dotted_path("enum", &py_enum.name)?;
             validate_owner("enum", &py_enum.name, "module", &module.name)?;
             if cfg.generate_enums
@@ -807,6 +1023,7 @@ fn validate_modules(
             }
         }
         for function in &module.functions {
+            meter.step()?;
             if matches!(function.kind, crate::schema::FunctionKindIr::Method { .. }) {
                 return Err(PyBindgenError::CodegenError(format!(
                     "external IR module function '{}' cannot use FunctionKindIr::Method",
@@ -815,6 +1032,7 @@ fn validate_modules(
             }
             validate_dotted_path("function", &function.name)?;
             validate_owner("function", &function.name, "module", &module.name)?;
+            meter.advance(function.params.len())?;
             validate_function_annotations(
                 &function.name,
                 &function.params,
@@ -847,6 +1065,7 @@ fn validate_modules(
             }
         }
         for property in &module.properties {
+            meter.step()?;
             validate_dotted_path("property", &property.name)?;
             validate_owner("property", &property.name, "module", &module.name)?;
             validate_property_annotations(
@@ -872,6 +1091,7 @@ fn validate_modules(
             }
         }
         for type_var in &module.type_vars {
+            meter.step()?;
             validate_dotted_path("type variable", type_var)?;
             validate_owner("type variable", type_var, "module", &module.name)?;
             register_definition(definition_paths, type_var, "type variable")?;
@@ -898,6 +1118,7 @@ fn validate_modules(
             }
         }
         for import in &module.imports {
+            meter.step()?;
             validate_dotted_path("import origin", &import.origin)?;
             validate_dotted_path("import target", &import.target)?;
             validate_owner("import target", &import.target, "module", &module.name)?;
@@ -907,11 +1128,12 @@ fn validate_modules(
             );
             if namespace_emitted && cfg.generate_imports && parsed.is_nonidentity() {
                 if let Some(kind) = resolve_emitted_definition_kind_in_schema(
-                    all_modules,
+                    index,
                     &import.origin,
                     cfg,
                     &mut Vec::new(),
                     &mut Vec::new(),
+                    meter,
                 )? {
                     let alias = crate::syntax::naming::rust_ident(
                         parsed.target.name(),
@@ -974,7 +1196,8 @@ fn validate_modules(
         }
         validate_modules(
             &module.submodules,
-            all_modules,
+            index,
+            meter,
             schema_annotations,
             Some(&module.name),
             cfg,
@@ -1010,7 +1233,8 @@ fn validate_prelude(module: &str, prelude: &[String]) -> Result<()> {
 
 fn validate_prelude_targets(
     modules: &[crate::schema::ModuleIr],
-    all_modules: &[crate::schema::ModuleIr],
+    index: &SchemaResolutionIndex<'_>,
+    meter: &mut ValidationMeter<'_>,
     cfg: &crate::Config,
     canonical_module_paths: &rustc_hash::FxHashSet<String>,
     parent_emitted: bool,
@@ -1019,12 +1243,23 @@ fn validate_prelude_targets(
     use crate::schema::FunctionKindIr;
 
     for module in modules {
+        meter.step()?;
         let emitted =
             parent_emitted && (!top_level || !module.name.contains('.') || cfg.traverse_submodules);
         if !emitted {
             continue;
         }
         for name in &module.prelude {
+            // Each name scans every declaration and import of its module.
+            meter.advance(
+                1usize
+                    .saturating_add(module.classes.len())
+                    .saturating_add(module.enums.len())
+                    .saturating_add(module.functions.len())
+                    .saturating_add(module.properties.len())
+                    .saturating_add(module.type_vars.len())
+                    .saturating_add(module.imports.len()),
+            )?;
             let direct_child = format!("{}.{name}", module.name);
             let has_module = canonical_module_paths.contains(&direct_child);
             let has_class = module.classes.iter().any(|item| {
@@ -1090,11 +1325,12 @@ fn validate_prelude_targets(
                         module.name
                     )));
                 } else if resolve_emitted_definition_kind_in_schema(
-                    all_modules,
+                    index,
                     &direct_child,
                     cfg,
                     &mut Vec::new(),
                     &mut Vec::new(),
+                    meter,
                 )?
                 .is_none()
                 {
@@ -1140,7 +1376,8 @@ fn validate_prelude_targets(
         }
         validate_prelude_targets(
             &module.submodules,
-            all_modules,
+            index,
+            meter,
             cfg,
             canonical_module_paths,
             emitted && cfg.traverse_submodules,
@@ -1481,9 +1718,11 @@ fn register_rust_value_symbol(
 fn validate_class_bases(
     modules: &[crate::schema::ModuleIr],
     class_paths: &rustc_hash::FxHashSet<String>,
+    meter: &mut ValidationMeter<'_>,
 ) -> Result<()> {
     for module in modules {
         for class in &module.classes {
+            meter.advance(1usize.saturating_add(class.base_classes.len()))?;
             let mut direct_bases = rustc_hash::FxHashSet::default();
             for base in &class.base_classes {
                 validate_dotted_path("class base", base)?;
@@ -1501,7 +1740,7 @@ fn validate_class_bases(
                 }
             }
         }
-        validate_class_bases(&module.submodules, class_paths)?;
+        validate_class_bases(&module.submodules, class_paths, meter)?;
     }
     Ok(())
 }
@@ -1512,21 +1751,28 @@ enum VisitState {
     Complete,
 }
 
-fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
+fn validate_inheritance(
+    modules: &[crate::schema::ModuleIr],
+    meter: &mut ValidationMeter<'_>,
+) -> Result<()> {
     fn collect(
         modules: &[crate::schema::ModuleIr],
         graph: &mut rustc_hash::FxHashMap<String, Vec<String>>,
-    ) {
+        meter: &mut ValidationMeter<'_>,
+    ) -> Result<()> {
         for module in modules {
             for class in &module.classes {
+                meter.step()?;
                 graph.insert(class.name.clone(), class.base_classes.clone());
             }
-            collect(&module.submodules, graph);
+            collect(&module.submodules, graph, meter)?;
         }
+        Ok(())
     }
 
+    let budget = meter.budget;
     let mut graph = rustc_hash::FxHashMap::default();
-    collect(modules, &mut graph);
+    collect(modules, &mut graph, meter)?;
     let mut states = rustc_hash::FxHashMap::default();
     let mut postorder = Vec::with_capacity(graph.len());
 
@@ -1539,6 +1785,7 @@ fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
     // node, identical on every platform.
     let mut roots = graph.keys().cloned().collect::<Vec<_>>();
     roots.sort();
+    meter.checkpoint()?;
     for class in &roots {
         if states.get(class) == Some(&VisitState::Complete) {
             continue;
@@ -1546,6 +1793,7 @@ fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
         states.insert(class.clone(), VisitState::Visiting);
         let mut stack = vec![(class.clone(), 0_usize)];
         while let Some((node, next_base)) = stack.last_mut() {
+            meter.step()?;
             let bases = graph.get(node).map(Vec::as_slice).unwrap_or_default();
             if let Some(base) = bases.get(*next_base) {
                 *next_base += 1;
@@ -1587,52 +1835,75 @@ fn validate_inheritance(modules: &[crate::schema::ModuleIr]) -> Result<()> {
     // Validate Python's C3 merge while base linearizations are available in
     // dependency-first postorder. Acyclic multiple inheritance can still be invalid
     // (for example A(X,Y), B(Y,X), C(A,B)); CPython rejects such a class definition.
-    let mut linearizations: rustc_hash::FxHashMap<String, Vec<String>> =
-        rustc_hash::FxHashMap::default();
-    for class in postorder {
-        let bases = graph.get(&class).cloned().unwrap_or_default();
-        let mut sequences = bases
-            .iter()
-            .map(|base| {
-                linearizations
-                    .get(base)
-                    .cloned()
-                    .expect("postorder places bases before derived classes")
+    let direct_bases = graph
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let node_limit = budget
+        .limit_for(crate::ResourceKind::ModelNodes)
+        .unwrap_or(usize::MAX as u128);
+    let limit = usize::try_from(node_limit).unwrap_or(usize::MAX);
+    let mut interruption = None;
+    let mut checkpoint = || {
+        let checked = budget
+            .checkpoint_wall(crate::ResourcePhase::Validation)
+            .and_then(|()| budget.checkpoint_peak_rss_delta(crate::ResourcePhase::Validation));
+        match checked {
+            Ok(()) => true,
+            Err(error) => {
+                interruption = Some(error);
+                false
+            }
+        }
+    };
+    let linearizations = crate::hierarchy::c3_linearizations_with_checkpoint(
+        &direct_bases,
+        Some(crate::hierarchy::C3Limits {
+            max_work: limit,
+            max_retained_bytes: limit.saturating_mul(256),
+        }),
+        &mut checkpoint,
+    )
+    .map_err(|error| match error {
+        crate::hierarchy::C3Error::Interrupted => interruption.take().unwrap_or_else(|| {
+            PyBindgenError::CodegenError(
+                "external IR C3 validation stopped without a checkpoint error".to_owned(),
+            )
+        }),
+        crate::hierarchy::C3Error::WorkLimitExceeded { .. }
+        | crate::hierarchy::C3Error::RetainedBytesLimitExceeded { .. } => {
+            PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
+                kind: crate::ResourceKind::ModelNodes,
+                phase: crate::ResourcePhase::Validation,
+                observed: node_limit.saturating_add(1),
+                limit: node_limit,
             })
-            .collect::<Vec<_>>();
-        if !bases.is_empty() {
-            sequences.push(bases);
         }
-
-        let mut linearization = vec![class.clone()];
-        loop {
-            sequences.retain(|sequence| !sequence.is_empty());
-            if sequences.is_empty() {
-                break;
-            }
-            let candidate = sequences
-                .iter()
-                .map(|sequence| &sequence[0])
-                .find(|candidate| {
-                    !sequences
-                        .iter()
-                        .any(|sequence| sequence[1..].contains(candidate))
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    PyBindgenError::CodegenError(format!(
-                        "external IR class hierarchy for '{class}' has no consistent Python C3 method resolution order"
-                    ))
-                })?;
-            for sequence in &mut sequences {
-                if sequence.first() == Some(&candidate) {
-                    sequence.remove(0);
-                }
-            }
-            linearization.push(candidate);
-        }
-        linearizations.insert(class, linearization);
-    }
+        crate::hierarchy::C3Error::Inconsistent { class } => PyBindgenError::CodegenError(
+            format!(
+                "external IR class hierarchy for '{class}' has no consistent Python C3 method resolution order"
+            ),
+        ),
+        crate::hierarchy::C3Error::Cycle { class, base } => PyBindgenError::CodegenError(
+            format!("external IR inheritance cycle: {class} -> {base}"),
+        ),
+        crate::hierarchy::C3Error::DuplicateBase { class, base } => PyBindgenError::CodegenError(
+            format!("external IR class '{class}' repeats base class '{base}'"),
+        ),
+        crate::hierarchy::C3Error::MissingBase { class, base } => PyBindgenError::CodegenError(
+            format!("external IR class '{class}' refers to missing base class '{base}'"),
+        ),
+    })?;
+    let model_nodes = linearizations
+        .values()
+        .try_fold(0_usize, |total, mro| total.checked_add(mro.len()))
+        .ok_or_else(|| {
+            PyBindgenError::CodegenError("external IR C3 model node count overflow".to_owned())
+        })?;
+    budget.check_whole_resource(
+        crate::ResourceKind::ModelNodes,
+        crate::ResourcePhase::Validation,
+        model_nodes as u128,
+    )?;
     Ok(())
 }
 
@@ -1670,4 +1941,199 @@ fn validate_dotted_path(kind: &str, path: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zero_wall_tracker() -> crate::resource::BudgetTracker {
+        crate::resource::BudgetTracker::new(crate::GenerationBudget {
+            max_wall_time: std::time::Duration::ZERO,
+            ..crate::GenerationBudget::default()
+        })
+    }
+
+    fn module(classes: Vec<crate::schema::ClassIr>) -> crate::schema::ModuleIr {
+        crate::schema::ModuleIr {
+            name: "budgeted".to_owned(),
+            docstring: None,
+            is_package: false,
+            classes,
+            enums: vec![],
+            functions: vec![],
+            properties: vec![],
+            submodules: vec![],
+            prelude: vec![],
+            imports: vec![],
+            type_vars: vec![],
+        }
+    }
+
+    fn assert_validation_wall_time(error: PyBindgenError) {
+        let PyBindgenError::ResourceLimitExceeded(error) = error else {
+            panic!("expected a typed wall-time limit, got {error}");
+        };
+        assert_eq!(error.kind, crate::ResourceKind::WallTime);
+        assert_eq!(error.phase, crate::ResourcePhase::Validation);
+    }
+
+    #[test]
+    fn traversal_steps_check_wall_time_every_256_steps() {
+        let tracker = zero_wall_tracker();
+        let mut meter = ValidationMeter {
+            budget: &tracker,
+            nodes: 0,
+            steps: 0,
+        };
+        for _ in 0..255 {
+            meter.step().unwrap();
+        }
+        assert_validation_wall_time(meter.step().expect_err("step 256 must check wall time"));
+    }
+
+    #[test]
+    fn batched_traversal_counts_check_on_each_crossed_multiple() {
+        let tracker = zero_wall_tracker();
+        let mut meter = ValidationMeter {
+            budget: &tracker,
+            nodes: 0,
+            steps: 0,
+        };
+        meter.advance(255).unwrap();
+        meter.advance(0).unwrap();
+        assert_eq!(meter.steps, 255);
+        assert_validation_wall_time(
+            meter
+                .advance(300)
+                .expect_err("a batch crossing 256 must check wall time"),
+        );
+        assert_eq!(meter.steps, 555);
+    }
+
+    #[test]
+    fn prelude_target_scans_are_counted_per_declaration() {
+        // 16 prelude names each scan 16 classes: 272 counted units from this pass alone,
+        // while every other validation pass stays below 256.
+        let classes = (0..16)
+            .map(|index| crate::schema::ClassIr {
+                name: format!("budgeted.Class{index}"),
+                base_classes: vec![],
+                docstring: None,
+                methods: vec![],
+                properties: vec![],
+            })
+            .collect();
+        let mut input = module(classes);
+        input.prelude = (0..16).map(|index| format!("Class{index}")).collect();
+        let schema = SchemaIr {
+            modules: vec![input],
+        };
+        let tracker = zero_wall_tracker();
+        let error = validate_schema_with_enum_values_and_budget(
+            &schema,
+            &crate::Config::default(),
+            &crate::GenerationOptions::new(),
+            &std::collections::BTreeMap::new(),
+            &tracker,
+        )
+        .err()
+        .expect("prelude scans must reach a checkpoint");
+        assert_validation_wall_time(error);
+    }
+
+    #[test]
+    fn root_support_scan_counts_visited_declarations() {
+        let mut input = module(vec![]);
+        input.functions = (0..300)
+            .map(|index| crate::schema::FunctionIr {
+                name: format!("budgeted.function{index}"),
+                kind: crate::schema::FunctionKindIr::Function,
+                params: vec![],
+                return_type: "None".to_owned(),
+                docstring: None,
+            })
+            .collect();
+        let modules = vec![input];
+        let annotations = crate::syntax::IrSchemaAnnotations::new(&modules);
+        let tracker = zero_wall_tracker();
+        let mut meter = ValidationMeter {
+            budget: &tracker,
+            nodes: 0,
+            steps: 0,
+        };
+        assert_validation_wall_time(
+            schema_mentions_collection(
+                &modules,
+                &annotations,
+                &crate::Config::default(),
+                &mut meter,
+            )
+            .expect_err("scanning 300 functions must reach a checkpoint"),
+        );
+    }
+
+    #[test]
+    fn single_inheritance_validation_checks_wall_time_without_c3() {
+        let classes = (0..300)
+            .map(|index| crate::schema::ClassIr {
+                name: format!("budgeted.Class{index}"),
+                base_classes: (index > 0)
+                    .then(|| format!("budgeted.Class{}", index - 1))
+                    .into_iter()
+                    .collect(),
+                docstring: None,
+                methods: vec![],
+                properties: vec![],
+            })
+            .collect::<Vec<_>>();
+        let modules = vec![module(classes)];
+        let tracker = zero_wall_tracker();
+        let mut meter = ValidationMeter {
+            budget: &tracker,
+            nodes: 0,
+            steps: 0,
+        };
+        assert_validation_wall_time(
+            validate_inheritance(&modules, &mut meter)
+                .expect_err("a long single-inheritance walk must reach a checkpoint"),
+        );
+    }
+
+    #[test]
+    fn member_validation_checks_wall_time_without_charging_model_nodes() {
+        // Methods are not indexed as definitions, so only the member traversal steps can
+        // reach a checkpoint here.
+        let owner = crate::schema::ClassIr {
+            name: "budgeted.Owner".to_owned(),
+            base_classes: vec![],
+            docstring: None,
+            methods: (0..300)
+                .map(|index| crate::schema::FunctionIr {
+                    name: format!("budgeted.Owner.method{index}"),
+                    kind: crate::schema::FunctionKindIr::Method {
+                        method_type: crate::schema::MethodKindIr::Static,
+                    },
+                    params: vec![],
+                    return_type: "None".to_owned(),
+                    docstring: None,
+                })
+                .collect(),
+            properties: vec![],
+        };
+        let schema = SchemaIr {
+            modules: vec![module(vec![owner])],
+        };
+        let tracker = zero_wall_tracker();
+        let error = validate_schema_with_enum_values_and_budget(
+            &schema,
+            &crate::Config::default(),
+            &crate::GenerationOptions::new(),
+            &std::collections::BTreeMap::new(),
+            &tracker,
+        )
+        .err()
+        .expect("visiting 300 methods must reach a checkpoint");
+        assert_validation_wall_time(error);
+    }
 }

@@ -237,7 +237,6 @@ fn project_overloads(
             }
             let mut rust_locations = Vec::new();
             for location in &signature.rust_locations {
-                meter.add()?;
                 rust_locations.push(AnalyzedOverloadLocation {
                     bound_symbol: location.bound_symbol.clone(),
                     rust_module: location.rust_module.clone(),
@@ -247,6 +246,9 @@ fn project_overloads(
             }
             rust_locations.sort();
             rust_locations.dedup();
+            for _ in &rust_locations {
+                meter.add()?;
+            }
             signatures.push(AnalyzedOverloadSignature {
                 ordinal: signature.ordinal,
                 parameters,
@@ -952,6 +954,38 @@ mod overload_tests {
             project_overloads(Some(&[]), &mut meter).unwrap().unwrap(),
             Vec::<AnalyzedOverloadGroup>::new()
         );
+    }
+
+    #[test]
+    fn overload_projection_meters_unique_locations_only() {
+        let groups = [OverloadAnalysisGroup {
+            symbol: "pkg.call".to_owned(),
+            symbol_kind: SymbolKind::Function,
+            signatures: vec![OverloadAnalysisSignature {
+                ordinal: 1,
+                parameters: Vec::new(),
+                return_annotation: None,
+                rust_locations: vec![
+                    location("pkg.call", "call_overload_1"),
+                    location("pkg.call", "call_overload_1"),
+                ],
+            }],
+        }];
+        let budget = BudgetTracker::new(GenerationBudget {
+            max_model_nodes: 3,
+            ..GenerationBudget::default()
+        });
+        let mut meter = Meter {
+            budget: &budget,
+            nodes: 0,
+        };
+
+        let projected = project_overloads(Some(&groups), &mut meter)
+            .unwrap()
+            .unwrap();
+        let signature = &projected[0].signatures()[0];
+        assert_eq!(signature.rust_locations().len(), 1);
+        assert_eq!(meter.nodes, 3);
     }
 
     #[test]

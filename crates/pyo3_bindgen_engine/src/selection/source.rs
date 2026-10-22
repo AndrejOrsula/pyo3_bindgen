@@ -500,6 +500,7 @@ impl SourceInventory {
             .map_err(SourceProjectionError::Resource)?;
         let direct_members = direct_class_members_metered(&self.declarations, meter)
             .map_err(SourceProjectionError::Resource)?;
+        let mut inherited_by_scope = BTreeMap::<Path, Vec<Path>>::new();
         for (class_path, class) in &model.classes {
             if states.get(class_path) != Some(&Availability::Enabled) {
                 continue;
@@ -590,6 +591,11 @@ impl SourceInventory {
                 inherited.unsupported_reason = source_declaration.unsupported_reason;
                 inherited.add_edge(EdgeKind::Owner, class_path.clone());
                 inherited.add_edge(EdgeKind::InheritedMember, source_path);
+                meter.charge(1).map_err(SourceProjectionError::Resource)?;
+                inherited_by_scope
+                    .entry(class_path.clone())
+                    .or_default()
+                    .push(lookup_path.clone());
                 declarations.insert(lookup_path, inherited);
             }
             if let Some(class_declaration) = declarations.get_mut(class_path) {
@@ -600,27 +606,11 @@ impl SourceInventory {
                     class_declaration.add_edge(EdgeKind::Ancestor, base.clone());
                 }
             }
-            let lookup_count = declarations
-                .values()
-                .filter(|declaration| {
-                    declaration.scope == *class_path && declaration.inherited_from.is_some()
-                })
-                .count();
-            meter
-                .charge(lookup_count)
-                .map_err(SourceProjectionError::Resource)?;
-            let lookup_paths = declarations
-                .values()
-                .filter(|declaration| {
-                    declaration.scope == *class_path && declaration.inherited_from.is_some()
-                })
-                .map(|declaration| declaration.path.clone())
-                .collect::<Vec<_>>();
+            meter.visit().map_err(SourceProjectionError::Resource)?;
+            let lookup_paths = inherited_by_scope.remove(class_path).unwrap_or_default();
             if let Some(class_declaration) = declarations.get_mut(class_path) {
-                meter
-                    .charge(lookup_paths.len())
-                    .map_err(SourceProjectionError::Resource)?;
                 for path in lookup_paths {
+                    meter.visit().map_err(SourceProjectionError::Resource)?;
                     class_declaration.add_edge(EdgeKind::ScopeMember, path);
                 }
             }
@@ -632,6 +622,11 @@ impl SourceInventory {
         meter
             .charge(self.aliases.len())
             .map_err(SourceProjectionError::Resource)?;
+        meter.charge(1).map_err(SourceProjectionError::Resource)?;
+        let lookup_cfg = Config {
+            traverse_submodules: true,
+            ..cfg.clone()
+        };
         let aliases = self
             .aliases
             .iter()
@@ -643,6 +638,7 @@ impl SourceInventory {
                 &path,
                 modules,
                 cfg,
+                &lookup_cfg,
                 &import_mode,
                 false,
                 self.live.as_ref(),
@@ -656,6 +652,7 @@ impl SourceInventory {
                 alias,
                 modules,
                 cfg,
+                &lookup_cfg,
                 &import_mode,
                 meter,
             )
@@ -729,6 +726,11 @@ impl SourceProjection<'_> {
         charge_declarations_shape(&self.inventory.declarations, meter)
             .map_err(SourceSelectionError::Resource)?;
         let mut declarations = self.inventory.declarations.clone();
+        meter.charge(1).map_err(SourceSelectionError::Resource)?;
+        let lookup_cfg = Config {
+            traverse_submodules: true,
+            ..self.config.clone()
+        };
         for root in &canonical_roots {
             meter.visit().map_err(SourceSelectionError::Resource)?;
             let path = Path::from_py(root);
@@ -743,6 +745,7 @@ impl SourceProjection<'_> {
                     &path,
                     self.modules,
                     self.config,
+                    &lookup_cfg,
                     &self.import_mode,
                     true,
                     self.inventory.live.as_ref(),
@@ -1093,6 +1096,7 @@ fn project_alias(
     path: &Path,
     modules: &[Module],
     cfg: &Config,
+    lookup_cfg: &Config,
     import_mode: &ImportMode,
     allow_member_root: bool,
     live: Option<&LiveInventory>,
@@ -1152,17 +1156,12 @@ fn project_alias(
     }
     // Discover source addresses even in untraversed modules, then apply the candidate's
     // already-computed availability. This changes no production namespace or lowering.
-    meter.charge(1)?;
-    let lookup_cfg = Config {
-        traverse_submodules: true,
-        ..cfg.clone()
-    };
     let mut steps = Vec::new();
     let mut callback_error = None;
     let resolved = Module::resolve_emitted_rust_path_observed(
         modules,
         path,
-        &lookup_cfg,
+        lookup_cfg,
         import_mode,
         &mut Vec::new(),
         &mut Vec::new(),
@@ -1337,6 +1336,7 @@ fn project_direct_alias_export(
     alias: &AliasSpec,
     modules: &[Module],
     cfg: &Config,
+    lookup_cfg: &Config,
     import_mode: &ImportMode,
     meter: &mut SelectionMeter<'_>,
 ) -> Result<(), SelectionResourceError> {
@@ -1354,16 +1354,11 @@ fn project_direct_alias_export(
             {
                 return Ok(());
             }
-            meter.charge(1)?;
-            let lookup_cfg = Config {
-                traverse_submodules: true,
-                ..cfg.clone()
-            };
             let mut callback_error = None;
             let resolved = Module::resolve_emitted_rust_path_observed(
                 modules,
                 &alias.origin,
-                &lookup_cfg,
+                lookup_cfg,
                 import_mode,
                 &mut Vec::new(),
                 &mut Vec::new(),
@@ -3283,20 +3278,25 @@ mod tests {
         let mut declarations = inventory.declarations;
         let import_mode =
             ImportMode::Static(modules.iter().map(|module| module.name.clone()).collect());
+        let lookup_cfg = Config {
+            traverse_submodules: true,
+            ..cfg.clone()
+        };
         let mut meter = SelectionMeter::unbounded();
         project_direct_alias_export(
             &mut declarations,
             &alias,
             &modules,
             &cfg,
+            &lookup_cfg,
             &import_mode,
             &mut meter,
         )
         .unwrap();
 
-        // One direct lookup (1), two observed rewrites (3 each), canonical target (1), and the
-        // resulting export edge (1). A no-op resolver callback would report only three nodes.
-        assert_eq!(meter.nodes(), 9);
+        // Two observed rewrites (3 each), canonical target (1), and the resulting export edge
+        // (1). A no-op resolver callback would report only three nodes.
+        assert_eq!(meter.nodes(), 8);
         assert!(
             declarations[&Path::from_py("api.Target")]
                 .edges
@@ -3306,7 +3306,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_prefix_lookup_charges_every_entry_for_each_declaration() {
+    fn blocked_prefix_lookup_work_is_bounded_by_path_depth() {
         const BLOCKED_COUNT: usize = 257;
         let mut facts = AnnotationFacts::default();
         facts.enable_selection();
@@ -3318,22 +3318,125 @@ mod tests {
                 false,
             );
         }
+        selection.record_blocked(Path::from_py("requested"), BlockedKind::Unacquired, true);
+        selection.record_blocked(
+            Path::from_py("requested.exact"),
+            BlockedKind::Disabled,
+            false,
+        );
+        selection.record_blocked(
+            Path::from_py("other.closed"),
+            BlockedKind::Unsupported,
+            false,
+        );
         let live = LiveInventory {
             facts: facts.selection().expect("selection sidecar").clone(),
             scopes: BTreeMap::new(),
         };
         let mut meter = SelectionMeter::unbounded();
         assert_eq!(
-            live.blocked_availability(&Path::from_py("requested.item"), &mut meter)
+            live.blocked_availability(&Path::from_py("requested.exact"), &mut meter)
                 .unwrap(),
-            None
+            Some(Availability::Disabled)
         );
+        assert_eq!(meter.nodes(), 1);
         assert_eq!(
-            live.blocked_availability(&Path::from_py("requested.other"), &mut meter)
+            live.blocked_availability(&Path::from_py("requested.child"), &mut meter)
+                .unwrap(),
+            Some(Availability::Unacquired)
+        );
+        assert_eq!(meter.nodes(), 3);
+        assert_eq!(
+            live.blocked_availability(&Path::from_py("other.closed.child"), &mut meter)
                 .unwrap(),
             None
         );
-        assert_eq!(meter.nodes(), BLOCKED_COUNT * 2);
+        assert_eq!(meter.nodes(), 6);
+        assert_eq!(
+            live.blocked_availability(&Path::from_py("other.closed"), &mut meter)
+                .unwrap(),
+            Some(Availability::Unsupported)
+        );
+        assert_eq!(meter.nodes(), 7);
+        assert!(meter.nodes() < BLOCKED_COUNT);
+
+        let tracker = BudgetTracker::new(GenerationBudget {
+            max_model_nodes: 1,
+            ..GenerationBudget::default()
+        });
+        let mut low_budget =
+            SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+        assert!(matches!(
+            live.blocked_availability(&Path::from_py("requested.child"), &mut low_budget),
+            Err(SelectionResourceError::Limit(
+                crate::resource::ResourceLimitExceeded {
+                    kind: crate::resource::ResourceKind::ModelNodes,
+                    observed: 2,
+                    limit: 1,
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn inherited_scope_index_work_is_metered_once() {
+        const CLASS_COUNT: usize = 32;
+        const UNRELATED_COUNT: usize = 32;
+        let cfg = Config::default();
+        let mut schema = fixture();
+        let backend = &mut schema.modules[0];
+        for index in 0..CLASS_COUNT {
+            backend.classes.push(class(
+                &format!("backend.Inherited{index}"),
+                &["backend.Base"],
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        backend.functions.extend((0..UNRELATED_COUNT).map(|index| {
+            function(
+                &format!("backend.unrelated{index}"),
+                FunctionKindIr::Function,
+            )
+        }));
+        let (inventory, modules) = prepared(schema, &cfg);
+        let tracker = BudgetTracker::new(GenerationBudget::default());
+        let mut meter = SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+        let projection = inventory
+            .project_metered(&modules, &cfg, &mut meter)
+            .unwrap();
+        for index in 0..CLASS_COUNT {
+            assert!(
+                projection
+                    .declaration(&format!("backend.Inherited{index}.base"))
+                    .is_some()
+            );
+            assert!(
+                projection
+                    .declaration(&format!("backend.Inherited{index}.base_value"))
+                    .is_some()
+            );
+        }
+        assert_eq!(meter.nodes(), 3801);
+
+        let tracker = BudgetTracker::new(GenerationBudget {
+            max_model_nodes: 3800,
+            ..GenerationBudget::default()
+        });
+        let mut low_budget =
+            SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+        assert!(matches!(
+            inventory.project_metered(&modules, &cfg, &mut low_budget),
+            Err(SourceProjectionError::Resource(
+                SelectionResourceError::Limit(crate::resource::ResourceLimitExceeded {
+                    kind: crate::resource::ResourceKind::ModelNodes,
+                    observed: 3801,
+                    limit: 3800,
+                    ..
+                })
+            ))
+        ));
     }
 
     #[test]

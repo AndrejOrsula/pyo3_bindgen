@@ -293,7 +293,7 @@ impl BudgetTracker {
         )
     }
 
-    fn limit_for(&self, kind: ResourceKind) -> Option<u128> {
+    pub(crate) fn limit_for(&self, kind: ResourceKind) -> Option<u128> {
         match kind {
             ResourceKind::Definitions => Some(self.budget.max_definitions as u128),
             ResourceKind::RecursionDepth => Some(self.budget.max_recursion_depth as u128),

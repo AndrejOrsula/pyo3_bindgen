@@ -332,6 +332,7 @@ impl ExternalIrState {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_observed_fallible_with_metadata<T>(
         self,
         cfg: &Config,
@@ -339,6 +340,28 @@ impl ExternalIrState {
         options: &crate::GenerationOptions,
         async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
         enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+    ) -> Result<(ExternalIrFinish, T)> {
+        self.finish_observed_fallible_with_metadata_and_budget(
+            cfg,
+            retain_ir_selection,
+            options,
+            async_metadata,
+            enum_values,
+            &crate::resource::BudgetTracker::new(crate::GenerationBudget::default()),
+            observe,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn finish_observed_fallible_with_metadata_and_budget<T>(
+        self,
+        cfg: &Config,
+        retain_ir_selection: bool,
+        options: &crate::GenerationOptions,
+        async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
+        enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        budget: &crate::resource::BudgetTracker,
         observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         fn collect_scopes(
@@ -404,11 +427,12 @@ impl ExternalIrState {
             }
         }
 
-        let validated = crate::schema_validation::validate_schema_with_enum_values(
+        let validated = crate::schema_validation::validate_schema_with_enum_values_and_budget(
             &self.schema,
             cfg,
             options,
             enum_values,
+            budget,
         )?;
         let nested_owners = validated.nested_owners().clone();
         let observed = observe(validated.clone())?;

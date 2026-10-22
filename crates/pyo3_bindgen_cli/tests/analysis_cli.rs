@@ -663,10 +663,7 @@ mod unix {
         for (extra, expected) in [
             (vec!["--max-ir-bytes", "0"], "ir_input_too_large"),
             (vec!["--deny-warnings"], "warning_policy"),
-            (
-                vec!["--deny-warnings", "--precision-budget", "0"],
-                "precision_limit_exceeded",
-            ),
+            (vec!["--precision-budget", "0"], "precision_limit_exceeded"),
         ] {
             paired(&mut command(&dir)).args(extra).assert().code(1);
             let report = json(&dir, "report.json");
