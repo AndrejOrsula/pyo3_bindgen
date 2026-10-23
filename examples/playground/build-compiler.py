@@ -212,6 +212,21 @@ def validate_pin_metadata(pins: dict[str, object]) -> None:
             raise RuntimeError(f"{label} has no locked crate identity")
 
 
+def validate_cargo_notice_lock(cargo_notices: list[dict[str, object]], lock_path: Path) -> None:
+    """Require a Cargo notice pin for a locked package name to carry that package's locked version."""
+    lock = lock_path.read_text(encoding="utf-8")
+    locked: dict[str, set[str]] = {}
+    for name, version in re.findall(r'^name = "([^"]+)"\nversion = "([^"]+)"$', lock, re.MULTILINE):
+        locked.setdefault(name, set()).add(version)
+    for item in cargo_notices:
+        name, _, version = str(item["crate"]).rpartition("-")
+        if name in locked and version not in locked[name]:
+            raise RuntimeError(
+                f"Cargo notice {item['crate']} does not match {lock_path.name} "
+                f"({name} {', '.join(sorted(locked[name]))})"
+            )
+
+
 def brotli_decompress(data: bytes) -> bytes:
     node = shutil.which("node")
     if not node:
@@ -1017,6 +1032,7 @@ def build(args: argparse.Namespace) -> None:
     if not isinstance(pins, dict):
         raise RuntimeError("compiler assets pins must be a JSON object")
     validate_pin_metadata(pins)
+    validate_cargo_notice_lock(pins.get("cargo_notices", []), ROOT / "compiler" / "Cargo.lock")
     cache = args.cache_dir.resolve()
     cache.mkdir(parents=True, exist_ok=True)
     output = args.output.resolve()
