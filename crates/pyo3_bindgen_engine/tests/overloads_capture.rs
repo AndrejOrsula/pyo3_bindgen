@@ -408,6 +408,13 @@ if _get_overloads is not None:
     let provider_available = runtime_overload_provider_available().unwrap();
 
     let capture_source = |annotation: &str| {
+        pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
+            py.import("sys")?
+                .getattr("modules")?
+                .call_method1("pop", ("capture_overload_shadow", py.None()))?;
+            Ok(())
+        })
+        .unwrap();
         Codegen::new(config())
             .with_generation_options(GenerationOptions::new().with_overloads(true))
             .with_capture(CaptureOptions::default().with_allow_partial(true))

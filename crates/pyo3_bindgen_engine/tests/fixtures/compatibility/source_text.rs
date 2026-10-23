@@ -161,24 +161,110 @@ pub fn __pyo3_bindgen_resolve_py_type<'py>(
 pub mod compatibility {
     /// Embed the Python source code of the module into the Python interpreter
     /// in order to enable the use of the generated Rust bindings.
+    ///
+    /// The source runs in a fresh module registered in `sys.modules`. An existing
+    /// entry is reused only when it is a module whose `__pyo3_bindgen_embedded__`
+    /// attribute holds this source's hash; any other entry fails with `ImportError`
+    /// and is left untouched. If the source raises, the
+    /// inserted module is removed again.
     pub fn pyo3_embed_python_source_code(
         py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
-        ::pyo3::types::PyAnyMethods::set_item(
-            &::pyo3::types::PyAnyMethods::getattr(
+        let __pyo3_bindgen_modules = ::pyo3::types::PyAnyMethods::getattr(
                 py.import(::pyo3::intern!(py, "sys"))?.as_any(),
                 ::pyo3::intern!(py, "modules"),
-            )?,
-            "compatibility",
-            ::pyo3::types::PyModule::from_code(
-                py,
-                ::pyo3::ffi::c_str!(
-                    "from __future__ import annotations\n\nfrom enum import Enum as _Enum\nimport typing\n\n\ndef absent(value):\n    return value\n\n\ndef choose(value: int | str) -> int | str:\n    return value\n\n\ndef configured(count: int = 1, *, label: str = \"default\") -> str:\n    return f\"{count}:{label}\"\n\n\nasync def fetch(value: int) -> str:\n    return str(value)\n\n\ndef gen(value: int) -> int:\n    return value + 1\n\n\ndef intentional(value: typing.Any) -> typing.Any:\n    return value\n\n\ndef kinds(first: int, second: int = 2, /, named: int = 3, *items: int,\n          required_label: str, label: str = \"default\", **extras: int) -> str:\n    return f\"{first}:{second}:{named}:{items}:{required_label}:{label}:{sorted(extras.items())}\"\n\n\ndef literal(value: typing.Literal[\"a\", \"b\"]) -> typing.Literal[\"a\", \"b\"]:\n    return value\n\n\ndef optional_value(value: str | None = None) -> None:\n    return None\n\n\ndef paint(value: Color) -> Color:\n    return value\n\n\ndef unresolved(value: MissingType) -> MissingType:\n    return value\n\n\nasync def values(value: int):\n    yield value\n\n\ncount = 7\n\n\nclass Base:\n    value: int\n\n    def __init__(self, value: int = 5):\n        self.value = value\n\n    def method(self, extra: int = 1) -> int:\n        return self.value + extra\n\n    @property\n    def text(self) -> str:\n        return str(self.value)\n\n    @text.setter\n    def text(self, value: int):\n        self.value = value\n\n    @property\n    def double(self) -> int:\n        return 2 * self.value\n\n\nclass Child(Base):\n    pass\n\n\nclass Color(_Enum):\n    \"\"\"Compatibility colors.\"\"\"\n\n    BLUE = \"blue\"\n    RED = \"red\"\n"
+            )?
+            .cast_into::<::pyo3::types::PyDict>()?;
+        let __pyo3_bindgen_name = "compatibility";
+        if let ::std::option::Option::Some(__pyo3_bindgen_existing) = ::pyo3::types::PyDictMethods::get_item(
+            &__pyo3_bindgen_modules,
+            __pyo3_bindgen_name,
+        )? {
+            let __pyo3_bindgen_marker = ::pyo3::types::PyAnyMethods::getattr(
+                    &__pyo3_bindgen_existing,
+                    ::pyo3::intern!(py, "__pyo3_bindgen_embedded__"),
+                )
+                .and_then(|__pyo3_bindgen_value| ::pyo3::types::PyAnyMethods::extract::<
+                    ::std::string::String,
+                >(&__pyo3_bindgen_value));
+            if __pyo3_bindgen_existing.cast::<::pyo3::types::PyModule>().is_ok()
+                && __pyo3_bindgen_marker
+                    .is_ok_and(|__pyo3_bindgen_value| {
+                        __pyo3_bindgen_value == "fnv1a64:e8058117cb0271bd"
+                    })
+            {
+                return ::std::result::Result::Ok(());
+            }
+            return ::std::result::Result::Err(
+                ::pyo3::exceptions::PyImportError::new_err(
+                    ::std::format!(
+                        "sys.modules already holds '{}', and it was not executed from this embedded source",
+                        __pyo3_bindgen_name,
+                    ),
                 ),
-                ::pyo3::ffi::c_str!("compatibility/__init__.py"),
-                ::pyo3::ffi::c_str!("compatibility"),
-            )?,
-        )
+            );
+        }
+        let __pyo3_bindgen_module = ::pyo3::types::PyModule::new(py, "compatibility")?;
+        ::pyo3::types::PyAnyMethods::setattr(
+            __pyo3_bindgen_module.as_any(),
+            ::pyo3::intern!(py, "__file__"),
+            "compatibility/__init__.py",
+        )?;
+        ::pyo3::types::PyDictMethods::set_item(
+            &__pyo3_bindgen_modules,
+            __pyo3_bindgen_name,
+            &__pyo3_bindgen_module,
+        )?;
+        let __pyo3_bindgen_setup = (|| -> ::pyo3::PyResult<()> {
+            let __pyo3_bindgen_builtins = py.import(::pyo3::intern!(py, "builtins"))?;
+            let __pyo3_bindgen_code = ::pyo3::types::PyAnyMethods::call1(
+                &::pyo3::types::PyAnyMethods::getattr(
+                    __pyo3_bindgen_builtins.as_any(),
+                    ::pyo3::intern!(py, "compile"),
+                )?,
+                (
+                    "from __future__ import annotations\n\nfrom enum import Enum as _Enum\nimport typing\n\n\ndef absent(value):\n    return value\n\n\ndef choose(value: int | str) -> int | str:\n    return value\n\n\ndef configured(count: int = 1, *, label: str = \"default\") -> str:\n    return f\"{count}:{label}\"\n\n\nasync def fetch(value: int) -> str:\n    return str(value)\n\n\ndef gen(value: int) -> int:\n    return value + 1\n\n\ndef intentional(value: typing.Any) -> typing.Any:\n    return value\n\n\ndef kinds(first: int, second: int = 2, /, named: int = 3, *items: int,\n          required_label: str, label: str = \"default\", **extras: int) -> str:\n    return f\"{first}:{second}:{named}:{items}:{required_label}:{label}:{sorted(extras.items())}\"\n\n\ndef literal(value: typing.Literal[\"a\", \"b\"]) -> typing.Literal[\"a\", \"b\"]:\n    return value\n\n\ndef optional_value(value: str | None = None) -> None:\n    return None\n\n\ndef paint(value: Color) -> Color:\n    return value\n\n\ndef unresolved(value: MissingType) -> MissingType:\n    return value\n\n\nasync def values(value: int):\n    yield value\n\n\ncount = 7\n\n\nclass Base:\n    value: int\n\n    def __init__(self, value: int = 5):\n        self.value = value\n\n    def method(self, extra: int = 1) -> int:\n        return self.value + extra\n\n    @property\n    def text(self) -> str:\n        return str(self.value)\n\n    @text.setter\n    def text(self, value: int):\n        self.value = value\n\n    @property\n    def double(self) -> int:\n        return 2 * self.value\n\n\nclass Child(Base):\n    pass\n\n\nclass Color(_Enum):\n    \"\"\"Compatibility colors.\"\"\"\n\n    BLUE = \"blue\"\n    RED = \"red\"\n",
+                    "compatibility/__init__.py",
+                    "exec",
+                ),
+            )?;
+            ::pyo3::types::PyAnyMethods::call1(
+                &::pyo3::types::PyAnyMethods::getattr(
+                    __pyo3_bindgen_builtins.as_any(),
+                    ::pyo3::intern!(py, "exec"),
+                )?,
+                (
+                    __pyo3_bindgen_code,
+                    ::pyo3::types::PyModuleMethods::dict(&__pyo3_bindgen_module),
+                ),
+            )?;
+            ::pyo3::types::PyAnyMethods::setattr(
+                __pyo3_bindgen_module.as_any(),
+                ::pyo3::intern!(py, "__pyo3_bindgen_embedded__"),
+                "fnv1a64:e8058117cb0271bd",
+            )?;
+            ::std::result::Result::Ok(())
+        })();
+        if let ::std::result::Result::Err(__pyo3_bindgen_error) = __pyo3_bindgen_setup {
+            if ::pyo3::types::PyDictMethods::get_item(
+                    &__pyo3_bindgen_modules,
+                    __pyo3_bindgen_name,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|__pyo3_bindgen_current| ::pyo3::types::PyAnyMethods::is(
+                    &__pyo3_bindgen_current,
+                    &__pyo3_bindgen_module,
+                ))
+            {
+                let _ = ::pyo3::types::PyDictMethods::del_item(
+                    &__pyo3_bindgen_modules,
+                    __pyo3_bindgen_name,
+                );
+            }
+            return ::std::result::Result::Err(__pyo3_bindgen_error);
+        }
+        ::std::result::Result::Ok(())
     }
     /// Python enum mirror for `compatibility.Color`.
     /// Compatibility colors.
@@ -979,24 +1065,113 @@ pub mod compatibility {
 pub mod compatibility_alias {
     /// Embed the Python source code of the module into the Python interpreter
     /// in order to enable the use of the generated Rust bindings.
+    ///
+    /// The source runs in a fresh module registered in `sys.modules`. An existing
+    /// entry is reused only when it is a module whose `__pyo3_bindgen_embedded__`
+    /// attribute holds this source's hash; any other entry fails with `ImportError`
+    /// and is left untouched. If the source raises, the
+    /// inserted module is removed again.
     pub fn pyo3_embed_python_source_code(
         py: ::pyo3::marker::Python<'_>,
     ) -> ::pyo3::PyResult<()> {
-        ::pyo3::types::PyAnyMethods::set_item(
-            &::pyo3::types::PyAnyMethods::getattr(
+        let __pyo3_bindgen_modules = ::pyo3::types::PyAnyMethods::getattr(
                 py.import(::pyo3::intern!(py, "sys"))?.as_any(),
                 ::pyo3::intern!(py, "modules"),
-            )?,
-            "compatibility_alias",
-            ::pyo3::types::PyModule::from_code(
-                py,
-                ::pyo3::ffi::c_str!(
-                    "from compatibility import Base as Renamed\n\n\ndef roundtrip(value: Renamed) -> Renamed:\n    return value\n"
+            )?
+            .cast_into::<::pyo3::types::PyDict>()?;
+        let __pyo3_bindgen_name = "compatibility_alias";
+        if let ::std::option::Option::Some(__pyo3_bindgen_existing) = ::pyo3::types::PyDictMethods::get_item(
+            &__pyo3_bindgen_modules,
+            __pyo3_bindgen_name,
+        )? {
+            let __pyo3_bindgen_marker = ::pyo3::types::PyAnyMethods::getattr(
+                    &__pyo3_bindgen_existing,
+                    ::pyo3::intern!(py, "__pyo3_bindgen_embedded__"),
+                )
+                .and_then(|__pyo3_bindgen_value| ::pyo3::types::PyAnyMethods::extract::<
+                    ::std::string::String,
+                >(&__pyo3_bindgen_value));
+            if __pyo3_bindgen_existing.cast::<::pyo3::types::PyModule>().is_ok()
+                && __pyo3_bindgen_marker
+                    .is_ok_and(|__pyo3_bindgen_value| {
+                        __pyo3_bindgen_value == "fnv1a64:eeffd085267ebe93"
+                    })
+            {
+                return ::std::result::Result::Ok(());
+            }
+            return ::std::result::Result::Err(
+                ::pyo3::exceptions::PyImportError::new_err(
+                    ::std::format!(
+                        "sys.modules already holds '{}', and it was not executed from this embedded source",
+                        __pyo3_bindgen_name,
+                    ),
                 ),
-                ::pyo3::ffi::c_str!("compatibility_alias/__init__.py"),
-                ::pyo3::ffi::c_str!("compatibility_alias"),
-            )?,
-        )
+            );
+        }
+        let __pyo3_bindgen_module = ::pyo3::types::PyModule::new(
+            py,
+            "compatibility_alias",
+        )?;
+        ::pyo3::types::PyAnyMethods::setattr(
+            __pyo3_bindgen_module.as_any(),
+            ::pyo3::intern!(py, "__file__"),
+            "compatibility_alias/__init__.py",
+        )?;
+        ::pyo3::types::PyDictMethods::set_item(
+            &__pyo3_bindgen_modules,
+            __pyo3_bindgen_name,
+            &__pyo3_bindgen_module,
+        )?;
+        let __pyo3_bindgen_setup = (|| -> ::pyo3::PyResult<()> {
+            let __pyo3_bindgen_builtins = py.import(::pyo3::intern!(py, "builtins"))?;
+            let __pyo3_bindgen_code = ::pyo3::types::PyAnyMethods::call1(
+                &::pyo3::types::PyAnyMethods::getattr(
+                    __pyo3_bindgen_builtins.as_any(),
+                    ::pyo3::intern!(py, "compile"),
+                )?,
+                (
+                    "from compatibility import Base as Renamed\n\n\ndef roundtrip(value: Renamed) -> Renamed:\n    return value\n",
+                    "compatibility_alias/__init__.py",
+                    "exec",
+                ),
+            )?;
+            ::pyo3::types::PyAnyMethods::call1(
+                &::pyo3::types::PyAnyMethods::getattr(
+                    __pyo3_bindgen_builtins.as_any(),
+                    ::pyo3::intern!(py, "exec"),
+                )?,
+                (
+                    __pyo3_bindgen_code,
+                    ::pyo3::types::PyModuleMethods::dict(&__pyo3_bindgen_module),
+                ),
+            )?;
+            ::pyo3::types::PyAnyMethods::setattr(
+                __pyo3_bindgen_module.as_any(),
+                ::pyo3::intern!(py, "__pyo3_bindgen_embedded__"),
+                "fnv1a64:eeffd085267ebe93",
+            )?;
+            ::std::result::Result::Ok(())
+        })();
+        if let ::std::result::Result::Err(__pyo3_bindgen_error) = __pyo3_bindgen_setup {
+            if ::pyo3::types::PyDictMethods::get_item(
+                    &__pyo3_bindgen_modules,
+                    __pyo3_bindgen_name,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|__pyo3_bindgen_current| ::pyo3::types::PyAnyMethods::is(
+                    &__pyo3_bindgen_current,
+                    &__pyo3_bindgen_module,
+                ))
+            {
+                let _ = ::pyo3::types::PyDictMethods::del_item(
+                    &__pyo3_bindgen_modules,
+                    __pyo3_bindgen_name,
+                );
+            }
+            return ::std::result::Result::Err(__pyo3_bindgen_error);
+        }
+        ::std::result::Result::Ok(())
     }
     pub fn roundtrip(
         py: ::pyo3::marker::Python<'_>,

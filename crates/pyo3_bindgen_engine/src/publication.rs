@@ -466,6 +466,25 @@ impl PublicationSession {
         let Some(path) = self.paths.ir.as_ref() else {
             return Err(IrArtifactOpenError::NoPath);
         };
+        if path.snapshot_pin.is_some() {
+            // The retained snapshot handle pins the snapshotted inode, so an identity match
+            // below cannot be a reused inode. Compare the resolved path, whose identity the
+            // snapshot recorded, first so a replacement there (such as a FIFO or device) is
+            // not even opened. Windows identity references do not follow a final symlink, so
+            // the absolute path would name the link itself; the opened-handle check below
+            // still rejects a retargeted final symlink.
+            let current_identity = current_file_identity(path.resolved())
+                .map_err(IrArtifactOpenError::Revalidation)?;
+            if path.snapshot_file_identity != current_identity {
+                return Err(IrArtifactOpenError::Revalidation(format!(
+                    "{} path {} changed identity during generation",
+                    path.argument,
+                    path.absolute().display()
+                )));
+            }
+        }
+        // Every caller gets a fresh, independent open file description (its own offset),
+        // opened without blocking and checked against the snapshot identity.
         open_ir_artifact_file_inner(path, false)
     }
 
@@ -596,7 +615,7 @@ impl PublicationSession {
         if let Err(error) = self.revalidate() {
             return rejected(OperationCode::ArtifactRevalidationFailed, error);
         }
-        let mut file = match crate::artifact::open_regular_file(path, true) {
+        let mut file = match crate::artifact::open_regular_file(path, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let attempt = self.publish_text_output(artifact);
@@ -623,7 +642,7 @@ impl PublicationSession {
                 .then_some(ArtifactUpdate::Replaced);
             return (attempt, update);
         }
-        let result = synchronize_output_artifact(&file, path);
+        let result = synchronize_unchanged_output_artifact(&file, path);
         if let Err(error) = self.revalidate_output_handle(&file, path) {
             return rejected(OperationCode::ArtifactRevalidationFailed, error);
         }
@@ -883,6 +902,8 @@ pub struct ArtifactPath {
     resolved: PathBuf,
     identity_key: Vec<u8>,
     snapshot_file_identity: Option<Vec<u8>>,
+    /// Held only to pin the snapshotted IR inode against reuse; never read through.
+    snapshot_pin: Option<File>,
 }
 
 /// Current identity used by independent failure-report recovery.
@@ -945,10 +966,10 @@ impl ArtifactPath {
             validate_ir_artifact_file(&resolved, true)?;
         }
         let identity_key = artifact_identity_key(&resolved)?;
-        let snapshot_file_identity = if kind.is_ir() {
-            existing_file_identity(&resolved)?
+        let (snapshot_file_identity, snapshot_pin) = if kind.is_ir() {
+            snapshot_ir_file(&absolute, &resolved)?
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             kind,
@@ -957,6 +978,7 @@ impl ArtifactPath {
             resolved,
             identity_key,
             snapshot_file_identity,
+            snapshot_pin,
         })
     }
 
@@ -1013,6 +1035,19 @@ impl ArtifactPath {
         if self.snapshot_file_identity != current_file_identity {
             return Err(format!(
                 "{} path {} changed identity during generation",
+                self.argument,
+                self.absolute.display()
+            ));
+        }
+        self.require_snapshot_pin()
+    }
+
+    /// An identity match proves the snapshotted file only while the snapshot pin keeps its
+    /// inode alive; without one, a replacement may reuse the identity, so fail closed.
+    fn require_snapshot_pin(&self) -> Result<(), String> {
+        if self.snapshot_file_identity.is_some() && self.snapshot_pin.is_none() {
+            return Err(format!(
+                "{} path {} could not be pinned when it was snapshotted",
                 self.argument,
                 self.absolute.display()
             ));
@@ -1267,6 +1302,46 @@ fn validate_ir_artifact_file(path: &Path, allow_missing: bool) -> Result<(), Str
     }
 }
 
+/// Snapshot the IR file's identity together with a handle that pins its inode.
+///
+/// The handle is opened first and the identity is taken from it, so the recorded identity
+/// always names the pinned inode; the path must still resolve to that inode. Any failure
+/// leaves no handle: consumers then reopen the path, report a classified failure, or fail
+/// closed because the snapshot is unpinned.
+fn snapshot_ir_file(
+    absolute: &Path,
+    resolved: &Path,
+) -> Result<(Option<Vec<u8>>, Option<File>), String> {
+    let pinned = open_ir_path_nonblocking(absolute).ok().and_then(|file| {
+        let is_file = file.metadata().ok()?.is_file();
+        let identity = opened_file_identity(&file, absolute).ok()?;
+        is_file.then_some((identity, file))
+    });
+    let path_identity = existing_file_identity(resolved)?;
+    match pinned {
+        Some((identity, file)) if path_identity.as_ref() == Some(&identity) => {
+            Ok((Some(identity), Some(file)))
+        }
+        _ => Ok((path_identity, None)),
+    }
+}
+
+/// Open an IR path, following a final symlink, without blocking if it names a FIFO.
+fn open_ir_path_nonblocking(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
 /// Open the IR path and prove that the opened regular file is the snapshotted file.
 #[doc(hidden)]
 fn open_ir_artifact_file_inner(
@@ -1276,7 +1351,7 @@ fn open_ir_artifact_file_inner(
     let file = if regular_text {
         crate::artifact::open_regular_file(path.absolute(), false)
     } else {
-        File::open(path.absolute())
+        open_ir_path_nonblocking(path.absolute())
     }
     .map_err(|error| {
         if path.snapshot_file_identity.is_some()
@@ -1304,6 +1379,8 @@ fn open_ir_artifact_file_inner(
         let opened_file_identity = opened_file_identity(&file, path.absolute())
             .map_err(IrArtifactOpenError::Revalidation)?;
         if path.snapshot_file_identity.as_ref() == Some(&opened_file_identity) {
+            path.require_snapshot_pin()
+                .map_err(IrArtifactOpenError::Revalidation)?;
             Ok(file)
         } else {
             Err(IrArtifactOpenError::Revalidation(format!(
@@ -1484,7 +1561,7 @@ fn retained_lock_identity(
 }
 
 #[cfg(windows)]
-fn opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, String> {
     windows_opened_file_identity(file, path)
 }
 
@@ -2026,8 +2103,32 @@ pub static LOCK_OWNER_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub struct ArtifactLockSet {
     // Field order releases the locks before the filesystem objects can be recycled.
-    _locks: Vec<ArtifactLock>,
-    _identity_references: Vec<File>,
+    #[cfg_attr(
+        not(any(unix, windows)),
+        expect(
+            dead_code,
+            reason = "Held only for release on drop outside Unix and Windows"
+        )
+    )]
+    locks: Vec<ArtifactLock>,
+    #[cfg_attr(
+        not(any(unix, windows)),
+        expect(
+            dead_code,
+            reason = "Held only to pin identities outside Unix and Windows"
+        )
+    )]
+    identity_references: Vec<File>,
+    /// `(lock index, identity reference index)` for each inode-derived lock: the lock file is
+    /// obsolete once that pinned target inode has no remaining directory entry.
+    #[cfg_attr(
+        not(any(unix, windows)),
+        expect(
+            dead_code,
+            reason = "Obsolete inode lock files are retired only on Unix and Windows"
+        )
+    )]
+    inode_locks: Vec<(usize, usize)>,
 }
 
 impl ArtifactLockSet {
@@ -2050,19 +2151,32 @@ impl ArtifactLockSet {
         .into_iter()
         .flatten()
         {
-            identities.extend(
-                artifact_lock_keys_with(path, |path| {
-                    retained_lock_identity(path, &mut references)
-                })?
-                .into_iter()
-                .map(|key| (key, path.resolved().to_owned())),
-            );
+            // Retained references pin each identity for the session's lifetime so it cannot
+            // be reused. Remember which reference pins the target itself.
+            let target = path.resolved();
+            let mut target_reference = None;
+            let keys = artifact_lock_keys_with(path, |candidate| {
+                let before = references.len();
+                let identity = retained_lock_identity(candidate, &mut references)?;
+                if candidate == target && references.len() > before {
+                    target_reference = Some(before);
+                }
+                Ok(identity)
+            })?;
+            identities.extend(keys.into_iter().map(|key| {
+                let reference = target_reference.filter(|_| key.starts_with(FILE_LOCK_KEY_TAG));
+                (key, target.to_owned(), reference)
+            }));
         }
-        identities.sort_by(|(left, _), (right, _)| left.cmp(right));
-        identities.dedup_by(|(left, _), (right, _)| left == right);
+        identities.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+        identities.dedup_by(|(left, ..), (right, ..)| left == right);
 
         let mut locks = Vec::with_capacity(identities.len());
-        for (key, identity) in identities {
+        let mut inode_locks = Vec::new();
+        for (key, identity, reference) in identities {
+            if let Some(reference) = reference {
+                inode_locks.push((locks.len(), reference));
+            }
             locks.push(ArtifactLock::acquire(&identity, &key)?);
         }
         tracing::debug!(
@@ -2071,9 +2185,178 @@ impl ArtifactLockSet {
             "artifact lock set acquired"
         );
         Ok(Self {
-            _locks: locks,
-            _identity_references: references,
+            locks,
+            identity_references: references,
+            inode_locks,
         })
+    }
+}
+
+/// Retire the lock files of target inodes that no longer exist, then release every lock.
+///
+/// A replaced inode whose pinned reference now reports zero links has no directory entry
+/// left, and an unlinked inode cannot gain a new one, so no current or future target has
+/// its identity while our reference pins it against reuse. Its lock file is removed while
+/// the lock is still held; nothing else runs before release. Another process that opened
+/// the old lock file just before the unlink either fails its non-blocking lock now, or
+/// later locks an orphaned file for an identity that no live target has, while its path and
+/// directory-entry locks still exclude every writer of its target. An inode that keeps
+/// another link keeps its lock file for the aliases. In steady state each live target
+/// therefore has at most one inode lock file.
+#[cfg(unix)]
+impl Drop for ArtifactLockSet {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+
+        for &(lock, reference) in &self.inode_locks {
+            let (Some(lock), Some(reference)) = (
+                self.locks.get(lock),
+                self.identity_references.get(reference),
+            ) else {
+                continue;
+            };
+            if lock.owner_pid != std::process::id()
+                || !reference
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.nlink() == 0)
+            {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(&lock.path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        error_kind = ?error.kind(),
+                        "could not remove obsolete artifact lock file"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Windows keeps the target identity pinned until after every lock handle is closed.
+// A delete-pending flag alone is insufficient: another hard-link alias may still exist.
+#[cfg(windows)]
+impl Drop for ArtifactLockSet {
+    fn drop(&mut self) {
+        for &(lock, reference) in &self.inode_locks {
+            let (Some(lock), Some(reference)) = (
+                self.locks.get(lock),
+                self.identity_references.get(reference),
+            ) else {
+                continue;
+            };
+            let result = windows_target_has_no_links(reference).and_then(|unlinked| {
+                if unlinked {
+                    retire_windows_artifact_lock(&lock.file)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = result {
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    os_error = ?error.raw_os_error(),
+                    "could not retire obsolete artifact lock file"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_target_has_no_links(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut information = FILE_STANDARD_INFO::default();
+    if unsafe {
+        // SAFETY: the borrowed handle remains live and the aligned output buffer has
+        // exactly the size required by FileStandardInfo. Check success before reading it.
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut information).cast(),
+            u32::try_from(size_of::<FILE_STANDARD_INFO>())
+                .expect("Win32 structure sizes fit in u32"),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(information.NumberOfLinks == 0)
+}
+
+#[cfg(windows)]
+fn retire_windows_artifact_lock(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
+        ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let information = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    if unsafe {
+        // SAFETY: this live lock handle has DELETE access. The initialized buffer
+        // matches FileDispositionInfoEx and remains valid for the synchronous call.
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const information).cast(),
+            u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>())
+                .expect("Win32 structure sizes fit in u32"),
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_CALL_NOT_IMPLEMENTED
+                | ERROR_INVALID_FUNCTION
+                | ERROR_INVALID_LEVEL
+                | ERROR_INVALID_PARAMETER
+                | ERROR_NOT_SUPPORTED
+        )
+    }) {
+        return Err(error);
+    }
+    windows_delete_lock_on_close(file)
+}
+
+#[cfg(windows)]
+fn windows_delete_lock_on_close(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        // SAFETY: the live borrowed lock handle has DELETE access and the buffer and
+        // size match FileDispositionInfo. No ownership transfers; check the BOOL result.
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const information).cast(),
+            u32::try_from(size_of::<FILE_DISPOSITION_INFO>())
+                .expect("Win32 structure sizes fit in u32"),
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -2096,8 +2379,11 @@ fn artifact_lock_keys_with(
     }
 
     let mut keys = vec![tagged_key(b"path\0", &[&path.identity_key])];
+    // The inode-derived key makes hard-link aliases exclude each other, including an alias
+    // created after another session computed its keys. On Unix and Windows, `ArtifactLockSet::drop`
+    // removes the lock files of replaced inodes, which keeps their number bounded.
     if let Some(file_identity) = identity(path.resolved())? {
-        keys.push(tagged_key(b"file\0", &[&file_identity]));
+        keys.push(tagged_key(FILE_LOCK_KEY_TAG, &[&file_identity]));
     }
     if let (Some(parent), Some(file_name)) = (path.resolved().parent(), path.resolved().file_name())
     {
@@ -2112,6 +2398,9 @@ fn artifact_lock_keys_with(
     Ok(keys)
 }
 
+/// Tag of the lock key derived from a target's file (inode) identity.
+const FILE_LOCK_KEY_TAG: &[u8] = b"file\0";
+
 /// Compatibility shim for the pre-session hidden facade surface.
 #[doc(hidden)]
 pub fn artifact_lock_keys(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
@@ -2123,6 +2412,8 @@ struct ArtifactLock {
     file: File,
     #[cfg(unix)]
     owner_pid: u32,
+    #[cfg(unix)]
+    path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -2209,6 +2500,8 @@ impl ArtifactLock {
             file,
             #[cfg(unix)]
             owner_pid,
+            #[cfg(unix)]
+            path: path.clone(),
         };
         let file = &mut lock.file;
         file.set_len(0)
@@ -2293,20 +2586,66 @@ pub fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
     artifact_lock_path_inner(identity_key)
 }
 
+/// Per-user, per-host lock root: a private `$XDG_RUNTIME_DIR`, else the user cache directory.
+///
+/// Never a shared world-writable directory such as `/tmp`, where another user could squat
+/// the root and separate `/tmp` namespaces would silently stop excluding each other.
 #[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "Share the Result signature with the unsupported-platform implementation"
-)]
 fn artifact_lock_directory() -> Result<PathBuf, String> {
-    Ok(PathBuf::from(format!(
-        "/tmp/pyo3-bindgen-artifact-locks-{}",
-        unsafe {
-            // SAFETY: `geteuid` has no pointer, ownership, or lifetime
-            // preconditions, and this libc binding matches the Unix ABI.
-            libc::geteuid()
-        }
-    )))
+    let effective_uid = unsafe {
+        // SAFETY: `geteuid` has no pointer, ownership, or lifetime
+        // preconditions, and this libc binding matches the Unix ABI.
+        libc::geteuid()
+    };
+    artifact_lock_directory_from(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .as_deref()
+            .map(Path::new),
+        std::env::var_os("XDG_CACHE_HOME").as_deref().map(Path::new),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        effective_uid,
+    )
+}
+
+#[cfg(unix)]
+fn artifact_lock_directory_from(
+    runtime_directory: Option<&Path>,
+    cache_directory: Option<&Path>,
+    home_directory: Option<&Path>,
+    effective_uid: u32,
+) -> Result<PathBuf, String> {
+    if let Some(runtime_directory) = runtime_directory
+        .filter(|path| path.is_absolute() && private_runtime_directory(path, effective_uid))
+    {
+        return Ok(runtime_directory
+            .join(LOCK_ROOT_NAME)
+            .join("artifact-locks"));
+    }
+    let cache_directory = cache_directory
+        .filter(|path| path.is_absolute())
+        .map(Path::to_owned)
+        .or_else(|| {
+            home_directory
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })
+        .ok_or_else(|| "Failed to resolve a per-user artifact lock cache directory".to_owned())?;
+    Ok(cache_directory.join(LOCK_ROOT_NAME).join("artifact-locks"))
+}
+
+/// Application directory under the lock root; `secure_lock_directory` also checks it.
+#[cfg(unix)]
+const LOCK_ROOT_NAME: &str = "pyo3-bindgen";
+
+#[cfg(unix)]
+fn private_runtime_directory(directory: &Path, effective_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
+        metadata.file_type().is_dir()
+            && metadata.uid() == effective_uid
+            && metadata.permissions().mode() & 0o7777 == 0o700
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2314,8 +2653,21 @@ fn artifact_lock_directory() -> Result<PathBuf, String> {
     Err("artifact locking is supported only on Unix and Windows".to_owned())
 }
 
+/// Require the lock directory and its application parent to be real directories owned by the
+/// effective user, tightening either to mode `0700` when group or other bits are present.
 #[cfg(unix)]
 fn secure_lock_directory(directory: &Path) -> Result<(), String> {
+    if let Some(application) = directory
+        .parent()
+        .filter(|parent| parent.file_name() == Some(std::ffi::OsStr::new(LOCK_ROOT_NAME)))
+    {
+        secure_private_directory(application)?;
+    }
+    secure_private_directory(directory)
+}
+
+#[cfg(unix)]
+fn secure_private_directory(directory: &Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let effective_uid = unsafe {
@@ -2329,6 +2681,18 @@ fn secure_lock_directory(directory: &Path) -> Result<(), String> {
             directory.display()
         )
     })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "artifact lock directory {} must not be a symbolic link",
+            directory.display()
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "artifact lock directory {} is not a directory",
+            directory.display()
+        ));
+    }
     if metadata.uid() != effective_uid {
         return Err(format!(
             "artifact lock directory {} is not owned by the current user",
@@ -2516,25 +2880,72 @@ fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
     };
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "artifact lock files must not be Windows reparse points",
-        ));
+    // Attribute-only references may outlive a retiring holder. With the legacy
+    // disposition API, the name stays delete-pending until their last close. Bound
+    // retries so real ACL failures and indefinitely retained handles cannot hang.
+    for attempt in 0..32 {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .create(true)
+            .truncate(false)
+            // Keep read/write exclusion: a waiter cannot open the old file for I/O.
+            .share_mode(FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path);
+        match opened {
+            Ok(file) => {
+                if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "artifact lock files must not be Windows reparse points",
+                    ));
+                }
+                // A deletion/rename can race the open because deletion is shared.
+                // Never accept a handle to an orphan while its name has a new holder.
+                if windows_lock_matches_path(&file, path)? {
+                    return Ok(file);
+                }
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                if attempt == 31 {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if attempt != 31 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
-    Ok(file)
+    Err(io::Error::other(
+        "artifact lock path kept changing identity during acquisition",
+    ))
+}
+
+#[cfg(windows)]
+fn windows_lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let current = match open_identity_reference(path) {
+        Ok(current) => current,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let opened_identity = opened_file_identity(file, path).map_err(io::Error::other)?;
+    let current_identity = opened_file_identity(&current, path).map_err(io::Error::other)?;
+    Ok(opened_identity == current_identity)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -3016,6 +3427,480 @@ mod interface_tests {
 
     #[cfg(unix)]
     #[test]
+    fn artifact_lock_directory_uses_private_per_user_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = unsafe {
+            // SAFETY: `geteuid` has no preconditions.
+            libc::geteuid()
+        };
+        let locks = |root: &Path| root.join("pyo3-bindgen").join("artifact-locks");
+        let directory = test_directory();
+        let runtime = directory.join("runtime");
+        let cache = directory.join("cache");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A user-owned mode-0700 runtime directory wins.
+        assert_eq!(
+            artifact_lock_directory_from(Some(&runtime), Some(&cache), None, uid).unwrap(),
+            locks(&runtime)
+        );
+        // Another owner, a missing, group/other-accessible, symlinked, or relative runtime
+        // directory falls back to the cache directory.
+        let invalid_runtime = directory.join("invalid-runtime");
+        std::fs::create_dir(&invalid_runtime).unwrap();
+        std::fs::set_permissions(&invalid_runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime_link = directory.join("runtime-link");
+        std::os::unix::fs::symlink(&runtime, &runtime_link).unwrap();
+        for (candidate, candidate_uid) in [
+            (runtime.as_path(), uid ^ 1),
+            (directory.join("absent-runtime").as_path(), uid),
+            (invalid_runtime.as_path(), uid),
+            (runtime_link.as_path(), uid),
+            (Path::new("relative-runtime"), uid),
+        ] {
+            let root =
+                artifact_lock_directory_from(Some(candidate), Some(&cache), None, candidate_uid)
+                    .unwrap();
+            assert_eq!(root, locks(&cache), "runtime candidate {candidate:?}");
+            assert!(!root.starts_with("/tmp/pyo3-bindgen-artifact-locks"));
+        }
+        // Without a usable XDG cache directory, `~/.cache` is used.
+        for cache_candidate in [None, Some(Path::new("relative-cache"))] {
+            assert_eq!(
+                artifact_lock_directory_from(None, cache_candidate, Some(&directory), uid).unwrap(),
+                locks(&directory.join(".cache"))
+            );
+        }
+        assert!(artifact_lock_directory_from(None, None, None, uid).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_lock_directory_checks_the_application_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = test_directory();
+        let application = directory.join("pyo3-bindgen");
+        let locks = application.join("artifact-locks");
+        create_artifact_lock_directory(&locks).unwrap();
+        std::fs::set_permissions(&application, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_lock_directory(&locks).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&application), 0o700);
+        assert_eq!(mode(&locks), 0o700);
+
+        let elsewhere = directory.join("elsewhere");
+        std::fs::rename(&application, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &application).unwrap();
+        let error = secure_lock_directory(&locks).unwrap_err();
+        assert!(error.contains("must not be a symbolic link"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_rechecks_identity_and_keeps_exclusive_access() {
+        let directory = test_directory();
+        let path = directory.join("lock");
+        let moved = directory.join("old-lock");
+        let old = open_artifact_lock_inner(&path).unwrap();
+        assert!(windows_lock_matches_path(&old, &path).unwrap());
+        let error = open_artifact_lock_inner(&path).unwrap_err();
+        assert!(lock_is_contended(&error), "{error}");
+
+        // FILE_SHARE_DELETE permits a rename after the exclusive open, before its
+        // identity check. The acquisition check must reject that obsolete handle.
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(!windows_lock_matches_path(&old, &path).unwrap());
+        let current = open_artifact_lock_inner(&path).unwrap();
+        assert!(!windows_lock_matches_path(&old, &path).unwrap());
+        assert!(windows_lock_matches_path(&current, &path).unwrap());
+        let error = open_artifact_lock_inner(&path).unwrap_err();
+        assert!(lock_is_contended(&error), "{error}");
+        drop((old, current));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_retirement_retries_pending_deletion_and_recovers() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        let directory = test_directory();
+        let path = directory.join("lock");
+        let lock = open_artifact_lock_inner(&path).unwrap();
+        let stale_reference = open_identity_reference(&path).unwrap();
+        windows_delete_lock_on_close(&lock).unwrap();
+        drop(lock);
+        // The stale attribute handle delays the fallback's final deletion. Even
+        // though the exclusive holder closed, no new holder may enter this file.
+        let error = open_artifact_lock_inner(&path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        drop(stale_reference);
+        let current = open_artifact_lock_inner(&path).unwrap();
+        assert!(windows_lock_matches_path(&current, &path).unwrap());
+        retire_windows_artifact_lock(&current).unwrap();
+        drop(current);
+        assert!(!path.exists(), "retired lock must be deleted on close");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replaced_target_with_hard_link_keeps_its_identity_lock() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        let alias = directory.join("alias.rs");
+        std::fs::write(&output, "initial").unwrap();
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::codegen(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        // A link added after acquisition must prevent retirement too.
+        std::fs::hard_link(&output, &alias).unwrap();
+        let path = ArtifactPath::snapshot(ArtifactPathKind::Output, &alias, &directory).unwrap();
+        let key = artifact_lock_keys(&path)
+            .unwrap()
+            .into_iter()
+            .find(|key| key.starts_with(FILE_LOCK_KEY_TAG))
+            .unwrap();
+        let lock_path = artifact_lock_path(&key).unwrap();
+        let artifact =
+            RustArtifact::from_tokens(quote::quote! { pub fn replacement() {} }).unwrap();
+        let attempt = session.publish_output(&artifact);
+        assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
+        drop(session);
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "initial");
+        assert!(
+            lock_path.exists(),
+            "a live alias must retain its identity lock"
+        );
+        let holder = ArtifactLock::acquire(&alias, &key).unwrap();
+        let error = ArtifactLock::acquire(&alias, &key).unwrap_err();
+        assert!(error.contains("is locked by active process"), "{error}");
+        drop(holder);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replaced_single_link_target_leaves_bounded_lock_files() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        std::fs::write(&output, "initial").unwrap();
+        let mut lock_files = std::collections::BTreeSet::new();
+        // Keep every replaced inode open so the filesystem cannot reuse its number; a
+        // reused number would hide lock-file growth.
+        let mut replaced_inodes = Vec::new();
+        let mut counts = Vec::new();
+        for publication in 0..5 {
+            replaced_inodes.push(open_identity_reference(&output).unwrap());
+            let path =
+                ArtifactPath::snapshot(ArtifactPathKind::Output, &output, &directory).unwrap();
+            let keys = artifact_lock_keys(&path).unwrap();
+            assert!(keys.iter().any(|key| key.starts_with(FILE_LOCK_KEY_TAG)));
+            lock_files.extend(keys.iter().map(|key| artifact_lock_path(key).unwrap()));
+            let session =
+                PublicationPlan::snapshot(PublicationPolicy::codegen(), None, Some(&output), None)
+                    .unwrap()
+                    .acquire()
+                    .unwrap();
+            let artifact = RustArtifact::from_tokens(
+                format!("pub fn generation_{publication}() {{}}")
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+            let attempt = session.publish_output(&artifact);
+            assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
+            drop(session);
+            counts.push(lock_files.iter().filter(|path| path.exists()).count());
+        }
+        // Only the path and directory-entry lock files remain; each replaced inode's lock
+        // file was retired by the session that replaced it.
+        assert_eq!(
+            counts,
+            vec![2; 5],
+            "lock files of this target per publication"
+        );
+        drop(replaced_inodes);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hard_link_created_after_lock_acquisition_still_conflicts() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        let alias = directory.join("alias.rs");
+        std::fs::write(&output, "single link").unwrap();
+        let first = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+            .unwrap()
+            .acquire()
+            .unwrap();
+
+        std::fs::hard_link(&output, &alias).unwrap();
+        let second = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&alias), None)
+            .unwrap()
+            .acquire();
+
+        let error = second.expect_err("a later hard-link alias must share the inode lock");
+        assert!(error.contains("is locked by active process"), "{error}");
+        drop(first);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn open_ir_handles_have_independent_offsets() {
+        let directory = test_directory();
+        let input = directory.join("schema.json");
+        std::fs::write(&input, "0123456789").unwrap();
+        let session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
+            .unwrap()
+            .acquire()
+            .unwrap();
+
+        let mut first = session.open_ir().unwrap();
+        let mut prefix = [0_u8; 4];
+        io::Read::read_exact(&mut first, &mut prefix).unwrap();
+        let mut second = session.open_ir().unwrap();
+        let mut whole = String::new();
+        io::Read::read_to_string(&mut second, &mut whole).unwrap();
+        let mut rest = String::new();
+        io::Read::read_to_string(&mut first, &mut rest).unwrap();
+
+        assert_eq!(&prefix, b"0123");
+        assert_eq!(whole, "0123456789");
+        assert_eq!(rest, "456789");
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn open_ir_fails_closed_when_the_snapshot_was_not_pinned() {
+        let directory = test_directory();
+        let input = directory.join("schema.json");
+        std::fs::write(&input, "{}").unwrap();
+        let mut session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        let path = session.paths.ir.as_mut().unwrap();
+        assert!(path.snapshot_pin.is_some());
+        path.snapshot_pin = None;
+
+        let error = session
+            .open_ir()
+            .expect_err("an unpinned snapshot must not accept a matching identity");
+        assert!(
+            matches!(&error, IrArtifactOpenError::Revalidation(message) if message.contains("could not be pinned")),
+            "{error}"
+        );
+        let error = session
+            .open_text_input()
+            .expect_err("text input must not accept an unpinned snapshot either");
+        assert!(
+            matches!(&error, IrArtifactOpenError::Revalidation(message) if message.contains("could not be pinned")),
+            "{error}"
+        );
+        let path = session.paths.ir.as_ref().unwrap();
+        let message = path
+            .revalidate_file_identity(path.absolute())
+            .expect_err("identity revalidation must not trust an unpinned snapshot");
+        assert!(message.contains("could not be pinned"), "{message}");
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_ir_follows_an_unchanged_symlink_and_rejects_a_retargeted_one() {
+        let directory = test_directory();
+        let target = directory.join("schema.json");
+        let other = directory.join("other.json");
+        let link = directory.join("link.json");
+        std::fs::write(&target, "snapshot").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&link), None, None)
+            .unwrap()
+            .acquire()
+            .unwrap();
+
+        let mut contents = String::new();
+        io::Read::read_to_string(&mut session.open_ir().unwrap(), &mut contents).unwrap();
+        assert_eq!(contents, "snapshot");
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(matches!(
+            session.open_ir(),
+            Err(IrArtifactOpenError::Revalidation(_))
+        ));
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn session_publication_sweeps_stale_staging_file_of_killed_writer() {
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        std::fs::write(&output, "old").unwrap();
+        let namespace = locked_staging_namespace().unwrap();
+        let stale = directory.join(crate::artifact::staging_file_name(
+            crate::artifact::StagingScope::Locked {
+                namespace: &namespace,
+            },
+            std::ffi::OsStr::new("bindings.rs"),
+            0xdead,
+            1,
+            1,
+        ));
+        std::fs::write(&stale, "partial staging from a killed writer").unwrap();
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+
+        let artifact = RustArtifact::from_tokens(quote::quote! { pub fn fresh() {} }).unwrap();
+        let attempt = session.publish_output(&artifact);
+
+        assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
+        assert!(!stale.exists(), "stale staging file survived publication");
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn session_publication_sweeps_staging_file_left_by_an_aborted_writer() {
+        const CHILD_ENV: &str = "PYO3_BINDGEN_ABORTED_WRITER_CHILD";
+        const CHILD_ROLE: &str = "aborted-writer-child-v1";
+        const DIRECTORY_ENV: &str = "PYO3_BINDGEN_ABORTED_WRITER_DIRECTORY";
+        const TEST_NAME: &str = "publication::interface_tests::session_publication_sweeps_staging_file_left_by_an_aborted_writer";
+
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+            let directory = std::env::var_os(DIRECTORY_ENV).unwrap();
+            let output = PathBuf::from(directory).join("bindings.rs");
+            let session =
+                PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                    .unwrap()
+                    .acquire()
+                    .unwrap();
+            crate::artifact::inject_staging_abort();
+            let artifact = RustArtifact::from_tokens(quote::quote! { pub fn lost() {} }).unwrap();
+            let attempt = session.publish_output(&artifact);
+            panic!("the staged write was expected to abort the process: {attempt:?}");
+        }
+
+        let directory = test_directory();
+        let output = directory.join("bindings.rs");
+        std::fs::write(&output, "old").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, CHILD_ROLE)
+            .env(DIRECTORY_ENV, &directory)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the writer was expected to abort");
+        let names = |directory: &Path| {
+            let mut names = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let left = names(&directory);
+        assert_eq!(left.len(), 2, "aborted writer left {left:?}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+        let artifact = RustArtifact::from_tokens(quote::quote! { pub fn fresh() {} }).unwrap();
+        let attempt = session.publish_output(&artifact);
+
+        assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
+        assert_eq!(names(&directory), [std::ffi::OsString::from("bindings.rs")]);
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_ir_rejects_fifo_replaced_after_snapshot_without_blocking() {
+        const CHILD_ENV: &str = "PYO3_BINDGEN_IR_FIFO_REPLACEMENT_CHILD";
+        const CHILD_ROLE: &str = "ir-fifo-replacement-child-v1";
+        const TEST_NAME: &str = "publication::interface_tests::open_ir_rejects_fifo_replaced_after_snapshot_without_blocking";
+
+        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+            let directory = test_directory();
+            let input = directory.join("schema.json");
+            std::fs::write(&input, "snapshot").unwrap();
+            let session =
+                PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
+                    .unwrap()
+                    .acquire()
+                    .unwrap();
+            std::fs::remove_file(&input).unwrap();
+            let path = std::ffi::CString::new(input.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            assert!(matches!(
+                session.open_ir(),
+                Err(IrArtifactOpenError::Revalidation(_))
+            ));
+            drop(session);
+            std::fs::remove_dir_all(directory).unwrap();
+            return;
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, CHILD_ROLE)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let timeout = Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let kill = child.kill();
+                    let wait = child.wait();
+                    panic!(
+                        "IR replacement child exceeded {timeout:?}; kill: {kill:?}; wait: {wait:?}"
+                    );
+                }
+                Err(error) => panic!("IR replacement child status check failed: {error}"),
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "IR replacement child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn session_release_unlocks_despite_duplicated_descriptors() {
         let directory = test_directory();
         let output = directory.join("inherited.rs");
@@ -3053,6 +3938,7 @@ mod interface_tests {
         let inherited = ArtifactLock {
             file: parent.file.try_clone().unwrap(),
             owner_pid: std::process::id().wrapping_add(1),
+            path: parent.path.clone(),
         };
         drop(inherited);
         assert!(ArtifactLock::acquire(&output, key).is_err());
@@ -3106,7 +3992,12 @@ mod interface_tests {
         .unwrap();
         let artifact =
             RustArtifact::from_tokens(quote::quote! { pub fn replacement() {} }).unwrap();
-        assert!(session.publish_output(&artifact).failure.is_none());
+        let attempt = session.publish_output(&artifact);
+        assert!(
+            attempt.failure.is_none(),
+            "publishing with an unreadable old destination failed: {:?}",
+            attempt.failure
+        );
         assert!(
             session
                 .publish_report(&GenerationReport::empty())
@@ -3162,8 +4053,20 @@ mod interface_tests {
                 .unwrap();
         let artifact =
             RustArtifact::from_tokens(quote::quote! { pub fn replacement() {} }).unwrap();
-        assert!(session.publish_output(&artifact).failure.is_none());
         assert!(retained_reference_count(&old_identity) > 1);
+        let attempt = session.publish_output(&artifact);
+        assert!(retained_reference_count(&old_identity) > 1);
+        let current_identity = existing_file_identity(&output).unwrap().unwrap();
+        if matches!(attempt.delivery, DeliveryState::Published(_)) {
+            assert_ne!(current_identity, old_identity);
+        } else {
+            assert_eq!(
+                attempt.failure.as_ref().map(|failure| failure.code),
+                Some(OperationCode::OutputWriteFailed),
+                "destination metadata denial must stop replacement"
+            );
+            assert_eq!(current_identity, old_identity);
+        }
         assert_eq!(
             std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0
@@ -3251,6 +4154,37 @@ mod interface_tests {
                 .contains("changed file identity")
         );
         drop(file);
+        drop(session);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unchanged_read_only_output_is_accepted() {
+        let directory = test_directory();
+        let output = directory.join("read-only.rs");
+        let artifact = RustArtifact::from_tokens(quote::quote!(
+            pub fn unchanged() {}
+        ))
+        .unwrap();
+        artifact.write(&output).unwrap();
+        let mut permissions = std::fs::metadata(&output).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&output, permissions).unwrap();
+        let session =
+            PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
+                .unwrap()
+                .acquire()
+                .unwrap();
+
+        let (attempt, update) = session.publish_output_if_changed(&artifact);
+
+        assert_eq!(update, Some(ArtifactUpdate::Unchanged));
+        assert!(matches!(attempt.delivery, DeliveryState::Published(_)));
+        assert_ne!(
+            attempt.failure.as_ref().map(|failure| failure.code),
+            Some(OperationCode::OutputCheckFailed)
+        );
         drop(session);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -3629,6 +4563,49 @@ mod interface_tests {
     }
 }
 
+/// Publish a session target whose artifact lock the caller holds.
+///
+/// The staging name is bound to this host and lock root so a stale staging file left by a
+/// killed holder of the same lock can be swept. Without a lock namespace (unsupported
+/// platform) the direct writer is used and nothing is swept.
+fn write_locked_artifact(
+    artifact: &TextArtifact,
+    path: &Path,
+) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+    match locked_staging_namespace() {
+        Some(namespace) => artifact.write_detailed_locked(path, &namespace),
+        None => artifact.write_detailed(path),
+    }
+}
+
+/// The scope within which artifact locks exclude each other: this host and lock root.
+fn locked_staging_namespace() -> Option<Vec<u8>> {
+    let directory = artifact_lock_directory().ok()?;
+    let mut namespace = host_name()?;
+    namespace.push(0);
+    namespace.extend_from_slice(directory.as_os_str().as_encoded_bytes());
+    Some(namespace)
+}
+
+#[cfg(unix)]
+fn host_name() -> Option<Vec<u8>> {
+    let mut buffer = [0_u8; 256];
+    let status = unsafe {
+        // SAFETY: `buffer` is writable for its full length, which is passed as the bound.
+        libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len())
+    };
+    if status != 0 {
+        return None;
+    }
+    let length = buffer.iter().position(|byte| *byte == 0)?;
+    Some(buffer[..length].to_vec())
+}
+
+#[cfg(not(unix))]
+fn host_name() -> Option<Vec<u8>> {
+    std::env::var_os("COMPUTERNAME").map(|name| name.as_encoded_bytes().to_vec())
+}
+
 /// Write the generated artifact, honouring an injected failure when the test hooks are compiled in.
 ///
 /// A default build has no injection state at all: this reduces to the real write, and the selector
@@ -3639,15 +4616,21 @@ fn write_output_artifact(
     artifact: &TextArtifact,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
-    artifact.write_detailed(path)
+    write_locked_artifact(artifact, path)
 }
 
-fn synchronize_output_artifact(
+fn synchronize_unchanged_output_artifact(
     file: &File,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
     let synchronize = || {
+        // Unix flushes through the read-only comparison handle. Windows `FlushFileBuffers`
+        // needs write access, which a read-only up-to-date output cannot grant, so the
+        // unchanged bytes are not flushed there.
+        #[cfg(not(windows))]
         file.sync_all()?;
+        #[cfg(windows)]
+        let _ = file;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         Ok(crate::artifact::ArtifactWriteReceipt {
             durability: crate::artifact::parent_directory_durability(parent),
@@ -3668,7 +4651,7 @@ fn write_report_artifact(
     artifact: &TextArtifact,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
-    artifact.write_detailed(path)
+    write_locked_artifact(artifact, path)
 }
 
 #[cfg(not(feature = "internal-test-hooks"))]
@@ -3676,7 +4659,7 @@ fn write_analysis_artifact(
     artifact: &TextArtifact,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
-    artifact.write_detailed(path)
+    write_locked_artifact(artifact, path)
 }
 
 #[cfg(not(feature = "internal-test-hooks"))]
@@ -3684,12 +4667,14 @@ fn write_semantic_artifact(
     artifact: &TextArtifact,
     path: &Path,
 ) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
-    artifact.write_detailed(path)
+    write_locked_artifact(artifact, path)
 }
 
 #[cfg(feature = "internal-test-hooks")]
 mod test_hooks {
-    use super::{ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact};
+    use super::{
+        ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact, write_locked_artifact,
+    };
     use crate::artifact::ArtifactWriteReceipt;
     use std::io;
 
@@ -3757,7 +4742,7 @@ mod test_hooks {
         artifact: &TextArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        output_operation(|| artifact.write_detailed(path))
+        output_operation(|| write_locked_artifact(artifact, path))
     }
 
     pub(super) fn output_operation(
@@ -3776,8 +4761,8 @@ mod test_hooks {
         INJECT_REPORT_FAILURE
             .with(std::cell::Cell::take)
             .map_or_else(
-                || artifact.write_detailed(path),
-                |failure| injected(failure, || artifact.write_detailed(path), "report"),
+                || write_locked_artifact(artifact, path),
+                |failure| injected(failure, || write_locked_artifact(artifact, path), "report"),
             )
     }
 
@@ -3788,8 +4773,14 @@ mod test_hooks {
         INJECT_ANALYSIS_FAILURE
             .with(std::cell::Cell::take)
             .map_or_else(
-                || artifact.write_detailed(path),
-                |failure| injected(failure, || artifact.write_detailed(path), "analysis"),
+                || write_locked_artifact(artifact, path),
+                |failure| {
+                    injected(
+                        failure,
+                        || write_locked_artifact(artifact, path),
+                        "analysis",
+                    )
+                },
             )
     }
 
@@ -3800,11 +4791,11 @@ mod test_hooks {
         INJECT_SEMANTIC_FAILURE
             .with(std::cell::Cell::take)
             .map_or_else(
-                || artifact.write_detailed(path),
+                || write_locked_artifact(artifact, path),
                 |failure| {
                     injected(
                         failure,
-                        || artifact.write_detailed(path),
+                        || write_locked_artifact(artifact, path),
                         "semantic manifest",
                     )
                 },

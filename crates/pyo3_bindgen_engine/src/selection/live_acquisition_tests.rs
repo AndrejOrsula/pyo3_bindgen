@@ -295,21 +295,32 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
     .expect("write unvisited child");
     let package_path = serde_json::to_string(directory.path().to_str().unwrap()).unwrap();
     let _fixture_lock = live_import_fixture_lock();
-    for declaration in [
+    for (declaration_index, declaration) in [
         "class C:\n    def leaf(self) -> int: return 1\n",
         "def C(value: int) -> int: return value\n",
         "C = 1\n",
         "from enum import Enum\nclass C(Enum):\n    Value = 1\n",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let source = format!("__path__ = [{package_path}]\n{declaration}");
-        for policy in [
+        for (policy_index, policy) in [
             super::ReferencedTypes::Include,
             super::ReferencedTypes::Dynamic,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Each live source registration owns a name/hash pair. Keep each fixture unique
+            // instead of reusing a name for different source declarations.
+            let module_name =
+                format!("live_discovery_collision_{declaration_index}_{policy_index}");
+            let selected_type = format!("{module_name}.C");
             let emitted = Codegen::new(selection_config())
-                .with_live_selection(&["live_discovery_collision.C"], policy)
+                .with_live_selection(&[selected_type.as_str()], policy)
                 .expect("selection activation")
-                .module_from_str(&source, "live_discovery_collision")
+                .module_from_str(&source, &module_name)
                 .expect("direct binding registration")
                 .generate_selected_fixture()
                 .expect("the acquired direct binding wins over the unvisited filename");
@@ -319,7 +330,7 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
                     .unwrap()
                     .selection
                     .retained
-                    .contains_key("live_discovery_collision.C")
+                    .contains_key(&selected_type)
             );
         }
     }

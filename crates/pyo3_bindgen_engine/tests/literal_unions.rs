@@ -331,6 +331,14 @@ fn nested_sources_agree_on_finite_scalar_and_container_fallbacks() {
         .unwrap()
         .generate_artifact_with_report()
         .unwrap();
+    pyo3::Python::attach(|py| {
+        py.run(
+            pyo3::ffi::c_str!("import sys; sys.modules.pop('literal_parity', None)"),
+            None,
+            None,
+        )
+        .unwrap();
+    });
     let future = Codegen::default()
         .with_generation_options(options.clone())
         .module_from_str(
@@ -537,6 +545,14 @@ fn unsupported_nested_and_inherited_property_literals_keep_fallback_reasons() {
             pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
         )
         .unwrap();
+    pyo3::Python::attach(|py| {
+        py.run(
+            pyo3::ffi::c_str!("import sys; sys.modules.pop('literal_fallbacks', None)"),
+            None,
+            None,
+        )
+        .unwrap();
+    });
     let future = Codegen::default()
         .with_generation_options(options.clone())
         .module_from_str(&future_source, "literal_fallbacks")

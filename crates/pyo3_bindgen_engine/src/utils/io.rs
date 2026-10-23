@@ -35,6 +35,18 @@ struct PythonOutputLockState {
     depth: usize,
 }
 
+/// Releases one acquisition if the scope unwinds before ownership reaches a permit.
+struct ReleaseOnUnwind<'a> {
+    lock: &'a PythonOutputLock,
+    owner: std::thread::ThreadId,
+}
+
+impl Drop for ReleaseOnUnwind<'_> {
+    fn drop(&mut self) {
+        self.lock.release(self.owner);
+    }
+}
+
 impl PythonOutputLock {
     fn acquire(&self) -> Result<std::thread::ThreadId> {
         let owner = std::thread::current().id();
@@ -58,6 +70,10 @@ impl PythonOutputLock {
             // progress on an unrelated, realistically large module.
             let wait_started = Instant::now();
             let deadline = wait_started + PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT;
+            // Emit every event without the state mutex: a subscriber bridged into Python
+            // may wait for the interpreter while the owner needs this mutex to release.
+            // The wait loop re-checks ownership after re-locking.
+            drop(state);
             tracing::debug!(
                 operation_id = "unavailable",
                 component = "python_runtime_coordination",
@@ -66,6 +82,10 @@ impl PythonOutputLock {
                 timeout_milliseconds = PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT.as_millis(),
                 "waiting for process-wide Python runtime coordination"
             );
+            state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while state
                 .owner
                 .as_ref()
@@ -73,6 +93,7 @@ impl PythonOutputLock {
             {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    drop(state);
                     tracing::error!(
                         operation_id = "unavailable",
                         component = "python_runtime_coordination",
@@ -89,6 +110,11 @@ impl PythonOutputLock {
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            state.owner = Some(owner);
+            state.depth += 1;
+            drop(state);
+            // A panicking subscriber must not strand the ownership recorded above.
+            let release_on_unwind = ReleaseOnUnwind { lock: self, owner };
             tracing::debug!(
                 operation_id = "unavailable",
                 component = "python_runtime_coordination",
@@ -96,6 +122,8 @@ impl PythonOutputLock {
                 waited_milliseconds = wait_started.elapsed().as_millis(),
                 "acquired process-wide Python runtime coordination"
             );
+            std::mem::forget(release_on_unwind);
+            return Ok(owner);
         }
         state.owner = Some(owner);
         state.depth += 1;
@@ -172,11 +200,10 @@ pub fn with_suppressed_python_output<T>(
     let stdout_ident = pyo3::intern!(py, "stdout");
     let stderr_ident = pyo3::intern!(py, "stderr");
 
-    // Prepare the dummy object that silently discards all output
+    // A real text stream is needed because libraries inspect stream attributes
+    // such as encoding and fileno in addition to calling write/flush.
     let suppressed_output = py.eval(
-        pyo3::ffi::c_str!(
-            r"type('SuppressedOutput', (), {'write': lambda self, x: None, 'flush': lambda self: None})()"
-        ),
+        pyo3::ffi::c_str!("open(__import__('os').devnull, 'w', encoding='utf-8')"),
         None,
         None,
     )?;
@@ -186,6 +213,7 @@ pub fn with_suppressed_python_output<T>(
     // for setup failures and panics.
     let mut guard = StreamRestoreGuard {
         sys,
+        suppressed_output: Some(suppressed_output.clone()),
         stdout: None,
         stderr: None,
     };
@@ -225,6 +253,7 @@ pub fn with_suppressed_python_output<T>(
 /// best-effort cleanup for setup failures and unwinding.
 struct StreamRestoreGuard<'py> {
     sys: Bound<'py, PyModule>,
+    suppressed_output: Option<Bound<'py, PyAny>>,
     stdout: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
     stderr: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
 }
@@ -265,6 +294,12 @@ impl StreamRestoreGuard<'_> {
                 );
                 tracing::debug!(error = %error, "Python stream restoration failure detail");
                 errors.push(("stderr", error));
+            }
+        }
+
+        if let Some(sink) = self.suppressed_output.take() {
+            if let Err(error) = sink.call_method0("close") {
+                errors.push(("sink", error));
             }
         }
 
@@ -315,6 +350,9 @@ impl Drop for StreamRestoreGuard<'_> {
                 tracing::debug!(error = %error, "Python stream restoration failure detail");
             }
         }
+        if let Some(sink) = self.suppressed_output.take() {
+            let _ = sink.call_method0("close");
+        }
     }
 }
 
@@ -330,8 +368,48 @@ mod tests {
         },
         time::Duration,
     };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
     static PYTHON_OUTPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CoordinationMutexCheck(Arc<AtomicBool>, Arc<PythonOutputLock>);
+
+    impl<S> Layer<S> for CoordinationMutexCheck
+    where
+        S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+    {
+        fn on_event(&self, _event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            assert!(
+                self.1.state.try_lock().is_ok(),
+                "coordination tracing callback ran while the state mutex was held"
+            );
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Polls `condition` for up to ten seconds; the caller's assertions report a timeout.
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Panics on the second coordination event: the post-contention `acquired` event.
+    struct PanicOnAcquiredEvent(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S> Layer<S> for PanicOnAcquiredEvent
+    where
+        S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+    {
+        fn on_event(&self, _event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            assert_ne!(
+                self.0.fetch_add(1, Ordering::SeqCst),
+                1,
+                "injected subscriber panic"
+            );
+        }
+    }
 
     struct SysStateGuard<'py> {
         sys: Bound<'py, PyModule>,
@@ -662,6 +740,58 @@ class OneShotHostileSys(type(sys)):
     }
 
     #[test]
+    fn suppression_uses_and_closes_a_real_text_stream() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Python::initialize();
+        Python::attach(|py| {
+            let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
+            let _permit = PythonOutputPermit::new(owner);
+            let sys = py.import("sys").unwrap();
+            let original_stdout = sys.getattr("stdout").unwrap();
+            let original_stderr = sys.getattr("stderr").unwrap();
+            let mut stream_info = None;
+            let mut sink: Option<Bound<'_, PyAny>> = None;
+
+            with_suppressed_python_output(py, true, true, || {
+                let stdout = sys.getattr("stdout")?;
+                stream_info = Some((
+                    stdout.getattr("encoding")?.extract::<String>()?,
+                    stdout.call_method0("fileno")?.extract::<i32>()?,
+                    stdout.getattr("closed")?.extract::<bool>()?,
+                ));
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("line_buffering", true)?;
+                stdout.call_method("reconfigure", (), Some(&kwargs))?;
+                stdout.getattr("buffer")?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("file", &stdout)?;
+                py.import("faulthandler")?
+                    .call_method("dump_traceback", (), Some(&kwargs))?;
+                stdout.call_method1("write", ("discarded",))?;
+                sink = Some(stdout);
+                Ok(())
+            })
+            .unwrap();
+
+            let (encoding, descriptor, closed) = stream_info.unwrap();
+            assert_eq!(encoding, "utf-8");
+            assert!(descriptor >= 0);
+            assert!(!closed);
+            assert!(
+                sink.unwrap()
+                    .getattr("closed")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert!(sys.getattr("stdout").unwrap().is(&original_stdout));
+            assert!(sys.getattr("stderr").unwrap().is(&original_stderr));
+        });
+    }
+
+    #[test]
     fn concurrent_call_on_different_thread_waits_instead_of_failing() {
         // Cross-thread contention on the lock is ordinary concurrent usage
         // (e.g. two independent modules being introspected in parallel), not
@@ -695,7 +825,7 @@ class OneShotHostileSys(type(sys)):
 
         assert_eq!(
             redirected_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "SuppressedOutput"
+            "TextIOWrapper"
         );
 
         let ran = Arc::new(AtomicBool::new(false));
@@ -733,5 +863,119 @@ class OneShotHostileSys(type(sys)):
 
         result.expect("contending call should succeed once the lock becomes free");
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn coordination_tracing_runs_after_state_mutex_is_released() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Exercise contention on a private lock. Replacing the global owner would
+        // corrupt permits held by unrelated live-introspection tests running in parallel.
+        let lock = Arc::new(PythonOutputLock {
+            state: Mutex::new(PythonOutputLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        });
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_thread = std::thread::spawn(move || {
+            owner_tx.send(std::thread::current().id()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let held_owner = owner_rx.recv().unwrap();
+        {
+            let mut state = lock
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.owner = Some(held_owner);
+            state.depth = 1;
+        }
+
+        let observed = Arc::new(AtomicBool::new(false));
+        let releasing_lock = Arc::clone(&lock);
+        let contended = Arc::clone(&observed);
+        let release_lock = std::thread::spawn(move || {
+            // Release only after the waiter reports contention, so the test never takes
+            // the uncontended fast path on a slow host.
+            wait_until(|| contended.load(Ordering::SeqCst));
+            releasing_lock.release(held_owner);
+        });
+
+        let subscriber = tracing_subscriber::registry().with(CoordinationMutexCheck(
+            Arc::clone(&observed),
+            Arc::clone(&lock),
+        ));
+        let owner = tracing::subscriber::with_default(subscriber, || lock.acquire())
+            .expect("coordination lock should be acquired after contention clears");
+        lock.release(owner);
+
+        release_tx.send(()).unwrap();
+        owner_thread.join().unwrap();
+        release_lock.join().unwrap();
+        assert!(observed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn panicking_acquired_subscriber_does_not_strand_coordination_ownership() {
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let lock = Arc::new(PythonOutputLock {
+            state: Mutex::new(PythonOutputLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        });
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_thread = std::thread::spawn(move || {
+            owner_tx.send(std::thread::current().id()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let held_owner = owner_rx.recv().unwrap();
+        {
+            let mut state = lock
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.owner = Some(held_owner);
+            state.depth = 1;
+        }
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let releasing_lock = Arc::clone(&lock);
+        let contended = Arc::clone(&events);
+        let release_lock = std::thread::spawn(move || {
+            wait_until(|| contended.load(Ordering::SeqCst) >= 1);
+            releasing_lock.release(held_owner);
+        });
+
+        let subscriber =
+            tracing_subscriber::registry().with(PanicOnAcquiredEvent(Arc::clone(&events)));
+        let acquiring_lock = Arc::clone(&lock);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::subscriber::with_default(subscriber, || acquiring_lock.acquire())
+        }));
+        release_tx.send(()).unwrap();
+        owner_thread.join().unwrap();
+        release_lock.join().unwrap();
+
+        assert!(
+            outcome.is_err(),
+            "the injected subscriber panic should propagate"
+        );
+        assert_eq!(events.load(Ordering::SeqCst), 2);
+        let state = lock
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.owner, None);
+        assert_eq!(state.depth, 0);
     }
 }

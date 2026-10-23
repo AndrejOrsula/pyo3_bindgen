@@ -28,7 +28,12 @@ mod tests {
             use c::{BaseMethods as _, ChildMethods as _};
             use $bindings::compatibility as c;
 
-            // Reset the Python fixture between acquisition profiles in this one interpreter.
+            // Reset the Python fixture between acquisition profiles in this one interpreter:
+            // the embedding helper reuses a module already registered from the same source.
+            let sys_modules = $py.import("sys")?.getattr("modules")?;
+            for name in ["compatibility", "compatibility_alias"] {
+                sys_modules.call_method1("pop", (name, $py.None()))?;
+            }
             source_text::compatibility::pyo3_embed_python_source_code($py)?;
             source_text::compatibility_alias::pyo3_embed_python_source_code($py)?;
             let module = $py.import("compatibility")?;

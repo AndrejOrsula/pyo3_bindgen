@@ -304,9 +304,13 @@ except ModuleNotFoundError as error:
         raise
     _annotationlib = None
 
+_pyo3_bindgen_hostile_changes = []
+
 def _replace(module, key, marker):
-    module.__dict__[key] = object()
-    module.__dict__[marker] = object()
+    for name in (key, marker):
+        value = object()
+        module.__dict__[name] = value
+        _pyo3_bindgen_hostile_changes.append((module, name, value))
 
 _replace(_inspect, "signature", "_pyo3_bindgen_hostile_inspect")
 _replace(_functools, "partial", "_pyo3_bindgen_hostile_functools")
@@ -610,6 +614,46 @@ fn assert_same_dict_identities(
             "protected module dictionary value identity changed for {module_name}.{expected_key}"
         );
     }
+}
+
+/// Asserts that the protected modules hold exactly their snapshots plus the changes the
+/// hostile dependency made while it was imported. Runtime-sentinel restoration undoes only
+/// the engine's own reassertions, so changes made by imported code survive the operation.
+fn assert_protected_stdlib_keeps_dependency_changes(
+    py: pyo3::Python<'_>,
+    snapshots: &[ProtectedStdlibSnapshot],
+    package_name: &str,
+) -> pyo3::PyResult<()> {
+    let changes = py
+        .import("sys")?
+        .getattr("modules")?
+        .get_item(package_name)?
+        .getattr("_pyo3_bindgen_hostile_changes")?;
+    let mut changed_modules = 0;
+    for snapshot in snapshots {
+        let module = snapshot.module.bind(py);
+        let expected = snapshot.dictionary.bind(py).copy()?;
+        for change in changes.try_iter()? {
+            let (changed_module, key, value) = change?.extract::<(
+                pyo3::Bound<'_, pyo3::PyAny>,
+                pyo3::Bound<'_, pyo3::PyAny>,
+                pyo3::Bound<'_, pyo3::PyAny>,
+            )>()?;
+            if changed_module.is(module) {
+                expected.set_item(key, value)?;
+            }
+        }
+        if expected.len() != snapshot.dictionary.bind(py).len() {
+            changed_modules += 1;
+        }
+        assert_same_dict_identities(&module.dict(), &expected, snapshot.module_name);
+    }
+    assert_eq!(
+        changed_modules,
+        snapshots.len(),
+        "every protected module must carry the hostile dependency's marker"
+    );
+    Ok(())
 }
 
 fn assert_protected_stdlib_restored(
@@ -952,7 +996,7 @@ fn malformed_resolved_module_name_is_skipped_without_panicking() {
 }
 
 #[test]
-fn dependency_discovery_restores_hostile_stdlib_mutations() {
+fn dependency_discovery_survives_and_keeps_hostile_stdlib_mutations() {
     let _test_guard = dependency_test_guard();
     let package = HostileDependencyPackage::new();
     let snapshots = pyo3::Python::attach(|py| -> Result<_, pyo3_bindgen_engine::PyBindgenError> {
@@ -975,11 +1019,16 @@ fn dependency_discovery_restores_hostile_stdlib_mutations() {
             && diagnostic.path.as_deref() == Some(format!("{}.Imported", package.name).as_str())
     }));
 
+    pyo3::Python::attach(|py| {
+        assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)
+    })
+    .unwrap();
+    drop(package);
     pyo3::Python::attach(|py| assert_protected_stdlib_restored(py, &snapshots)).unwrap();
 }
 
 #[test]
-fn dependency_discovery_restores_hostile_stdlib_mutations_after_parse_failure() {
+fn dependency_discovery_keeps_hostile_stdlib_mutations_after_parse_failure() {
     let _test_guard = dependency_test_guard();
     let package = HostileDependencyPackage::new_parse_failure();
     let snapshots = pyo3::Python::attach(|py| -> Result<_, pyo3_bindgen_engine::PyBindgenError> {
@@ -1018,11 +1067,16 @@ fn dependency_discovery_restores_hostile_stdlib_mutations_after_parse_failure() 
         diagnostic.message
     );
 
+    pyo3::Python::attach(|py| {
+        assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)
+    })
+    .unwrap();
+    drop(package);
     pyo3::Python::attach(|py| assert_protected_stdlib_restored(py, &snapshots)).unwrap();
 }
 
 #[test]
-fn dependency_discovery_reports_cleanup_failure_after_restoring_hostile_stdlib_state() {
+fn dependency_discovery_reports_cleanup_failure_and_keeps_hostile_stdlib_state() {
     let _test_guard = dependency_test_guard();
     pyo3::Python::initialize();
     let (original_sys_class, original_stdout, original_stderr) =
@@ -1065,7 +1119,7 @@ fn dependency_discovery_reports_cleanup_failure_after_restoring_hostile_stdlib_s
     }
 
     pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
-        assert_protected_stdlib_restored(py, &snapshots)?;
+        assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)?;
         let sys = py.import("sys")?;
         assert!(
             !sys.getattr("__class__")?.is(original_sys_class.bind(py)),
@@ -1101,6 +1155,7 @@ fn dependency_discovery_reports_cleanup_failure_after_restoring_hostile_stdlib_s
         Ok(())
     })
     .unwrap();
+    pyo3::Python::attach(|py| assert_protected_stdlib_restored(py, &snapshots)).unwrap();
 }
 
 #[test]
@@ -1149,7 +1204,7 @@ fn hostile_dependency_fixture_restores_snapshots_during_unwind() {
         // These assertions must observe production restoration before the fixture's Drop
         // fallback runs during the intentional unwind below.
         pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
-            assert_protected_stdlib_restored(py, &snapshots)?;
+            assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)?;
             let sys = py.import("sys")?;
             assert!(
                 !sys.getattr("__class__")?.is(original_sys_class.bind(py)),

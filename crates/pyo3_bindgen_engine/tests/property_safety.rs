@@ -1172,9 +1172,19 @@ fn mutable_member_descriptor_alias_does_not_drop_slot_setter() {
         let current =
             PyAnyMethods::getattr(types.as_any(), pyo3::intern!(py, "MemberDescriptorType"))
                 .unwrap();
+        let object = py
+            .import(pyo3::intern!(py, "builtins"))
+            .unwrap()
+            .getattr(pyo3::intern!(py, "object"))
+            .unwrap();
+        let mutation_survived = PyAnyMethods::is(&current, &object);
+        // Restore before asserting so a failure cannot leak into later tests.
+        types
+            .setattr(pyo3::intern!(py, "MemberDescriptorType"), &saved)
+            .expect("restore types.MemberDescriptorType for later tests");
         assert!(
-            PyAnyMethods::is(&current, &saved),
-            "live parsing must restore the pre-target types.MemberDescriptorType",
+            mutation_survived,
+            "target module's types.MemberDescriptorType mutation must survive live parsing",
         );
     });
     let generated = generated_result

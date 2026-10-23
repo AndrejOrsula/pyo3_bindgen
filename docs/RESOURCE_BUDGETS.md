@@ -4,9 +4,12 @@
 `Codegen::generate`, `generate_with_report`, `build`, `build_with_report`, or `capture`. It does not bound the
 whole `build` call: publication planning, path validation, and publication-session lock acquisition
 happen before budget tracking, while output and any report-file filesystem delivery happen after
-generation. Lock acquisition never waits: a build whose output, report, or IR artifact is locked by
-another active publication fails at once with an "is locked by active process" error. Pre-generation source acquisition and parser/materialization are
-also outside the budget; live work performed inside terminal generation falls within the measured
+generation. Lock acquisition never waits for a holder: a build whose output, report, or sidecar
+is locked by another active publication of the same user on the same host that resolves the same
+lock root fails at once with an "is locked by active process" error (on Windows, acquisition
+retries a lock file that is pending deletion at most 32 times, 1 ms apart). Locks do not exclude other users,
+other hosts, or processes that resolve a different lock root. Pre-generation source acquisition
+and parser/materialization are also outside the budget; live work performed inside terminal generation falls within the measured
 phase and its cooperative checks. Select it with `Codegen::with_budget`; it is intentionally
 separate from `Config` and has no CLI flag.
 

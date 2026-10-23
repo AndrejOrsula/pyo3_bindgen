@@ -261,6 +261,7 @@ fn generated_dependency_modes() -> (String, String, Vec<(String, String)>) {
 
 fn generated_modes() -> (String, String, String) {
     let runtime = runtime_source();
+    clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let baseline = Codegen::new(config())
         .module_from_str(OWNER, "enum_values_owner")
         .expect("register baseline enum owner")
@@ -268,6 +269,7 @@ fn generated_modes() -> (String, String, String) {
         .expect("register baseline enum fixture")
         .generate_artifact_with_report()
         .expect("generate baseline enum bindings");
+    clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let disabled = Codegen::new(config())
         .with_generation_options(
             GenerationOptions::new()
@@ -284,6 +286,7 @@ fn generated_modes() -> (String, String, String) {
     assert_eq!(disabled.artifact.bytes(), baseline.artifact.bytes());
     assert_eq!(disabled.report.operation_id, baseline.report.operation_id);
 
+    clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let alias_identity = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_enum_alias_identity(true))
         .module_from_str(OWNER, "enum_values_owner")
@@ -293,6 +296,7 @@ fn generated_modes() -> (String, String, String) {
         .generate_artifact_with_report()
         .expect("generate alias-identity enum bindings");
 
+    clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let live = Codegen::new(config())
         .with_generation_options(options())
         .module_from_str(OWNER, "enum_values_owner")

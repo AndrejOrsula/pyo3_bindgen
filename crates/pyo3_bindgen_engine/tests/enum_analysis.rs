@@ -52,9 +52,11 @@ class Child(Base):
     pass
 ";
 
+/// Registers the owner only when no embedded owner exists: embedded source refuses to
+/// reuse a `sys.modules` entry without its matching marker.
 fn runtime_source() -> String {
     format!(
-        "import sys as _sys\nimport types as _types\n_owner = _types.ModuleType(\"enum_analysis_owner\")\nexec({OWNER:?}, _owner.__dict__)\n_sys.modules[\"enum_analysis_owner\"] = _owner\n{RUNTIME_BODY}"
+        "import sys as _sys\nimport types as _types\nif \"enum_analysis_owner\" not in _sys.modules:\n    _owner = _types.ModuleType(\"enum_analysis_owner\")\n    exec({OWNER:?}, _owner.__dict__)\n    _sys.modules[\"enum_analysis_owner\"] = _owner\n{RUNTIME_BODY}"
     )
 }
 

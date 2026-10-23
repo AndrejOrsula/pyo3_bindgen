@@ -77,6 +77,95 @@ fn facade_proc_macro_rejects_invalid_input_deterministically() {
     );
 }
 
+#[test]
+fn facade_proc_macro_tracks_imported_python_source_changes() {
+    let Some(root) =
+        bounded_consumer::workspace_root("facade_proc_macro_tracks_imported_python_source_changes")
+    else {
+        return;
+    };
+    let mut consumer = bounded_consumer::ConsumerWorkspace::new("macro_python_dependency");
+    write_consumer_manifest(
+        consumer.path(),
+        &root,
+        "macro_python_dependency_consumer",
+        "2024",
+    );
+    std::fs::write(
+        consumer.path().join("src/lib.rs"),
+        "use pyo3_bindgen::import_python; import_python!(\"watched_pkg\");\npub fn call(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<i64> { watched_pkg::f(py, 1) }",
+    )
+    .expect("consumer source writable");
+    let package = consumer.path().join("python/watched_pkg");
+    std::fs::create_dir_all(&package).expect("Python package directory writable");
+    let init = package.join("__init__.py");
+    std::fs::write(&init, "def f(value: int) -> int:\n    return value + 1\n")
+        .expect("Python package source writable");
+    let python_path = consumer.path().join("python");
+    let python_path = python_path.to_str().unwrap();
+
+    let output =
+        bounded_consumer::cargo_check_with_env(&mut consumer, &[("PYTHONPATH", python_path)])
+            .unwrap_or_else(|error| panic!("initial macro consumer check failed: {error}"));
+    assert!(
+        output.status.success(),
+        "initial check failed\n{}\n{}",
+        output.stdout,
+        output.stderr
+    );
+
+    std::fs::write(&init, "VALUE = 1\n").expect("Python source modification writable");
+    let output =
+        bounded_consumer::cargo_check_with_env(&mut consumer, &[("PYTHONPATH", python_path)])
+            .unwrap_or_else(|error| panic!("changed macro consumer check did not finish: {error}"));
+    assert!(
+        !output.status.success(),
+        "changed Python input should rerun macro and fail\n{}\n{}",
+        output.stdout,
+        output.stderr
+    );
+    let diagnostics = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(
+        diagnostics.contains("cannot find function `f`"),
+        "expected removed generated function error, got:\n{diagnostics}"
+    );
+}
+
+#[test]
+fn facade_proc_macro_reports_extension_module_mode_at_call_site() {
+    let Some(root) = bounded_consumer::workspace_root(
+        "facade_proc_macro_reports_extension_module_mode_at_call_site",
+    ) else {
+        return;
+    };
+    let mut consumer = bounded_consumer::ConsumerWorkspace::new("macro_extension_module");
+    write_consumer_manifest(consumer.path(), &root, "macro_extension_consumer", "2024");
+    std::fs::write(
+        consumer.path().join("src/lib.rs"),
+        "use pyo3_bindgen::import_python; import_python!(\"math\");",
+    )
+    .expect("consumer source writable");
+    let output = bounded_consumer::cargo_check_with_env(
+        &mut consumer,
+        &[("PYO3_BUILD_EXTENSION_MODULE", "1")],
+    )
+    .unwrap_or_else(|error| panic!("extension macro consumer check did not finish: {error}"));
+    assert!(
+        !output.status.success(),
+        "extension mode must reject macro invocation"
+    );
+    let diagnostics = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(
+        diagnostics.contains("host build that links libpython")
+            && diagnostics.contains("PYO3_BUILD_EXTENSION_MODULE is set"),
+        "expected call-site compile_error, got:\n{diagnostics}"
+    );
+    assert!(
+        !diagnostics.contains("failed to load macro"),
+        "macro should load and emit compile_error:\n{diagnostics}"
+    );
+}
+
 fn write_consumer_manifest(path: &Path, root: &Path, name: &str, edition: &str) {
     let facade_path = root.join("crates/pyo3_bindgen");
     let manifest = format!(

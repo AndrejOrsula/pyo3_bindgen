@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationOptions, SchemaIr,
     analysis::{AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason},
@@ -511,6 +512,15 @@ fn live_policy_uses_only_the_selected_candidate_and_preserves_overrides() {
         );
         let mut reference = None;
         for deduplicate in [true, false] {
+            Python::initialize();
+            Python::attach(|py| {
+                py.import("sys")
+                    .unwrap()
+                    .getattr("modules")
+                    .unwrap()
+                    .call_method1("pop", ("precision_inheritance", py.None()))
+                    .unwrap();
+            });
             let generator = Codegen::new(Config {
                 generate_dependencies: false,
                 traverse_submodules: false,

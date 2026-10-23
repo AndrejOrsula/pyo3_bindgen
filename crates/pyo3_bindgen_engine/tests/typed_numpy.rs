@@ -326,6 +326,8 @@ fn live_numpy_aliases_and_future_annotations_normalize_before_lowering() {
 #[cfg(feature = "numpy")]
 #[test]
 fn nested_numpy_wrappers_match_evaluated_future_and_ir_lowering() {
+    use pyo3::types::PyAnyMethods;
+
     let options = GenerationOptions::new().with_typed_numpy(true);
     let ir = Codegen::default()
         .with_generation_options(options.clone())
@@ -358,6 +360,15 @@ fn nested_numpy_wrappers_match_evaluated_future_and_ir_lowering() {
         .unwrap()
         .generate_artifact_with_report()
         .unwrap();
+    pyo3::Python::initialize();
+    pyo3::Python::attach(|py| {
+        py.import("sys")
+            .unwrap()
+            .getattr("modules")
+            .unwrap()
+            .call_method1("pop", ("numpy_wrappers",))
+            .unwrap();
+    });
     let future = Codegen::default()
         .with_generation_options(options)
         .module_from_str(

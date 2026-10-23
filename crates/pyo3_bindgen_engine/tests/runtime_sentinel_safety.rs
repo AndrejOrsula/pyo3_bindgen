@@ -188,8 +188,8 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
         leaked
     });
     assert!(
-        !leaked,
-        "an operation-added inspect global survived live introspection",
+        leaked,
+        "an operation-added inspect global was lost after live introspection",
     );
 
     let source = prettyplease::unparse(

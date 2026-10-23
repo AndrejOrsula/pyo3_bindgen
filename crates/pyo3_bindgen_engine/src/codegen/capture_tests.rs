@@ -166,7 +166,16 @@ fn capture_hierarchy_iterator_failure_cannot_claim_complete_discovery() {
 }
 
 #[test]
-fn capture_public_metadata_is_selected_bounded_and_restores_sentinels() {
+fn capture_public_metadata_is_selected_bounded_and_preserves_mutations() {
+    Python::initialize();
+    let _stdlib_restore = Python::attach(|py| {
+        let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        crate::runtime_sentinels::prime(py).unwrap();
+        let inspect = py.import("inspect").unwrap();
+        let restore =
+            crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature").unwrap();
+        (restore, permit)
+    });
     let cfg = config();
     crate::live_operation::with_session(
         crate::live_operation::LivePolicy::from_config(&cfg),
@@ -175,7 +184,6 @@ fn capture_public_metadata_is_selected_bounded_and_restores_sentinels() {
                 let metadata = py.import("importlib.metadata")?;
                 let original = metadata.getattr("version")?;
                 let inspect = py.import("inspect")?;
-                let signature = inspect.getattr("signature")?;
                 let fixture = PyModule::from_code(
                     py,
                     pyo3::ffi::c_str!(
@@ -193,8 +201,8 @@ def version(name):
     return '/private/package/path'
 "#
                     ),
-                    pyo3::ffi::c_str!("capture_metadata.py"),
-                    pyo3::ffi::c_str!("capture_metadata"),
+                    pyo3::ffi::c_str!("capture_distribution_metadata.py"),
+                    pyo3::ffi::c_str!("capture_distribution_metadata"),
                 )?;
                 metadata.setattr("version", fixture.getattr("version")?)?;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -239,7 +247,7 @@ def version(name):
                     assert!(!text.contains("private package exception"));
                     assert!(!text.contains("/private/"));
                     assert!(!text.contains("/secret/"));
-                    assert!(inspect.getattr("signature").unwrap().is(&signature));
+                    assert!(!inspect.getattr("signature").unwrap().is_callable());
                     assert_eq!(output.manifest().runtime().version(), {
                         let version = py.version_info();
                         (version.major, version.minor, version.patch)
@@ -289,6 +297,15 @@ fn capture_acquisition_records_omitted_nested_members() {
 
 #[test]
 fn capture_preparation_finishes_only_the_selected_dependency_pass() {
+    Python::initialize();
+    let _stdlib_restore = Python::attach(|py| {
+        let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        crate::runtime_sentinels::prime(py).unwrap();
+        let inspect = py.import("inspect").unwrap();
+        let restore =
+            crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature").unwrap();
+        (restore, permit)
+    });
     for (dependencies, missing, fail_dependency) in [
         (false, false, false),
         (true, false, false),
@@ -322,6 +339,7 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
                         .map_err(PyErr::from)?;
                     let dependency = values.get_item(1)?;
                     let signature = values.get_item(2)?;
+                    let inspect = py.import("inspect")?;
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
@@ -442,13 +460,10 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
                                 usize::from(dependencies)
                             );
                             // Raw readback under the outer permit: no helper can restore
-                            // sentinels and hide a cleanup failure before this assertion.
-                            assert!(
-                                py.import("inspect")
-                                    .unwrap()
-                                    .getattr("signature")
-                                    .unwrap()
-                                    .is(&signature)
+                            // sentinels and hide the target's mutation before this assertion.
+                            assert_eq!(
+                                inspect.getattr("signature").unwrap().is(&signature),
+                                !fail_dependency,
                             );
                         }));
                     context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;

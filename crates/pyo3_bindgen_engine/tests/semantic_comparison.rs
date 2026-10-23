@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use pyo3::{Python, types::PyAnyMethods};
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationOptions,
     comparison::{self, ComparisonOptions, FailurePolicy, Impact, Manifest},
@@ -7,12 +8,15 @@ use pyo3_bindgen_engine::{
 use serde_json::{Value, json};
 use std::{
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
 const OLD: &str = include_str!("fixtures/semantic_comparison_old.json");
 const NEW: &str = include_str!("fixtures/semantic_comparison_new.json");
+static WRITER_MANIFEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn fixture() -> Value {
     serde_json::from_str(OLD).unwrap()
 }
@@ -46,6 +50,14 @@ fn category(result: &comparison::Comparison, name: &str, rust: Impact, python: I
 }
 
 fn writer_manifest(source: &str) -> Value {
+    let _guard = WRITER_MANIFEST_LOCK.lock().unwrap();
+    Python::initialize();
+    Python::attach(|py| {
+        let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+        if modules.contains("comparison_fixture").unwrap() {
+            modules.del_item("comparison_fixture").unwrap();
+        }
+    });
     let selected = Codegen::new(Config {
         generate_dependencies: false,
         traverse_submodules: false,

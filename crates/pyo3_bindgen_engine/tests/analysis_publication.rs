@@ -5,9 +5,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(any(unix, feature = "internal-test-hooks"))]
+use pyo3_bindgen_engine::OperationCode;
 use pyo3_bindgen_engine::{
-    AnalysisDeliveryState, ArtifactStatus, Codegen, DeliveryDurability, OperationCode,
-    PublicationPlan, PublicationPolicy, analysis::AnalysisOutputOptions,
+    AnalysisDeliveryState, ArtifactStatus, Codegen, DeliveryDurability, PublicationPlan,
+    PublicationPolicy, analysis::AnalysisOutputOptions,
 };
 
 struct Directory(PathBuf);

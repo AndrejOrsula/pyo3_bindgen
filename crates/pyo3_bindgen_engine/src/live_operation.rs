@@ -25,7 +25,109 @@ use crate::{
     syntax::{Ident, Module},
 };
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use rustc_hash::FxHashMap as HashMap;
+
+// PyO3's process-global caches are valid for exactly one interpreter. Keep a private
+// token on the first attached `sys` module and reject an interpreter whose `sys` lacks it.
+// `PyOnceLock` waits for a concurrent first binding with the interpreter released, so the
+// Python calls below cannot deadlock against another attached thread.
+static LIVE_INTERPRETER_IDENTITY: pyo3::sync::PyOnceLock<String> = pyo3::sync::PyOnceLock::new();
+const LIVE_INTERPRETER_TOKEN: &str = "__pyo3_bindgen_interpreter_token__";
+
+fn verify_interpreter(py: Python<'_>) -> Result<()> {
+    verify_interpreter_sys(&py.import(pyo3::intern!(py, "sys"))?)
+}
+
+/// Bind the process to the interpreter whose `sys` module is seen first, and reject any
+/// other one: a subinterpreter or a reinitialized interpreter has a fresh `sys` without
+/// the token.
+fn verify_interpreter_sys(sys: &Bound<'_, PyModule>) -> Result<()> {
+    let py = sys.py();
+    let mut bound_here = false;
+    let expected = LIVE_INTERPRETER_IDENTITY.get_or_try_init(py, || -> PyResult<String> {
+        let token = format!("{}:{:p}", std::process::id(), &LIVE_INTERPRETER_IDENTITY);
+        sys.setattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN), token.as_str())?;
+        bound_here = true;
+        Ok(token)
+    })?;
+    if bound_here {
+        return Ok(());
+    }
+    let token = sys
+        .getattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN))
+        .and_then(|token| token.extract::<String>());
+    if token.as_deref().ok() == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err(PyBindgenError::CodegenError(
+            "live generation supports one Python interpreter per process; this interpreter is not the one the process first used".to_owned(),
+        ))
+    }
+}
+
+const EMBEDDED_MODULE_MARKER: &str = "__pyo3_bindgen_embedded__";
+
+fn execute_embedded_source<'py>(
+    py: Python<'py>,
+    source: &str,
+    module_name: &str,
+    file_name: &str,
+) -> Result<Bound<'py, PyModule>> {
+    python_c_string(source, "source")?;
+    python_c_string(module_name, "module name")?;
+    python_c_string(file_name, "module filename")?;
+    let source_hash = crate::report::stable_hash(source.as_bytes());
+    let modules = py
+        .import(pyo3::intern!(py, "sys"))?
+        .getattr(pyo3::intern!(py, "modules"))?
+        .cast_into::<PyDict>()
+        .map_err(PyErr::from)?;
+    if let Some(existing) = PyDictMethods::get_item(&modules, module_name)? {
+        // Reuse only a module this engine executed from the same source; anything else
+        // under the name belongs to other code and stays untouched.
+        let marker = existing
+            .getattr(EMBEDDED_MODULE_MARKER)
+            .and_then(|marker| marker.extract::<String>());
+        if marker.as_deref().ok() != Some(source_hash.as_str()) {
+            return Err(PyBindgenError::CodegenError(format!(
+                "sys.modules already holds '{module_name}', and it was not executed from this embedded source"
+            )));
+        }
+        return existing
+            .cast_into::<PyModule>()
+            .map_err(|error| PyBindgenError::from(PyErr::from(error)));
+    }
+
+    let module = PyModule::new(py, module_name)?;
+    module.setattr(pyo3::intern!(py, "__file__"), file_name)?;
+    PyDictMethods::set_item(&modules, module_name, &module)?;
+
+    let executed = (|| -> PyResult<()> {
+        let builtins = py.import(pyo3::intern!(py, "builtins"))?;
+        let code = builtins
+            .getattr(pyo3::intern!(py, "compile"))?
+            .call1((source, file_name, "exec"))?;
+        builtins
+            .getattr(pyo3::intern!(py, "exec"))?
+            .call1((code, module.dict()))?;
+        module.setattr(EMBEDDED_MODULE_MARKER, source_hash)?;
+        Ok(())
+    })();
+    if let Err(error) = executed {
+        // Remove the entry only while it is still the module inserted above; the source
+        // may have replaced it with another object, which is no longer ours to delete.
+        if PyDictMethods::get_item(&modules, module_name)
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.is(&module))
+        {
+            let _ = PyDictMethods::del_item(&modules, module_name);
+        }
+        return Err(error.into());
+    }
+    Ok(module)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LivePolicy {
@@ -190,16 +292,9 @@ impl<'py> LiveSession<'py> {
         facts: &mut crate::annotation::AnnotationFacts,
     ) -> Result<Module> {
         let canonical_name = module_path.to_py();
-        let source_code = python_c_string(source_code, "source")?;
-        let module_name = python_c_string(canonical_name.as_str(), "module name")?;
-        let file_name =
-            python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
-        let module = PyModule::from_code(
-            self.py,
-            source_code.as_c_str(),
-            file_name.as_c_str(),
-            module_name.as_c_str(),
-        )?;
+        let file_name = format!("{canonical_name}/__init__.py");
+        let module =
+            execute_embedded_source(self.py, source_code, canonical_name.as_str(), &file_name)?;
         Self::inspect_module(config, &module, Some(module_path), facts)
     }
 
@@ -218,16 +313,9 @@ impl<'py> LiveSession<'py> {
         remaining_members: &mut usize,
     ) -> Result<Module> {
         let canonical_name = module_path.to_py();
-        let source_code = python_c_string(source_code, "source")?;
-        let module_name = python_c_string(canonical_name.as_str(), "module name")?;
-        let file_name =
-            python_c_string(format!("{canonical_name}/__init__.py"), "module filename")?;
-        let module = PyModule::from_code(
-            self.py,
-            source_code.as_c_str(),
-            file_name.as_c_str(),
-            module_name.as_c_str(),
-        )?;
+        let file_name = format!("{canonical_name}/__init__.py");
+        let module =
+            execute_embedded_source(self.py, source_code, canonical_name.as_str(), &file_name)?;
         Self::inspect_module_with_enum_values(
             config,
             &module,
@@ -854,6 +942,7 @@ fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::
 
 /// Prime the process-local live runtime for a caller-created module.
 pub(crate) fn prime(py: Python<'_>) -> Result<()> {
+    verify_interpreter(py)?;
     LiveSession::new(py, LivePolicy::unsuppressed()).prime_runtime()
 }
 
@@ -864,7 +953,10 @@ pub(crate) fn with_session<T>(
 ) -> Result<T> {
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
-    Python::attach(|py| LiveSession::new(py, policy).finish(LiveSession::prime_runtime, operation))
+    Python::attach(|py| {
+        verify_interpreter(py)?;
+        LiveSession::new(py, policy).finish(LiveSession::prime_runtime, operation)
+    })
 }
 
 /// Run a generation acquisition session and sample report metadata after coordinated cleanup.
@@ -880,6 +972,7 @@ pub(crate) fn with_generation_session<T>(
     #[cfg(not(any(PyPy, GraalPy)))]
     Python::initialize();
     Python::attach(|py| {
+        verify_interpreter(py)?;
         let session = LiveSession::new(py, policy);
         let value = session.finish(LiveSession::prime_runtime, operation)?;
         Ok((value, crate::report::python_metadata(py)))
@@ -906,6 +999,7 @@ pub(crate) fn with_preloaded<'py, T>(
     operation: impl FnOnce(&LiveSession<'py>) -> Result<T>,
 ) -> Result<T> {
     let session = LiveSession::new(module.py(), policy);
+    verify_interpreter(module.py())?;
     session.require_primed()?;
     session.finish(|_| Ok(()), operation)
 }
@@ -913,6 +1007,81 @@ pub(crate) fn with_preloaded<'py, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpreter_identity_rejects_another_sys_before_cache_use() {
+        #[cfg(not(any(PyPy, GraalPy)))]
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            verify_interpreter(py).unwrap();
+            let sys = py.import(pyo3::intern!(py, "sys"))?;
+            let token = sys.getattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN))?;
+            // A fresh `sys` stands in for a subinterpreter's or a reinitialized one's; it
+            // never touches the process `sys`, which other tests use concurrently.
+            let other = PyModule::new(py, "sys")?;
+            assert!(
+                verify_interpreter_sys(&other).is_err(),
+                "a sys without the token must be rejected"
+            );
+            other.setattr(
+                pyo3::intern!(py, LIVE_INTERPRETER_TOKEN),
+                "another interpreter",
+            )?;
+            assert!(
+                verify_interpreter_sys(&other).is_err(),
+                "a different token must be rejected"
+            );
+            other.setattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN), &token)?;
+            verify_interpreter_sys(&other).unwrap();
+            verify_interpreter(py).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn embedded_source_inserts_reuses_and_cleans_up_by_identity() {
+        with_session(LivePolicy::from_config(&Config::default()), |session| {
+            let py = session.py;
+            let modules = py.import(pyo3::intern!(py, "sys"))?.getattr("modules")?
+                .cast_into::<PyDict>().map_err(PyErr::from)?;
+            let name = "pyo3_bindgen_test_embedded_reuse";
+            let file = "pyo3_bindgen_test_embedded_reuse/__init__.py";
+            let source = "runs = globals().get('runs', 0) + 1";
+            let module = execute_embedded_source(py, source, name, file)?;
+            assert_eq!(module.getattr("__file__")?.extract::<String>()?, file);
+            assert_eq!(module.getattr(EMBEDDED_MODULE_MARKER)?.extract::<String>()?, crate::report::stable_hash(source.as_bytes()));
+            let reused = execute_embedded_source(py, source, name, file)?;
+            assert!(module.is(&reused));
+            assert_eq!(module.getattr("runs")?.extract::<u8>()?, 1);
+            PyDictMethods::del_item(&modules, name)?;
+
+            let failing = "pyo3_bindgen_test_embedded_failure";
+            assert!(execute_embedded_source(py, "raise RuntimeError('failed')", failing, "failure.py").is_err());
+            assert!(PyDictMethods::get_item(&modules, failing)?.is_none());
+
+            let foreign = PyModule::new(py, "pyo3_bindgen_test_foreign")?;
+            PyDictMethods::set_item(&modules, "pyo3_bindgen_test_foreign", &foreign)?;
+            for (name, marker) in [("pyo3_bindgen_test_unmarked", None), ("pyo3_bindgen_test_mismatch", Some("other hash"))] {
+                let existing = PyModule::new(py, name)?;
+                if let Some(marker) = marker { existing.setattr(EMBEDDED_MODULE_MARKER, marker)?; }
+                PyDictMethods::set_item(&modules, name, &existing)?;
+                let result = execute_embedded_source(py, "runs = 1", name, "foreign.py");
+                assert!(result.is_err());
+                assert!(PyDictMethods::get_item(&modules, name)?.is_some_and(|current| current.is(&existing)));
+                PyDictMethods::del_item(&modules, name)?;
+            }
+
+            let source_replaces = "pyo3_bindgen_test_embedded_replace";
+            let replacement = foreign.clone();
+            let code = format!("import sys\nsys.modules[{source_replaces:?}] = sys.modules['pyo3_bindgen_test_foreign']\nraise RuntimeError('failed')");
+            assert!(execute_embedded_source(py, &code, source_replaces, "replace.py").is_err());
+            assert!(PyDictMethods::get_item(&modules, source_replaces)?.is_some_and(|current| current.is(&replacement)));
+            PyDictMethods::del_item(&modules, source_replaces)?;
+            PyDictMethods::del_item(&modules, "pyo3_bindgen_test_foreign")?;
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn capture_disabled_metadata_performs_no_python_attribute_reads() {
@@ -942,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_metadata_failure_keeps_unknowns_and_restores_mutations_on_error() {
+    fn capture_metadata_failure_keeps_unknowns_and_preserves_mutations_on_error() {
         use crate::annotation::{
             CaptureKey, CaptureMember, OverloadObservation, QualifiedOwnership,
         };
@@ -953,8 +1122,12 @@ mod tests {
             prime(py).unwrap();
             let inspect = py.import("inspect").unwrap();
             let typing = py.import("typing").unwrap();
-            let signature = inspect.getattr("signature").unwrap();
-            let overloads = typing.getattr("get_overloads").ok();
+            let _signature_restore =
+                crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature")
+                    .unwrap();
+            let _overloads_restore =
+                crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
+                    .unwrap();
             let mut facts = crate::annotation::AnnotationFacts::default();
             facts.enable_capture();
             let result: Result<()> = with_session(
@@ -983,11 +1156,17 @@ mod tests {
             assert!(result.is_err());
             // Raw readback under the permit, without a restoration helper that could
             // repair a broken cleanup and hide the regression.
-            assert!(inspect.getattr("signature").unwrap().is(&signature));
-            match overloads {
-                Some(original) => assert!(typing.getattr("get_overloads").unwrap().is(&original)),
-                None => assert!(!typing.hasattr("get_overloads").unwrap()),
-            }
+            assert!(!inspect.getattr("signature").unwrap().is_callable());
+            assert_eq!(
+                typing
+                    .getattr("get_overloads")
+                    .unwrap()
+                    .call1((py.None(),))
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                1
+            );
             let observation = &facts.capture().unwrap().observations[&CaptureKey {
                 path: "capture_failure.value".into(),
                 member: CaptureMember::Callable,
@@ -1008,7 +1187,14 @@ mod tests {
     #[test]
     fn capture_overloads_use_the_snapshotted_public_function() {
         use crate::annotation::{CaptureKey, CaptureMember, OverloadObservation};
-        with_session(LivePolicy::from_config(&Config::default()), |session| {
+        Python::initialize();
+        Python::attach(|py| {
+            let _permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let typing = py.import("typing").unwrap();
+            let _overloads_restore =
+                crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
+                    .unwrap();
+            with_session(LivePolicy::from_config(&Config::default()), |session| {
             let fixture = PyModule::from_code(
                 session.py,
                 pyo3::ffi::c_str!("import typing\ndef plain(): pass\ntyping.get_overloads = lambda value: [object()]\n"),
@@ -1029,6 +1215,7 @@ mod tests {
             }].overloads, Some(if cfg!(Py_3_11) { OverloadObservation::Empty } else { OverloadObservation::Unavailable }));
             Ok(())
         }).unwrap();
+        });
     }
 
     #[test]

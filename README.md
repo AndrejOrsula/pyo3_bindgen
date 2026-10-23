@@ -147,13 +147,18 @@ Live APIs support one main CPython interpreter identity for the lifetime of a pr
 finalize or reinitialize that interpreter, switch interpreter identities, or use subinterpreters
 with live generation. Use a fresh process when interpreter-lifecycle isolation is required.
 Multiple callers and threads are supported only while attached to that same interpreter identity.
-Process-static `Py<T>` caches are not keyed by interpreter identity.
+Process-static `Py<T>` caches are not keyed by interpreter identity, so the first live
+operation stores a private token on that interpreter's `sys` module, and a live operation
+in an interpreter whose `sys` lacks it fails with an error instead of reusing the caches.
 The engine's process-wide coordination protects known engine-managed globals such as output streams
 and restored standard-library sentinels; it is not a transaction or sandbox for arbitrary Python
 imports, descriptors, callbacks, finalizers, or other Python effects. Other threads can observe the
 restored sentinels while an operation runs. Restoration rewrites changed entries in place; it
 removes an unchanged key only to repair insertion order a callback disturbed, one key at a time,
-and clears a dictionary only when it holds a key that is not an exact `str`.
+and clears a dictionary only when it holds a key that is not an exact `str`. Engine helpers see
+the snapshotted dictionaries, except that names other code adds to `builtins` stay visible. When
+the operation ends, the engine undoes only its own reassertions: changes other code made in the
+meantime, such as `gettext.install()` setting `builtins._` during an import, survive.
 
 ### <a href="#-option-1-build-script"><img src="https://rustacean.net/assets/rustacean-flat-noshadow.svg" width="16" height="16"></a> Option 1: Build script
 
@@ -210,7 +215,13 @@ Include the result in `src/main.rs`. Call the generated embedding helper once
 before using this module: it executes the embedded Python source in the consumer
 process. The build-time interpreter and the consumer's interpreter are separate
 processes, so build-time registration alone does not make the module available
-at runtime.
+at runtime. The helper runs the source in a fresh module registered in
+`sys.modules`. A later call reuses a module marked as registered from the same source (the
+marker holds a hash of the source); if
+`sys.modules` holds any other entry under that name, including a non-module object,
+the helper fails with `ImportError` and leaves that entry untouched. If the source raises, the helper
+removes the module it registered. Live generation from `module_from_str` follows
+the same rule.
 
 ```rs
 //! src/main.rs
@@ -520,6 +531,15 @@ Subsequently, the `import_python!` macro can be used to generate Rust bindings f
 > code with the compiler process's privileges. Use this macro only with trusted
 > Python environments; use a reviewed external `SchemaIr` when compile-time Python
 > execution is not acceptable.
+
+Cargo reruns an expansion when an imported `.py` source file of the requested
+top-level package changes, or when the compile-time `PYTHONPATH` or `PYTHONHOME`
+changes. Built-in and extension modules, modules outside the package, imports that
+happen only at run time, packages installed or removed elsewhere, and data files
+are not tracked; run `cargo clean -p <crate>` for the invoking crate after changing
+those. The macro needs a host build that links libpython: with
+`PYO3_BUILD_EXTENSION_MODULE` set, even to an empty value, every invocation reports that
+as a compile error.
 
 ```rs
 use pyo3_bindgen::import_python;

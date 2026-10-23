@@ -11,6 +11,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 pub struct TempDir(PathBuf, std::cell::Cell<bool>);
 
 impl TempDir {
+    // Some test crates call this only on Unix or with optional features enabled.
+    #[allow(dead_code)]
     pub fn create(tag: &str) -> Self {
         Self::create_at(
             tag,

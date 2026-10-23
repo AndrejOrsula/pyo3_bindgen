@@ -302,6 +302,9 @@ struct StreamSnapshot {
     current_stderr_ptr: usize,
     current_stdout_type: String,
     current_stderr_type: String,
+    current_stdout_name: Option<String>,
+    current_stderr_name: Option<String>,
+    devnull: String,
     captured_stdout: String,
     captured_stderr: String,
 }
@@ -465,10 +468,23 @@ fn inspect_streams() -> StreamSnapshot {
             current_stderr_ptr: current_stderr.as_ptr() as usize,
             current_stdout_type: current_stdout.get_type().name().unwrap().to_string(),
             current_stderr_type: current_stderr.get_type().name().unwrap().to_string(),
+            current_stdout_name: stream_name(&current_stdout),
+            current_stderr_name: stream_name(&current_stderr),
+            devnull: py
+                .import("os")
+                .unwrap()
+                .getattr("devnull")
+                .unwrap()
+                .extract()
+                .unwrap(),
             captured_stdout,
             captured_stderr,
         }
     })
+}
+
+fn stream_name(stream: &pyo3::Bound<'_, pyo3::PyAny>) -> Option<String> {
+    stream.getattr("name").ok()?.extract().ok()
 }
 
 fn write_visible_output(iteration: usize) {
@@ -678,12 +694,19 @@ fn receive_report(
 }
 
 fn check_suppressed_streams(snapshot: &StreamSnapshot, state: &StreamState) -> Result<(), String> {
-    if snapshot.current_stdout_type != "SuppressedOutput"
-        || snapshot.current_stderr_type != "SuppressedOutput"
+    let devnull = Some(snapshot.devnull.as_str());
+    if snapshot.current_stdout_type != "TextIOWrapper"
+        || snapshot.current_stderr_type != "TextIOWrapper"
+        || snapshot.current_stdout_name.as_deref() != devnull
+        || snapshot.current_stderr_name.as_deref() != devnull
     {
         return Err(format!(
-            "suppressed stream types were stdout={} stderr={}",
-            snapshot.current_stdout_type, snapshot.current_stderr_type
+            "suppressed streams were stdout={} {:?} stderr={} {:?}; expected TextIOWrapper {:?}",
+            snapshot.current_stdout_type,
+            snapshot.current_stdout_name,
+            snapshot.current_stderr_type,
+            snapshot.current_stderr_name,
+            snapshot.devnull,
         ));
     }
     if snapshot.current_stdout_ptr != snapshot.current_stderr_ptr {

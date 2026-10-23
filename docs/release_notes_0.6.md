@@ -387,7 +387,20 @@ alias that resolves to a module with a private path segment is skipped by defaul
 and is emitted only when `include_private` is enabled.
 
 Live generation supports one main CPython interpreter per process; finalization,
-reinitialization, and subinterpreters are unsupported (see the README). Restoring
+reinitialization, and subinterpreters are unsupported (see the README), and a live
+operation in an interpreter other than the first one used now fails with an error.
+
+Embedded source (`module_from_str` and the generated
+`pyo3_embed_python_source_code`) runs in a fresh module. An existing `sys.modules`
+entry is reused only when it is a module whose `__pyo3_bindgen_embedded__` marker
+matches the source hash; any other entry is an error and stays untouched. If the
+source raises, the module the engine inserted is removed; an entry the source itself
+put under that name stays. Previously the source ran in, or deleted,
+whatever module already held the name. Suppressed Python output is now a real
+`os.devnull` text stream, so `sys.stdout.reconfigure`, `.buffer`, `.fileno()`, and
+`faulthandler` work during generation. Sentinel restoration keeps names other code
+adds to `builtins` and, at the end of an operation, undoes only the engine's own
+reassertions, so import side effects such as `gettext.install()` survive. Restoring
 the known standard-library sentinel dictionaries no longer clears them, so on
 free-threaded CPython other threads no longer see every builtin vanish during an
 operation: changed entries are rewritten in place, and unchanged keys are
@@ -399,4 +412,7 @@ the interpreter library. The path comes from `sysconfig` and covers ordinary
 shared-library installs, absolute install names, and macOS framework layouts.
 Static-only Python builds and incomplete metadata produce an explicit compiler
 warning; the requested module introspection still supplies the final success or
-located compile error.
+located compile error. Cargo now reruns an `import_python!` expansion when an
+imported `.py` file of the requested package, `PYTHONPATH`, or `PYTHONHOME`
+changes, and with `PYO3_BUILD_EXTENSION_MODULE` set, even to an empty value, the macro
+reports a call-site compile error instead of failing to load.
