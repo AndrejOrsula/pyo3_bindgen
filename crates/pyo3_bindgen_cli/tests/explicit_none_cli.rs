@@ -5,7 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const SCHEMA: &str = r#"{"modules":[{"name":"explicit_none_cli","is_package":false,"functions":[
   {"name":"explicit_none_cli.explicit","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"None","has_default":true}],"return_type":"None"},

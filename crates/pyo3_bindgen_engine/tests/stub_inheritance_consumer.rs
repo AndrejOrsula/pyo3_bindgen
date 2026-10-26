@@ -4,7 +4,8 @@
 use pyo3_bindgen_engine::{
     Codegen, GenerationOptions, StubOptions, StubTargetProfile, produce_stubs,
 };
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -64,15 +65,13 @@ fn inherited_stub_bindings_run_against_python_runtime_in_both_editions() {
     .expect("produce static stubs without executing Python");
     assert!(output.complete(), "{:?}", output.diagnostics());
 
-    let generated = Codegen::default()
+    let report = Codegen::default()
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .modules_from_stub(output)
         .expect("register the stub graph and replay overload metadata")
         .generate_artifact_with_report()
-        .expect("generate inherited bindings")
-        .artifact
-        .as_ref()
-        .to_owned();
+        .expect("generate inherited bindings");
+    let generated = report.artifact.as_ref();
     assert!(
         generated.contains("parse_overload_1") && generated.contains("parse_overload_2"),
         "inherited overload signatures must replay at the child path:\n{generated}"
@@ -81,11 +80,12 @@ fn inherited_stub_bindings_run_against_python_runtime_in_both_editions() {
     let mut consumer =
         bounded_consumer::OwnedTempDir::allocate("stub_inheritance_consumer").unwrap();
     fs::create_dir(consumer.path().join("src")).unwrap();
-    fs::write(consumer.path().join("src/bindings.rs"), &generated).unwrap();
+    fs::write(consumer.path().join("src/bindings.rs"), generated).unwrap();
     fs::write(
         consumer.path().join("src/main.rs"),
         r#"
-use pyo3::{prelude::*, types::PyAnyMethods};
+use pyo3::prelude::*;
+use pyo3::types::PyAnyMethods;
 include!("bindings.rs");
 
 fn main() -> PyResult<()> {

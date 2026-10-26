@@ -3,10 +3,8 @@
 //! This module deliberately does not retain transport bytes. The CLI remains responsible
 //! for accepted transport snapshots and warning policy.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    slice,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::slice;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -306,7 +304,8 @@ fn parse_overloads(
 ) -> MetadataState<OverloadFacts> {
     let stub = stub.map(|raw| parse_stub_overloads(raw, schema));
     let universal = universal.map(|raw| parse_universal_overloads(raw, schema));
-    for state in [stub.as_ref(), universal.as_ref()].into_iter().flatten() {
+    let metadata_states = [stub.as_ref(), universal.as_ref()].into_iter().flatten();
+    for state in metadata_states {
         match state {
             MetadataState::Invalid => return MetadataState::Invalid,
             MetadataState::SchemaMismatch => return MetadataState::SchemaMismatch,

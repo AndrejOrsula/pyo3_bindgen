@@ -5,7 +5,8 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const INPUT: &str = r#"{"modules":[{"name":"selected","is_package":false,"functions":[{"name":"selected.keep","kind":"Function","params":[{"name":"value","annotation":"int","kind":"PositionalOrKeyword"}],"return_type":"int"},{"name":"selected.omit","kind":"Function","return_type":"int"}]}]}"#;
 
@@ -23,7 +24,8 @@ fn command(directory: &TempDir) -> assert_cmd::Command {
 #[cfg(unix)]
 fn selected_rust_manifest_and_analysis_share_one_artifact_and_check_together() {
     let directory = TempDir::create("semantic-delivery");
-    fs::write(directory.join("schema.json"), INPUT).unwrap();
+    fs::write(directory.join("schema.json"), INPUT)
+        .expect("semantic delivery schema should be writable");
     let args = [
         "--ir",
         "schema.json",
@@ -42,13 +44,20 @@ fn selected_rust_manifest_and_analysis_share_one_artifact_and_check_together() {
         .args(args)
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
-    let rust = fs::read(directory.join("bindings.rs")).unwrap();
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(directory.join("semantic.json")).unwrap()).unwrap();
-    let analysis: Value =
-        serde_json::from_slice(&fs::read(directory.join("analysis.json")).unwrap()).unwrap();
-    let report: Value =
-        serde_json::from_slice(&fs::read(directory.join("report.json")).unwrap()).unwrap();
+    let rust = fs::read(directory.join("bindings.rs"))
+        .expect("generated Rust artifact should be readable");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(directory.join("semantic.json")).expect("semantic manifest should be readable"),
+    )
+    .expect("semantic manifest should contain valid JSON");
+    let analysis: Value = serde_json::from_slice(
+        &fs::read(directory.join("analysis.json")).expect("analysis artifact should be readable"),
+    )
+    .expect("analysis artifact should contain valid JSON");
+    let report: Value = serde_json::from_slice(
+        &fs::read(directory.join("report.json")).expect("generation report should be readable"),
+    )
+    .expect("generation report should contain valid JSON");
     let digest = format!("{:x}", Sha256::digest(&rust));
     assert_eq!(manifest["rust"]["sha256"], digest);
     assert_eq!(analysis["rust"]["sha256"], digest);
@@ -62,23 +71,28 @@ fn selected_rust_manifest_and_analysis_share_one_artifact_and_check_together() {
         .arg("--check")
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
-    fs::write(directory.join("semantic.json"), b"manifest drift").unwrap();
+    fs::write(directory.join("semantic.json"), b"manifest drift")
+        .expect("drifted semantic manifest fixture should be writable");
     command(&directory)
         .args(args)
         .arg("--check")
         .assert()
         .code(1);
-    assert_eq!(fs::read(directory.join("bindings.rs")).unwrap(), rust);
     assert_eq!(
-        fs::read(directory.join("semantic.json")).unwrap(),
+        fs::read(directory.join("bindings.rs"))
+            .expect("generated Rust artifact should remain readable"),
+        rust
+    );
+    assert_eq!(
+        fs::read(directory.join("semantic.json")).expect("drifted manifest should remain readable"),
         b"manifest drift"
     );
 }
 
 #[test]
 fn capture_assessments_are_separate_from_generation_completeness() {
-    let original: Value =
-        serde_json::from_str(include_str!("fixtures/historical_capture.json")).unwrap();
+    let original: Value = serde_json::from_str(include_str!("fixtures/historical_capture.json"))
+        .expect("historical capture fixture should be valid JSON");
     for (status, expected_warning) in [
         ("recognized", "capture_representation_loss"),
         ("invalid", "capture_manifest_invalid"),
@@ -94,9 +108,9 @@ fn capture_assessments_are_separate_from_generation_completeness() {
         }
         fs::write(
             directory.join("schema.json"),
-            serde_json::to_vec(&input).unwrap(),
+            serde_json::to_vec(&input).expect("mutated capture fixture should serialize"),
         )
-        .unwrap();
+        .expect("mutated capture fixture should be writable");
         let output = command(&directory)
             .args([
                 "--ir",
@@ -110,9 +124,15 @@ fn capture_assessments_are_separate_from_generation_completeness() {
             .code(if cfg!(unix) { 0 } else { 3 })
             .get_output()
             .clone();
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(directory.join("semantic.json")).unwrap()).unwrap();
-        assert_eq!(manifest["producer"]["status"], status);
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(directory.join("semantic.json"))
+                .expect("generated semantic manifest should be readable"),
+        )
+        .expect("generated semantic manifest should contain valid JSON");
+        assert_eq!(
+            manifest["producer"]["status"], status,
+            "capture assessment status did not match {status}"
+        );
         assert_eq!(manifest["acquisition"]["complete"], true);
         assert_eq!(
             manifest["rust"]["sha256"],
@@ -131,7 +151,10 @@ fn capture_assessments_are_separate_from_generation_completeness() {
                 "representation_complete",
                 "schema_sha256",
             ] {
-                assert!(manifest["producer"][field].is_null());
+                assert!(
+                    manifest["producer"][field].is_null(),
+                    "producer field {field} should be absent for {status} capture"
+                );
             }
         }
         assert!(
@@ -149,7 +172,7 @@ fn rejection_preserves_all_artifacts_and_missing_roots_are_usage_errors() {
         directory.join("schema.json"),
         INPUT.replace("\"annotation\":\"int\"", "\"annotation\":\"Unknown\""),
     )
-    .unwrap();
+    .expect("unknown-schema fixture should be writable");
     let base = [
         "--ir",
         "schema.json",
@@ -164,11 +187,14 @@ fn rejection_preserves_all_artifacts_and_missing_roots_are_usage_errors() {
     ];
     for extra in [["--max-analysis-bytes", "0"], ["--precision-budget", "0"]] {
         for file in ["bindings.rs", "semantic.json", "analysis.json"] {
-            fs::write(directory.join(file), file).unwrap();
+            fs::write(directory.join(file), file).expect("sentinel artifact should be writable");
         }
         command(&directory).args(base).args(extra).assert().code(1);
         for file in ["bindings.rs", "semantic.json", "analysis.json"] {
-            assert_eq!(fs::read(directory.join(file)).unwrap(), file.as_bytes());
+            assert_eq!(
+                fs::read(directory.join(file)).expect("sentinel artifact should remain readable"),
+                file.as_bytes()
+            );
         }
     }
     command(&directory)
@@ -200,7 +226,7 @@ fn live_selection_records_unknown_producer_without_reacquisition() {
         directory.join("semantic_live.py"),
         "def keep(value: int = 1) -> int:\n    return value\n",
     )
-    .unwrap();
+    .expect("live semantic Python fixture should be writable");
     let output = command(&directory)
         .env_remove("PYTHONHOME")
         .env("PYTHONPATH", &directory)
@@ -217,12 +243,21 @@ fn live_selection_records_unknown_producer_without_reacquisition() {
         .code(if cfg!(unix) { 0 } else { 3 })
         .get_output()
         .clone();
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(directory.join("semantic.json")).unwrap()).unwrap();
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(directory.join("semantic.json"))
+            .expect("live semantic manifest should be readable"),
+    )
+    .expect("live semantic manifest should contain valid JSON");
     assert_eq!(manifest["producer"]["status"], "not_supplied");
     assert_eq!(
         manifest["rust"]["sha256"],
         format!("{:x}", Sha256::digest(&output.stdout))
     );
-    assert_ne!((manifest["builders"].as_array().unwrap()).len(), 0);
+    assert_ne!(
+        (manifest["builders"]
+            .as_array()
+            .expect("generated manifest should contain a builder array"))
+        .len(),
+        0
+    );
 }

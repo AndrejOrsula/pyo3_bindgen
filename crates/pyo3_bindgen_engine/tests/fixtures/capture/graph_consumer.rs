@@ -9,13 +9,15 @@ fn main() -> PyResult<()> {
     Python::attach(|py| -> PyResult<()> {
         pyo3::types::PyModule::from_code(
             py,
-            &std::ffi::CString::new(include_str!("definitions.py")).unwrap(),
+            &std::ffi::CString::new(include_str!("definitions.py"))
+                .expect("definitions.py fixture must not contain NUL bytes"),
             pyo3::ffi::c_str!("capture_graph_definitions.py"),
             pyo3::ffi::c_str!("capture_graph_definitions"),
         )?;
         let exports = pyo3::types::PyModule::from_code(
             py,
-            &std::ffi::CString::new(include_str!("exports.py")).unwrap(),
+            &std::ffi::CString::new(include_str!("exports.py"))
+                .expect("exports.py fixture must not contain NUL bytes"),
             pyo3::ffi::c_str!("capture_graph_exports.py"),
             pyo3::ffi::c_str!("capture_graph_exports"),
         )?;

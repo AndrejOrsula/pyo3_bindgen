@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used)]
 use std::fmt::Write as _;
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -15,16 +14,21 @@ fn generate_bindings_with_config(
     cfg.generate_provenance = false;
     let bindings = pyo3_bindgen_engine::Codegen::new(cfg)
         .module_from_str(code_py, module_name)
-        .unwrap()
+        .expect("source module should be valid Python for the generation fixture")
         .generate()
-        .unwrap();
+        .expect("generation fixture should produce bindings");
 
-    prettyplease::unparse(&syn::parse_str(&bindings.to_string()).unwrap())
+    prettyplease::unparse(
+        &syn::parse_str(&bindings.to_string())
+            .expect("generated bindings should parse as Rust syntax"),
+    )
 }
 
 fn assert_bindgen_eq(code_py: &str, module_name: &str, code_rs: &str) {
     let generated_code = generate_bindings(code_py, module_name);
-    let target_code = prettyplease::unparse(&syn::parse_str(code_rs).unwrap());
+    let target_code = prettyplease::unparse(
+        &syn::parse_str(code_rs).expect("expected binding fixture should parse as Rust syntax"),
+    );
     assert_eq!(
         generated_code, target_code,
         "\nGenerated:\n\n{generated_code}"
@@ -115,10 +119,13 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
         ..Default::default()
     })
     .module_from_str(source, "mod_keyword_only_self")
-    .unwrap()
+    .expect("keyword-only self fixture should parse as a Python module")
     .generate_with_report()
-    .unwrap();
-    let generated_code = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+    .expect("keyword-only self fixture should generate bindings");
+    let generated_code = prettyplease::unparse(
+        &syn::parse2(generated.tokens)
+            .expect("keyword-only self output should be valid Rust tokens"),
+    );
     let explicit = generated_code
         .split("pub fn explicit")
         .nth(1)
@@ -168,7 +175,8 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("keyword_only_self")
         .expect("generated keyword-only self consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated consumer source directory should be created");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
@@ -183,7 +191,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -211,7 +219,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated runtime consumer source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -245,11 +253,14 @@ fn builtin_classmethod_descriptor_keeps_bound_signature() {
             "class DictSubclass(dict):\n    pass\n",
             "mod_builtin_classmethod_descriptor",
         )
-        .unwrap()
+        .expect("builtin classmethod descriptor fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("builtin classmethod descriptor fixture should generate bindings");
     let diagnostics = generated.report.diagnostics;
-    let generated = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+    let generated = prettyplease::unparse(
+        &syn::parse2(generated.tokens)
+            .expect("generated builtin classmethod tokens should parse as Rust"),
+    );
     assert!(
         generated.contains("fromkeys"),
         "generated subclass bindings omitted inherited `dict.fromkeys`: {generated}"
@@ -741,9 +752,9 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
             " },
             "mod_bindgen_report",
         )
-        .unwrap()
+        .expect("bindgen report fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("bindgen report fixture should generate bindings and a report");
 
     let report = generated.report;
     assert_eq!(report.generator.name, "pyo3_bindgen");
@@ -797,18 +808,20 @@ fn bindgen_report_tracks_modules_outputs_and_warnings() {
 fn bindgen_generated_output_contains_matching_provenance() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str("my_property: int = 1", "mod_bindgen_provenance")
-        .unwrap()
+        .expect("provenance fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("provenance fixture should generate bindings and a report");
 
-    let generated_code =
-        prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    let generated_code = prettyplease::unparse(
+        &syn::parse_str(&generated.tokens.to_string())
+            .expect("generated provenance tokens should parse as Rust"),
+    );
     let module_report = generated
         .report
         .modules
         .iter()
         .find(|module| module.name == "mod_bindgen_provenance")
-        .unwrap();
+        .expect("provenance report should contain the generated module entry");
     assert!(generated_code.contains("pub const PYO3_BINDGEN_GENERATOR_VERSION"));
     assert!(
         generated_code
@@ -830,11 +843,14 @@ fn bindgen_provenance_qualifies_str_when_module_shadows_primitive() {
     // other coverage is the `#[ignore]`d `builtins` compile sweep).
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str("class str:\n    pass\n", "mod_bindgen_shadow_str")
-        .unwrap()
+        .expect("shadowing-str fixture should parse as a Python module")
         .generate()
-        .unwrap();
+        .expect("shadowing-str fixture should generate bindings");
 
-    let generated_code = prettyplease::unparse(&syn::parse_str(&generated.to_string()).unwrap());
+    let generated_code = prettyplease::unparse(
+        &syn::parse_str(&generated.to_string())
+            .expect("generated shadowing-str tokens should parse as Rust"),
+    );
     assert!(
         generated_code.contains("pub const PYO3_BINDGEN_MODULE_NAME: &::core::primitive::str ="),
         "a module declaring `str` must qualify provenance consts out of the shadowing newtype"
@@ -849,20 +865,21 @@ fn bindgen_provenance_qualifies_str_when_module_shadows_primitive() {
 fn imported_module_input_hash_tracks_inspected_api_shape() {
     pyo3::Python::initialize();
     let ((first_hash, first_tokens), (second_hash, second_tokens)) = pyo3::Python::attach(|py| {
-        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
+            .expect("imported-module fixture should initialize the embedded Python runtime");
         let first = pyo3::types::PyModule::from_code(
             py,
             pyo3::ffi::c_str!("def alpha(value: int) -> int:\n    return value\n"),
             pyo3::ffi::c_str!("hash_probe.py"),
             pyo3::ffi::c_str!("hash_probe"),
         )
-        .unwrap();
+        .expect("first imported-module fixture should be created from valid Python source");
         let hash = |module: &pyo3::Bound<'_, pyo3::types::PyModule>| {
             let generated = pyo3_bindgen_engine::Codegen::default()
                 .module(module)
-                .unwrap()
+                .expect("first imported-module fixture should be accepted by Codegen")
                 .generate_with_report()
-                .unwrap();
+                .expect("first imported-module fixture should generate a report");
             (
                 generated.report.modules[0].input_hash.clone(),
                 generated.tokens.to_string(),
@@ -875,7 +892,7 @@ fn imported_module_input_hash_tracks_inspected_api_shape() {
             pyo3::ffi::c_str!("hash_probe.py"),
             pyo3::ffi::c_str!("hash_probe"),
         )
-        .unwrap();
+        .expect("second imported-module fixture should be created from valid Python source");
         (first, hash(&second))
     });
 
@@ -907,9 +924,9 @@ fn generation_report_counts_only_enabled_outputs() {
             " },
             "report_enabled_outputs",
         )
-        .unwrap()
+        .expect("enabled-output fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("enabled-output fixture should generate a report");
 
     let module = &generated.report.modules[0];
     assert_eq!(module.counts.functions, 0);
@@ -937,9 +954,9 @@ fn bindgen_report_tracks_generation_time_renames() {
             "# },
             "mod_bindgen_generation_report",
         )
-        .unwrap()
+        .expect("generation-rename fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("generation-rename fixture should generate a report");
 
     assert!(
         generated
@@ -964,8 +981,10 @@ fn bindgen_report_tracks_generation_time_renames() {
             )
     );
 
-    let generated_code =
-        prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    let generated_code = prettyplease::unparse(
+        &syn::parse_str(&generated.tokens.to_string())
+            .expect("generated rename tokens should parse as Rust"),
+    );
     assert!(generated_code.contains("pub fn f_bad_function"));
     assert!(generated_code.contains("pub struct s_bad_class"));
 }
@@ -1315,10 +1334,10 @@ fn bindgen_class_uses_owning_wrapper_contract() {
 
     let wrapper_start = generated_code
         .find("    /// My docstring for `MyClass`\n    #[derive(Debug)]")
-        .unwrap();
+        .expect("generated class output should contain the MyClass wrapper block");
     let constructor_start = generated_code
         .find("    impl MyClass {\n        /// My docstring for __init__")
-        .unwrap();
+        .expect("generated class output should contain the MyClass constructor block");
     let wrapper_block = generated_code[wrapper_start..constructor_start]
         .lines()
         .map(|line| line.strip_prefix("    ").unwrap_or(line))
@@ -1540,19 +1559,19 @@ fn bindgen_live_enum_value_repr_preserves_stable_immutable_shapes() {
             "# },
             "mod_bindgen_enum_repr",
         )
-        .unwrap()
+        .expect("enum representation fixture should parse as a Python module")
         .generate_with_report()
-        .unwrap();
+        .expect("enum representation fixture should generate a report");
     let enum_report = generated
         .report
         .modules
         .iter()
         .find(|module| module.name == "mod_bindgen_enum_repr")
-        .unwrap()
+        .expect("enum representation report should contain its generated module")
         .enums
         .iter()
         .find(|enumeration| enumeration.name == "mod_bindgen_enum_repr.Value")
-        .unwrap();
+        .expect("enum representation report should contain the generated Value enum");
     let expected = "('text', 7, True, None, b'bytes', ('only',), frozenset({'a', 'z'}), <mod_bindgen_enum_repr.Marker instance>)";
 
     assert_eq!(enum_report.variants[0].value_repr, expected);
@@ -1579,9 +1598,9 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
                 " },
                 "mod_bindgen_enum_repr_missing_module",
             )
-            .unwrap()
+            .expect("missing-module enum fixture should parse as a Python module")
             .generate_with_report()
-            .unwrap()
+            .expect("missing-module enum fixture should generate a report")
     };
     let generated = generate();
     let regenerated = generate();
@@ -1592,11 +1611,11 @@ fn bindgen_live_enum_value_repr_handles_type_without_module() {
         .modules
         .iter()
         .find(|module| module.name == "mod_bindgen_enum_repr_missing_module")
-        .unwrap()
+        .expect("missing-module report should contain its generated module")
         .enums
         .iter()
         .find(|enumeration| enumeration.name == "mod_bindgen_enum_repr_missing_module.Value")
-        .unwrap()
+        .expect("missing-module report should contain the generated Value enum")
         .variants[0]
         .value_repr;
 
@@ -1711,12 +1730,17 @@ fn external_ir_enum_generation_can_be_disabled_without_fallback_class() {
             .build(),
     )
     .module_from_ir(module)
-    .unwrap()
+    .expect("external-IR enum fixture should produce a generation result")
     .generate()
-    .unwrap();
-    let generated_code = prettyplease::unparse(&syn::parse2(generated_code).unwrap());
+    .expect("external-IR enum fixture should generate bindings");
+    let generated_code = prettyplease::unparse(
+        &syn::parse2(generated_code).expect("generated external-IR tokens should parse as Rust"),
+    );
 
-    assert!(!generated_code.contains("pub enum Color"));
+    assert!(
+        !generated_code.contains("pub enum Color"),
+        "disabling enum generation must not emit an external-IR enum: {generated_code}"
+    );
     assert!(
         !generated_code.contains("pub struct Color"),
         "disabling enum generation must not emit an external-IR fallback class: {generated_code}"
@@ -1742,8 +1766,14 @@ fn bindgen_enum_generation_can_be_disabled_by_exact_path() {
             .build(),
     );
 
-    assert!(!generated_code.contains("pub enum Color"));
-    assert!(generated_code.contains("pub struct Color"));
+    assert!(
+        !generated_code.contains("pub enum Color"),
+        "exact-path fallback must not emit Color as an enum: {generated_code}"
+    );
+    assert!(
+        generated_code.contains("pub struct Color"),
+        "exact-path fallback must emit Color as a struct: {generated_code}"
+    );
 }
 
 #[test]
@@ -1796,7 +1826,8 @@ fn generated_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_runtime")
         .expect("generated runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated bindgen runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1813,7 +1844,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated runtime smoke consumer manifest should be written");
 
     std::fs::write(
         crate_dir.join("src/lib.rs"),
@@ -1884,7 +1915,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated runtime smoke consumer source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -1950,7 +1981,8 @@ fn generated_enum_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_enum_runtime")
         .expect("generated enum runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated enum runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1967,7 +1999,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated enum consumer manifest should be written");
 
     std::fs::write(
         crate_dir.join("src/lib.rs"),
@@ -2026,7 +2058,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated enum consumer Rust source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -2086,7 +2118,8 @@ fn generated_flag_enum_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_flag_runtime")
         .expect("generated flag runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated flag consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -2103,7 +2136,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated flag consumer Rust source should be written");
 
     std::fs::write(
         crate_dir.join("src/lib.rs"),
@@ -2181,7 +2214,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated flag consumer Rust source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -2218,7 +2251,8 @@ fn config_without_dedup() -> pyo3_bindgen_engine::Config {
 /// A block of `count` distinct instance methods, each with parameters and a docstring.
 fn documented_methods(count: usize) -> String {
     (0..count).fold(String::new(), |mut methods, i| {
-        writeln!(methods, "    def m{i}(self, a: int, b: str, c: float) -> int:\n        \"\"\"Documentation for method m{i}: a reasonably long description so the emitted method is substantial.\"\"\"\n        ...").unwrap();
+        writeln!(methods, "    def m{i}(self, a: int, b: str, c: float) -> int:\n        \"\"\"Documentation for method m{i}: a reasonably long description so the emitted method is substantial.\"\"\"\n        ...")
+            .expect("writing generated Python method fixtures into String should succeed");
         methods
     })
 }
@@ -2300,22 +2334,30 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
     let generated = pyo3::Python::attach(|py| {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule, PyModuleMethods};
 
-        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
+            .expect("live-owner fixture should initialize the embedded Python runtime");
 
         let package_name = "mod_live_owner_local_forwarder";
-        let package = PyModule::new(py, package_name).unwrap();
-        package.setattr("__path__", PyList::empty(py)).unwrap();
-        let types = PyModule::new(py, &format!("{package_name}.types")).unwrap();
-        let a = PyModule::new(py, &format!("{package_name}.a")).unwrap();
-        let b = PyModule::new(py, &format!("{package_name}.b")).unwrap();
-        let c = PyModule::new(py, &format!("{package_name}.c")).unwrap();
+        let package = PyModule::new(py, package_name)
+            .expect("live-owner fixture package module should be created");
+        package
+            .setattr("__path__", PyList::empty(py))
+            .expect("live-owner fixture package should accept its package path");
+        let types = PyModule::new(py, &format!("{package_name}.types"))
+            .expect("live-owner fixture types module should be created");
+        let a = PyModule::new(py, &format!("{package_name}.a"))
+            .expect("live-owner fixture A module should be created");
+        let b = PyModule::new(py, &format!("{package_name}.b"))
+            .expect("live-owner fixture B module should be created");
+        let c = PyModule::new(py, &format!("{package_name}.c"))
+            .expect("live-owner fixture C module should be created");
         let sys_modules = py
             .import("sys")
-            .unwrap()
+            .expect("live-owner fixture should import sys")
             .getattr("modules")
-            .unwrap()
+            .expect("sys should expose its module registry")
             .cast_into::<PyDict>()
-            .unwrap();
+            .expect("sys.modules should be a Python dictionary");
         for (name, module) in [
             (package_name.to_owned(), &package),
             (format!("{package_name}.types"), &types),
@@ -2323,19 +2365,29 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             (format!("{package_name}.b"), &b),
             (format!("{package_name}.c"), &c),
         ] {
-            sys_modules.set_item(name, module).unwrap();
+            sys_modules
+                .set_item(name, module)
+                .expect("live-owner fixture module should be registered in sys.modules");
         }
-        package.setattr("types", &types).unwrap();
-        package.setattr("a", &a).unwrap();
-        package.setattr("b", &b).unwrap();
-        package.setattr("c", &c).unwrap();
+        package
+            .setattr("types", &types)
+            .expect("live-owner package should expose its types module");
+        package
+            .setattr("a", &a)
+            .expect("live-owner package should expose its A module");
+        package
+            .setattr("b", &b)
+            .expect("live-owner package should expose its B module");
+        package
+            .setattr("c", &c)
+            .expect("live-owner package should expose its C module");
 
         py.run(
             pyo3::ffi::c_str!("class Token:\n    pass"),
             Some(&types.dict()),
             None,
         )
-        .unwrap();
+        .expect("live-owner fixture Token class should execute in its module");
         let a_source = std::ffi::CString::new(format!(
             "from __future__ import annotations\n\
              from {package_name}.types import Token\n\
@@ -2353,8 +2405,9 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
              {}",
             documented_methods(20),
         ))
-        .unwrap();
-        py.run(a_source.as_c_str(), Some(&a.dict()), None).unwrap();
+        .expect("live-owner fixture A source should not contain interior NUL bytes");
+        py.run(a_source.as_c_str(), Some(&a.dict()), None)
+            .expect("live-owner fixture A class should execute in its module");
         py.run(
             pyo3::ffi::c_str!(
                 "class B:\n\
@@ -2372,7 +2425,7 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             Some(&b.dict()),
             None,
         )
-        .unwrap();
+        .expect("live-owner fixture B class should execute in its module");
         let c_source = std::ffi::CString::new(format!(
             "from {package_name}.a import A\n\
              from {package_name}.b import B\n\
@@ -2383,8 +2436,9 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
              class C(A, B):\n\
              \x20   pass"
         ))
-        .unwrap();
-        py.run(c_source.as_c_str(), Some(&c.dict()), None).unwrap();
+        .expect("live-owner fixture C source should not contain interior NUL bytes");
+        py.run(c_source.as_c_str(), Some(&c.dict()), None)
+            .expect("live-owner fixture C class should execute in its module");
 
         let tokens = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
             generate_provenance: false,
@@ -2397,9 +2451,9 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             b.clone(),
             c.clone(),
         ])
-        .unwrap()
+        .expect("live-owner package modules should be accepted by Codegen")
         .generate()
-        .unwrap();
+        .expect("live-owner package modules should generate bindings");
 
         for name in [
             format!("{package_name}.c"),
@@ -2408,9 +2462,13 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             format!("{package_name}.types"),
             package_name.to_owned(),
         ] {
-            sys_modules.del_item(name).unwrap();
+            sys_modules
+                .del_item(name)
+                .expect("live-owner fixture module should be removed from sys.modules");
         }
-        prettyplease::unparse(&syn::parse2(tokens).unwrap())
+        prettyplease::unparse(
+            &syn::parse2(tokens).expect("generated live-owner tokens should parse as Rust"),
+        )
     });
 
     assert!(
@@ -2440,7 +2498,8 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
         bounded_consumer::OwnedTempDir::allocate("live_owner_local_forwarder")
             .expect("generated forwarder consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated live-owner consumer source directory should be created");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
@@ -2458,8 +2517,9 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
 "#
         ),
     )
-    .unwrap();
-    std::fs::write(crate_dir.join("src/lib.rs"), generated).unwrap();
+    .expect("generated live-owner consumer manifest should be written");
+    std::fs::write(crate_dir.join("src/lib.rs"), generated)
+        .expect("generated live-owner consumer source should be written");
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
@@ -2603,20 +2663,21 @@ fn live_dedup_does_not_mutate_imported_module_fingerprints() {
     pyo3::Python::attach(|py| {
         use pyo3::types::PyModule;
 
-        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
+            .expect("dedup fingerprint fixture should initialize the embedded Python runtime");
 
         let source = std::ffi::CString::new(format!(
             "class Base:\n{}class Derived(Base):\n    def own(self): ...\n",
             documented_methods(20)
         ))
-        .unwrap();
+        .expect("dedup fingerprint Python source should not contain interior NUL bytes");
         let module = PyModule::from_code(
             py,
             source.as_c_str(),
             pyo3::ffi::c_str!("mod_dedup_fingerprint.py"),
             pyo3::ffi::c_str!("mod_dedup_fingerprint"),
         )
-        .unwrap();
+        .expect("dedup fingerprint Python module should be created from valid source");
         let generate = |deduplicate_inherited_members| {
             pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config {
                 deduplicate_inherited_members,
@@ -2624,9 +2685,9 @@ fn live_dedup_does_not_mutate_imported_module_fingerprints() {
                 ..Default::default()
             })
             .module(&module)
-            .unwrap()
+            .expect("dedup fingerprint module should be accepted by Codegen")
             .generate_with_report()
-            .unwrap()
+            .expect("dedup fingerprint module should generate a report")
         };
 
         let adaptive = generate(true);
@@ -2637,7 +2698,10 @@ fn live_dedup_does_not_mutate_imported_module_fingerprints() {
             adaptive_hash, flat_hash,
             "an imported-module fingerprint must not depend on emission deduplication"
         );
-        let adaptive_source = prettyplease::unparse(&syn::parse2(adaptive.tokens).unwrap());
+        let adaptive_source = prettyplease::unparse(
+            &syn::parse2(adaptive.tokens)
+                .expect("generated dedup fingerprint tokens should parse as Rust"),
+        );
         assert!(
             adaptive_source.contains("pub trait DerivedMethods: "),
             "fixture must select the deduplicated model:\n{adaptive_source}"
@@ -2657,26 +2721,39 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
     pyo3::Python::attach(|py| {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
 
-        pyo3_bindgen_engine::Codegen::prime_live_runtime(py).unwrap();
+        pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
+            .expect("dedup submodule fixture should initialize the embedded Python runtime");
 
-        let package = PyModule::new(py, "mod_dedup_pkg").unwrap();
-        let submodule = PyModule::new(py, "mod_dedup_pkg.sub").unwrap();
+        let package = PyModule::new(py, "mod_dedup_pkg")
+            .expect("dedup fixture package module should be created");
+        let submodule = PyModule::new(py, "mod_dedup_pkg.sub")
+            .expect("dedup fixture submodule should be created");
         let modules = py
             .import("sys")
-            .unwrap()
+            .expect("dedup fixture should import sys")
             .getattr("modules")
-            .unwrap()
+            .expect("sys should expose its module registry")
             .cast_into::<PyDict>()
-            .unwrap();
-        modules.set_item("mod_dedup_pkg", &package).unwrap();
-        modules.set_item("mod_dedup_pkg.sub", &submodule).unwrap();
+            .expect("sys.modules should be a Python dictionary");
+        modules
+            .set_item("mod_dedup_pkg", &package)
+            .expect("dedup fixture package should be registered in sys.modules");
+        modules
+            .set_item("mod_dedup_pkg.sub", &submodule)
+            .expect("dedup fixture submodule should be registered in sys.modules");
         let base_source =
-            std::ffi::CString::new(format!("class Base:\n{}", documented_methods(20))).unwrap();
+            std::ffi::CString::new(format!("class Base:\n{}", documented_methods(20)))
+                .expect("generated dedup Python source should not contain interior NUL bytes");
         py.run(base_source.as_c_str(), Some(&submodule.dict()), None)
-            .unwrap();
+            .expect("dedup fixture Base class should execute in its submodule");
         package
-            .setattr("Base", submodule.getattr("Base").unwrap())
-            .unwrap();
+            .setattr(
+                "Base",
+                submodule
+                    .getattr("Base")
+                    .expect("dedup fixture submodule should expose Base"),
+            )
+            .expect("dedup fixture package should expose its submodule Base class");
         py.run(
             pyo3::ffi::c_str!(
                 "class Derived(Base):\n    def own(self, value: int) -> int:\n        return value"
@@ -2684,7 +2761,7 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
             Some(&package.dict()),
             None,
         )
-        .unwrap();
+        .expect("dedup Derived fixture should execute in the package module");
 
         let generate = |deduplicate_inherited_members| {
             let config = pyo3_bindgen_engine::Config {
@@ -2695,10 +2772,12 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
             };
             let tokens = pyo3_bindgen_engine::Codegen::new(config)
                 .modules([package.clone(), submodule.clone()])
-                .unwrap()
+                .expect("dedup package modules should be accepted by Codegen")
                 .generate()
-                .unwrap();
-            prettyplease::unparse(&syn::parse2(tokens).unwrap())
+                .expect("dedup package modules should generate bindings");
+            prettyplease::unparse(
+                &syn::parse2(tokens).expect("generated dedup package tokens should parse as Rust"),
+            )
         };
 
         let adaptive = generate(true);
@@ -2712,8 +2791,12 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
             adaptive.contains("fn m0(") && !adaptive.contains("BaseMethods for Derived"),
             "Derived must retain inherited members on the flat model: {adaptive}"
         );
-        modules.del_item("mod_dedup_pkg.sub").unwrap();
-        modules.del_item("mod_dedup_pkg").unwrap();
+        modules
+            .del_item("mod_dedup_pkg.sub")
+            .expect("dedup submodule should be removed from sys.modules");
+        modules
+            .del_item("mod_dedup_pkg")
+            .expect("dedup package should be removed from sys.modules");
     });
 }
 
@@ -2801,7 +2884,7 @@ fn big_doc_methods(count: usize) -> String {
             methods,
             "    def m{i}(self) -> int:\n        \"\"\"{doc}\"\"\"\n        return {i}"
         )
-        .unwrap();
+        .expect("writing generated big-doc Python methods into String should succeed");
         methods
     })
 }
@@ -2852,7 +2935,7 @@ fn live_dedup_preserves_base_traits_with_whitespace_collapsed_docstrings() {
             methods,
             "    def m{i}(self):\n        \"\"\"A{pad}B\"\"\"\n        ..."
         )
-        .unwrap();
+        .expect("writing generated whitespace-doc Python methods into String should succeed");
         methods
     });
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
@@ -3041,7 +3124,8 @@ fn dedup_wrapper_api_compiles_and_runs_with_into_py_object_ext_in_scope() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_oracle")
         .expect("generated dedup consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated dedup oracle source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -3058,7 +3142,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated dedup oracle consumer manifest should be written");
 
     std::fs::write(
         crate_dir.join("src/lib.rs"),
@@ -3137,7 +3221,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated wrapper-boilerplate Rust consumer source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -3196,7 +3280,7 @@ fn live_dedup_rejects_a_module_named_like_the_root_trait() {
     let code = format!("class Base:\n{methods}class Sub(Base):\n\x20   def sub_only(self): ...\n");
     let default_result = pyo3_bindgen_engine::Codegen::new(pyo3_bindgen_engine::Config::default())
         .module_from_str(&code, "PyObjectBase")
-        .unwrap()
+        .expect("reserved-root-trait fixture should parse as a Python module")
         .generate();
     assert!(
         default_result.is_err(),
@@ -3241,7 +3325,8 @@ fn live_dedup_hierarchy_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_runtime")
         .expect("generated dedup runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("generated dedup runtime consumer source directory should be created");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
         crate_dir.join("Cargo.toml"),
@@ -3257,7 +3342,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
+    .expect("generated dedup runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -3295,7 +3380,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("generated deduplicated-hierarchy Rust consumer source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -3353,9 +3438,9 @@ const NONTRIVIAL_SOURCE: &str = indoc::indoc! { r#"
 fn token_stream_output_hash_matches_materialized_rendering() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_streamed_hash")
-        .unwrap()
+        .expect("streamed-hash fixture module should be valid Python")
         .generate_with_report()
-        .unwrap();
+        .expect("streamed-hash fixture should generate bindings");
 
     let materialized = generated.tokens.to_string();
     // Guard against the oracle degenerating into a trivial stream.
@@ -3387,14 +3472,14 @@ fn token_stream_output_hash_matches_materialized_rendering() {
 fn generate_matches_generate_with_report_tokens() {
     let without_report = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_report_knob")
-        .unwrap()
+        .expect("report-knob fixture module should be valid Python")
         .generate()
-        .unwrap();
+        .expect("report-knob fixture should generate bindings");
     let with_report = pyo3_bindgen_engine::Codegen::default()
         .module_from_str(NONTRIVIAL_SOURCE, "mod_bindgen_report_knob")
-        .unwrap()
+        .expect("report-knob fixture module should be valid Python")
         .generate_with_report()
-        .unwrap();
+        .expect("report-knob fixture should generate bindings with a report");
 
     assert_eq!(without_report.to_string(), with_report.tokens.to_string());
     // The report-only difference the knob is allowed to make.

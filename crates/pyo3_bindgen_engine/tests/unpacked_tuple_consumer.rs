@@ -1,8 +1,8 @@
 //! Runtime regression for PEP 646 tuple annotations.
 
-use pyo3::types::PyAnyMethods as _;
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -15,6 +15,8 @@ def unpacked_result() -> tuple[int, *tuple[str, ...]]:
 
 #[test]
 fn unpacked_tuple_return_extracts_every_value() {
+    use pyo3::types::PyAnyMethods as _;
+
     // PEP 646 unpacking in built-in tuple annotations requires Python 3.11.
     // Gate before Codegen compiles or evaluates the fixture source.
     pyo3::Python::initialize();
@@ -90,10 +92,22 @@ fn main() -> pyo3::PyResult<()> {
         )?;
         py.import("sys")?.getattr("modules")?.set_item("unpacked_tuple_runtime", runtime)?;
         let result = arbitrary_outer::unpacked_tuple_runtime::unpacked_result(py)?;
-        assert_eq!(result.len()?, 3);
-        assert_eq!(result.get_item(0)?.extract::<i64>()?, 7);
-        assert_eq!(result.get_item(1)?.extract::<String>()?, "alpha");
-        assert_eq!(result.get_item(2)?.extract::<String>()?, "beta");
+        assert_eq!(result.len()?, 3, "unpacked tuple must preserve every value");
+        assert_eq!(
+            result.get_item(0)?.extract::<i64>()?,
+            7,
+            "unpacked tuple must preserve its fixed integer prefix"
+        );
+        assert_eq!(
+            result.get_item(1)?.extract::<String>()?,
+            "alpha",
+            "unpacked tuple must preserve its first variadic string"
+        );
+        assert_eq!(
+            result.get_item(2)?.extract::<String>()?,
+            "beta",
+            "unpacked tuple must preserve its second variadic string"
+        );
         println!("PASS: unpacked tuple values extracted");
         Ok(())
     })

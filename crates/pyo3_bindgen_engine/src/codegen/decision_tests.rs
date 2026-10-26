@@ -1,10 +1,8 @@
 use super::*;
-use crate::{
-    emission::EmittedBindings,
-    syntax::common::function_definition::{MemberKind, MemberLocation, SignatureResult},
-};
+use crate::emission::EmittedBindings;
+use crate::syntax::common::function_definition::{MemberKind, MemberLocation, SignatureResult};
 use quote::{ToTokens, quote};
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::collections::BTreeMap;
 
 fn config() -> Config {
     Config {
@@ -57,7 +55,7 @@ fn analysis_identity_includes_observations_excluded_from_legacy_hashes() {
 
 fn emit(codegen: Codegen) -> EmittedBindings {
     codegen
-        .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+        .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
         .unwrap()
 }
 
@@ -426,6 +424,8 @@ fn selected_decisions_retain_only_emitted_cross_module_diamond_forwarders() {
 
 #[test]
 fn selected_decisions_exclude_the_losing_flat_model_and_ancestor_validation_replays() {
+    use std::fmt::Write as _;
+
     let mut methods = String::new();
     for index in 0..40 {
         write!(methods, "    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A substantial inherited method used to exercise adaptive normalization.\"\"\"\n        return value\n").unwrap();

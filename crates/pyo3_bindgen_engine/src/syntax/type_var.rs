@@ -1,5 +1,6 @@
 use super::{Ident, Path};
-use crate::{Config, report::DomainDiagnostic};
+use crate::Config;
+use crate::report::DomainDiagnostic;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct TypeVar {
@@ -16,6 +17,7 @@ impl TypeVar {
         Self::new(Path::from_py(name))
     }
 
+    #[must_use]
     pub(crate) fn generate(
         &self,
         _cfg: &Config,

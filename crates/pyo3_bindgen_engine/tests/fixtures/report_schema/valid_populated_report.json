@@ -1,0 +1,73 @@
+{
+  "operation_id": "op:fnv1a64:0123456789abcdef",
+  "complete": true,
+  "generator": {
+    "name": "pyo3_bindgen",
+    "version": "0.6.0",
+    "pyo3_version": "0.30.1"
+  },
+  "python": {
+    "implementation": "CPython",
+    "version": "3.14.0",
+    "executable": "/usr/bin/python3"
+  },
+  "modules": [
+    {
+      "name": "example",
+      "input_kind": "external_ir",
+      "input_hash": "fnv1a64:0123456789abcdef",
+      "source_hash": "fnv1a64:fedcba9876543210",
+      "enums": [
+        {
+          "name": "Color",
+          "kind": "enum",
+          "variants": [
+            {
+              "python_name": "RED",
+              "rust_name": "Red",
+              "value_repr": "1"
+            }
+          ],
+          "aliases": [
+            {
+              "python_name": "CRIMSON",
+              "rust_name": "Crimson",
+              "target_python_name": "RED",
+              "target_rust_name": "Red",
+              "value_repr": "1"
+            }
+          ]
+        }
+      ],
+      "counts": {
+        "imports": 1,
+        "submodules": 1,
+        "enums": 1,
+        "classes": 1,
+        "type_vars": 1,
+        "functions": 1,
+        "properties": 1
+      }
+    }
+  ],
+  "diagnostics": [
+    {
+      "severity": "warning",
+      "code": "function_invalid_ident_renamed",
+      "path": "example.bad-name",
+      "message": "Renamed invalid Python identifier."
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "rust",
+      "path": "bindings.rs",
+      "hash": "fnv1a64:0123456789abcdef",
+      "bytes": 128
+    }
+  ],
+  "consumer_metadata": {
+    "owner": "example-package",
+    "revision": 2
+  }
+}

@@ -11,7 +11,7 @@
     "warning_paths": []
   },
   {
-    "name": "current_nested_unknown",
+    "name": "envelope_nested_unknown",
     "raw": "{\"schema\":{\"modules\":[{\"name\":\"mymod\",\"is_package\":false,\"nested_typo\":true}]},\"extensions\":{}}",
     "schema_valid": false,
     "cli_accepts": false,

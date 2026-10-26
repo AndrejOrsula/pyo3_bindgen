@@ -1,9 +1,7 @@
 //! Parsing of procedural macro arguments.
 
-use syn::{
-    LitStr,
-    parse::{Parse, ParseStream, Result},
-};
+use syn::LitStr;
+use syn::parse::{Parse, ParseStream, Result};
 
 /// Arguments for the `import_python` procedural macro.
 pub struct Args {

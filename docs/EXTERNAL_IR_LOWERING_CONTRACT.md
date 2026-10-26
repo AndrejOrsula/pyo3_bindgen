@@ -23,6 +23,13 @@ normalization.
 The public `SchemaIr` DTO alone ignores unknown serde fields; the CLI envelope and the checked schema
 reject them, and bare CLI input accepts them with path-qualified warnings.
 
+Both CLI shapes check the document's structure before decoding: modules, classes, functions,
+methods, properties, imports, enums, and submodules must be JSON objects and their lists JSON
+arrays, as the schema requires. A function `kind` is the string `Function` or `Closure` or the
+object form `{"Method": ...}`, and an enum `kind` is a string. A struct spelled as an array, an
+externally tagged object where a string is required, or `[[]]` fails as `ir_invalid_envelope`
+instead of decoding through serde's sequence forms.
+
 The CLI rejects a repeated object key at any depth of a bare root or the envelope's `schema` as an
 `ir_parse_failed` input-parse failure whose message names the key's JSON Pointer; decoding would
 otherwise keep only the last value. Nesting beyond the JSON parser's 128-level limit is an

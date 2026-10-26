@@ -1,8 +1,6 @@
-use pyo3_bindgen_engine::{
-    Codegen, GenerationOptions, SchemaIr,
-    comparison::{self, ComparisonOptions, FailurePolicy, Manifest},
-    selection::{SelectionOptions, SelectionOutputOptions},
-};
+use pyo3_bindgen_engine::comparison::{self, ComparisonOptions, FailurePolicy, Manifest};
+use pyo3_bindgen_engine::selection::{SelectionOptions, SelectionOutputOptions};
+use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 use serde_json::{Value, json};
 
 const IR: &str = r#"{"modules":[{"name":"family_probe","is_package":false,
@@ -45,6 +43,10 @@ fn read(value: &Value) -> Manifest {
 fn selected_type_family_uses_manifest_in_memory_and_coordinated_outputs() {
     let legacy = codegen(false).generate_artifact_with_selection().unwrap();
     let legacy_json: Value = serde_json::from_slice(legacy.manifest_artifact().bytes()).unwrap();
+    assert!(
+        legacy_json["requested"].get("type_families").is_none(),
+        "empty type_families must be omitted: {legacy_json}"
+    );
     validate(&legacy_json, manifest_schema());
 
     let selected = codegen(true).generate_artifact_with_selection().unwrap();
@@ -54,8 +56,14 @@ fn selected_type_family_uses_manifest_in_memory_and_coordinated_outputs() {
         selected_json["requested"]["type_families"]["explicit_none"],
         1
     );
-    assert_eq!(selected_json["producer"]["status"], "not_supplied");
-    assert!(selected_json["producer"]["source_complete"].is_null());
+    assert_eq!(
+        selected_json["producer"]["status"], "not_supplied",
+        "selected manifest: {selected_json}"
+    );
+    assert!(
+        selected_json["producer"]["source_complete"].is_null(),
+        "selected manifest: {selected_json}"
+    );
     validate(&selected_json, manifest_schema());
 
     let coordinated = codegen(true)
@@ -110,8 +118,14 @@ fn comparison_validates_and_rejects_family_policy_changes() {
     new["interfaces"][0]["docs"] = json!(["changed documentation"]);
     let warning =
         comparison::compare(&read(&old), &read(&new), &ComparisonOptions::default()).unwrap();
-    assert!(!FailurePolicy::Review.rejects(&warning));
-    assert!(FailurePolicy::Any.rejects(&warning));
+    assert!(
+        !FailurePolicy::Review.rejects(&warning),
+        "review policy rejected a documentation change: {warning:?}"
+    );
+    assert!(
+        FailurePolicy::Any.rejects(&warning),
+        "any-failure policy accepted a documentation change: {warning:?}"
+    );
     let legacy_json: Value =
         serde_json::from_slice(warning.json(FailurePolicy::Review).unwrap().bytes()).unwrap();
     validate(

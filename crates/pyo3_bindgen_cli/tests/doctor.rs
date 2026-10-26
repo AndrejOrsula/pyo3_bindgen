@@ -5,10 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
+use std::fs;
+use std::time::{Duration, Instant};
 
 fn command(directory: &TempDir) -> assert_cmd::Command {
     let mut command = cargo_bin_cmd!("pyo3_bindgen");
@@ -317,6 +315,8 @@ fn timeout_reaps_the_direct_probe_and_removes_captures() {
             .parse()
             .unwrap();
         // Signal zero observes liveness only. The marker comes from this test's direct probe.
+        // SAFETY: The direct probe wrote its own PID to this test's private marker. `kill` does
+        // not dereference pointers, and signal zero only checks whether that PID still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
@@ -405,6 +405,8 @@ fn descendants_holding_inherited_streams_fail_after_the_drain_grace() {
         .parse()
         .unwrap();
     // The marker names the descendant this test's module started; the parent leaves it alone.
+    // SAFETY: The test module wrote the PID returned for its `sleep` child to the private marker.
+    // `kill` does not dereference pointers, and SIGKILL is sent only to that fixture child.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");

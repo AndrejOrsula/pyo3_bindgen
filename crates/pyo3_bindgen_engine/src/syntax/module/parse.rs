@@ -1,20 +1,144 @@
 //! Live module acquisition: module-dictionary lookups and `Module::parse*`.
 
-use super::{Module, PreludeExtraction, live_attribute_module_path};
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::DomainDiagnostic,
-    syntax::{
-        AttributeVariant, Class, Function, FunctionType, Ident, Import, Path, Property,
-        PropertyOwner, PyEnum, PyEnumParse, TypeVar,
-    },
+use super::{Module, PreludeExtraction};
+use crate::annotation::AnnotationFacts;
+use crate::report::DomainDiagnostic;
+use crate::selection::acquisition::DescendantScope;
+use crate::syntax::{
+    AttributeVariant, Class, Function, FunctionType, Ident, Import, ImportClassification, Path,
+    Property, PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
+use crate::{Config, Result};
 use itertools::Itertools;
 use pyo3::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
 
+/// Read an object's defining module without stringifying malformed metadata or
+/// turning a failing callable metadata lookup into an invented empty origin.
+/// Ordinary values may lack `__module__`; preserve their existing empty-origin
+/// behavior on `AttributeError`. Callable `None` means that the owner path is the
+/// only available lookup address.
+pub(crate) fn live_attribute_module_path(
+    py: Python<'_>,
+    attr: &Bound<'_, PyAny>,
+    attr_type: &Bound<'_, pyo3::types::PyType>,
+    owner_name: &Path,
+) -> Result<Path> {
+    let requires_module = attr_type
+        .is_subclass_of::<pyo3::types::PyType>()
+        .unwrap_or(false)
+        || attr.is_instance_of::<pyo3::types::PyFunction>()
+        || attr.is_instance_of::<pyo3::types::PyCFunction>();
+    let module = match attr.getattr(pyo3::intern!(py, "__module__")) {
+        Ok(module) if module.is_none() => {
+            if AttributeVariant::allows_unavailable_module_origin(py, attr, attr_type)? {
+                return Ok(owner_name.clone());
+            }
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "defining-module metadata '__module__' must be a string",
+            )
+            .into());
+        }
+        Ok(module) if module.is_instance_of::<pyo3::types::PyString>() => {
+            module.extract::<String>()?
+        }
+        Ok(_) => {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "defining-module metadata '__module__' must be a string",
+            )
+            .into());
+        }
+        Err(error)
+            if !requires_module
+                && error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
+        {
+            String::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Path::from_live_metadata(&module)
+}
+
+struct DirectMemberParseContext<'a, 'py> {
+    cfg: &'a Config,
+    module: &'a Bound<'py, PyModule>,
+    name: &'a Path,
+    facts: &'a mut AnnotationFacts,
+    options: &'a crate::GenerationOptions,
+    enum_observations: &'a mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+    remaining_members: &'a mut usize,
+    diagnostics: &'a std::cell::RefCell<Vec<DomainDiagnostic>>,
+    attr_names: Vec<Ident>,
+    prelude: PreludeExtraction<'py>,
+    submodules_to_process: HashSet<Ident>,
+}
+
+struct DirectMemberProducts<'py> {
+    prelude: PreludeExtraction<'py>,
+    imports: Vec<Import>,
+    conflicting_imports: Vec<Import>,
+    enums: Vec<PyEnum>,
+    classes: Vec<Class>,
+    type_vars: Vec<TypeVar>,
+    functions: Vec<Function>,
+    properties: Vec<Property>,
+    submodules_to_process: HashSet<Ident>,
+}
+
+struct SubmoduleParseContext<'a, 'py> {
+    cfg: &'a Config,
+    module: &'a Bound<'py, PyModule>,
+    name: &'a Path,
+    facts: &'a mut AnnotationFacts,
+    options: &'a crate::GenerationOptions,
+    enum_observations: &'a mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+    remaining_members: &'a mut usize,
+    diagnostics: &'a std::cell::RefCell<Vec<DomainDiagnostic>>,
+    submodules_to_process: HashSet<Ident>,
+    discovery_facts: AnnotationFacts,
+    conflicting_imports: &'a [Import],
+    imports: &'a mut Vec<Import>,
+    classes: &'a mut Vec<Class>,
+    enums: &'a mut Vec<PyEnum>,
+    type_vars: &'a mut Vec<TypeVar>,
+    functions: &'a mut Vec<Function>,
+    properties: &'a mut Vec<Property>,
+}
+
 impl Module {
+    pub(crate) fn empty(py: Python<'_>, name: Path) -> Result<Self> {
+        let module = py.import(name.to_py().as_str())?;
+
+        // Extract the docstring of the module
+        let docstring = {
+            let docstring = module.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
+            if docstring.is_empty() || docstring == "None" {
+                None
+            } else {
+                Some(docstring)
+            }
+        };
+
+        Ok(Self {
+            name,
+            prelude: Vec::default(),
+            imports: Vec::default(),
+            submodules: Vec::default(),
+            enums: Vec::default(),
+            classes: Vec::default(),
+            nested_reserved_names: Vec::default(),
+            type_vars: Vec::default(),
+            functions: Vec::default(),
+            properties: Vec::default(),
+            docstring,
+            is_package: true,
+            source_code: None,
+            diagnostics: Vec::default(),
+            ir_input_hash: None,
+            is_synthetic_external_ir_parent: false,
+        })
+    }
+
     /// Read an exact module-dictionary entry before invoking Python's dynamic attribute
     /// machinery. Module members must pass name-only policy before calling this helper;
     /// metadata such as `__all__` is acquired directly. An absent dictionary key retains
@@ -179,7 +303,7 @@ impl Module {
         // Extract the list of all submodules for packages
         let mut discovery_facts = facts.new_scope();
         let should_discover_submodules = cfg.traverse_submodules || facts.selection().is_some();
-        let mut submodules_to_process = if is_package && should_discover_submodules {
+        let submodules_to_process = if is_package && should_discover_submodules {
             let discovery = {
                 let mut diagnostics = diagnostics.borrow_mut();
                 Self::extract_submodules_observed(
@@ -205,398 +329,103 @@ impl Module {
             HashSet::default()
         };
 
-        // Initialize lists for all other members of the module
-        let mut imports = Vec::new();
-        let mut conflicting_imports = Vec::new();
-        let mut enums = Vec::new();
-        let mut classes: Vec<Class> = Vec::new();
-        let mut type_vars = Vec::new();
-        let mut functions = Vec::new();
-        let mut properties = Vec::new();
-        let mut pre_filter_blocked = Vec::new();
-        let selection_enabled = facts.selection().is_some();
-        // Extract the list of all attribute names in the module
-        attr_names
-            .into_iter()
-            // Expand each attribute to a tuple of (attr, attr_name, attr_module, attr_type)
-            .filter_map(|attr_name| {
-                // Reject on the name alone before dynamic access. An excluded attribute can be
-                // supplied by a hostile module-level __getattr__/descriptor, so even attempting
-                // to fetch it would violate the live-introspection policy.
-                if !cfg.is_name_allowed(&attr_name) {
-                    if selection_enabled {
-                        pre_filter_blocked.push((
-                            name.join(&attr_name.into()),
-                            crate::selection::acquisition::BlockedKind::Disabled,
-                            false,
-                    ));
-                    }
-                    return None;
-                }
-                let attr = if let Some(attr) = prelude.resolved_attrs.get(&attr_name) {
-                    attr.clone()
-                } else if prelude.failed_names.contains(&attr_name) {
-                    // Prelude resolution already emitted the one access diagnostic. Never
-                    // execute or report the same failed name again during the `__dir__` walk.
-                    if selection_enabled {
-                        pre_filter_blocked.push((
-                            name.join(&attr_name.clone().into()),
-                            crate::selection::acquisition::BlockedKind::Unacquired,
-                            false,
-                    ));
-                    }
-                    return None;
-                } else if let Ok(attr) = Self::lookup_module_attr(module, attr_name.as_py()) { attr } else {
-                    if selection_enabled {
-                        pre_filter_blocked.push((
-                            name.join(&attr_name.clone().into()),
-                            crate::selection::acquisition::BlockedKind::Unacquired,
-                            false,
-                    ));
-                    }
-                    crate::report::warn(
-                        &mut diagnostics.borrow_mut(),
-                        "attribute_access_failed",
-                        name.to_py(),
-                        format!(
-                            "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
-                        ),
-                    );
-                    return None;
-                };
-                let attr_type = attr.get_type();
-                let attr_module = match live_attribute_module_path(py, &attr, &attr_type, &name) {
-                    Ok(path) => path,
-                    Err(error) => return Some(Err(error)),
-                };
+        let DirectMemberProducts {
+            prelude,
+            mut imports,
+            conflicting_imports,
+            mut enums,
+            mut classes,
+            mut type_vars,
+            mut functions,
+            mut properties,
+            submodules_to_process,
+        } = Self::parse_direct_members(DirectMemberParseContext {
+            cfg,
+            module,
+            name: &name,
+            facts,
+            options,
+            enum_observations,
+            remaining_members,
+            diagnostics: &diagnostics,
+            attr_names,
+            prelude,
+            submodules_to_process,
+        })?;
 
-                Some(Ok((attr, attr_name, attr_module, attr_type)))
-            })
-            // Iterate over the remaining attributes and parse them
-            .try_for_each(|entry| {
-                let (attr, attr_name, attr_module, attr_type) = entry?;
-                let attr_name_full = name.join(&attr_name.clone().into());
-                // Current `typing_extensions.Self` re-exports the canonical `typing.Self`,
-                // whose defining module is therefore `typing`. Admit only that exact
-                // singleton before applying the ordinary defining-module filter.
-                let is_canonical_typing_self = attr_module.len() == 1
-                    && attr_module[0].as_py() == "typing"
-                    && crate::runtime_sentinels::optional_attr(
-                        py,
-                        crate::runtime_sentinels::StdlibModule::Typing,
-                        "Self",
-                    )?
-                    .is_some_and(|typing_self| attr.is(&typing_self));
-                if !cfg.is_module_allowed(&attr_module) && !is_canonical_typing_self {
-                    if let Some(selection) = facts.selection_mut() {
-                        selection.record_blocked(
-                            attr_name_full,
-                            crate::selection::acquisition::BlockedKind::Disabled,
-                            false,
-                        );
-                        if !attr_module.is_empty() {
-                            selection.record_blocked(
-                                attr_module,
-                                crate::selection::acquisition::BlockedKind::Disabled,
-                                true,
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                match AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, true)
-                    ?
-                {
-                    AttributeVariant::Import => {
-                        let origin = attr_module.join(&Path::from_live_metadata(
-                            &attr
-                                .getattr(pyo3::intern!(py, "__name__"))
-                                .map_or_else(
-                                    |_| attr_name.as_py().to_owned(),
-                                    |a| a.to_string(),
-                                ),
-                        )?);
+        let submodules = Self::parse_discovered_submodules(SubmoduleParseContext {
+            cfg,
+            module,
+            name: &name,
+            facts,
+            options,
+            enum_observations,
+            remaining_members,
+            diagnostics: &diagnostics,
+            submodules_to_process,
+            discovery_facts,
+            conflicting_imports: &conflicting_imports,
+            imports: &mut imports,
+            classes: &mut classes,
+            enums: &mut enums,
+            type_vars: &mut type_vars,
+            functions: &mut functions,
+            properties: &mut properties,
+        });
 
-                        // Skip if the origin is the same as the target
-                        if origin == attr_name_full {
-                            return Ok(());
-                        }
-
-                        // Make sure the origin attribute is allowed (each segment of the path)
-                        let is_origin_attr_allowed = (0..origin.len()).all(|i| {
-                            let attr_name = &origin[i];
-                            let attr_module = origin[..i].into();
-                            let attr_type = if i == origin.len() - 1 {
-                                attr_type.clone()
-                            } else {
-                                py.get_type::<PyModule>()
-                            };
-                            cfg.is_attr_allowed(attr_name, &attr_module, &attr_type)
-                        });
-                        if !is_origin_attr_allowed {
-                            if let Some(selection) = facts.selection_mut() {
-                                selection.record_blocked(
-                                    attr_name_full,
-                                    crate::selection::acquisition::BlockedKind::Disabled,
-                                    false,
-                                );
-                                selection.record_blocked(
-                                    origin,
-                                    crate::selection::acquisition::BlockedKind::Disabled,
-                                    true,
-                                );
-                            }
-                            return Ok(());
-                        }
-
-                        // Determine if the import overwrites a submodule. Only divert the
-                        // import when the submodule will actually be emitted: with
-                        // traversal disabled no `mod` is generated for it, so a same-named
-                        // re-export whose origin is resolvable (e.g. an in-module alias) is
-                        // valid and must not be silently dropped by the traversal-gated
-                        // conflict handling below.
-                        let import_overwrites_submodule =
-                            cfg.traverse_submodules && submodules_to_process.contains(&attr_name);
-
-                        // Generate the import
-                        let import = Import::new(origin, attr_name_full);
-
-                        // Add the import to the appropriate list
-                        if import_overwrites_submodule {
-                            conflicting_imports.push(import);
-                        } else {
-                            imports.push(import);
-                        }
-                    }
-                    AttributeVariant::Module => {
-                        // Note: This should technically not be necessary as `Self::extract_submodules` is supposed to extract all submodules
-                        submodules_to_process.insert(attr_name);
-                    }
-                    AttributeVariant::Class => {
-                        crate::live_operation::observe_capture_definition(
-                            &attr,
-                            &attr_name_full,
-                            false,
-                            facts,
-                        );
-                        facts.declare_type(
-                            attr_name_full.to_py(),
-                            crate::annotation::TypeDeclarationKind::Nominal,
-                        );
-                        let class_type = attr
-                            .cast::<pyo3::types::PyType>()
-                            .expect("The attribute is known to be a class at this point");
-                        if facts.nested_classes_enabled() {
-                            let qualname = class_type
-                                .getattr(pyo3::intern!(py, "__qualname__"))?
-                                .to_string();
-                            if qualname.contains("<locals>") {
-                                if let Some(selection) = facts.selection_mut() {
-                                    selection.record_blocked(
-                                        attr_name_full,
-                                        crate::selection::acquisition::BlockedKind::Unsupported,
-                                        true,
-                                    );
-                                }
-                                return Ok(());
-                            }
-                            if attr_module == name
-                                && qualname != attr_name.as_py()
-                                && !qualname.is_empty()
-                            {
-                                let origin = attr_module.join(&Path::from_live_metadata(&qualname)?);
-                                if origin != attr_name_full {
-                                    imports.push(Import::new(origin, attr_name_full));
-                                }
-                                return Ok(());
-                            }
-                        }
-                        let is_protocol = class_type
-                            .getattr(pyo3::intern!(py, "_is_protocol"))
-                            .and_then(|value| value.is_truthy())
-                            .unwrap_or(false);
-                        let is_runtime_protocol = class_type
-                            .getattr(pyo3::intern!(py, "_is_runtime_protocol"))
-                            .and_then(|value| value.is_truthy())
-                            .unwrap_or(false);
-                        if is_protocol && !is_runtime_protocol {
-                            facts.declare_type(
-                                attr_name_full.to_py(),
-                                crate::annotation::TypeDeclarationKind::NonRuntimeProtocol,
-                            );
-                            crate::report::warn(
-                                &mut diagnostics.borrow_mut(),
-                                "protocol_non_runtime_checkable_fallback",
-                                attr_name_full.to_py(),
-                                format!(
-                                    "Protocol '{name}.{attr_name}' is not runtime-checkable. Emitting an untyped alias instead of a nominal wrapper whose isinstance check would raise TypeError.",
-                                ),
-                            );
-                            type_vars.push(TypeVar::new(attr_name_full));
-                            return Ok(());
-                        }
-                        let force_raw_enum_fallback = cfg
-                            .enum_raw_fallback_paths
-                            .iter()
-                            .any(|path| path == &attr_name_full.to_py());
-                        let requested_values =
-                            PyEnum::requested_live_values_family(class_type, options)?;
-                        let enum_parse = PyEnum::classify_with_flag_values(
-                            class_type,
-                            options.flag_enum_values(),
-                        )?;
-                        if !matches!(enum_parse, PyEnumParse::NotEnum) {
-                            if let Some(selection) = facts.selection_mut() {
-                                selection.record_enum_header(attr_name_full.clone());
-                                if !cfg.generate_enums {
-                                    selection.record_blocked(
-                                        attr_name_full.clone(),
-                                        crate::selection::acquisition::BlockedKind::Disabled,
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-                        // `generate_enums` owns every enum-derived output. Classify while the
-                        // gate is disabled so an enum cannot fall through to the owning class
-                        // fallback; ordinary classes continue through `Class::parse` below.
-                        if !cfg.generate_enums && !matches!(enum_parse, PyEnumParse::NotEnum) {
-                            return Ok(());
-                        }
-                        if cfg.generate_enums && !force_raw_enum_fallback {
-                            match enum_parse {
-                                PyEnumParse::Supported => {
-                                    match PyEnum::parse_with_values(
-                                        cfg,
-                                        class_type,
-                                        attr_name_full.clone(),
-                                        requested_values,
-                                        remaining_members,
-                                    ) {
-                                        Ok((py_enum, Some(result))) => {
-                                            let recognized = matches!(
-                                                result,
-                                                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
-                                            );
-                                            enum_observations
-                                                .push((attr_name_full.to_py(), result));
-                                            if recognized {
-                                                enums.push(py_enum);
-                                                return Ok(());
-                                            }
-                                            crate::report::warn(
-                                                &mut diagnostics.borrow_mut(),
-                                                "enum_values_fallback",
-                                                attr_name_full.to_py(),
-                                                format!(
-                                                    "Python enum '{name}.{attr_name}' has opted-in value semantics that cannot be represented safely; falling back to a Python object wrapper."
-                                                ),
-                                            );
-                                        }
-                                        Ok((py_enum, None)) => {
-                                            enums.push(py_enum);
-                                            return Ok(());
-                                        }
-                                        Err(err) => {
-                                            crate::report::warn(
-                                                &mut diagnostics.borrow_mut(),
-                                                "enum_mirror_fallback",
-                                                attr_name_full.to_py(),
-                                                format!(
-                                                    "Python enum '{name}.{attr_name}' could not be generated as a Rust enum ({err}). Falling back to a Python object wrapper.",
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                                PyEnumParse::Unsupported => {
-                                    crate::report::warn(
-                                        &mut diagnostics.borrow_mut(),
-                                        "enum_flag_fallback",
-                                        attr_name_full.to_py(),
-                                        format!(
-                                            "Flag-style enum '{name}.{attr_name}' cannot be mirrored as a Rust flag newtype because its member values are not all plain non-negative integers fitting u64, or its members could not be introspected. Falling back to a Python object wrapper.",
-                                        ),
-                                    );
-                                }
-                                PyEnumParse::NotEnum => {}
-                            }
-                        } else if force_raw_enum_fallback
-                            && matches!(enum_parse, PyEnumParse::Supported)
-                        {
-                            crate::report::warn(
-                                &mut diagnostics.borrow_mut(),
-                                "enum_configured_raw_fallback",
-                                attr_name_full.to_py(),
-                                format!(
-                                    "Python enum '{name}.{attr_name}' is configured for raw fallback. Generating a Python object wrapper.",
-                                ),
-                            );
-                        }
-                        let mut nested_classes = Vec::new();
-                        let class = Class::parse(
-                            cfg,
-                            class_type,
-                            attr_name_full,
-                            &mut diagnostics.borrow_mut(),
-                            facts,
-                            &mut nested_classes,
-                        )?;
-                        classes.push(class);
-                        classes.extend(nested_classes);
-                    }
-                    AttributeVariant::TypeVar => {
-                        facts.declare_type(
-                            attr_name_full.to_py(),
-                            crate::annotation::TypeDeclarationKind::TypeVariable,
-                        );
-                        let type_var = TypeVar::new(attr_name_full);
-                        type_vars.push(type_var);
-                    }
-                    AttributeVariant::Function | AttributeVariant::Method => {
-                        let function = Function::parse(
-                            cfg,
-                            &attr,
-                            attr_name_full,
-                            FunctionType::Function,
-                            &mut diagnostics.borrow_mut(),
-                            facts,
-                        )?;
-                        functions.push(function);
-                    }
-                    AttributeVariant::Closure => {
-                        let function = Function::parse(
-                            cfg,
-                            &attr,
-                            attr_name_full,
-                            FunctionType::Closure,
-                            &mut diagnostics.borrow_mut(),
-                            facts,
-                        )?;
-                        functions.push(function);
-                    }
-                    AttributeVariant::Property => {
-                        let property = Property::parse(
-                            cfg,
-                            &attr,
-                            attr_name_full,
-                            PropertyOwner::Module,
-                            &mut diagnostics.borrow_mut(),
-                            facts,
-                        )
-                        ?;
-                        properties.push(property);
-                    }
-                }
-                Result::Ok(())
-            })?;
-
-        if let Some(selection) = facts.selection_mut() {
-            for (path, kind, descendants) in pre_filter_blocked {
-                selection.record_blocked(path, kind, descendants);
+        // Extract the docstring of the module
+        let docstring = {
+            let docstring = module.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
+            if docstring.is_empty() || docstring == "None" {
+                None
+            } else {
+                Some(docstring)
             }
-        }
+        };
 
+        Ok(Self {
+            name,
+            prelude: prelude.names,
+            imports,
+            submodules,
+            enums,
+            classes,
+            nested_reserved_names,
+            type_vars,
+            functions,
+            properties,
+            docstring,
+            is_package,
+            source_code: None,
+            diagnostics: diagnostics.into_inner(),
+            ir_input_hash: None,
+            is_synthetic_external_ir_parent: false,
+        })
+    }
+}
+
+impl Module {
+    fn parse_discovered_submodules(context: SubmoduleParseContext<'_, '_>) -> Vec<Self> {
+        let SubmoduleParseContext {
+            cfg,
+            module,
+            name,
+            facts,
+            options,
+            enum_observations,
+            remaining_members,
+            diagnostics,
+            submodules_to_process,
+            discovery_facts,
+            conflicting_imports,
+            imports,
+            classes,
+            enums,
+            type_vars,
+            functions,
+            properties,
+        } = context;
+        let py = module.py();
         let acquired_binding = |path: &Path| {
             classes.iter().any(|item| item.name == *path)
                 || enums.iter().any(|item| item.name == *path)
@@ -610,13 +439,21 @@ impl Module {
         {
             for (path, blocked) in &discovery.blocked {
                 if !acquired_binding(path) {
-                    selection.record_blocked(path.clone(), blocked.kind, blocked.descendants);
+                    selection.record_blocked(
+                        path.clone(),
+                        blocked.kind,
+                        if blocked.descendants {
+                            DescendantScope::Subtree
+                        } else {
+                            DescendantScope::Exact
+                        },
+                    );
                 }
             }
         }
 
         // Process submodules
-        let submodules = if cfg.traverse_submodules {
+        if cfg.traverse_submodules {
             let mut submodules_to_process = submodules_to_process.into_iter().collect_vec();
             submodules_to_process.sort_unstable();
             let mut parsed_submodules = Vec::with_capacity(submodules_to_process.len());
@@ -809,7 +646,7 @@ impl Module {
                                     selection.record_blocked(
                                         full_submodule_name.clone(),
                                         crate::selection::acquisition::BlockedKind::Disabled,
-                                        true,
+                                        DescendantScope::Subtree,
                                     );
                                 }
                             }
@@ -824,7 +661,7 @@ impl Module {
                                 selection.record_blocked(
                                     full_submodule_name.clone(),
                                     crate::selection::acquisition::BlockedKind::Unacquired,
-                                    true,
+                                    DescendantScope::Subtree,
                                 );
                             }
                             diagnostics.borrow_mut().push(DomainDiagnostic::warning(
@@ -863,7 +700,7 @@ impl Module {
                             selection.record_blocked(
                                 full_submodule_name.clone(),
                                 crate::selection::acquisition::BlockedKind::Unacquired,
-                                true,
+                                DescendantScope::Subtree,
                             );
                         }
                         diagnostics.borrow_mut().push(DomainDiagnostic::warning(
@@ -896,7 +733,7 @@ impl Module {
                             selection.record_blocked(
                                 full_submodule_name.clone(),
                                 crate::selection::acquisition::BlockedKind::Unacquired,
-                                true,
+                                DescendantScope::Subtree,
                             );
                         }
                         diagnostics.borrow_mut().push(DomainDiagnostic::warning(
@@ -923,40 +760,417 @@ impl Module {
                     selection.record_blocked(
                         path,
                         crate::selection::acquisition::BlockedKind::Disabled,
-                        true,
+                        DescendantScope::Subtree,
                     );
                 }
             }
             Vec::default()
-        };
+        }
+    }
+}
 
-        // Extract the docstring of the module
-        let docstring = {
-            let docstring = module.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
-            if docstring.is_empty() || docstring == "None" {
-                None
-            } else {
-                Some(docstring)
-            }
-        };
-
-        Ok(Self {
+impl Module {
+    fn parse_direct_members<'py>(
+        context: DirectMemberParseContext<'_, 'py>,
+    ) -> Result<DirectMemberProducts<'py>> {
+        let DirectMemberParseContext {
+            cfg,
+            module,
             name,
-            prelude: prelude.names,
+            facts,
+            options,
+            enum_observations,
+            remaining_members,
+            diagnostics,
+            attr_names,
+            prelude,
+            mut submodules_to_process,
+        } = context;
+        let py = module.py();
+        // Initialize lists for all other members of the module
+        let mut imports = Vec::new();
+        let mut conflicting_imports = Vec::new();
+        let mut enums = Vec::new();
+        let mut classes: Vec<Class> = Vec::new();
+        let mut type_vars = Vec::new();
+        let mut functions = Vec::new();
+        let mut properties = Vec::new();
+        let mut pre_filter_blocked = Vec::new();
+        let selection_enabled = facts.selection().is_some();
+        // Extract the list of all attribute names in the module
+        for attr_name in attr_names {
+            // Reject on the name alone before dynamic access. An excluded attribute can be
+            // supplied by a hostile module-level __getattr__/descriptor, so even attempting
+            // to fetch it would violate the live-introspection policy.
+            if !cfg.is_name_allowed(&attr_name) {
+                if selection_enabled {
+                    pre_filter_blocked.push((
+                        name.join(&attr_name.into()),
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        DescendantScope::Exact,
+                    ));
+                }
+                continue;
+            }
+            let attr = if let Some(attr) = prelude.resolved_attrs.get(&attr_name) {
+                attr.clone()
+            } else if prelude.failed_names.contains(&attr_name) {
+                // Prelude resolution already emitted the one access diagnostic. Never
+                // execute or report the same failed name again during the `__dir__` walk.
+                if selection_enabled {
+                    pre_filter_blocked.push((
+                        name.join(&attr_name.clone().into()),
+                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        DescendantScope::Exact,
+                    ));
+                }
+                continue;
+            } else if let Ok(attr) = Self::lookup_module_attr(module, attr_name.as_py()) {
+                attr
+            } else {
+                if selection_enabled {
+                    pre_filter_blocked.push((
+                        name.join(&attr_name.clone().into()),
+                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        DescendantScope::Exact,
+                    ));
+                }
+                crate::report::warn(
+                    &mut diagnostics.borrow_mut(),
+                    "attribute_access_failed",
+                    name.to_py(),
+                    format!(
+                        "Cannot get attribute '{attr_name}' of '{name}' even though it is listed in its `__dir__`. Bindings will not be generated.",
+                    ),
+                );
+                continue;
+            };
+            let attr_type = attr.get_type();
+            let attr_module = live_attribute_module_path(py, &attr, &attr_type, name)?;
+            let attr_name_full = name.join(&attr_name.clone().into());
+            // Current `typing_extensions.Self` re-exports the canonical `typing.Self`,
+            // whose defining module is therefore `typing`. Admit only that exact
+            // singleton before applying the ordinary defining-module filter.
+            let is_canonical_typing_self = attr_module.len() == 1
+                && attr_module[0].as_py() == "typing"
+                && crate::runtime_sentinels::optional_attr(
+                    py,
+                    crate::runtime_sentinels::StdlibModule::Typing,
+                    "Self",
+                )?
+                .is_some_and(|typing_self| attr.is(&typing_self));
+            if !cfg.is_module_allowed(&attr_module) && !is_canonical_typing_self {
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        attr_name_full,
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        DescendantScope::Exact,
+                    );
+                    if !attr_module.is_empty() {
+                        selection.record_blocked(
+                            attr_module,
+                            crate::selection::acquisition::BlockedKind::Disabled,
+                            DescendantScope::Subtree,
+                        );
+                    }
+                }
+                continue;
+            }
+            match AttributeVariant::determine(
+                py,
+                &attr,
+                &attr_type,
+                &attr_module,
+                name,
+                ImportClassification::ConsiderImports,
+            )? {
+                AttributeVariant::Import => {
+                    let origin = attr_module.join(&Path::from_live_metadata(
+                        &attr
+                            .getattr(pyo3::intern!(py, "__name__"))
+                            .map_or_else(|_| attr_name.as_py().to_owned(), |a| a.to_string()),
+                    )?);
+
+                    // Skip if the origin is the same as the target
+                    if origin == attr_name_full {
+                        continue;
+                    }
+
+                    // Make sure the origin attribute is allowed (each segment of the path)
+                    let is_origin_attr_allowed = (0..origin.len()).all(|i| {
+                        let attr_name = &origin[i];
+                        let attr_module = origin[..i].into();
+                        cfg.is_attr_allowed(attr_name, &attr_module)
+                    });
+                    if !is_origin_attr_allowed {
+                        if let Some(selection) = facts.selection_mut() {
+                            selection.record_blocked(
+                                attr_name_full,
+                                crate::selection::acquisition::BlockedKind::Disabled,
+                                DescendantScope::Exact,
+                            );
+                            selection.record_blocked(
+                                origin,
+                                crate::selection::acquisition::BlockedKind::Disabled,
+                                DescendantScope::Subtree,
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Determine if the import overwrites a submodule. Only divert the
+                    // import when the submodule will actually be emitted: with
+                    // traversal disabled no `mod` is generated for it, so a same-named
+                    // re-export whose origin is resolvable (e.g. an in-module alias) is
+                    // valid and must not be silently dropped by the traversal-gated
+                    // conflict handling below.
+                    let import_overwrites_submodule =
+                        cfg.traverse_submodules && submodules_to_process.contains(&attr_name);
+
+                    // Generate the import
+                    let import = Import::new(origin, attr_name_full);
+
+                    // Add the import to the appropriate list
+                    if import_overwrites_submodule {
+                        conflicting_imports.push(import);
+                    } else {
+                        imports.push(import);
+                    }
+                }
+                AttributeVariant::Module => {
+                    // Note: This should technically not be necessary as `Self::extract_submodules` is supposed to extract all submodules
+                    submodules_to_process.insert(attr_name);
+                }
+                AttributeVariant::Class => {
+                    crate::live_operation::observe_capture_definition(
+                        &attr,
+                        &attr_name_full,
+                        crate::live_operation::DefinitionOwner::ClassDefinition,
+                        facts,
+                    );
+                    facts.declare_type(
+                        attr_name_full.to_py(),
+                        crate::annotation::TypeDeclarationKind::Nominal,
+                    );
+                    let class_type = attr
+                        .cast::<pyo3::types::PyType>()
+                        .expect("The attribute is known to be a class at this point");
+                    if facts.nested_classes_enabled() {
+                        let qualname = class_type
+                            .getattr(pyo3::intern!(py, "__qualname__"))?
+                            .to_string();
+                        if qualname.contains("<locals>") {
+                            if let Some(selection) = facts.selection_mut() {
+                                selection.record_blocked(
+                                    attr_name_full,
+                                    crate::selection::acquisition::BlockedKind::Unsupported,
+                                    DescendantScope::Subtree,
+                                );
+                            }
+                            continue;
+                        }
+                        if attr_module == *name
+                            && qualname != attr_name.as_py()
+                            && !qualname.is_empty()
+                        {
+                            let origin = attr_module.join(&Path::from_live_metadata(&qualname)?);
+                            if origin != attr_name_full {
+                                imports.push(Import::new(origin, attr_name_full));
+                            }
+                            continue;
+                        }
+                    }
+                    let is_protocol = class_type
+                        .getattr(pyo3::intern!(py, "_is_protocol"))
+                        .and_then(|value| value.is_truthy())
+                        .unwrap_or(false);
+                    let is_runtime_protocol = class_type
+                        .getattr(pyo3::intern!(py, "_is_runtime_protocol"))
+                        .and_then(|value| value.is_truthy())
+                        .unwrap_or(false);
+                    if is_protocol && !is_runtime_protocol {
+                        facts.declare_type(
+                            attr_name_full.to_py(),
+                            crate::annotation::TypeDeclarationKind::NonRuntimeProtocol,
+                        );
+                        crate::report::warn(
+                            &mut diagnostics.borrow_mut(),
+                            "protocol_non_runtime_checkable_fallback",
+                            attr_name_full.to_py(),
+                            format!(
+                                "Protocol '{name}.{attr_name}' is not runtime-checkable. Emitting an untyped alias instead of a nominal wrapper whose isinstance check would raise TypeError.",
+                            ),
+                        );
+                        type_vars.push(TypeVar::new(attr_name_full));
+                        continue;
+                    }
+                    let force_raw_enum_fallback = cfg
+                        .enum_raw_fallback_paths
+                        .iter()
+                        .any(|path| path == &attr_name_full.to_py());
+                    let requested_values =
+                        PyEnum::requested_live_values_family(class_type, options)?;
+                    let enum_parse =
+                        PyEnum::classify_with_flag_values(class_type, options.flag_enum_values())?;
+                    if !matches!(enum_parse, PyEnumParse::NotEnum) {
+                        if let Some(selection) = facts.selection_mut() {
+                            selection.record_enum_header(attr_name_full.clone());
+                            if !cfg.generate_enums {
+                                selection.record_blocked(
+                                    attr_name_full.clone(),
+                                    crate::selection::acquisition::BlockedKind::Disabled,
+                                    DescendantScope::Exact,
+                                );
+                            }
+                        }
+                    }
+                    // `generate_enums` owns every enum-derived output. Classify while the
+                    // gate is disabled so an enum cannot fall through to the owning class
+                    // fallback; ordinary classes continue through `Class::parse` below.
+                    if !cfg.generate_enums && !matches!(enum_parse, PyEnumParse::NotEnum) {
+                        continue;
+                    }
+                    if cfg.generate_enums && !force_raw_enum_fallback {
+                        match enum_parse {
+                            PyEnumParse::Supported => {
+                                match PyEnum::parse_with_values(
+                                    cfg,
+                                    class_type,
+                                    attr_name_full.clone(),
+                                    requested_values,
+                                    remaining_members,
+                                ) {
+                                    Ok((py_enum, Some(result))) => {
+                                        let recognized = matches!(
+                                                result,
+                                                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
+                                            );
+                                        enum_observations.push((attr_name_full.to_py(), result));
+                                        if recognized {
+                                            enums.push(py_enum);
+                                            continue;
+                                        }
+                                        crate::report::warn(
+                                            &mut diagnostics.borrow_mut(),
+                                            "enum_values_fallback",
+                                            attr_name_full.to_py(),
+                                            format!(
+                                                "Python enum '{name}.{attr_name}' has opted-in value semantics that cannot be represented safely; falling back to a Python object wrapper."
+                                            ),
+                                        );
+                                    }
+                                    Ok((py_enum, None)) => {
+                                        enums.push(py_enum);
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        crate::report::warn(
+                                            &mut diagnostics.borrow_mut(),
+                                            "enum_mirror_fallback",
+                                            attr_name_full.to_py(),
+                                            format!(
+                                                "Python enum '{name}.{attr_name}' could not be generated as a Rust enum ({err}). Falling back to a Python object wrapper.",
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            PyEnumParse::Unsupported => {
+                                crate::report::warn(
+                                    &mut diagnostics.borrow_mut(),
+                                    "enum_flag_fallback",
+                                    attr_name_full.to_py(),
+                                    format!(
+                                        "Flag-style enum '{name}.{attr_name}' cannot be mirrored as a Rust flag newtype because its member values are not all plain non-negative integers fitting u64, or its members could not be introspected. Falling back to a Python object wrapper.",
+                                    ),
+                                );
+                            }
+                            PyEnumParse::NotEnum => {}
+                        }
+                    } else if force_raw_enum_fallback
+                        && matches!(enum_parse, PyEnumParse::Supported)
+                    {
+                        crate::report::warn(
+                            &mut diagnostics.borrow_mut(),
+                            "enum_configured_raw_fallback",
+                            attr_name_full.to_py(),
+                            format!(
+                                "Python enum '{name}.{attr_name}' is configured for raw fallback. Generating a Python object wrapper.",
+                            ),
+                        );
+                    }
+                    let mut nested_classes = Vec::new();
+                    let class = Class::parse(
+                        cfg,
+                        class_type,
+                        attr_name_full,
+                        &mut diagnostics.borrow_mut(),
+                        facts,
+                        &mut nested_classes,
+                    )?;
+                    classes.push(class);
+                    classes.extend(nested_classes);
+                }
+                AttributeVariant::TypeVar => {
+                    facts.declare_type(
+                        attr_name_full.to_py(),
+                        crate::annotation::TypeDeclarationKind::TypeVariable,
+                    );
+                    let type_var = TypeVar::new(attr_name_full);
+                    type_vars.push(type_var);
+                }
+                AttributeVariant::Function | AttributeVariant::Method => {
+                    let function = Function::parse(
+                        cfg,
+                        &attr,
+                        attr_name_full,
+                        FunctionType::Function,
+                        &mut diagnostics.borrow_mut(),
+                        facts,
+                    )?;
+                    functions.push(function);
+                }
+                AttributeVariant::Closure => {
+                    let function = Function::parse(
+                        cfg,
+                        &attr,
+                        attr_name_full,
+                        FunctionType::Closure,
+                        &mut diagnostics.borrow_mut(),
+                        facts,
+                    )?;
+                    functions.push(function);
+                }
+                AttributeVariant::Property => {
+                    let property = Property::parse(
+                        cfg,
+                        &attr,
+                        attr_name_full,
+                        PropertyOwner::Module,
+                        &mut diagnostics.borrow_mut(),
+                        facts,
+                    )?;
+                    properties.push(property);
+                }
+            }
+        }
+
+        if let Some(selection) = facts.selection_mut() {
+            for (path, kind, scope) in pre_filter_blocked {
+                selection.record_blocked(path, kind, scope);
+            }
+        }
+
+        Ok(DirectMemberProducts {
+            prelude,
             imports,
-            submodules,
+            conflicting_imports,
             enums,
             classes,
-            nested_reserved_names,
             type_vars,
             functions,
             properties,
-            docstring,
-            is_package,
-            source_code: None,
-            diagnostics: diagnostics.into_inner(),
-            ir_input_hash: None,
-            is_synthetic_external_ir_parent: false,
+            submodules_to_process,
         })
     }
 }

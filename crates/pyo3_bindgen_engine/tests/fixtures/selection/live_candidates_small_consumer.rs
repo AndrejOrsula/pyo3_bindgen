@@ -1,9 +1,7 @@
 include!("bindings.rs");
 
-use pyo3::{
-    prelude::*,
-    types::{PyAnyMethods, PyModule},
-};
+use pyo3::prelude::*;
+use pyo3::types::{PyAnyMethods, PyModule};
 use std::ffi::CString;
 
 use live_candidates_pkg::b::BMethods;
@@ -11,7 +9,8 @@ use live_candidates_pkg::b::BMethods;
 fn install_modules(py: Python<'_>) -> PyResult<()> {
     PyModule::from_code(
         py,
-        &CString::new(include_str!("setup.py")).unwrap(),
+        &CString::new(include_str!("setup.py"))
+            .expect("setup.py fixture must not contain NUL bytes"),
         c"live_candidates_setup.py",
         c"live_candidates_setup",
     )?;
@@ -42,11 +41,14 @@ fn main() -> PyResult<()> {
             .import("live_candidates_pkg")?
             .getattr("events")?
             .extract()?;
-        assert!(events.iter().any(|event| {
-            event.0 == "B.bar"
-                && event.1 == "live_candidates_pkg.b"
-                && event.2 == "live_candidates_pkg.b"
-        }));
+        assert!(
+            events.iter().any(|event| {
+                event.0 == "B.bar"
+                    && event.1 == "live_candidates_pkg.b"
+                    && event.2 == "live_candidates_pkg.b"
+            }),
+            "B.bar must dispatch to B.bar"
+        );
         Ok(())
     })
 }

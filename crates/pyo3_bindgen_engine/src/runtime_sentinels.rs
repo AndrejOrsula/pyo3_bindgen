@@ -1,14 +1,10 @@
-use pyo3::{
-    exceptions::{PyAttributeError, PyKeyError, PyModuleNotFoundError, PyRuntimeError},
-    prelude::*,
-    sync::{PyOnceLock, critical_section::with_critical_section},
-    types::{PyDict, PyDictMethods, PyModule, PyModuleMethods, PyString},
-};
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    rc::Rc,
-};
+use pyo3::exceptions::{PyAttributeError, PyKeyError, PyModuleNotFoundError, PyRuntimeError};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyDictMethods, PyModule, PyModuleMethods, PyString};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum StdlibModule {
@@ -373,7 +369,8 @@ fn reassert_states<'py>(
     first_error: &mut Option<PyErr>,
 ) -> bool {
     let mut applied = true;
-    for (state, accepted) in states.iter().zip(targets) {
+    let states_with_targets = states.iter().zip(targets);
+    for (state, accepted) in states_with_targets {
         let actual = state.actual.bind(py);
         let current = dictionary_entries(actual);
         let first_application = accepted.desired.is_none();
@@ -435,7 +432,7 @@ fn states_match(
 }
 
 fn dictionary_entries(dictionary: &Bound<'_, PyDict>) -> Vec<(Py<PyAny>, Py<PyAny>)> {
-    with_critical_section(dictionary.as_any(), || {
+    pyo3::sync::critical_section::with_critical_section(dictionary.as_any(), || {
         dictionary
             .iter()
             .map(|(key, value)| (key.unbind(), value.unbind()))
@@ -504,7 +501,8 @@ fn restoration_target<'py>(
             target.set_item(key, value)?;
         }
     }
-    for (key, _) in exact_string_entries(installed).into_iter().flatten() {
+    let installed_string_entries = exact_string_entries(installed).into_iter().flatten();
+    for (key, _) in installed_string_entries {
         // An absent installed key was deleted after the last reassertion.
         if !current_values.contains(&key)? && target.contains(&key)? {
             target.del_item(key)?;
@@ -513,7 +511,8 @@ fn restoration_target<'py>(
     // Builtins additions stay visible, so their absence is a target deletion. Other
     // modules' entry additions were hidden by setup and must return unless overwritten.
     if preserves_additions {
-        for (key, _) in exact_string_entries(previous).into_iter().flatten() {
+        let previous_string_entries = exact_string_entries(previous).into_iter().flatten();
+        for (key, _) in previous_string_entries {
             if !installed.contains(&key)?
                 && !current_values.contains(&key)?
                 && target.contains(&key)?
@@ -557,7 +556,8 @@ fn record_changes(
             displaced,
         )?;
     }
-    for (key, _) in exact_string_entries(desired).into_iter().flatten() {
+    let desired_string_entries = exact_string_entries(desired).into_iter().flatten();
+    for (key, _) in desired_string_entries {
         if !current_values.contains(&key)? {
             journal_change(py, &mut changes, key, None, displaced)?;
         }
@@ -658,7 +658,7 @@ fn reassert_dictionary(
         // Verify every key/value identity and length under the same critical section
         // that reconciles. Only exact strings are hashed/compared; retained references
         // prevent finalizers, so no Python code runs and the section is never suspended.
-        with_critical_section(actual.as_any(), || {
+        pyo3::sync::critical_section::with_critical_section(actual.as_any(), || {
             if !dictionary_has_entries(actual, current_entries) {
                 return false;
             }
@@ -716,19 +716,22 @@ fn reconcile_dictionary(
         .map(|(key, _)| desired_positions.get(&key.as_ptr()).copied())
         .collect::<Vec<_>>();
     let mut current_values = vec![None; desired_entries.len()];
-    for ((_, value), position) in current_entries.iter().zip(&current_positions) {
+    let current_values_with_positions = current_entries.iter().zip(&current_positions);
+    for ((_, value), position) in current_values_with_positions {
         if let Some(position) = position {
             current_values[*position] = Some(value);
         }
     }
 
-    for ((key, _), position) in current_entries.iter().zip(&current_positions) {
+    let current_keys_with_positions = current_entries.iter().zip(&current_positions);
+    for ((key, _), position) in current_keys_with_positions {
         if position.is_none() {
             delete_entry(actual, key.bind(py), first_error);
         }
     }
     let ordered = ordered_prefix(&current_positions);
-    for (position, (key, value)) in desired_entries.iter().enumerate() {
+    let desired_entries_with_positions = desired_entries.iter().enumerate();
+    for (position, (key, value)) in desired_entries_with_positions {
         let current = current_values[position];
         if position < ordered {
             if current.is_some_and(|current| current.is(value)) {
@@ -778,7 +781,7 @@ fn dictionary_matches(actual: &Bound<'_, PyDict>, desired: &Bound<'_, PyDict>) -
     // PyO3 panics when a dictionary changes size during iteration. Traverse it under its
     // critical section, comparing identities only, so no Python code runs inside.
     let desired_entries = desired.iter().collect::<Vec<_>>();
-    with_critical_section(actual.as_any(), || {
+    pyo3::sync::critical_section::with_critical_section(actual.as_any(), || {
         actual.len() == desired_entries.len()
             && actual.iter().zip(&desired_entries).all(
                 |((actual_key, actual_value), (desired_key, desired_value))| {
@@ -1060,7 +1063,8 @@ fn reassert_all(py: Python<'_>, stdlib: &RuntimeStdlib) -> PyResult<()> {
     for _ in 0..MAX_CANONICAL_PASSES {
         let mut displaced = Vec::new();
         let mut applied = true;
-        for snapshot in module_snapshots(stdlib).into_iter().flatten() {
+        let snapshots = module_snapshots(stdlib).into_iter().flatten();
+        for snapshot in snapshots {
             let actual = snapshot.module.bind(py).dict();
             let current = dictionary_entries(&actual);
             let target = canonical(snapshot, &current, &mut first_error);
@@ -1172,7 +1176,8 @@ where
         // displaced object's finalizer can mutate another stdlib module, so interleaving
         // capture and canonicalization would record a finalizer-created state as that
         // later module's entry state.
-        for snapshot in snapshots.into_iter().flatten() {
+        let available_snapshots = snapshots.into_iter().flatten();
+        for snapshot in available_snapshots {
             let actual = snapshot.module.bind(py).dict();
             let previous = actual.copy().map_err(E::from)?;
             restore_guard.push(RestoreState {
@@ -1198,7 +1203,8 @@ where
     if restore_depth.outermost {
         ACTIVE_CHANGES.with(|changes| {
             let mut changes = changes.borrow_mut();
-            for state in restore_guard.states.as_deref().into_iter().flatten() {
+            let restore_states = restore_guard.states.as_deref().into_iter().flatten();
+            for state in restore_states {
                 changes.insert(state.actual.as_ptr() as usize, Rc::clone(&state.changes));
             }
         });
@@ -1304,7 +1310,8 @@ pub(crate) fn inspect_isroutine(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
 
     #[cfg(not(any(PyPy, GraalPy)))]
     fn unstable_finalizer_globals<'py>(
@@ -1425,7 +1432,7 @@ class Bomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("type classification propagates canonicalization failure: Python test body must succeed");
         });
     }
 
@@ -1519,7 +1526,7 @@ class ResultBomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("discarded success value is dropped before integrity cleanup: Python test body must succeed");
         });
     }
 
@@ -1582,7 +1589,7 @@ class ResultBomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("nested guard cannot hide a latched integrity failure: Python test body must succeed");
         });
     }
 
@@ -1640,7 +1647,7 @@ class ResultBomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("outer guard propagates a swallowed nested cleanup failure: Python test body must succeed");
         });
     }
 
@@ -1649,14 +1656,16 @@ class ResultBomb:
         Python::initialize();
         Python::attach(|py| {
             let exact = PyModuleNotFoundError::new_err("annotationlib is absent");
-            exact.value(py).setattr("name", "annotationlib").unwrap();
+            exact.value(py).setattr("name", "annotationlib").expect(
+                "optional module suppresses only exact absence: Python test attribute must be set",
+            );
             assert!(is_exact_missing_module(py, &exact, "annotationlib"));
 
             let dependency = PyModuleNotFoundError::new_err("dependency is absent");
             dependency
                 .value(py)
                 .setattr("name", "annotationlib_dependency")
-                .unwrap();
+                .expect("optional module suppresses only exact absence: Python test attribute must be set");
             assert!(
                 !is_exact_missing_module(py, &dependency, "annotationlib"),
                 "a missing transitive dependency must propagate",
@@ -1686,7 +1695,7 @@ class ResultBomb:
                 let poison = py.eval(pyo3::ffi::c_str!("lambda value: value"), None, None)?;
                 inspect.setattr(pyo3::intern!(py, "signature"), &poison)?;
 
-                let unwind = catch_unwind(AssertUnwindSafe(|| {
+                let unwind = panic::catch_unwind(AssertUnwindSafe(|| {
                     let _: PyResult<()> = with_restored(py, || -> PyResult<()> {
                         inspect.setattr(added_name, &poison)?;
                         panic!("intentional restoration regression panic")
@@ -1703,7 +1712,7 @@ class ResultBomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("restoration is unwind safe: Python test body must succeed");
         });
     }
 
@@ -1743,7 +1752,7 @@ class ResultBomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("cleanup preserves operation changes to the entry dictionary: Python test body must succeed");
         });
     }
 
@@ -1822,7 +1831,9 @@ key.armed = True
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect(
+                "canonicalization does not invoke a non string key: Python test body must succeed",
+            );
         });
     }
 
@@ -1905,7 +1916,7 @@ class Bomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("canonicalization reasserts after displaced value finalizers: Python test body must succeed");
         });
     }
 
@@ -1942,7 +1953,7 @@ class Bomb:
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("cleanup tolerates already missing keys and restores later modules: Python test body must succeed");
         });
     }
 
@@ -2011,7 +2022,9 @@ builtins.__dict__[0] = None
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect(
+                "cleanup reasserts after displaced value finalizers: Python test body must succeed",
+            );
         });
     }
 
@@ -2060,7 +2073,7 @@ builtins.__dict__[0] = None
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("cleanup failure takes precedence over operation failure: Python test body must succeed");
         });
     }
 
@@ -2094,7 +2107,7 @@ builtins.__dict__[0] = None
                 )?;
                 sys.setattr("unraisablehook", hook)?;
 
-                let unwind = catch_unwind(AssertUnwindSafe(|| {
+                let unwind = panic::catch_unwind(AssertUnwindSafe(|| {
                     let _: PyResult<()> = with_restored(py, || -> PyResult<()> {
                         py.run(
                             pyo3::ffi::c_str!(
@@ -2128,7 +2141,7 @@ builtins.__dict__[0] = None
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("panic cleanup reports non stabilization as unraisable: Python test body must succeed");
         });
     }
 
@@ -2153,7 +2166,7 @@ builtins.__dict__[0] = None
             assert!(builtins.getattr("_")?.is(&translation));
             Ok(())
         })
-        .unwrap();
+        .expect("gettext builtin addition survives helper reassertion and exit: Python test body must succeed");
     }
 
     #[test]
@@ -2190,7 +2203,7 @@ builtins.__dict__[0] = None
             assert!(inspect.getattr("isinstance")?.is(&latest));
             Ok(())
         })
-        .unwrap();
+        .expect("helper reassertion journals latest replacements deletions and additions: Python test body must succeed");
     }
 
     #[test]
@@ -2223,7 +2236,7 @@ builtins.__dict__[0] = None
             );
             Ok(())
         })
-        .unwrap();
+        .expect("journal preserves exact unicode key objects: Python test body must succeed");
     }
 
     #[test]
@@ -2244,7 +2257,7 @@ builtins.__dict__[0] = None
             assert!(inspect.getattr("signature")?.is(&entry));
             Ok(())
         })
-        .unwrap();
+        .expect("untouched installed key returns to noncanonical entry identity: Python test body must succeed");
     }
 
     #[test]
@@ -2277,7 +2290,7 @@ builtins.__dict__[0] = None
             assert!(!inspect.hasattr("isfunction")?);
             Ok(())
         })
-        .unwrap();
+        .expect("nested guards share outer changes and keep changes after the last helper: Python test body must succeed");
     }
 
     #[cfg(not(any(PyPy, GraalPy)))]
@@ -2314,16 +2327,16 @@ class Bomb:
                     None,
                 )?;
                 let _ = inspect_signature(py)?;
-                assert!(!globals.get_item("finalized")?.unwrap().extract::<bool>()?);
+                assert!(!globals.get_item("finalized")?.expect("superseded journal values finalize inside cleanup stabilization: expected dictionary test entry must be present").extract::<bool>()?);
                 inspect.setattr("journal_bomb", py.None())?;
                 Ok(())
             })?;
-            assert!(globals.get_item("finalized")?.unwrap().extract::<bool>()?);
+            assert!(globals.get_item("finalized")?.expect("superseded journal values finalize inside cleanup stabilization: expected dictionary test entry must be present").extract::<bool>()?);
             assert!(inspect.getattr("signature")?.is(&canonical));
             assert!(inspect.getattr("journal_bomb")?.is_none());
             Ok(())
         })
-        .unwrap();
+        .expect("superseded journal values finalize inside cleanup stabilization: Python test body must succeed");
     }
 
     type ReconciliationHook = Box<dyn for<'py> FnMut(&Bound<'py, PyDict>)>;
@@ -2371,9 +2384,9 @@ class Bomb:
                 hook_calls.set(hook_calls.get() + 1);
                 if hook_calls.get() == 1 {
                     // Keep the length unchanged: length alone cannot detect this race.
-                    actual.set_item("k0", &marker).unwrap();
-                    actual.del_item("k1").unwrap();
-                    actual.set_item("concurrent_addition", &marker).unwrap();
+                    actual.set_item("k0", &marker).expect("restoration retries a concurrent write after target snapshot: dictionary test entry must be set");
+                    actual.del_item("k1").expect("restoration retries a concurrent write after target snapshot: dictionary test entry must be set");
+                    actual.set_item("concurrent_addition", &marker).expect("restoration retries a concurrent write after target snapshot: dictionary test entry must be set");
                 }
             }));
             let state = RestoreState {
@@ -2384,19 +2397,19 @@ class Bomb:
                 preserves_additions: false,
             };
             restore_states(py, &[state])?;
-            assert!(actual.get_item("k0")?.unwrap().is_none());
+            assert!(actual.get_item("k0")?.expect("restoration retries a concurrent write after target snapshot: expected dictionary test entry must be present").is_none());
             assert!(!actual.contains("k1")?);
-            assert!(actual.get_item("concurrent_addition")?.unwrap().is_none());
+            assert!(actual.get_item("concurrent_addition")?.expect("restoration retries a concurrent write after target snapshot: expected dictionary test entry must be present").is_none());
             assert!(
                 actual
                     .get_item("k3")?
-                    .unwrap()
-                    .is(previous.get_item("k3")?.unwrap())
+                    .expect("restoration retries a concurrent write after target snapshot: expected dictionary test entry must be present")
+                    .is(previous.get_item("k3")?.expect("restoration retries a concurrent write after target snapshot: expected dictionary test entry must be present"))
             );
             assert_eq!(calls.get(), 2, "a stale snapshot must consume one pass");
             Ok(())
         })
-        .unwrap();
+        .expect("restoration retries a concurrent write after target snapshot: Python test body must succeed");
     }
 
     #[test]
@@ -2429,8 +2442,8 @@ class Bomb:
             let _hook = SnapshotHook::install(Box::new(move |actual| {
                 hook_calls.set(hook_calls.get() + 1);
                 if hook_calls.get() == 1 {
-                    actual.set_item("k0", actual.py().None()).unwrap();
-                    actual.del_item("hidden_addition").unwrap();
+                    actual.set_item("k0", actual.py().None()).expect("restoration recomputes a stale previously accepted target: dictionary test entry must be set");
+                    actual.del_item("hidden_addition").expect("restoration recomputes a stale previously accepted target: dictionary test entry must be set");
                 }
             }));
             assert!(!reassert_states(
@@ -2448,12 +2461,12 @@ class Bomb:
                 &mut error
             ));
             assert!(error.is_none());
-            assert!(actual.get_item("k0")?.unwrap().is_none());
+            assert!(actual.get_item("k0")?.expect("restoration recomputes a stale previously accepted target: expected dictionary test entry must be present").is_none());
             assert!(!actual.contains("hidden_addition")?);
             assert!(states_match(py, &[state], &targets));
             Ok(())
         })
-        .unwrap();
+        .expect("restoration recomputes a stale previously accepted target: Python test body must succeed");
     }
 
     #[test]
@@ -2465,15 +2478,15 @@ class Bomb:
                 let actual = desired.copy()?;
                 let current = dictionary_entries(&actual);
                 let _hook = SnapshotHook::install(Box::new(move |actual| match mutation {
-                    0 => actual.set_item("k0", actual.py().None()).unwrap(),
+                    0 => actual.set_item("k0", actual.py().None()).expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set"),
                     1 => {
-                        let value = actual.get_item("k1").unwrap().unwrap();
-                        actual.del_item("k1").unwrap();
+                        let value = actual.get_item("k1").expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set").expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set");
+                        actual.del_item("k1").expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set");
                         actual
                             .set_item(PyString::new(actual.py(), "k1"), value)
-                            .unwrap();
+                            .expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set");
                     }
-                    _ => actual.set_item("extra", actual.py().None()).unwrap(),
+                    _ => actual.set_item("extra", actual.py().None()).expect("reassertion rejects each kind of stale snapshot: dictionary test entry must be set"),
                 }));
                 let changes = RefCell::new(RecordedChanges::default());
                 let mut displaced = Vec::new();
@@ -2498,7 +2511,7 @@ class Bomb:
             }
             Ok(())
         })
-        .unwrap();
+        .expect("reassertion rejects each kind of stale snapshot: Python test body must succeed");
     }
 
     #[test]
@@ -2513,7 +2526,7 @@ class Bomb:
             let hook_calls = Rc::clone(&calls);
             let _hook = SnapshotHook::install(Box::new(move |actual| {
                 hook_calls.set(hook_calls.get() + 1);
-                actual.set_item("k0", PyDict::new(actual.py())).unwrap();
+                actual.set_item("k0", PyDict::new(actual.py())).expect("persistent concurrent writes exhaust the restoration pass bound: dictionary test entry must be set");
             }));
             let state = RestoreState {
                 actual: actual.clone().unbind(),
@@ -2531,16 +2544,16 @@ class Bomb:
                     .contains("did not stabilize after 16 passes")
             );
             assert_eq!(calls.get(), 16);
-            assert!(actual.get_item("k0")?.unwrap().is_instance_of::<PyDict>());
+            assert!(actual.get_item("k0")?.expect("persistent concurrent writes exhaust the restoration pass bound: expected dictionary test entry must be present").is_instance_of::<PyDict>());
             assert!(
                 actual
                     .get_item("k1")?
-                    .unwrap()
-                    .is(installed.get_item("k1")?.unwrap())
+                    .expect("persistent concurrent writes exhaust the restoration pass bound: expected dictionary test entry must be present")
+                    .is(installed.get_item("k1")?.expect("persistent concurrent writes exhaust the restoration pass bound: expected dictionary test entry must be present"))
             );
             Ok(())
         })
-        .unwrap();
+        .expect("persistent concurrent writes exhaust the restoration pass bound: Python test body must succeed");
     }
 
     #[test]
@@ -2563,8 +2576,8 @@ class Bomb:
                     if actual.as_ptr() == pointer {
                         hook_calls.set(hook_calls.get() + 1);
                         if hook_calls.get() == 1 {
-                            actual.set_item("pyo3_bindgen_race_first", 2).unwrap();
-                            actual.set_item("pyo3_bindgen_race_second", 3).unwrap();
+                            actual.set_item("pyo3_bindgen_race_first", 2).expect("canonicalization retries concurrent builtin additions after target snapshot: dictionary test entry must be set");
+                            actual.set_item("pyo3_bindgen_race_second", 3).expect("canonicalization retries concurrent builtin additions after target snapshot: dictionary test entry must be set");
                         }
                     }
                 }));
@@ -2602,7 +2615,7 @@ class Bomb:
             );
             Ok(())
         })
-        .unwrap();
+        .expect("canonicalization retries concurrent builtin additions after target snapshot: Python test body must succeed");
     }
 
     /// A private dictionary with `count` exact-string keys `k0`, `k1`, ... and fresh
@@ -2682,15 +2695,15 @@ class Bomb:
             reassert_cleanly(&actual, &desired);
             Ok(())
         })
-        .unwrap();
+        .expect(
+            "reassertion restores the exact keys values and order: Python test body must succeed",
+        );
     }
 
     #[test]
     fn reassertion_never_hides_an_unchanged_key_from_a_concurrent_reader() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         // A stress test: on a free-threaded interpreter another thread can read a stdlib
         // dictionary while the engine restores it, and a key that was never displaced
@@ -2701,7 +2714,7 @@ class Bomb:
             let desired = private_dictionary(py, 64)?;
             Ok((desired.copy()?.unbind(), desired.unbind()))
         })
-        .unwrap();
+        .expect("reassertion never hides an unchanged key from a concurrent reader: Python test body must succeed");
         let stop = Arc::new(AtomicBool::new(false));
         let reading = Arc::new(AtomicBool::new(false));
         let reader = {
@@ -2714,7 +2727,7 @@ class Bomb:
                     Python::attach(|py| {
                         let actual = actual.bind(py);
                         for key in ["k0", "k1", "k31"] {
-                            if !actual.contains(key).unwrap() {
+                            if !actual.contains(key).expect("reassertion never hides an unchanged key from a concurrent reader: dictionary membership check must succeed") {
                                 misses += 1;
                             }
                         }
@@ -2730,16 +2743,16 @@ class Bomb:
         for round in 0..10_000_usize {
             Python::attach(|py| {
                 let actual = actual.bind(py);
-                actual.set_item("shadow", round).unwrap();
-                actual.set_item("k40", round).unwrap();
+                actual.set_item("shadow", round).expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set");
+                actual.set_item("k40", round).expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set");
                 // Moving `k48` to the end forces the reinsertion path from there on.
-                let moved = actual.get_item("k48").unwrap().unwrap();
-                actual.del_item("k48").unwrap();
-                actual.set_item("k48", moved).unwrap();
+                let moved = actual.get_item("k48").expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set").expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set");
+                actual.del_item("k48").expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set");
+                actual.set_item("k48", moved).expect("reassertion never hides an unchanged key from a concurrent reader: dictionary test entry must be set");
                 reassert_cleanly(actual, desired.bind(py));
             });
         }
         stop.store(true, Ordering::Relaxed);
-        assert_eq!(reader.join().unwrap(), 0, "an unchanged key disappeared");
+        assert_eq!(reader.join().expect("reassertion never hides an unchanged key from a concurrent reader: test fixture operation must succeed"), 0, "an unchanged key disappeared");
     }
 }

@@ -17,8 +17,10 @@ mod replay_shadow {
     include!("replay_shadow.rs");
 }
 
-use pyo3::{prelude::*, types::PyTuple};
-use std::{collections::HashMap, ffi::CString};
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+use std::collections::HashMap;
+use std::ffi::CString;
 
 macro_rules! check_functions {
     ($api:ident, $py:ident, $default:literal) => {{
@@ -105,19 +107,22 @@ fn main() -> PyResult<()> {
     Python::attach(|py| -> PyResult<()> {
         PyModule::from_code(
             py,
-            &CString::new(include_str!("functions.py")).unwrap(),
+            &CString::new(include_str!("functions.py"))
+                .expect("functions.py fixture must not contain NUL bytes"),
             c"capture_runtime_functions.py",
             c"capture_runtime_functions",
         )?;
         PyModule::from_code(
             py,
-            &CString::new(include_str!("hierarchy.py")).unwrap(),
+            &CString::new(include_str!("hierarchy.py"))
+                .expect("hierarchy.py fixture must not contain NUL bytes"),
             c"capture_runtime_hierarchy.py",
             c"capture_runtime_hierarchy",
         )?;
         PyModule::from_code(
             py,
-            &CString::new(include_str!("shadow.py")).unwrap(),
+            &CString::new(include_str!("shadow.py"))
+                .expect("shadow.py fixture must not contain NUL bytes"),
             c"capture_runtime_shadow.py",
             c"capture_runtime_shadow",
         )?;

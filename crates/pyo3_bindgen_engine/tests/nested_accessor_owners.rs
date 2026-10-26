@@ -1,5 +1,8 @@
-use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, selection::SelectionOptions};
-use std::{fmt::Write as _, fs, process::Command};
+use pyo3_bindgen_engine::selection::SelectionOptions;
+use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
+use std::fmt::Write as _;
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -95,24 +98,24 @@ fn each_accessor_uses_its_declaring_nested_class() -> pyo3::PyResult<()> {{
         let full = full_dedup::owners::Derived::from_py_any(derived.clone())?;
         full.set_item(py, &full_dedup::owners::__nested_classes::Derived::Inner::InnerClass::from_py_any(setter_value.clone())?)?;
         let observed: full_dedup::owners::__nested_classes::Base::Inner::InnerClass = full.item(py)?;
-        assert!(observed.into_py_any().bind(py).is(base_value.as_any()));
-        assert!(derived.getattr("_derived_item")?.is(setter_value.as_any()));
+        assert!(observed.into_py_any().bind(py).is(base_value.as_any()), "deduplicated getter should use the base nested class wrapper");
+        assert!(derived.getattr("_derived_item")?.is(setter_value.as_any()), "deduplicated setter should preserve the derived nested class value");
 
         let flat = full_flat::owners::Derived::from_py_any(derived.clone())?;
         flat.set_item(py, &full_flat::owners::__nested_classes::Derived::Inner::InnerClass::from_py_any(setter_value.clone())?)?;
         let observed: full_flat::owners::__nested_classes::Base::Inner::InnerClass = flat.item(py)?;
-        assert!(observed.into_py_any().bind(py).is(base_value.as_any()));
+        assert!(observed.into_py_any().bind(py).is(base_value.as_any()), "flat getter should use the base nested class wrapper");
 
         let selected = selected_dedup::owners::Derived::from_py_any(derived.clone())?;
         selected.set_item(py, &selected_dedup::owners::__nested_classes::Derived::Inner::InnerClass::from_py_any(setter_value.clone())?)?;
         let observed: selected_dedup::owners::__nested_classes::Base::Inner::InnerClass = selected.item(py)?;
-        assert!(observed.into_py_any().bind(py).is(base_value.as_any()));
+        assert!(observed.into_py_any().bind(py).is(base_value.as_any()), "selected deduplicated getter should use the base nested class wrapper");
 
         let selected = selected_flat::owners::Derived::from_py_any(derived.clone())?;
         selected.set_item(py, &selected_flat::owners::__nested_classes::Derived::Inner::InnerClass::from_py_any(setter_value.clone())?)?;
         let observed: selected_flat::owners::__nested_classes::Base::Inner::InnerClass = selected.item(py)?;
-        assert!(observed.into_py_any().bind(py).is(base_value.as_any()));
-        assert!(derived.getattr("_derived_item")?.is(setter_value.as_any()));
+        assert!(observed.into_py_any().bind(py).is(base_value.as_any()), "selected flat getter should use the base nested class wrapper");
+        assert!(derived.getattr("_derived_item")?.is(setter_value.as_any()), "selected flat setter should preserve the derived nested class value");
         Ok(())
     }})
 }}

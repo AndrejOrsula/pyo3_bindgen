@@ -17,13 +17,11 @@ pub mod eager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::{
-        prelude::*,
-        types::{PyDict, PyTuple},
-    };
+    use pyo3::prelude::*;
+    use pyo3::types::{PyDict, PyTuple};
 
     macro_rules! check_calls {
-        ($bindings:ident, $py:ident, $source:ident) => {{
+        ($bindings:ident, $py:ident) => {{
             #[allow(unused_imports)]
             use c::{BaseMethods as _, ChildMethods as _};
             use $bindings::compatibility as c;
@@ -133,7 +131,8 @@ mod tests {
         Python::attach(|py| {
             pyo3::types::PyModule::from_code(
                 py,
-                &std::ffi::CString::new(include_str!("eager.py")).unwrap(),
+                &std::ffi::CString::new(include_str!("eager.py"))
+                    .expect("eager.py fixture must not contain NUL bytes"),
                 pyo3::ffi::c_str!("compatibility_eager.py"),
                 pyo3::ffi::c_str!("compatibility_eager"),
             )?;
@@ -151,9 +150,9 @@ mod tests {
             );
             defaults::compatibility_default::pyo3_embed_python_source_code(py)?;
             assert_eq!(defaults::compatibility_default::echo(py, 42)?, 42);
-            check_calls!(source_text, py, live);
-            check_calls!(imported, py, live);
-            check_calls!(external_ir, py, ir);
+            check_calls!(source_text, py);
+            check_calls!(imported, py);
+            check_calls!(external_ir, py);
             Ok(())
         })
     }

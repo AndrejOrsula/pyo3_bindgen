@@ -1,14 +1,18 @@
 use super::{Change, ComparisonError, ComparisonOptions, Impact, reader};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 struct Changes<'a> {
     values: Vec<Change>,
     options: &'a ComparisonOptions,
     encoded_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Impacts {
+    rust: Impact,
+    python: Impact,
 }
 
 impl Changes<'_> {
@@ -17,7 +21,7 @@ impl Changes<'_> {
         path: &str,
         category: &'static str,
         detail: &str,
-        impacts: (Impact, Impact),
+        impacts: Impacts,
         before: &Value,
         after: &Value,
     ) -> Result<(), ComparisonError> {
@@ -36,18 +40,20 @@ impl Changes<'_> {
             maximum: self.options.max_output_bytes,
         };
         for value in [before, after] {
-            serde_json::to_writer(&mut counter, value).map_err(|_| super::output_limit())?;
+            serde_json::to_writer(&mut counter, value)
+                .map_err(|_| super::writer::output_limit())?;
         }
         for value in [path, detail, category] {
-            serde_json::to_writer(&mut counter, value).map_err(|_| super::output_limit())?;
+            serde_json::to_writer(&mut counter, value)
+                .map_err(|_| super::writer::output_limit())?;
         }
         self.encoded_bytes = counter.bytes;
         self.values.push(Change {
             path: path.to_owned(),
             category,
             detail: detail.to_owned(),
-            rust: impacts.0,
-            python: impacts.1,
+            rust: impacts.rust,
+            python: impacts.python,
             before: before.clone(),
             after: after.clone(),
         });
@@ -84,15 +90,6 @@ fn index<'a>(values: &'a Value, fields: &[&str]) -> Index<'a> {
 fn path<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("")
 }
-/// A copy of an interface record whose callable signature is in elided form.
-fn elided_signatures(value: &Value) -> Value {
-    let mut value = value.clone();
-    if let Some(signature) = value.get_mut("signature") {
-        *signature = elided_signature(signature);
-    }
-    value
-}
-
 /// A recorded callable signature with its elidable lifetime parameters elided.
 ///
 /// A lifetime parameter without bounds that appears exactly once, in a parameter
@@ -224,6 +221,56 @@ fn stripped_docs(value: &Value) -> Value {
         value => value.clone(),
     }
 }
+
+/// Compares values while ignoring every `docs` field at any nesting depth.
+fn equal_ignoring_docs(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| equal_ignoring_docs(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            let left_len = left.len() - usize::from(left.contains_key("docs"));
+            let right_len = right.len() - usize::from(right.contains_key("docs"));
+            left_len == right_len
+                && left
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "docs")
+                    .all(|(key, left_value)| {
+                        right
+                            .get(key)
+                            .is_some_and(|right_value| equal_ignoring_docs(left_value, right_value))
+                    })
+        }
+        _ => left == right,
+    }
+}
+
+/// Compares an interface after recursive docs removal and root-signature elision.
+fn interfaces_equal_ignoring_docs(left: &Value, right: &Value) -> bool {
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+        return equal_ignoring_docs(left, right);
+    };
+    let left_len = left.len() - usize::from(left.contains_key("docs"));
+    let right_len = right.len() - usize::from(right.contains_key("docs"));
+    left_len == right_len
+        && left
+            .iter()
+            .filter(|(key, _)| key.as_str() != "docs")
+            .all(|(key, left_value)| {
+                right.get(key).is_some_and(|right_value| {
+                    if key == "signature" {
+                        elided_signature(left_value) == elided_signature(right_value)
+                    } else {
+                        equal_ignoring_docs(left_value, right_value)
+                    }
+                })
+            })
+}
+
 fn sorted_strings(value: &Value) -> Value {
     let mut values = value.as_array().cloned().unwrap_or_default();
     values.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
@@ -259,7 +306,10 @@ pub(super) fn compare(
             "",
             "generation_observation",
             field,
-            (Impact::None, Impact::None),
+            Impacts {
+                rust: Impact::None,
+                python: Impact::None,
+            },
             &old[field],
             &new[field],
         )?;
@@ -290,7 +340,10 @@ pub(super) fn compare(
                             path(before, identity),
                             "type_alias",
                             "target",
-                            (Impact::Breaking, Impact::None),
+                            Impacts {
+                                rust: Impact::Breaking,
+                                python: Impact::None,
+                            },
                             &before["target"],
                             &after["target"],
                         )?;
@@ -298,7 +351,10 @@ pub(super) fn compare(
                             path(before, identity),
                             "documentation",
                             "alias docs",
-                            (Impact::None, Impact::None),
+                            Impacts {
+                                rust: Impact::None,
+                                python: Impact::None,
+                            },
                             &before["docs"],
                             &after["docs"],
                         )?;
@@ -307,7 +363,10 @@ pub(super) fn compare(
                                 path(before, identity),
                                 "type_alias",
                                 field,
-                                (Impact::Review, Impact::None),
+                                Impacts {
+                                    rust: Impact::Review,
+                                    python: Impact::None,
+                                },
                                 &before[field],
                                 &after[field],
                             )?;
@@ -317,7 +376,10 @@ pub(super) fn compare(
                         path(before, identity),
                         "export",
                         "export mapping",
-                        (Impact::Breaking, Impact::Review),
+                        Impacts {
+                            rust: Impact::Breaking,
+                            python: Impact::Review,
+                        },
                         before,
                         after,
                     )?,
@@ -326,14 +388,14 @@ pub(super) fn compare(
                     path(before, identity),
                     "removal",
                     name,
-                    (
-                        Impact::Breaking,
-                        if name == "callables" {
+                    Impacts {
+                        rust: Impact::Breaking,
+                        python: if name == "callables" {
                             Impact::Breaking
                         } else {
                             Impact::Review
                         },
-                    ),
+                    },
                     before,
                     &Value::Null,
                 )?,
@@ -341,7 +403,10 @@ pub(super) fn compare(
                     path(after, identity),
                     "addition",
                     name,
-                    (Impact::Compatible, Impact::Compatible),
+                    Impacts {
+                        rust: Impact::Compatible,
+                        python: Impact::Compatible,
+                    },
                     &Value::Null,
                     after,
                 )?,
@@ -357,7 +422,10 @@ pub(super) fn compare(
                 path(&value["position"], "symbol"),
                 "precision_loss",
                 "selection fallback added",
-                (Impact::Review, Impact::None),
+                Impacts {
+                    rust: Impact::Review,
+                    python: Impact::None,
+                },
                 &Value::Null,
                 value,
             )?;
@@ -369,7 +437,10 @@ pub(super) fn compare(
                 path(&value["position"], "symbol"),
                 "precision_gain",
                 "selection fallback removed",
-                (Impact::Compatible, Impact::None),
+                Impacts {
+                    rust: Impact::Compatible,
+                    python: Impact::None,
+                },
                 value,
                 &Value::Null,
             )?;
@@ -408,14 +479,15 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
         match (left.get(key), right.get(key)) {
             (Some(before), Some(after)) => {
                 let name = path(before, "path");
-                let bare_before = stripped_docs(before);
-                let bare_after = stripped_docs(after);
-                if elided_signatures(&bare_before) == elided_signatures(&bare_after) {
+                if interfaces_equal_ignoring_docs(before, after) {
                     changes.push(
                         name,
                         "documentation",
                         "Rust declaration docs",
-                        (Impact::None, Impact::None),
+                        Impacts {
+                            rust: Impact::None,
+                            python: Impact::None,
+                        },
                         before,
                         after,
                     )?;
@@ -431,12 +503,14 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                     "repr",
                     "target",
                 ] {
-                    if field == "signature"
-                        && elided_signature(&bare_before[field])
-                            == elided_signature(&bare_after[field])
+                    if (field == "signature"
+                        && elided_signature(&before[field]) == elided_signature(&after[field]))
+                        || equal_ignoring_docs(&before[field], &after[field])
                     {
                         continue;
                     }
+                    let bare_before = stripped_docs(&before[field]);
+                    let bare_after = stripped_docs(&after[field]);
                     let category = match field {
                         "signature" => "signature",
                         "value" | "variants" | "repr" => "value_or_enum",
@@ -447,9 +521,12 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                         name,
                         category,
                         field,
-                        (Impact::Breaking, Impact::None),
-                        &bare_before[field],
-                        &bare_after[field],
+                        Impacts {
+                            rust: Impact::Breaking,
+                            python: Impact::None,
+                        },
+                        &bare_before,
+                        &bare_after,
                     )?;
                 }
                 for field in ["exposure", "derives", "supertraits"] {
@@ -462,7 +539,10 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                         name,
                         "availability",
                         field,
-                        (impact, Impact::None),
+                        Impacts {
+                            rust: impact,
+                            python: Impact::None,
+                        },
                         &sorted_strings(&before[field]),
                         &sorted_strings(&after[field]),
                     )?;
@@ -471,7 +551,10 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                     name,
                     "documentation",
                     "Rust declaration docs",
-                    (Impact::None, Impact::None),
+                    Impacts {
+                        rust: Impact::None,
+                        python: Impact::None,
+                    },
                     &before["docs"],
                     &after["docs"],
                 )?;
@@ -480,7 +563,10 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                 path(before, "path"),
                 "removal",
                 "Rust declaration",
-                (Impact::Breaking, Impact::None),
+                Impacts {
+                    rust: Impact::Breaking,
+                    python: Impact::None,
+                },
                 before,
                 &Value::Null,
             )?,
@@ -495,7 +581,10 @@ fn interfaces(old: &Value, new: &Value, changes: &mut Changes<'_>) -> Result<(),
                     path(after, "path"),
                     "addition",
                     "Rust declaration",
-                    (impact, Impact::None),
+                    Impacts {
+                        rust: impact,
+                        python: Impact::None,
+                    },
                     &Value::Null,
                     after,
                 )?;
@@ -520,14 +609,14 @@ fn callable(
         name,
         if rename { "rename" } else { "availability" },
         "Rust callable paths",
-        (
-            if lost_strings(&old_paths, &new_paths) {
+        Impacts {
+            rust: if lost_strings(&old_paths, &new_paths) {
                 Impact::Breaking
             } else {
                 Impact::Review
             },
-            Impact::None,
-        ),
+            python: Impact::None,
+        },
         &old_paths,
         &new_paths,
     )?;
@@ -544,7 +633,10 @@ fn callable(
             name,
             "calling_requirements",
             field,
-            (Impact::Review, Impact::Review),
+            Impacts {
+                rust: Impact::Review,
+                python: Impact::Review,
+            },
             &left,
             &right,
         )?;
@@ -557,8 +649,8 @@ fn callable(
         name,
         &before["parameters"],
         &after["parameters"],
-        false,
-        uncertain_parameters,
+        ParameterSurface::Callable,
+        PythonSignatureConfidence::from_uncertain(uncertain_parameters),
         changes,
     )
 }
@@ -575,12 +667,39 @@ fn required(parameter: &Value) -> bool {
     parameter["has_default"] == false
         && !["VarPositional", "VarKeyword"].contains(&path(parameter, "kind"))
 }
+
+#[derive(Clone, Copy)]
+enum ParameterSurface {
+    Callable,
+    Builder,
+}
+
+#[derive(Clone, Copy)]
+enum PythonSignatureConfidence {
+    Known,
+    Uncertain,
+}
+
+impl PythonSignatureConfidence {
+    fn from_uncertain(uncertain: bool) -> Self {
+        if uncertain {
+            Self::Uncertain
+        } else {
+            Self::Known
+        }
+    }
+
+    const fn is_uncertain(self) -> bool {
+        matches!(self, Self::Uncertain)
+    }
+}
+
 fn parameters(
     name: &str,
     before: &Value,
     after: &Value,
-    builder: bool,
-    uncertain_python: bool,
+    surface: ParameterSurface,
+    python_confidence: PythonSignatureConfidence,
     changes: &mut Changes<'_>,
 ) -> Result<(), ComparisonError> {
     let names = |value: &Value| -> Value {
@@ -598,24 +717,24 @@ fn parameters(
     if sorted_strings(&old_names) == sorted_strings(&new_names) {
         changes.push(
             name,
-            if builder {
+            if matches!(surface, ParameterSurface::Builder) {
                 "builder_requirement"
             } else {
                 "calling_requirements"
             },
             "parameter order",
-            (
-                if builder {
+            Impacts {
+                rust: if matches!(surface, ParameterSurface::Builder) {
                     Impact::Breaking
                 } else {
                     Impact::None
                 },
-                if uncertain_python {
+                python: if python_confidence.is_uncertain() {
                     Impact::Review
                 } else {
                     Impact::Breaking
                 },
-            ),
+            },
             &old_names,
             &new_names,
         )?;
@@ -631,7 +750,7 @@ fn parameters(
     for key in keys {
         match (left.get(key), right.get(key)) {
             (Some(old), Some(new)) => {
-                for field in if builder {
+                for field in if matches!(surface, ParameterSurface::Builder) {
                     &["kind", "has_default", "required"][..]
                 } else {
                     &[
@@ -667,7 +786,7 @@ fn parameters(
                     };
                     changes.push(
                         name,
-                        if builder {
+                        if matches!(surface, ParameterSurface::Builder) {
                             "builder_requirement"
                         } else if *field == "has_default" {
                             "default_presence"
@@ -675,26 +794,28 @@ fn parameters(
                             "calling_requirements"
                         },
                         &detail,
-                        (
-                            if positional_kind_change.is_some() || !builder {
+                        Impacts {
+                            rust: if positional_kind_change.is_some()
+                                || matches!(surface, ParameterSurface::Callable)
+                            {
                                 Impact::None
                             } else {
                                 impact
                             },
-                            if let Some(positional_impact) = positional_kind_change {
-                                if uncertain_python {
+                            python: if let Some(positional_impact) = positional_kind_change {
+                                if python_confidence.is_uncertain() {
                                     Impact::Review
                                 } else {
                                     positional_impact
                                 }
                             } else if *field == "rust_name" {
                                 Impact::None
-                            } else if uncertain_python {
+                            } else if python_confidence.is_uncertain() {
                                 Impact::Review
                             } else {
                                 impact
                             },
-                        ),
+                        },
                         &old[*field],
                         &new[*field],
                     )?;
@@ -708,7 +829,7 @@ fn parameters(
                 };
                 changes.push(
                     name,
-                    if builder {
+                    if matches!(surface, ParameterSurface::Builder) {
                         "builder_requirement"
                     } else if required(new) {
                         "required_argument_added"
@@ -716,38 +837,42 @@ fn parameters(
                         "optional_argument_added"
                     },
                     path(new, "python_name"),
-                    (
-                        if builder { impact } else { Impact::None },
-                        if uncertain_python {
+                    Impacts {
+                        rust: if matches!(surface, ParameterSurface::Builder) {
+                            impact
+                        } else {
+                            Impact::None
+                        },
+                        python: if python_confidence.is_uncertain() {
                             Impact::Review
                         } else {
                             impact
                         },
-                    ),
+                    },
                     &Value::Null,
                     new,
                 )?;
             }
             (Some(old), None) => changes.push(
                 name,
-                if builder {
+                if matches!(surface, ParameterSurface::Builder) {
                     "builder_requirement"
                 } else {
                     "argument_removed"
                 },
                 path(old, "python_name"),
-                (
-                    if builder {
+                Impacts {
+                    rust: if matches!(surface, ParameterSurface::Builder) {
                         Impact::Breaking
                     } else {
                         Impact::None
                     },
-                    if uncertain_python {
+                    python: if python_confidence.is_uncertain() {
                         Impact::Review
                     } else {
                         Impact::Breaking
                     },
-                ),
+                },
                 old,
                 &Value::Null,
             )?,
@@ -767,8 +892,8 @@ fn builder(
         name,
         &before["parameters"],
         &after["parameters"],
-        true,
-        false,
+        ParameterSurface::Builder,
+        PythonSignatureConfidence::Known,
         changes,
     )?;
     for field in [
@@ -796,14 +921,14 @@ fn builder(
             name,
             "builder_surface",
             field,
-            (
-                if sequence && !lost_strings(&left, &right) {
+            Impacts {
+                rust: if sequence && !lost_strings(&left, &right) {
                     Impact::Review
                 } else {
                     Impact::Breaking
                 },
-                Impact::Review,
-            ),
+                python: Impact::Review,
+            },
             &left,
             &right,
         )?;
@@ -820,7 +945,10 @@ fn wrapper(
         name,
         "rename",
         "Rust wrapper path",
-        (Impact::Breaking, Impact::None),
+        Impacts {
+            rust: Impact::Breaking,
+            python: Impact::None,
+        },
         &before["rust_path"],
         &after["rust_path"],
     )?;
@@ -842,14 +970,14 @@ fn wrapper(
             name,
             "wrapper_inheritance",
             field,
-            (
-                if field == "actual_supertraits" && lost_strings(&left, &right) {
+            Impacts {
+                rust: if field == "actual_supertraits" && lost_strings(&left, &right) {
                     Impact::Breaking
                 } else {
                     Impact::Review
                 },
-                Impact::Review,
-            ),
+                python: Impact::Review,
+            },
             &left,
             &right,
         )?;
@@ -889,7 +1017,10 @@ fn enum_surface(
                 "enum_semantics"
             },
             field,
-            (impact, Impact::Review),
+            Impacts {
+                rust: impact,
+                python: Impact::Review,
+            },
             &before[field],
             &after[field],
         )?;
@@ -928,14 +1059,14 @@ fn property(
             name,
             "property_access",
             field,
-            (
-                impact,
-                if field == "mutable" {
+            Impacts {
+                rust: impact,
+                python: if field == "mutable" {
                     impact
                 } else {
                     Impact::None
                 },
-            ),
+            },
             &left,
             &right,
         )?;

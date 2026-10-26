@@ -10,23 +10,33 @@ pub struct BuildInfo {
 }
 
 impl BuildInfo {
+    /// Version of this generator crate recorded at compile time.
+    #[must_use]
     pub const fn generator_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
     /// Exact compatible `PyO3` version recorded by the existing manifest resolver.
+    #[must_use]
     pub const fn pyo3_version(&self) -> Option<&'static str> {
         option_env!("PYO3_BINDGEN_PYO3_VERSION")
     }
     /// Build compiler's version response, or unknown if it could not be obtained.
+    #[must_use]
     pub const fn rustc_version(&self) -> Option<&'static str> {
         self.rustc_version
     }
+    /// Compilation host triple recorded by Cargo.
+    #[must_use]
     pub const fn host(&self) -> &'static str {
         self.host
     }
+    /// Compilation target triple recorded by Cargo.
+    #[must_use]
     pub const fn target(&self) -> &'static str {
         self.target
     }
+    /// Resolved Python build and target ABI configuration.
+    #[must_use]
     pub const fn python(&self) -> &PythonBuildInfo {
         &self.python
     }
@@ -34,6 +44,7 @@ impl BuildInfo {
     ///
     /// Cargo feature unification is reflected here even when the caller did not request
     /// the feature directly. This uses the same projection as observed analysis identities.
+    #[must_use]
     pub fn effective_features(&self) -> Vec<&'static str> {
         crate::analysis::effective_features()
     }
@@ -65,6 +76,7 @@ pub struct PythonBuildInfo {
 
 impl PythonBuildInfo {
     /// Interpreter implementation in `PyO3`'s resolved build configuration.
+    #[must_use]
     pub const fn implementation(&self) -> &'static str {
         self.implementation
     }
@@ -72,47 +84,69 @@ impl PythonBuildInfo {
     ///
     /// This can describe the detected build interpreter or a supplied/default
     /// configuration. Use [`Self::target_version`] for the target ABI minimum.
+    #[must_use]
     pub const fn version(&self) -> (u8, u8) {
         self.version
     }
+    /// Build interpreter path when `PyO3` recorded one; it may be absent or stale at runtime.
+    #[must_use]
     pub const fn executable(&self) -> Option<&'static str> {
         self.executable
     }
+    /// Python implementation selected for the compilation target.
+    #[must_use]
     pub const fn target_implementation(&self) -> &'static str {
         self.target_implementation
     }
     /// Target ABI major/minor version; a stable ABI uses its minimum supported version.
+    #[must_use]
     pub const fn target_version(&self) -> (u8, u8) {
         self.target_version
     }
     /// `PyO3`'s complete target ABI spelling, retained as descriptive metadata.
+    #[must_use]
     pub const fn target_abi(&self) -> &'static str {
         self.target_abi
     }
+    /// ABI category resolved for this build, such as `CPython` or stable ABI.
+    #[must_use]
     pub const fn abi_kind(&self) -> &'static str {
         self.abi_kind
     }
+    /// Whether this build uses the limited Python ABI.
+    #[must_use]
     pub const fn limited_api(&self) -> bool {
         self.limited_api
     }
+    /// Whether this build targets a free-threaded Python ABI.
+    #[must_use]
     pub const fn free_threaded(&self) -> bool {
         self.free_threaded
     }
+    /// Whether `PyO3` resolved a shared Python library for this build.
+    #[must_use]
     pub const fn shared(&self) -> bool {
         self.shared
     }
+    /// Build-time Python library path, which may not exist at runtime.
+    #[must_use]
     pub const fn library(&self) -> Option<&'static str> {
         self.library
     }
+    /// Build-time Python library directory, which may not exist at runtime.
+    #[must_use]
     pub const fn library_directory(&self) -> Option<&'static str> {
         self.library_directory
     }
+    /// Pointer width recorded for the resolved Python build configuration, if known.
+    #[must_use]
     pub const fn pointer_width(&self) -> Option<u32> {
         self.pointer_width
     }
     /// Whether this build supports the diagnostic command's embedded initialization.
     ///
     /// This is a build capability, not proof that runtime startup will succeed.
+    #[must_use]
     pub const fn initialization_supported(&self) -> bool {
         !cfg!(any(PyPy, GraalPy, RustPython))
     }
@@ -122,6 +156,7 @@ impl PythonBuildInfo {
 ///
 /// This does not initialize or inspect the currently linked interpreter, execute a
 /// Python executable, or verify that historical paths remain available.
+#[must_use]
 pub fn build_info() -> BuildInfo {
     include!(concat!(env!("OUT_DIR"), "/build_environment.rs"))
 }
@@ -129,9 +164,10 @@ pub fn build_info() -> BuildInfo {
 /// Internal CLI adapter, called only in its fresh, explicitly requested trusted probe.
 ///
 /// Startup may execute Python hooks or terminate the process. Returns false for
-/// interpreter builds outside the CPython diagnosis boundary. This function is
+/// interpreter builds outside the `CPython` diagnosis boundary. This function is
 /// unrelated to reading the immutable build snapshot and is not a supported public API.
 #[doc(hidden)]
+#[must_use = "check support before continuing with the diagnostic probe"]
 pub fn initialize_probe_python() -> bool {
     #[cfg(not(any(PyPy, GraalPy, RustPython)))]
     {
@@ -157,15 +193,18 @@ pub struct LinkedPythonMetadata {
 
 /// Internal compile-gated C API adapter, not a supported public API.
 ///
-/// No initialization, attachment or import occurs. Non-CPython builds return None
+/// No initialization, attachment or import occurs. Non-`CPython` builds return None
 /// without referencing symbols they may not export or assuming startup safety.
 #[doc(hidden)]
 pub fn linked_python_metadata() -> Option<LinkedPythonMetadata> {
     #[cfg(not(any(PyPy, GraalPy, RustPython)))]
     {
         use pyo3::ffi;
-        // CPython documents these APIs as safe before initialization. Non-null string
-        // results have static C storage and are copied immediately.
+        // `CPython` documents these APIs as callable before initialization; they expose
+        // linked-runtime metadata without attaching to Python or importing `sysconfig`.
+        // SAFETY: each `Py_Get*` result is either null or a pointer to a static,
+        // NUL-terminated C string, as required by `CStr::from_ptr`; null is checked
+        // before conversion. The static storage remains valid while copied below.
         unsafe {
             let string = |value: *const std::ffi::c_char| {
                 (!value.is_null()).then(|| {

@@ -1,28 +1,33 @@
 //! Rich command results with an explicit conversion to the retained legacy identity.
 
 use crate::{ExitClass, OperationCode, OperationFailure, RunOutcome, RunState};
-use pyo3_bindgen::{
-    ArtifactUpdate,
-    publication::{
-        AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure, AnalysisOutcome,
-        Outcome, SemanticDeliveryState, SemanticOperationCode, SemanticOperationFailure,
-        SemanticOutcome,
-    },
+use pyo3_bindgen::ArtifactUpdate;
+use pyo3_bindgen::publication::{
+    AnalysisDeliveryState, AnalysisOperationCode, AnalysisOperationFailure, AnalysisOutcome,
+    Outcome, SemanticDeliveryState, SemanticOperationCode, SemanticOperationFailure,
+    SemanticOutcome,
 };
 
 /// Stable operation categories for process analysis and precision controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CliOperationCode {
+    /// Failure reported by an analysis or Rust-output operation, including delivery.
     Publication(AnalysisOperationCode),
+    /// Failure reported by a semantic operation, including artifact delivery.
     SemanticPublication(SemanticOperationCode),
+    /// The requested precision policy is invalid.
     InvalidPrecisionPolicy,
+    /// The selected precision policy produced no selected members.
     PrecisionEmptySelection,
+    /// The selected precision policy exceeded its configured limit.
     PrecisionLimitExceeded,
+    /// Analysis input exceeded its configured byte limit.
     AnalysisByteLimitExceeded,
 }
 
 impl CliOperationCode {
+    /// Stable machine-readable category name for this failure.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Publication(code) => code.as_str(),
@@ -57,6 +62,7 @@ impl From<OperationCode> for CliOperationCode {
 
 /// One failure with a stable category and human-readable message.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct CliOperationFailure {
     code: CliOperationCode,
     message: String,
@@ -81,9 +87,13 @@ impl CliOperationFailure {
             message: message.into(),
         }
     }
+    /// The stable category for this failure.
+    #[must_use]
     pub const fn code(&self) -> CliOperationCode {
         self.code
     }
+    /// Human-readable explanation for this failure.
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -122,18 +132,25 @@ impl From<SemanticOperationFailure> for CliOperationFailure {
 
 /// Ordered primary and recovery failures with analysis-specific codes retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct CliRunFailure {
     primary: CliOperationFailure,
     related: Vec<CliOperationFailure>,
 }
 
 impl CliRunFailure {
+    /// The primary failure that determined the run's exit classification.
+    #[must_use = "Inspect the primary failure."]
     pub const fn primary(&self) -> &CliOperationFailure {
         &self.primary
     }
+    /// Recovery or follow-up failures, in occurrence order.
+    #[must_use = "Inspect recovery and follow-up failures."]
     pub fn related(&self) -> &[CliOperationFailure] {
         &self.related
     }
+    /// Primary message followed by each related failure message.
+    #[must_use]
     pub fn message(&self) -> String {
         let mut message = self.primary.message.clone();
         for related in &self.related {
@@ -146,6 +163,7 @@ impl CliRunFailure {
 
 /// Facade-derived delivery evidence plus process analysis/precision failure categories.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct CliOutcome {
     inner: Box<OutcomeData>,
 }
@@ -199,6 +217,8 @@ impl From<AnalysisOutcome> for CliOutcome {
 }
 
 impl CliOutcome {
+    /// Final delivery evidence for the semantic manifest.
+    #[must_use]
     pub fn semantic_delivery(&self) -> &SemanticDeliveryState {
         &self.inner.semantic
     }
@@ -214,21 +234,33 @@ impl CliOutcome {
         failure.primary = primary;
         self
     }
+    /// Stable process exit classification.
+    #[must_use]
     pub fn exit_class(&self) -> ExitClass {
         self.inner.legacy.exit_class()
     }
+    /// Generation correlation, or `unavailable` before generation establishes it.
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         self.inner.legacy.operation_id()
     }
+    /// Ordered primary and related failures, if any.
+    #[must_use]
     pub fn failure(&self) -> Option<&CliRunFailure> {
         self.inner.failure.as_ref()
     }
+    /// Legacy Rust output and report delivery state.
+    #[must_use]
     pub fn state(&self) -> &RunState {
         self.inner.legacy.state()
     }
+    /// Final delivery evidence for the analysis sidecar.
+    #[must_use]
     pub fn analysis_delivery(&self) -> &AnalysisDeliveryState {
         &self.inner.analysis
     }
+    /// Rust output update when known; consult failure state for synchronization errors.
+    #[must_use]
     pub fn output_update(&self) -> Option<ArtifactUpdate> {
         self.inner.output_update
     }

@@ -101,8 +101,12 @@ typed partial publication (exit class 3).
 - One generation summary, one selected-model record, one record per requested delivery, and
   aggregate discovery counts are emitted. No stable per-module/import series exists.
 - Raw filesystem/lock/staging paths, module origins, adapter Rust type names, PIDs, thread IDs, and
-  exception strings are excluded from the stable catalog. Existing human diagnostics and debug-only
-  path fields remain compatibility output, not telemetry labels.
+  exception strings are excluded from the stable catalog. INFO and WARN events identify CLI and
+  artifact paths only by `path_hash` or `parent_hash` (the stable hash of the path bytes). Report
+  diagnostics and human `ERROR[...]` lines keep paths; those lines escape control characters, so
+  each diagnostic stays on one line. The parser's report that follows a rejected command line
+  escapes control characters per line and indents any line that would begin with `ERROR[`. Debug-only path fields remain compatibility output, not
+  telemetry labels.
 - Content hashes and external SHA-256 identities are retained. Operation IDs and hashes are
   correlation payloads, never metric labels.
 - Timing/resource values stay in tracing; deterministic reports contain no timestamps or latency.

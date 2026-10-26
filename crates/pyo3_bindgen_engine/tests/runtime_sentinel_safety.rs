@@ -179,11 +179,17 @@ fn operation_added_stdlib_globals_cannot_hijack_snapshotted_helpers() {
     let leaked = pyo3::Python::attach(|py| {
         use pyo3::types::PyAnyMethods;
 
-        let inspect = py.import("inspect").unwrap();
-        let leaked = inspect.hasattr("isinstance").unwrap();
+        let inspect = py
+            .import("inspect")
+            .expect("inspect must import while checking global isolation");
+        let leaked = inspect
+            .hasattr("isinstance")
+            .expect("inspect global lookup must succeed during isolation check");
         // Keep this regression hermetic even when run against a broken implementation.
         if leaked {
-            inspect.delattr("isinstance").unwrap();
+            inspect
+                .delattr("isinstance")
+                .expect("leaked inspect global must be removed for test isolation");
         }
         leaked
     });

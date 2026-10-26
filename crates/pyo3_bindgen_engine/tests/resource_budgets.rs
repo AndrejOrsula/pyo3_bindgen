@@ -2,8 +2,8 @@ use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, GenerationBudget, ModuleIr, PyBindgenError,
     ResourceKind, ResourceLimitExceeded, ResourcePhase, SchemaIr,
 };
-use std::fmt::Write as _;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
+use std::time::Duration;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -73,9 +73,16 @@ fn structural_limits_fail_before_emission_with_typed_evidence() {
         ),
     ] {
         let error = limit_error(budget);
-        assert_eq!(error.kind, kind);
-        assert_eq!(error.phase, ResourcePhase::Validation);
-        assert!(error.observed > error.limit);
+        assert_eq!(error.kind, kind, "wrong resource kind for {kind:?} budget");
+        assert_eq!(
+            error.phase,
+            ResourcePhase::Validation,
+            "wrong failure phase for {kind:?} budget"
+        );
+        assert!(
+            error.observed > error.limit,
+            "{kind:?} budget must report observed usage above its limit: {error:?}"
+        );
     }
 }
 
@@ -101,7 +108,7 @@ fn wide_annotation_nodes_fail_before_lowering() {
                 ..GenerationBudget::default()
             })
             .modules_from_ir(input)
-            .unwrap()
+            .expect("wide annotation schema must register")
             .generate()
             .expect_err("wide type must exceed the raw node budget");
         let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -121,9 +128,15 @@ fn deep_raw_schema_rejection_is_stack_safe() {
             .stack_size(512 * 1024)
             .spawn(|| {
                 for mode in 0..4 {
-                    let mut root = schema().modules.pop().unwrap();
+                    let mut root = schema()
+                        .modules
+                        .pop()
+                        .expect("resource test schema must contain its root module");
                     for _ in 0..5_000 {
-                        let mut parent = schema().modules.pop().unwrap();
+                        let mut parent = schema()
+                            .modules
+                            .pop()
+                            .expect("resource test schema must contain its root module");
                         parent.submodules.push(root);
                         root = parent;
                     }
@@ -134,10 +147,10 @@ fn deep_raw_schema_rejection_is_stack_safe() {
                             0,
                             "deep-registration-rejection",
                         )
-                        .unwrap();
+                        .expect("bounded source context fixture must be valid");
                         let error = Codegen::default()
                             .modules_from_ir_with_source_context(schema(), context)
-                            .unwrap()
+                            .expect("bounded schema snapshot must register")
                             .module_from_ir(root)
                             .expect_err("bounded snapshots cannot be extended");
                         assert!(error.to_string().contains("one complete schema snapshot"));
@@ -150,7 +163,7 @@ fn deep_raw_schema_rejection_is_stack_safe() {
                     let codegen = Codegen::default()
                         .with_budget(budget)
                         .module_from_ir(root)
-                        .unwrap();
+                        .expect("deep module must register within the test budget");
                     if mode == 2 {
                         drop(codegen);
                         continue;
@@ -166,13 +179,16 @@ fn deep_raw_schema_rejection_is_stack_safe() {
                     }
                 }
             })
-            .unwrap()
+            .expect("stack-bounded child thread must spawn")
             .join()
-            .unwrap();
+            .expect("stack-bounded child thread must complete");
         return;
     }
-    let mut scratch = bounded_consumer::OwnedTempDir::allocate("deep_raw_schema").unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut scratch = bounded_consumer::OwnedTempDir::allocate("deep_raw_schema")
+        .expect("deep schema child directory must be allocated");
+    let mut command = std::process::Command::new(
+        std::env::current_exe().expect("deep schema test executable path must be available"),
+    );
     command
         .args([
             "--exact",
@@ -180,7 +196,9 @@ fn deep_raw_schema_rejection_is_stack_safe() {
             "--nocapture",
         ])
         .env(CHILD, "1");
-    let output = scratch.run(&mut command, Duration::from_secs(15)).unwrap();
+    let output = scratch
+        .run(&mut command, Duration::from_secs(15))
+        .expect("deep schema child process must complete");
     assert!(
         output.status.success(),
         "deep raw child failed: {}\n{}",
@@ -204,7 +222,7 @@ fn output_limit_is_typed_and_build_publishes_nothing() {
             ..GenerationBudget::default()
         })
         .modules_from_ir(schema())
-        .unwrap()
+        .expect("output-limit schema must register")
         .build(&output)
         .expect_err("canonical output must exceed one byte");
 
@@ -245,7 +263,7 @@ fn deep_inheritance_is_measured_iteratively_before_validation() {
 
     let error = Codegen::default()
         .modules_from_ir(input)
-        .unwrap()
+        .expect("deep hierarchy fixture must register")
         .generate()
         .expect_err("the default depth budget must reject a deep flat hierarchy");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -270,7 +288,7 @@ fn deeply_nested_annotation_is_bounded_before_recursive_parsing() {
 
     let error = Codegen::default()
         .modules_from_ir(input)
-        .unwrap()
+        .expect("nested annotation fixture must register")
         .generate()
         .expect_err("the structural budget must run before recursive type parsing");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -296,7 +314,7 @@ fn deeply_dotted_module_name_is_bounded_before_recursive_canonicalization() {
             ..GenerationBudget::default()
         })
         .modules_from_ir(input)
-        .unwrap()
+        .expect("dotted module fixture must register")
         .generate()
         .expect_err("the dotted path budget must run before recursive canonicalization");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -322,7 +340,7 @@ fn dotted_module_name_obeys_the_hard_validation_depth_ceiling() {
             ..GenerationBudget::default()
         })
         .modules_from_ir(input)
-        .unwrap()
+        .expect("hard-depth fixture must register")
         .generate()
         .expect_err("dotted paths must obey the hard depth ceiling");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -356,7 +374,7 @@ fn combined_dotted_module_and_annotation_depth_is_bounded_before_lowering() {
             ..GenerationBudget::default()
         })
         .modules_from_ir(input)
-        .unwrap()
+        .expect("combined depth fixture must register")
         .generate()
         .expect_err("combined dotted and annotation depth must fail before lowering");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -370,8 +388,11 @@ fn combined_dotted_module_and_annotation_depth_is_bounded_before_lowering() {
 
 #[test]
 fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
+    use std::fmt::Write as _;
+
     let methods = (0..20).fold(String::new(), |mut methods, index| {
-        writeln!(methods, "    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A deliberately substantial inherited method.\"\"\"\n        return value").unwrap();
+        writeln!(methods, "    def method_{index}(self, value: int, text: str) -> int:\n        \"\"\"A deliberately substantial inherited method.\"\"\"\n        return value")
+            .expect("adaptive method fixture must append to its string");
         methods
     });
     let source = format!(
@@ -386,7 +407,7 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
             ..GenerationBudget::default()
         })
         .module_from_str(&source, "adaptive_budget")
-        .unwrap()
+        .expect("adaptive output fixture must parse")
         .generate()
         .expect_err("two oversized adaptive candidates must fail");
     let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -397,11 +418,11 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
 
     let selected = Codegen::default()
         .module_from_str(&source, "adaptive_budget")
-        .unwrap()
+        .expect("adaptive output fixture must parse")
         .generate()
-        .unwrap();
+        .expect("unbounded adaptive output generation must succeed");
     let selected_bytes = pyo3_bindgen_engine::RustArtifact::from_tokens(selected)
-        .unwrap()
+        .expect("selected candidate tokens must form an artifact")
         .len();
 
     let generated = Codegen::default()
@@ -410,12 +431,12 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
             ..GenerationBudget::default()
         })
         .module_from_str(&source, "adaptive_budget")
-        .unwrap()
+        .expect("adaptive output fixture must parse")
         .generate()
         .expect("the exact selected candidate fits even when its fallback does not");
     assert_eq!(
         pyo3_bindgen_engine::RustArtifact::from_tokens(generated)
-            .unwrap()
+            .expect("generated candidate tokens must form an artifact")
             .len(),
         selected_bytes
     );
@@ -455,7 +476,7 @@ fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
                 ..GenerationBudget::default()
             })
             .modules_from_ir(input)
-            .unwrap()
+            .expect("RSS workload fixture must register")
             .generate()
             .expect_err("a fresh child must grow peak RSS while generating a wide graph");
         let PyBindgenError::ResourceLimitExceeded(error) = error else {
@@ -468,11 +489,13 @@ fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
         return;
     }
 
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST_NAME, "--nocapture"])
-        .env(CHILD_ENV, CHILD_ROLE)
-        .output()
-        .unwrap();
+    let output = std::process::Command::new(
+        std::env::current_exe().expect("RSS test executable path must be available"),
+    )
+    .args(["--exact", TEST_NAME, "--nocapture"])
+    .env(CHILD_ENV, CHILD_ROLE)
+    .output()
+    .expect("RSS budget child process must complete");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let success_markers = stdout
         .split_whitespace()

@@ -7,7 +7,13 @@
 
 use itertools::Itertools;
 use rustc_hash::FxHashMap as HashMap;
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fmt::{Display, Formatter};
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct Ident {
@@ -237,7 +243,7 @@ impl TryFrom<&Ident> for syn::Ident {
     }
 }
 
-impl std::ops::Deref for Ident {
+impl Deref for Ident {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -245,8 +251,8 @@ impl std::ops::Deref for Ident {
     }
 }
 
-impl std::fmt::Display for Ident {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Ident {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_py())
     }
 }
@@ -255,6 +261,15 @@ impl std::fmt::Display for Ident {
 pub(crate) struct Path {
     pub(crate) leading_colon: bool,
     segments: Vec<Ident>,
+}
+
+/// Qualification style for paths relative to a Rust module.
+#[derive(PartialEq, Eq)]
+pub(crate) enum PathQualification {
+    /// Include explicit `self`/`super` segments to make the path unambiguous.
+    FullyUnambiguous,
+    /// Use the shortest path that is valid from the current module.
+    Minimal,
 }
 
 impl Path {
@@ -425,9 +440,9 @@ impl Path {
     }
 
     /// Define a fully qualified path from self to target.
-    pub(crate) fn relative_to(&self, target: &Self, fully_unambiguous: bool) -> Self {
+    pub(crate) fn relative_to(&self, target: &Self, qualification: PathQualification) -> Self {
         if self == target {
-            return if fully_unambiguous {
+            return if qualification == PathQualification::FullyUnambiguous {
                 Self {
                     leading_colon: false,
                     segments: vec![Ident::from_rs("super"), target.name().clone()],
@@ -454,7 +469,7 @@ impl Path {
             )
             .chain(target.segments.iter().skip(common_prefix_length).cloned())
             .collect_vec()
-        } else if fully_unambiguous {
+        } else if qualification == PathQualification::FullyUnambiguous {
             std::iter::once(Ident::from_rs("self"))
                 .chain(target.segments.iter().skip(common_prefix_length).cloned())
                 .collect_vec()
@@ -467,7 +482,9 @@ impl Path {
                 .collect_vec()
         };
 
-        if fully_unambiguous && relative_segments.last().map(Ident::as_rs) == Some("super") {
+        if qualification == PathQualification::FullyUnambiguous
+            && relative_segments.last().map(Ident::as_rs) == Some("super")
+        {
             relative_segments.extend([Ident::from_rs("super"), target.name().clone()]);
         }
 
@@ -497,13 +514,13 @@ impl From<&[Ident]> for Path {
 }
 
 impl PartialOrd for Path {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Path {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         (self.leading_colon, &self.segments).cmp(&(other.leading_colon, &other.segments))
     }
 }
@@ -530,7 +547,7 @@ impl TryFrom<&Path> for syn::Path {
     }
 }
 
-impl std::ops::Deref for Path {
+impl Deref for Path {
     type Target = [Ident];
 
     fn deref(&self) -> &Self::Target {
@@ -538,14 +555,14 @@ impl std::ops::Deref for Path {
     }
 }
 
-impl std::ops::DerefMut for Path {
+impl DerefMut for Path {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.segments
     }
 }
 
-impl std::fmt::Display for Path {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Path {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         for (index, ident) in self.segments.iter().enumerate() {
             if index > 0 {
                 f.write_str(".")?;
@@ -778,7 +795,7 @@ pub(crate) struct LocalType {
     pub(crate) definition: Option<Rc<Path>>,
     /// Exact generated re-export used by this Rust path, if it goes through an alias.
     pub(crate) via_export: Option<Rc<Path>>,
-    rust_path: std::cell::OnceCell<syn::Path>,
+    rust_path: OnceCell<syn::Path>,
     pub(crate) is_enum: bool,
 }
 
@@ -786,10 +803,10 @@ impl LocalType {
     /// Validate the emitted path at construction while deferring the common successful parse.
     pub(crate) fn try_from_path(path: Path, is_enum: bool) -> Result<Self, syn::Error> {
         let rust_path = if path.is_syn_parseable() {
-            std::cell::OnceCell::new()
+            OnceCell::new()
         } else {
             let parsed: syn::Path = (&path).try_into()?;
-            std::cell::OnceCell::from(parsed)
+            OnceCell::from(parsed)
         };
         Ok(Self {
             path,
@@ -877,12 +894,17 @@ pub(crate) enum KnownTypeResolution {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OriginalLookupKey {
+    // These fields identify the source annotation in its declaration context. Keep this key
+    // independent of selected output paths so both lowering views reuse the frozen result.
     lookup_scope: Option<Path>,
     declaring_class: Option<Path>,
     spelling: String,
     base: String,
 }
 
+/// Complete source type headers and memoized classifications shared by both lowering views.
+/// The maps must remain complete even when selection omits output types: lookup identity is
+/// frozen before availability and retention policy affect emission.
 struct SelectionContext {
     known_local: Rc<HashMap<Path, KnownType>>,
     known_global: Rc<HashMap<Path, KnownType>>,
@@ -936,7 +958,7 @@ impl LocalTypes {
                         .is_none_or(|segment| segment.as_rs() != "crate")
                     {
                         local_type.path = prefix.concat(&local_type.path);
-                        local_type.rust_path = std::cell::OnceCell::new();
+                        local_type.rust_path = OnceCell::new();
                     }
                     (python_path.clone(), local_type)
                 })
@@ -960,7 +982,7 @@ impl LocalTypes {
                 .is_none_or(|segment| segment.as_rs() != "crate")
             {
                 wrapper.path = prefix.concat(&wrapper.path);
-                wrapper.rust_path = std::cell::OnceCell::new();
+                wrapper.rust_path = OnceCell::new();
             }
             Rc::new(wrapper)
         });
@@ -1318,7 +1340,7 @@ impl LocalTypes {
     pub(crate) fn selected_local_for_emission<'a>(
         &self,
         known: &'a KnownType,
-    ) -> Option<std::borrow::Cow<'a, LocalType>> {
+    ) -> Option<Cow<'a, LocalType>> {
         let local_type = self.selected_local(known)?;
         if self.nested_module_depth == 0
             || local_type
@@ -1327,7 +1349,7 @@ impl LocalTypes {
                 .is_some_and(|segment| segment.as_rs() == "crate")
         {
             // Preserve the planned type's lazy syntax cache when no rebasing is needed.
-            return Some(std::borrow::Cow::Borrowed(local_type));
+            return Some(Cow::Borrowed(local_type));
         }
         let mut local_type = local_type.clone();
         let mut prefix = Path::default();
@@ -1335,8 +1357,8 @@ impl LocalTypes {
             prefix = prefix.concat(&Path::from_rs("super"));
         }
         local_type.path = prefix.concat(&local_type.path);
-        local_type.rust_path = std::cell::OnceCell::new();
-        Some(std::borrow::Cow::Owned(local_type))
+        local_type.rust_path = OnceCell::new();
+        Some(Cow::Owned(local_type))
     }
 
     pub(crate) fn selected_is_enum(&self, known: &KnownType) -> bool {

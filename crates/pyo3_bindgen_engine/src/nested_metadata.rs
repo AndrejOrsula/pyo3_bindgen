@@ -4,15 +4,11 @@
 //! programmatic `SchemaIr` and captured live-module callers that explicitly opt in.
 
 use crate::{ClassIr, ModuleIr, SchemaIr};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
-};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 pub(crate) const EXTENSION_NAME: &str = "pyo3_bindgen.nested_classes";
 pub(crate) const SCHEMA_HASH_ALGORITHM: &str = "pyo3_bindgen.schema_ir.serde_json";
@@ -87,8 +83,9 @@ pub(crate) fn parse_extension(
         return Err(NestedMetadataError::TooManyBytes);
     }
     check_json_depth(raw)?;
+    let normalized = crate::raw_json_number::normalize_integral_numbers(raw);
     let json: UniqueJsonValue =
-        serde_json::from_slice(raw).map_err(|_| NestedMetadataError::InvalidJson)?;
+        serde_json::from_slice(&normalized).map_err(|_| NestedMetadataError::InvalidJson)?;
     let normalized = serde_json::to_vec(&json).map_err(|_| NestedMetadataError::InvalidJson)?;
     let manifest: Manifest =
         serde_json::from_slice(&normalized).map_err(|_| NestedMetadataError::InvalidJson)?;
@@ -860,6 +857,24 @@ mod tests {
         let parsed = parse_extension(&extension(&schema), &schema).unwrap();
         assert_eq!(parsed.owners, owners.owners);
         assert_eq!(parsed.model_nodes, owners.model_nodes);
+    }
+
+    #[test]
+    fn accepts_exact_integral_spellings_and_rejects_fractions() {
+        let schema = fixture();
+        let canonical = String::from_utf8(extension(&schema)).unwrap();
+        let encoded_len = serde_json::to_vec(&schema).unwrap().len();
+        for spelling in [format!("{encoded_len}.0"), format!("{encoded_len}e0")] {
+            let raw = canonical.replacen(
+                &format!("\"bytes\":{encoded_len}"),
+                &format!("\"bytes\":{spelling}"),
+                1,
+            );
+            assert_ne!(raw, canonical);
+            parse_extension(raw.as_bytes(), &schema).unwrap();
+        }
+        let fraction = canonical.replacen(&format!("\"bytes\":{encoded_len}"), "\"bytes\":1.5", 1);
+        assert!(parse_extension(fraction.as_bytes(), &schema).is_err());
     }
 
     #[test]

@@ -3,7 +3,9 @@ use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 #[cfg(feature = "numpy")]
 use serde_json::Value;
 #[cfg(feature = "numpy")]
-use std::{fs, process::Command};
+use std::fs;
+#[cfg(feature = "numpy")]
+use std::process::Command;
 
 #[cfg(feature = "numpy")]
 #[path = "../test_support/bounded_consumer.rs"]
@@ -97,7 +99,10 @@ fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
     );
     assert!(rust.contains("PyUntypedArray"), "{rust}");
     let document: Value = serde_json::from_slice(enabled.sidecar().bytes()).unwrap();
-    assert_eq!(document["options"]["type_families"]["numpy_dtype_rank"], 1);
+    assert_eq!(
+        document["options"]["type_families"]["numpy_dtype_rank"], 1,
+        "typed NumPy type family entry: {document}"
+    );
     let wire = document.to_string();
     assert!(wire.contains("numpy_untyped"), "{wire}");
     let ir_parity = Codegen::default()

@@ -6,7 +6,8 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const EXTENSION: &str = "pyo3_bindgen.enum_values";
 const OWNER_SOURCE: &str = r#"import enum

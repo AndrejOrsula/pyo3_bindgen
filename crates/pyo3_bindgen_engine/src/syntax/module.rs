@@ -1,12 +1,8 @@
-use super::{
-    AttributeVariant, Class, Function, Ident, Import, Path, Property, PyEnum, TypeVar,
-    naming::{SymbolKind, rust_ident},
-};
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::{DomainDiagnostic, GeneratedCounts, ModuleReport},
-};
+use super::naming::{self, SymbolKind};
+use super::{Class, Function, Ident, Import, Path, Property, PyEnum, TypeVar};
+use crate::Config;
+use crate::annotation::AnnotationFacts;
+use crate::report::{DomainDiagnostic, GeneratedCounts};
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
@@ -16,20 +12,14 @@ mod imports;
 mod ir;
 mod namespace;
 mod parse;
+mod report;
 mod submodules;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use crate::planning::{LocalType, LocalTypes};
 pub(crate) use ir::{IrAnnotationTypes, IrSchemaAnnotations};
-
-const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
-
-#[derive(Serialize)]
-struct ImportedModuleFingerprint<'a> {
-    kind: &'static str,
-    module: &'a Module,
-}
+pub(super) use parse::live_attribute_module_path;
 
 #[derive(Default)]
 pub(crate) struct GenerationStats {
@@ -86,53 +76,8 @@ struct PreludeExtraction<'py> {
     failed_names: HashSet<Ident>,
 }
 
-/// Read an object's defining module without stringifying malformed metadata or
-/// turning a failing callable metadata lookup into an invented empty origin.
-/// Ordinary values may lack `__module__`; preserve their existing empty-origin
-/// behavior on `AttributeError`. Callable `None` means that the owner path is the
-/// only available lookup address.
-pub(super) fn live_attribute_module_path(
-    py: Python<'_>,
-    attr: &Bound<'_, PyAny>,
-    attr_type: &Bound<'_, pyo3::types::PyType>,
-    owner_name: &Path,
-) -> Result<Path> {
-    let requires_module = attr_type
-        .is_subclass_of::<pyo3::types::PyType>()
-        .unwrap_or(false)
-        || attr.is_instance_of::<pyo3::types::PyFunction>()
-        || attr.is_instance_of::<pyo3::types::PyCFunction>();
-    let module = match attr.getattr(pyo3::intern!(py, "__module__")) {
-        Ok(module) if module.is_none() => {
-            if AttributeVariant::allows_unavailable_module_origin(py, attr, attr_type)? {
-                return Ok(owner_name.clone());
-            }
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "defining-module metadata '__module__' must be a string",
-            )
-            .into());
-        }
-        Ok(module) if module.is_instance_of::<pyo3::types::PyString>() => {
-            module.extract::<String>()?
-        }
-        Ok(_) => {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "defining-module metadata '__module__' must be a string",
-            )
-            .into());
-        }
-        Err(error)
-            if !requires_module
-                && error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
-        {
-            String::new()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Path::from_live_metadata(&module)
-}
-
 impl<'a> GenerationState<'a> {
+    #[must_use]
     pub(crate) fn new(
         diagnostics: &'a mut Vec<DomainDiagnostic>,
         stats: &'a mut GenerationStats,
@@ -159,12 +104,14 @@ impl<'a> GenerationState<'a> {
         }
     }
 
+    #[must_use]
     pub(crate) fn with_builder_names(mut self, names: Option<super::class::BuilderNames>) -> Self {
         self.call_builders = names.is_some();
         self.builder_names = names;
         self
     }
 
+    #[must_use]
     pub(crate) fn with_annotation_policy(
         mut self,
         explicit_none: bool,
@@ -179,11 +126,13 @@ impl<'a> GenerationState<'a> {
         self
     }
 
+    #[must_use]
     pub(crate) fn with_async_adapters(mut self, enabled: bool) -> Self {
         self.async_adapters = enabled;
         self
     }
 
+    #[must_use]
     pub(crate) fn async_callable_handle(
         &self,
         path: &str,
@@ -195,6 +144,7 @@ impl<'a> GenerationState<'a> {
                 .is_some_and(|facts| facts.get_async_callable(path, role).is_some())
     }
 
+    #[must_use]
     pub(crate) fn with_selection(
         mut self,
         selected: Option<&'a crate::emission::selected::SelectedEmission>,
@@ -203,6 +153,7 @@ impl<'a> GenerationState<'a> {
         self
     }
 
+    #[must_use]
     pub(crate) fn with_overload_groups(
         mut self,
         groups: Option<&'a crate::overload::OverloadEmissionMap>,
@@ -211,6 +162,7 @@ impl<'a> GenerationState<'a> {
         self
     }
 
+    #[must_use]
     pub(crate) fn with_enum_values(
         mut self,
         values: Option<
@@ -231,6 +183,7 @@ impl<'a> GenerationState<'a> {
 }
 
 impl GenerationStats {
+    #[must_use]
     pub(crate) fn with_input_hashes(input_hashes: HashMap<Path, String>) -> Self {
         Self {
             input_hashes,
@@ -241,19 +194,21 @@ impl GenerationStats {
 
 /// The valid Rust identifier a class would be generated under (its `s_`-sanitized
 /// newtype name), or [`None`] if it would be skipped.
+#[must_use]
 pub(super) fn class_rust_ident(class: &Class) -> Option<syn::Ident> {
     class
         .nested_rust_segments
         .as_ref()
         .and_then(|segments| segments.last())
         .and_then(|name| syn::parse_str(name).ok())
-        .or_else(|| rust_ident(class.name.name(), SymbolKind::Class))
+        .or_else(|| naming::rust_ident(class.name.name(), SymbolKind::Class))
 }
 
 /// The valid Rust identifier an enum would be generated under (its `e_`-sanitized name),
 /// or [`None`] if it would be skipped.
+#[must_use]
 fn enum_rust_ident(py_enum: &PyEnum) -> Option<syn::Ident> {
-    rust_ident(py_enum.name.name(), SymbolKind::Enum)
+    naming::rust_ident(py_enum.name.name(), SymbolKind::Enum)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -305,14 +260,14 @@ impl Module {
                 + self.nested_reserved_names.len()
                 + self.diagnostics.len(),
         };
-        for shape in self
+        let resource_shapes = self
             .enums
             .iter()
             .map(PyEnum::resource_shape)
             .chain(self.classes.iter().map(Class::resource_shape))
             .chain(self.functions.iter().map(Function::resource_shape))
-            .chain(self.properties.iter().map(Property::resource_shape))
-        {
+            .chain(self.properties.iter().map(Property::resource_shape));
+        for shape in resource_shapes {
             resources.definitions += shape.definitions;
             resources.model_nodes += shape.model_nodes;
             resources.recursion_depth = resources.recursion_depth.max(shape.recursion_depth);
@@ -320,71 +275,9 @@ impl Module {
         resources
     }
 
-    pub(crate) fn empty(py: Python<'_>, name: Path) -> Result<Self> {
-        let module = py.import(name.to_py().as_str())?;
-
-        // Extract the docstring of the module
-        let docstring = {
-            let docstring = module.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
-            if docstring.is_empty() || docstring == "None" {
-                None
-            } else {
-                Some(docstring)
-            }
-        };
-
-        Ok(Self {
-            name,
-            prelude: Vec::default(),
-            imports: Vec::default(),
-            submodules: Vec::default(),
-            enums: Vec::default(),
-            classes: Vec::default(),
-            nested_reserved_names: Vec::default(),
-            type_vars: Vec::default(),
-            functions: Vec::default(),
-            properties: Vec::default(),
-            docstring,
-            is_package: true,
-            source_code: None,
-            diagnostics: Vec::default(),
-            ir_input_hash: None,
-            is_synthetic_external_ir_parent: false,
-        })
-    }
-
-    /// `pyo3`-free empty-parent constructor used while canonicalizing the IR tree.
-    ///
-    /// Unlike [`Self::empty`], this never imports anything: it produces a bare
-    /// package node with no docstring. Its deterministic synthetic hash marks the
-    /// node as external-IR-derived in reports and generated provenance metadata.
-    pub(crate) fn empty_local(name: Path) -> Self {
-        let synthetic_identity = format!(
-            "pyo3_bindgen.synthetic_external_ir_parent\0{}",
-            name.to_py()
-        );
-        Self {
-            name,
-            prelude: Vec::default(),
-            imports: Vec::default(),
-            submodules: Vec::default(),
-            enums: Vec::default(),
-            classes: Vec::default(),
-            nested_reserved_names: Vec::default(),
-            type_vars: Vec::default(),
-            functions: Vec::default(),
-            properties: Vec::default(),
-            docstring: None,
-            is_package: true,
-            source_code: None,
-            diagnostics: Vec::default(),
-            ir_input_hash: Some(crate::report::stable_hash(synthetic_identity.as_bytes())),
-            is_synthetic_external_ir_parent: true,
-        }
-    }
-
     /// Whether this module (recursively, including submodules) references a
     /// collection-protocol type that lowers to the generic `PyCollection<T>` wrapper.
+    #[must_use]
     pub(crate) fn mentions_enabled_collection(&self, cfg: &Config) -> bool {
         (cfg.generate_functions && self.functions.iter().any(Function::mentions_collection))
             || (cfg.generate_properties
@@ -399,79 +292,5 @@ impl Module {
                     .submodules
                     .iter()
                     .any(|module| module.mentions_enabled_collection(cfg)))
-    }
-
-    pub(crate) fn collect_report_entries(
-        &self,
-        cfg: &Config,
-        stats: &GenerationStats,
-        parent_emitted: bool,
-        modules: &mut Vec<ModuleReport>,
-        diagnostics: &mut Vec<DomainDiagnostic>,
-    ) -> Result<()> {
-        let emitted = parent_emitted && stats.emitted_modules.contains(&self.name);
-        modules.push(ModuleReport {
-            name: self.name.to_py(),
-            input_kind: if self.ir_input_hash.is_some() {
-                "external_ir".to_owned()
-            } else if self.source_code.is_some() {
-                "embedded_source".to_owned()
-            } else {
-                "imported_module".to_owned()
-            },
-            input_hash: match stats.input_hashes.get(&self.name) {
-                Some(cached) => cached.clone(),
-                None => self.input_hash()?,
-            },
-            source_hash: self
-                .source_code
-                .as_ref()
-                .map(|source_code| crate::report::stable_hash(source_code.as_bytes())),
-            enums: if emitted {
-                self.enums
-                    .iter()
-                    .filter(|py_enum| stats.emitted_enums.contains(&py_enum.name))
-                    .map(PyEnum::report)
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            counts: if emitted {
-                stats.counts.get(&self.name).cloned().unwrap_or_default()
-            } else {
-                GeneratedCounts::default()
-            },
-        });
-        diagnostics.extend(self.diagnostics.iter().cloned());
-        if cfg.traverse_submodules {
-            for submodule in &self.submodules {
-                submodule.collect_report_entries(cfg, stats, emitted, modules, diagnostics)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn input_hash(&self) -> Result<String> {
-        if let Some(ir_input_hash) = &self.ir_input_hash {
-            Ok(ir_input_hash.clone())
-        } else if let Some(source_code) = &self.source_code {
-            Ok(crate::report::stable_hash(source_code.as_bytes()))
-        } else {
-            self.imported_module_fingerprint()
-        }
-    }
-
-    fn imported_module_fingerprint(&self) -> Result<String> {
-        let fingerprint = ImportedModuleFingerprint {
-            kind: IMPORTED_MODULE_FINGERPRINT_KIND,
-            module: self,
-        };
-        let bytes = serde_json::to_vec(&fingerprint).map_err(|error| {
-            crate::PyBindgenError::CodegenError(format!(
-                "failed to serialize imported-module fingerprint for '{}': {error}",
-                self.name
-            ))
-        })?;
-        Ok(crate::report::stable_hash(bytes))
     }
 }

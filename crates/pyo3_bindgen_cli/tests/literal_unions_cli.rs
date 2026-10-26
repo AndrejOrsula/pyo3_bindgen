@@ -5,7 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const IR: &str = r#"{"modules":[{"name":"literal_cli","is_package":false,"functions":[
   {"name":"literal_cli.strings","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"typing.Literal['red', 'blue']"}],"return_type":"str"},

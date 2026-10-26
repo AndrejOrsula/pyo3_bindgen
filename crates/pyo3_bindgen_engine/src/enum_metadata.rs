@@ -1,10 +1,12 @@
 //! Strict enum-value metadata reader.
 
 use crate::schema::{EnumIr, EnumKindIr, SchemaIr};
-use serde::{Serialize, de::DeserializeSeed};
+use serde::Serialize;
+use serde::de::DeserializeSeed;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ENUMS: usize = 100_000;
@@ -100,7 +102,8 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
     if bytes.len() > MAX_INPUT_BYTES {
         return invalid("input exceeds byte limit");
     }
-    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let normalized = crate::raw_json_number::normalize_integral_numbers(bytes);
+    let mut de = serde_json::Deserializer::from_slice(&normalized);
     let root = JsonSeed {
         depth: 0,
         kind: ArrayKind::Other,
@@ -113,7 +116,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
     let mut root = as_object(root)?;
     fields(&root, &["schema_identity", "enums"])?;
 
-    let identity = as_object(required(&root, "schema_identity")?.clone())?;
+    let identity = as_object(take_required(&mut root, "schema_identity")?)?;
     fields(&identity, &["algorithm", "bytes", "sha256"])?;
     if as_str(required(&identity, "algorithm")?)? != IDENTITY_ALGORITHM {
         return invalid("unknown schema identity algorithm");
@@ -240,8 +243,8 @@ fn parse_members(
     storage: EnumStorage,
     ir: &EnumIr,
 ) -> Result<Vec<EnumMember>, EnumMetadataError> {
-    let mut members = Vec::with_capacity(raw.len());
-    let mut canonical = BTreeMap::<String, EnumValue>::new();
+    let mut members: Vec<EnumMember> = Vec::with_capacity(raw.len());
+    let mut canonical = BTreeMap::<String, usize>::new();
     let mut names = BTreeSet::new();
     let mut canonical_order = Vec::new();
     let mut alias_order = Vec::new();
@@ -259,13 +262,16 @@ fn parse_members(
             _ => return invalid("alias_of must be string or null"),
         };
         if let Some(target) = alias_of.as_deref() {
-            if canonical.get(target) != Some(&value) {
+            let Some(&canonical_index) = canonical.get(target) else {
+                return invalid("alias is not an earlier canonical member with the same value");
+            };
+            if members[canonical_index].value != value {
                 return invalid("alias is not an earlier canonical member with the same value");
             }
             alias_order.push(name.clone());
         } else {
             canonical_order.push(name.clone());
-            canonical.insert(name.clone(), value.clone());
+            canonical.insert(name.clone(), members.len());
         }
         members.push(EnumMember {
             name,
@@ -747,7 +753,34 @@ mod tests {
             r#"{{"schema_identity":{{"algorithm":"{IDENTITY_ALGORITHM}","bytes":{},"sha256":"{sha}"}},"enums":[{{"path":"pkg.Mode","family":"flag_bits","storage":"u64","class_kind":"Flag","boundary":"strict","members":[{{"name":"READ","value":"1","alias_of":null}}]}}]}}"#,
             bytes.len()
         );
-        assert!(parse(manifest.as_bytes(), &schema).is_ok());
+        let result = parse(manifest.as_bytes(), &schema);
+        assert!(result.is_ok(), "valid enum metadata rejected: {result:?}");
+    }
+
+    #[test]
+    fn manifest_integer_spellings_use_exact_mathematical_semantics() {
+        let schema = SchemaIr {
+            modules: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&schema).expect("serialize schema");
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        for token in [
+            "1.5",
+            "1.0000000000000001",
+            "-1.0",
+            "18446744073709551616.0",
+        ] {
+            let input = format!(
+                r#"{{"schema_identity":{{"algorithm":"{IDENTITY_ALGORITHM}","bytes":{token},"sha256":"{sha}"}},"enums":[]}}"#,
+            );
+            assert!(parse(input.as_bytes(), &schema).is_err(), "{token}");
+        }
+        for token in [format!("{}.0", bytes.len()), format!("{}e0", bytes.len())] {
+            let input = format!(
+                r#"{{"schema_identity":{{"algorithm":"{IDENTITY_ALGORITHM}","bytes":{token},"sha256":"{sha}"}},"enums":[]}}"#
+            );
+            assert!(parse(input.as_bytes(), &schema).is_ok(), "{token}");
+        }
     }
 
     #[test]

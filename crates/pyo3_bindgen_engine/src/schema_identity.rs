@@ -1,6 +1,5 @@
-use sha2::{Digest, Sha256};
-
 use crate::SchemaIr;
+use sha2::{Digest, Sha256};
 
 pub(crate) fn serialized_schema_identity(
     schema: &SchemaIr,

@@ -9,7 +9,9 @@ use owned_temp::TempDir;
 #[cfg(feature = "stubs")]
 use serde_json::Value;
 #[cfg(feature = "stubs")]
-use std::{fs, time::Duration};
+use std::fs;
+#[cfg(feature = "stubs")]
+use std::time::Duration;
 
 #[cfg(feature = "stubs")]
 const EXTENSION: &str = "pyo3_bindgen.stub";
@@ -44,10 +46,9 @@ class Box:
     )
     .unwrap();
     let output = command(directory)
+        .args(["stub", "--source-root"])
+        .arg(directory.path())
         .args([
-            "stub",
-            "--source-root",
-            directory.path().to_str().unwrap(),
             "--module-name",
             "sample",
             "--python-version",

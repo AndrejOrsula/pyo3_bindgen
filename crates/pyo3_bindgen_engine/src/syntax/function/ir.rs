@@ -2,18 +2,56 @@
 //! parsing with forced custom annotations.
 
 use super::{Function, FunctionType, MethodType, Parameter, ParameterKind};
-use crate::{
-    Config, Result,
-    annotation::{
-        AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
-        ParameterObservation, ParseFacts,
-    },
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::{Ident, Path},
+use crate::annotation::{
+    AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
+    ParameterObservation, ParseFacts,
 };
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{Ident, Path};
+use crate::{Config, Result};
 
 const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
+
+impl FunctionType {
+    /// Resolve a generic [`crate::schema::FunctionKindIr`] into a [`FunctionType`],
+    /// supplying the owning class path for methods (ignored for free functions).
+    #[must_use]
+    pub(crate) fn from_ir_kind(
+        kind: &crate::schema::FunctionKindIr,
+        class_path: Option<&Path>,
+    ) -> Self {
+        use crate::schema::{FunctionKindIr, MethodKindIr};
+        match kind {
+            FunctionKindIr::Function => Self::Function,
+            FunctionKindIr::Closure => Self::Closure,
+            FunctionKindIr::Method { method_type } => Self::Method {
+                class_path: class_path.cloned().unwrap_or_default(),
+                typ: match method_type {
+                    MethodKindIr::Instance => MethodType::InstanceMethod,
+                    MethodKindIr::Class => MethodType::ClassMethod,
+                    MethodKindIr::Static => MethodType::StaticMethod,
+                    MethodKindIr::Constructor => MethodType::Constructor,
+                    MethodKindIr::Callable => MethodType::Callable,
+                    MethodKindIr::Unknown => MethodType::Unknown,
+                },
+            },
+        }
+    }
+}
+
+impl From<crate::schema::ParameterKindIr> for ParameterKind {
+    fn from(kind: crate::schema::ParameterKindIr) -> Self {
+        use crate::schema::ParameterKindIr;
+        match kind {
+            ParameterKindIr::PositionalOnly => Self::PositionalOnly,
+            ParameterKindIr::PositionalOrKeyword => Self::PositionalOrKeyword,
+            ParameterKindIr::VarPositional => Self::VarPositional,
+            ParameterKindIr::KeywordOnly => Self::KeywordOnly,
+            ParameterKindIr::VarKeyword => Self::VarKeyword,
+        }
+    }
+}
 
 impl Function {
     /// Construct a [`Function`] from the generic IR with zero `pyo3` usage.
@@ -218,6 +256,7 @@ impl Function {
         facts.qualify_ir_callable(&path, qualified, kind);
     }
 
+    #[must_use]
     pub(crate) fn ir_annotation_observation(
         spelling: &str,
         parsed: &Type,
@@ -266,10 +305,12 @@ impl Function {
     /// parameterized local class, not malformed `typing.Type`. The live path resolves
     /// the same ambiguity from the function's globals. External IR instead provides a
     /// deterministic name map assembled by [`crate::syntax::Module::from_ir_in_schema`].
+    #[must_use]
     pub(crate) fn forced_custom_ir_annotation(path: &str) -> String {
         format!("{IR_FORCED_CUSTOM_PREFIX}{path}")
     }
 
+    #[must_use]
     fn restore_forced_custom_ir_annotations(annotation: Type) -> Type {
         match annotation {
             Type::Other(name) => Type::Other(
@@ -495,7 +536,7 @@ mod tests {
             &local_types,
             &mut ParseFacts::default(),
         )
-        .unwrap()
+        .expect("test annotation should parse")
     }
 
     #[test]

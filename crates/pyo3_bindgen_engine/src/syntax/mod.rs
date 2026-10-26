@@ -13,15 +13,14 @@ pub(crate) mod type_var;
 
 pub(crate) use class::Class;
 pub(crate) use common::{
-    AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportMode, Path, PyLifetime,
-    TraitMethod, lint_allowance,
+    AttributeVariant, Forwarder, FunctionImplementation, Ident, ImportClassification, ImportMode,
+    ImportModeView, Path, PyLifetime, TraitMethod, lint_allowance,
 };
 pub(crate) use enumeration::{PyEnum, PyEnumParse};
-pub(crate) use function::{Function, FunctionType, MethodType};
+pub(crate) use function::{CallableObjectProjection, Function, FunctionType, MethodType};
 pub(crate) use import::Import;
-pub(crate) use module::Module;
 pub(crate) use module::{
-    GenerationState, GenerationStats, IrAnnotationTypes, IrSchemaAnnotations, LocalTypes,
+    GenerationState, GenerationStats, IrAnnotationTypes, IrSchemaAnnotations, LocalTypes, Module,
 };
 pub(crate) use property::{Property, PropertyOwner};
 pub(crate) use selected::SelectedMembers;

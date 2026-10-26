@@ -6,12 +6,9 @@ mod test_cli {
     use super::owned_temp::SpawnOwned;
     use assert_cmd::cargo::cargo_bin_cmd;
     use predicates::prelude::*;
-    use std::{
-        fs,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use std::{fs, thread};
 
     const BIN_NAME: &str = "pyo3_bindgen";
 
@@ -23,10 +20,6 @@ mod test_cli {
 
     fn expected_file_publication_exit_code() -> i32 {
         if cfg!(unix) { 0 } else { 3 }
-    }
-
-    fn expected_failure_report_exit_code() -> i32 {
-        if cfg!(unix) { 1 } else { 3 }
     }
 
     fn temp_dir(test_name: &str) -> super::owned_temp::TempDir {
@@ -144,12 +137,24 @@ def ready():
             .code(expected_file_publication_exit_code());
 
         let after = fs::metadata(&output).unwrap();
-        assert_eq!(fs::read(&output).unwrap(), bytes);
-        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(
+            fs::read(&output).unwrap(),
+            bytes,
+            "--write-if-changed must preserve the current output bytes"
+        );
+        assert_eq!(
+            before.modified().unwrap(),
+            after.modified().unwrap(),
+            "--write-if-changed must not update the output modification time"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+            assert_eq!(
+                (before.dev(), before.ino()),
+                (after.dev(), after.ino()),
+                "--write-if-changed must keep the existing output file"
+            );
         }
         let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
         assert_eq!(report["outputs"][0]["kind"], "file");
@@ -169,7 +174,7 @@ def ready():
             ])
             .arg(&report)
             .assert()
-            .code(expected_failure_report_exit_code())
+            .code(2)
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains(
                 "--write-if-changed requires --output or --output-dir",
@@ -199,12 +204,24 @@ def ready():
         let report_path = temp_dir.join("failure.json");
 
         let mut cmd = cli_command();
-        cmd.args(["--module-name", "math", "--check", "--report"])
+        let stderr = cmd
+            .env("RUST_LOG", "pyo3_bindgen_cli=info")
+            .args(["--module-name", "math", "--check", "--report"])
             .arg(&report_path)
             .assert()
-            .code(expected_failure_report_exit_code())
+            .code(2)
             .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::contains("ERROR[invalid_arguments]"));
+            .stderr(predicate::str::contains("ERROR[invalid_arguments]"))
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8_lossy(&stderr);
+        let completions: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("publication operation completed"))
+            .collect();
+        assert_eq!(completions.len(), 1, "{stderr}");
+        assert!(completions[0].contains("operation_code=\"invalid_arguments\""));
 
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
@@ -279,6 +296,14 @@ def ready():
             assert!(stderr.contains(required), "missing {required:?}: {stderr}");
         }
         assert!(!stderr.contains("\u{1b}["), "non-TTY stderr was colored");
+        // CLI-11: INFO telemetry from the CLI and the engine carries path hashes, never the
+        // caller's raw input, output, report, or staging paths.
+        for raw_path in ["structured_observability", "minimal_ir.json"] {
+            assert!(
+                !stderr.contains(raw_path),
+                "INFO telemetry leaked raw path {raw_path:?}: {stderr}"
+            );
+        }
 
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
@@ -297,6 +322,10 @@ def ready():
             completion.contains(operation_id),
             "CLI completion and report must share one operation ID: {completion}"
         );
+        assert!(
+            !completion.contains("structured_observability"),
+            "CLI completion event leaked a raw artifact path: {completion}"
+        );
         let expected_operation_code = if cfg!(unix) {
             "ok"
         } else {
@@ -306,6 +335,51 @@ def ready():
             completion.contains(&format!("operation_code=\"{expected_operation_code}\"")),
             "CLI completion must carry a stable operation code: {completion}"
         );
+    }
+
+    #[test]
+    fn dash_is_rejected_as_a_file_path() {
+        let directory = temp_dir("dash_file_path");
+        let arguments = [
+            vec!["--ir", "-"],
+            vec!["--module-name", "math", "--output", "-"],
+            vec!["--module-name", "math", "--report", "-"],
+            vec!["--module-name", "math", "--output-dir", "-"],
+            vec!["--module-name", "math", "--analysis", "-"],
+            vec![
+                "--module-name",
+                "math",
+                "--root",
+                "math",
+                "--semantic-manifest",
+                "-",
+            ],
+            vec!["capture", "--module-name", "math", "--output", "-"],
+            #[cfg(feature = "stubs")]
+            vec!["stub", "--source-root", "-"],
+            #[cfg(feature = "stubs")]
+            vec!["stub", "--source-root", ".", "--output", "-"],
+        ];
+
+        for args in arguments {
+            cli_command()
+                .current_dir(&directory)
+                .args(args)
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("ERROR[invalid_arguments]"))
+                .stderr(predicate::str::contains("the path '-' is not supported"));
+            assert!(!directory.join("-").exists());
+        }
+
+        #[cfg(not(feature = "stubs"))]
+        cli_command()
+            .current_dir(&directory)
+            .args(["stub", "--source-root", "-"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("ERROR[invalid_arguments]"))
+            .stderr(predicate::str::contains("unexpected argument 'stub' found"));
     }
 
     #[test]
@@ -2542,7 +2616,8 @@ class Permission(Flag):
     #[cfg(unix)]
     #[test]
     fn test_cli_broken_stdout_uses_partial_publication_exit_class() {
-        use std::{os::fd::OwnedFd, os::unix::net::UnixStream};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
 
         let temp_dir = temp_dir("broken_stdout_partial_exit");
         let report = temp_dir.join("report.json");

@@ -116,7 +116,7 @@
 //! // b) 🦀 Pi from Rust standard library
 //! // c) 🥧 Pi from your favourite bakery
 //! pyo3::Python::attach(|py| {
-//!     let python_pi = math::pi(py).unwrap();
+//!     let python_pi = math::pi(py).expect("Python math.pi should be available");
 //!     let rust_pi = std::f64::consts::PI;
 //!     assert_eq!(python_pi, rust_pi);
 //! })
@@ -144,11 +144,7 @@ pub use pyo3;
 
 pub mod publication;
 
-pub use pyo3_bindgen_engine::analysis;
-pub use pyo3_bindgen_engine::capture;
-pub use pyo3_bindgen_engine::comparison;
-pub use pyo3_bindgen_engine::environment;
-pub use pyo3_bindgen_engine::selection;
+pub use pyo3_bindgen_engine::{analysis, capture, comparison, environment, selection};
 
 #[cfg(feature = "stubs")]
 pub use pyo3_bindgen_engine::{

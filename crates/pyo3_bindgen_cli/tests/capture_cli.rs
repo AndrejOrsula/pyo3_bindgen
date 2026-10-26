@@ -5,7 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const EXTENSION: &str = "pyo3_bindgen.capture";
 
@@ -123,8 +124,8 @@ fn strict_capture_refuses_partial_source_before_file_or_stdout_delivery() {
         .code(1);
     assert_eq!((file.get_output().stdout).len(), 0);
     let error = String::from_utf8_lossy(&file.get_output().stderr);
-    assert!(error.contains("ERROR[capture_incomplete]"));
-    assert!(error.contains("representation_complete=false"));
+    assert!(error.contains("ERROR[capture_incomplete]"), "{error}");
+    assert!(error.contains("representation_complete=false"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), b"retained\n");
     let stdout = command(&directory)
         .args(["-m", "lossy", "--no-traverse-submodules"])
@@ -329,10 +330,8 @@ fn invalid_arguments_and_metadata_fail_before_python_or_output_effects() {
             .assert()
             .code(2);
         assert_eq!((result.get_output().stdout).len(), 0);
-        assert!(
-            String::from_utf8_lossy(&result.get_output().stderr)
-                .contains("ERROR[invalid_arguments]")
-        );
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        assert!(stderr.contains("ERROR[invalid_arguments]"), "{stderr}");
     }
     let long_name = "x".repeat(4097);
     command(&directory)

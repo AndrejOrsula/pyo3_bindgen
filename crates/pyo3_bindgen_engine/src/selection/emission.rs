@@ -1,30 +1,31 @@
 //! Candidate-local selected emission using the complete acquired namespace.
 
 #[cfg(test)]
-use crate::{
-    Config, SchemaIr,
-    normalized::{AcquisitionFacts, NormalizationInput, normalize},
-};
+use crate::normalized::{AcquisitionFacts, NormalizationInput};
+#[cfg(test)]
+use crate::{Config, SchemaIr};
 
+use super::meter::{SelectionMeter, SelectionResourceError};
 #[cfg(test)]
 use super::source::SourceSelectionError;
-use super::{
-    EdgeKind, ReferencedTypes,
-    meter::{SelectionMeter, SelectionResourceError},
-    source::{Availability, DeclarationKind, SourceInventory, SourceSelection},
+use super::source::{
+    Availability, DeclarationKind, SourceDependency, SourceInventory, SourceSelection,
 };
-use crate::{
-    emission::{EmissionPolicy, PlanEmission, emit_selected_plan, selected::SelectedEmission},
-    normalized::NormalizedPlan,
-    planning::{KnownType, KnownTypeAvailability, Path, SelectedTypePolicy},
-    resource::BudgetTracker,
-    syntax::common::function_definition::SignatureResult,
-    typing::into_rs::{Mapping, ReferenceTarget, Resolution},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use super::{EdgeKind, ReferencedTypes};
+#[cfg(test)]
+use crate::GenerationOptions;
+use crate::PyBindgenError;
+#[cfg(test)]
+use crate::emission::TokenStreamMetadata;
+use crate::emission::selected::SelectedEmission;
+use crate::emission::{EmissionPolicy, PlanEmission};
+use crate::normalized::NormalizedPlan;
+use crate::planning::{KnownType, KnownTypeAvailability, Path, SelectedTypePolicy};
+use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::syntax::common::function_definition::SignatureResult;
+use crate::typing::into_rs::{Mapping, ReferenceTarget, Resolution};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 impl From<Availability> for KnownTypeAvailability {
     fn from(value: Availability) -> Self {
@@ -42,12 +43,12 @@ enum Error {
     #[error("{0:?}")]
     Source(SourceSelectionError),
     #[error(transparent)]
-    Generation(crate::PyBindgenError),
+    Generation(PyBindgenError),
 }
 
 #[cfg(test)]
-impl From<crate::PyBindgenError> for Error {
-    fn from(error: crate::PyBindgenError) -> Self {
+impl From<PyBindgenError> for Error {
+    fn from(error: PyBindgenError) -> Self {
         Self::Generation(error)
     }
 }
@@ -144,7 +145,7 @@ fn known_types(
 fn reference_edges(
     emission: &PlanEmission,
     meter: &mut SelectionMeter<'_>,
-) -> crate::Result<Vec<(Path, EdgeKind, Path)>> {
+) -> crate::Result<Vec<SourceDependency>> {
     let mut edges = BTreeSet::new();
     for module in &emission.decisions.modules {
         meter
@@ -196,11 +197,11 @@ fn reference_edges(
                                         meter
                                             .charge(1)
                                             .map_err(SelectionResourceError::into_generation)?;
-                                        edges.insert((
-                                            signature.member.clone(),
+                                        edges.insert(SourceDependency {
+                                            source: signature.member.clone(),
                                             kind,
-                                            target.as_ref().clone(),
-                                        ));
+                                            target: target.as_ref().clone(),
+                                        });
                                     }
                                     EdgeKind::Export
                                         if matches!(mapping, Mapping::Local { .. }) =>
@@ -209,11 +210,11 @@ fn reference_edges(
                                             meter
                                                 .charge(1)
                                                 .map_err(SelectionResourceError::into_generation)?;
-                                            edges.insert((
-                                                signature.member.clone(),
+                                            edges.insert(SourceDependency {
+                                                source: signature.member.clone(),
                                                 kind,
-                                                export.as_ref().clone(),
-                                            ));
+                                                target: export.as_ref().clone(),
+                                            });
                                         }
                                     }
                                     _ => {}
@@ -247,7 +248,7 @@ fn generate(
     let (finish, inventory) = crate::external_ir::ExternalIrState::register(None, schema)
         .finish_observed(&cfg, SourceInventory::from_validated)?;
     assert_eq!(finish.validation_lowering_passes, 1);
-    let candidates = normalize(
+    let candidates = crate::normalized::normalize(
         NormalizationInput {
             acquisition: AcquisitionFacts::external_ir(vec!["selected_fixture".into()], None)
                 .with_annotations(finish.annotations),
@@ -279,11 +280,11 @@ fn generate(
             ReferencedTypes::Dynamic => SelectedTypePolicy::Dynamic,
         },
     );
-    let policy = EmissionPolicy::new(true)
-        .with_generation_options(crate::GenerationOptions::new().with_call_builders(builders))
+    let policy = EmissionPolicy::new(TokenStreamMetadata::Included)
+        .with_generation_options(GenerationOptions::new().with_call_builders(builders))
         .with_operation_id("op:private-selection-fixture");
     loop {
-        let emitted = emit_selected_plan(&plan, &policy, &selected)?;
+        let emitted = crate::emission::emit_selected_plan(&plan, &policy, &selected)?;
         let previous = source.selection.retained.clone();
         source = source.extend_dependencies(
             roots,
@@ -322,14 +323,12 @@ pub(crate) fn emit_candidate(
     policy: &EmissionPolicy,
     budget: &BudgetTracker,
 ) -> crate::Result<(PlanEmission, SourceSelection)> {
-    let mut meter = SelectionMeter::new(budget, crate::ResourcePhase::Emission);
+    let mut meter = SelectionMeter::new(budget, ResourcePhase::Emission);
     meter
         .entry()
         .map_err(SelectionResourceError::into_generation)?;
     let inventory = plan.graph().selection_inventory().ok_or_else(|| {
-        crate::PyBindgenError::CodegenError(
-            "selection requires pre-registration acquisition".into(),
-        )
+        PyBindgenError::CodegenError("selection requires pre-registration acquisition".into())
     })?;
     meter
         .charge(request.roots.len())
@@ -337,10 +336,10 @@ pub(crate) fn emit_candidate(
     let roots = request.roots.iter().map(String::as_str).collect::<Vec<_>>();
     let projection = inventory
         .project_plan_metered(plan, &mut meter)
-        .map_err(crate::PyBindgenError::from)?;
+        .map_err(PyBindgenError::from)?;
     let mut source = projection
         .select_metered(&roots, request.referenced_types, &mut meter)
-        .map_err(crate::PyBindgenError::from)?;
+        .map_err(PyBindgenError::from)?;
     meter
         .charge(source.selection.retained.len().saturating_mul(2))
         .map_err(SelectionResourceError::into_generation)?;
@@ -371,7 +370,7 @@ pub(crate) fn emit_candidate(
         meter
             .checkpoint()
             .map_err(SelectionResourceError::into_generation)?;
-        let emitted = emit_selected_plan(plan, policy, &selected)?;
+        let emitted = crate::emission::emit_selected_plan(plan, policy, &selected)?;
         meter
             .checkpoint()
             .map_err(SelectionResourceError::into_generation)?;
@@ -382,7 +381,7 @@ pub(crate) fn emit_candidate(
         let edges = reference_edges(&emitted, &mut meter)?;
         source = source
             .extend_dependencies_metered(&roots, request.referenced_types, edges, &mut meter)
-            .map_err(crate::PyBindgenError::from)?;
+            .map_err(PyBindgenError::from)?;
         if previous == source.selection.retained {
             meter
                 .exit()
@@ -820,7 +819,7 @@ fn selected_ir_full_root_preserves_canonical_output_and_report() {
         let finish = crate::external_ir::ExternalIrState::register(None, fixture())
             .finish(&cfg)
             .unwrap();
-        let candidates = normalize(
+        let candidates = crate::normalized::normalize(
             NormalizationInput {
                 acquisition: AcquisitionFacts::external_ir(vec!["selected_fixture".into()], None)
                     .with_annotations(finish.annotations),
@@ -836,10 +835,8 @@ fn selected_ir_full_root_preserves_canonical_output_and_report() {
         let plan = NormalizedPlan::build(candidate.graph(), candidate.config(), None).unwrap();
         let full = crate::emission::emit_plan(
             &plan,
-            &EmissionPolicy::new(true)
-                .with_generation_options(
-                    crate::GenerationOptions::new().with_call_builders(builders),
-                )
+            &EmissionPolicy::new(TokenStreamMetadata::Included)
+                .with_generation_options(GenerationOptions::new().with_call_builders(builders))
                 .with_operation_id("op:private-selection-fixture"),
         )
         .unwrap();
@@ -978,7 +975,8 @@ fn selected_ir_omitted_diamond_keeps_module_builder_type_reservations() {
 #[test]
 fn selected_ir_consumers_run_without_initializing_generation_python() {
     use crate::bounded_consumer;
-    use std::{fs, process::Command};
+    use std::fs;
+    use std::process::Command;
 
     const CHILD: &str = "PYO3_BINDGEN_SELECTED_CONSUMER_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -1000,6 +998,7 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
         );
         return;
     }
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
     let retention_roots: &[&str] = &[
         "retention.A.foo",
@@ -1161,5 +1160,6 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
             }
         }
     }
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
 }

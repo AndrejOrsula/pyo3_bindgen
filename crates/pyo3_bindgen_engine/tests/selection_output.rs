@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::{
-    Codegen, SchemaIr,
-    analysis::{AnalysisOutputOptions, PrecisionPolicy},
-    selection::{ProducerAssessment, ReferencedTypes, SelectionOptions, SelectionOutputOptions},
+use pyo3_bindgen_engine::analysis::{AnalysisOutputOptions, PrecisionPolicy};
+use pyo3_bindgen_engine::selection::{
+    ProducerAssessment, ReferencedTypes, SelectionOptions, SelectionOutputOptions,
 };
+use pyo3_bindgen_engine::{Codegen, SchemaIr};
 use serde_json::{Value, json};
 
 fn generator() -> Codegen {
@@ -25,7 +25,12 @@ fn generator() -> Codegen {
 
 #[test]
 fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
+    assert_eq!(
+        unsafe { pyo3::ffi::Py_IsInitialized() },
+        0,
+        "external-IR output must not initialize Python"
+    );
     let standalone = generator().generate_artifact_with_selection().unwrap();
     let analysis = generator()
         .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
@@ -35,7 +40,12 @@ fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
             SelectionOutputOptions::default().with_analysis(AnalysisOutputOptions::default()),
         )
         .unwrap();
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
+    assert_eq!(
+        unsafe { pyo3::ffi::Py_IsInitialized() },
+        0,
+        "external-IR output must not initialize Python"
+    );
     assert_eq!(
         bundle.selected().generated().artifact.bytes(),
         standalone.generated().artifact.bytes()
@@ -153,11 +163,57 @@ fn precision_and_analysis_bounds_reject_the_entire_bundle() {
 }
 #[test]
 fn short_ir_callables_keep_each_owner_and_inherited_parameter_observations() {
-    let schema = serde_json::from_value(serde_json::json!({"modules":[{"name":"short_calls","is_package":false,"classes":[
-        {"name":"short_calls.A","methods":[{"name":"keep","kind":{"Method":{"method_type":"Instance"}},"params":[{"name":"self","kind":"PositionalOrKeyword"},{"name":"value","kind":"PositionalOrKeyword","annotation":"int","has_default":true}],"return_type":"int"}]},
-        {"name":"short_calls.B","methods":[{"name":"keep","kind":{"Method":{"method_type":"Instance"}},"params":[{"name":"self","kind":"PositionalOrKeyword"},{"name":"value","kind":"PositionalOrKeyword","annotation":"str"},{"name":"extra","kind":"KeywordOnly","annotation":"str"}],"return_type":"str"}]},
-        {"name":"short_calls.Child","base_classes":["short_calls.A"]}
-    ]}]})).unwrap();
+    let schema = serde_json::from_value(serde_json::json!({
+        "modules": [{
+            "name": "short_calls",
+            "is_package": false,
+            "classes": [
+                {
+                    "name": "short_calls.A",
+                    "methods": [{
+                        "name": "keep",
+                        "kind": { "Method": { "method_type": "Instance" } },
+                        "params": [
+                            { "name": "self", "kind": "PositionalOrKeyword" },
+                            {
+                                "name": "value",
+                                "kind": "PositionalOrKeyword",
+                                "annotation": "int",
+                                "has_default": true
+                            }
+                        ],
+                        "return_type": "int"
+                    }]
+                },
+                {
+                    "name": "short_calls.B",
+                    "methods": [{
+                        "name": "keep",
+                        "kind": { "Method": { "method_type": "Instance" } },
+                        "params": [
+                            { "name": "self", "kind": "PositionalOrKeyword" },
+                            {
+                                "name": "value",
+                                "kind": "PositionalOrKeyword",
+                                "annotation": "str"
+                            },
+                            {
+                                "name": "extra",
+                                "kind": "KeywordOnly",
+                                "annotation": "str"
+                            }
+                        ],
+                        "return_type": "str"
+                    }]
+                },
+                {
+                    "name": "short_calls.Child",
+                    "base_classes": ["short_calls.A"]
+                }
+            ]
+        }]
+    }))
+    .unwrap();
     let output = Codegen::default()
         .with_selection(SelectionOptions::new(["short_calls"]))
         .unwrap()

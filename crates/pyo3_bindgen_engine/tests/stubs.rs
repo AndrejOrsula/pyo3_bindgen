@@ -1,15 +1,16 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
-use std::fmt::Write as _;
-
 use jsonschema::Registry;
+use pyo3::ffi;
 use pyo3_bindgen_engine::{
     Codegen, FunctionKindIr, MethodKindIr, ParameterKindIr, SchemaIr, StubFailure, StubLimits,
     StubOptions, StubTargetProfile, produce_stubs,
 };
 use serde_json::Value;
-use std::{fs, path::PathBuf, process::Command};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -58,10 +59,12 @@ fn static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracl
     const TEST: &str =
         "static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracle";
     if std::env::var_os(CHILD).is_some() {
-        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        // SAFETY: Py_IsInitialized is a nullary status query that is valid before Python is initialized.
+        assert_eq!(unsafe { ffi::Py_IsInitialized() }, 0);
         let output = produce_stubs(options("static_safe")).unwrap();
         assert!(output.complete());
-        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        // SAFETY: Py_IsInitialized is a nullary status query that is valid before Python is initialized.
+        assert_eq!(unsafe { ffi::Py_IsInitialized() }, 0);
         let wire: Value = serde_json::from_str(&output.to_json().unwrap()).unwrap();
         assert!(stub_validator().is_valid(&wire), "invalid wire: {wire}");
         return;
@@ -1319,6 +1322,8 @@ fn duplicate_modules_and_ambiguous_aliases_are_reported_without_guessing() {
 
 #[test]
 fn adversarial_alias_accessors_guards_and_diagnostic_budgets_fail_closed() {
+    use std::fmt::Write as _;
+
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_adversarial_lowering").unwrap();
     let root = temp.path();
     fs::write(
@@ -1596,6 +1601,8 @@ fn module_aliases_are_scoped_and_namespace_collisions_are_diagnosed() {
 
 #[test]
 fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
+    use std::fmt::Write as _;
+
     let limits = [
         StubLimits::default().with_max_files(0),
         StubLimits::default().with_max_file_bytes(1),
@@ -1648,6 +1655,8 @@ fn file_byte_node_and_nesting_limits_reject_even_in_partial_mode() {
 
 #[test]
 fn large_stub_with_many_unreferenced_imports_does_not_exhaust_alias_budget() {
+    use std::fmt::Write as _;
+
     let root =
         bounded_consumer::OwnedTempDir::allocate("stub_unreferenced_import_aliases").unwrap();
     let mut source = String::new();

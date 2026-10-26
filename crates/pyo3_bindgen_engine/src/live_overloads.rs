@@ -3,14 +3,12 @@
 //! This module only discovers callable objects. Parsing their signatures belongs to the
 //! live generation caller, which already owns the Python session and source identity.
 
-use crate::runtime_sentinels::is_exact_missing_module;
-use pyo3::{
-    prelude::*,
-    types::{PyAnyMethods, PyList, PyListMethods, PyType},
-};
+use pyo3::prelude::*;
+use pyo3::types::{PyAnyMethods, PyList, PyListMethods, PyType};
 
 const MAX_SIGNATURES_PER_GROUP: usize = 64;
 
+#[must_use = "overload inspection outcome must be handled"]
 pub(crate) enum LiveOverloads<'py> {
     Unavailable,
     Empty,
@@ -102,6 +100,7 @@ fn is_overload_entry(
     declaration.is_callable()
 }
 
+#[must_use = "typing API lookup outcome determines overload inspection"]
 enum ApiLookup<'py> {
     Unavailable,
     Unreadable,
@@ -121,7 +120,13 @@ fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
 
     let extensions = match py.import("typing_extensions") {
         Ok(module) => module,
-        Err(error) if is_exact_missing_module(py, &error, "typing_extensions") => {
+        Err(error)
+            if crate::runtime_sentinels::is_exact_missing_module(
+                py,
+                &error,
+                "typing_extensions",
+            ) =>
+        {
             return ApiLookup::Unavailable;
         }
         Err(_) => return ApiLookup::Unreadable,
@@ -138,11 +143,9 @@ fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::{
-        exceptions::PyModuleNotFoundError,
-        ffi::c_str,
-        types::{PyDict, PyDictMethods, PyModule, PyModuleMethods},
-    };
+    use pyo3::exceptions::PyModuleNotFoundError;
+    use pyo3::ffi::c_str;
+    use pyo3::types::{PyDict, PyDictMethods, PyModule, PyModuleMethods};
 
     fn with_python_runtime(f: impl for<'py> FnOnce(Python<'py>)) {
         #[cfg(not(any(PyPy, GraalPy)))]
@@ -293,19 +296,25 @@ mod tests {
                 "live_overloads_states",
             );
             let function = fixture.getattr("f").expect("function");
-            let empty = py.eval(c_str!("lambda f: []"), None, None).unwrap();
+            let empty = py
+                .eval(c_str!("lambda f: []"), None, None)
+                .expect("empty-overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &empty),
                 LiveOverloads::Empty
             ));
 
-            let non_list = py.eval(c_str!("lambda f: ()"), None, None).unwrap();
+            let non_list = py
+                .eval(c_str!("lambda f: ()"), None, None)
+                .expect("non-list overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &non_list),
                 LiveOverloads::Unreadable
             ));
 
-            let non_callable = py.eval(c_str!("lambda f: [object()]"), None, None).unwrap();
+            let non_callable = py
+                .eval(c_str!("lambda f: [object()]"), None, None)
+                .expect("non-callable overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &non_callable),
                 LiveOverloads::Unreadable
@@ -317,7 +326,7 @@ mod tests {
                     None,
                     None,
                 )
-                .unwrap();
+                .expect("impostor overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &returns_impostor),
                 LiveOverloads::Unreadable
@@ -325,7 +334,7 @@ mod tests {
 
             let non_callable_descriptor = py
                 .eval(c_str!("lambda f: [staticmethod(object())]"), None, None)
-                .unwrap();
+                .expect("non-callable descriptor API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &non_callable_descriptor),
                 LiveOverloads::Unreadable
@@ -333,7 +342,7 @@ mod tests {
 
             let over_cap = py
                 .eval(c_str!("lambda f: [lambda: None] * 65"), None, None)
-                .unwrap();
+                .expect("over-cap overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &over_cap),
                 LiveOverloads::Unreadable
@@ -353,7 +362,7 @@ mod tests {
                     None,
                     None,
                 )
-                .unwrap();
+                .expect("failing overloads API fixture must compile");
             assert!(matches!(
                 inspect_with_api(&function, &api_error),
                 LiveOverloads::Unreadable
@@ -369,7 +378,11 @@ mod tests {
                 .value(py)
                 .setattr("name", "typing_extensions")
                 .expect("set missing module name");
-            assert!(is_exact_missing_module(py, &exact, "typing_extensions"));
+            assert!(crate::runtime_sentinels::is_exact_missing_module(
+                py,
+                &exact,
+                "typing_extensions",
+            ));
 
             let dependency = PyModuleNotFoundError::new_err("nested dependency is absent");
             dependency
@@ -377,7 +390,11 @@ mod tests {
                 .setattr("name", "missing_dependency")
                 .expect("set nested missing module name");
             assert!(
-                !is_exact_missing_module(py, &dependency, "typing_extensions"),
+                !crate::runtime_sentinels::is_exact_missing_module(
+                    py,
+                    &dependency,
+                    "typing_extensions",
+                ),
                 "a missing nested dependency must remain unreadable",
             );
 
@@ -387,7 +404,11 @@ mod tests {
                 .setattr("name", py.None())
                 .expect("set malformed missing module name");
             assert!(
-                !is_exact_missing_module(py, &malformed, "typing_extensions"),
+                !crate::runtime_sentinels::is_exact_missing_module(
+                    py,
+                    &malformed,
+                    "typing_extensions",
+                ),
                 "a non-string module name must remain unreadable",
             );
 
@@ -402,13 +423,21 @@ mod tests {
                 .call0()
                 .expect_err("factory raises a name-raising missing-module error");
             assert!(
-                !is_exact_missing_module(py, &name_raising, "typing_extensions"),
+                !crate::runtime_sentinels::is_exact_missing_module(
+                    py,
+                    &name_raising,
+                    "typing_extensions",
+                ),
                 "a failing module name lookup must remain unreadable",
             );
 
             let runtime = pyo3::exceptions::PyRuntimeError::new_err("broken import hook");
             assert!(
-                !is_exact_missing_module(py, &runtime, "typing_extensions"),
+                !crate::runtime_sentinels::is_exact_missing_module(
+                    py,
+                    &runtime,
+                    "typing_extensions",
+                ),
                 "unexpected import failures must remain unreadable",
             );
         });

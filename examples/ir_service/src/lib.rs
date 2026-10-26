@@ -2,9 +2,11 @@ mod http;
 mod limits;
 mod sandbox;
 mod worker;
+mod worker_sandbox;
 
 pub use worker::{run_sandbox_probe_stdio, run_worker_stdio};
 
+/// Failure to establish the sandbox or serve the local HTTP service.
 #[derive(Debug)]
 pub struct ServeError;
 

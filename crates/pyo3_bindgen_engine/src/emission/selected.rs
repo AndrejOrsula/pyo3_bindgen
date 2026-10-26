@@ -1,16 +1,16 @@
 //! Candidate-local state for the private selected-emission proof.
 
-use crate::{
-    planning::{KnownType, KnownTypeAvailability, LocalType, LocalTypes, Path, SelectedTypePolicy},
-    report::DomainDiagnostic,
-    syntax::{Import, naming::SymbolKind, selected::SelectedMembers},
+use crate::planning::{
+    KnownType, KnownTypeAvailability, LocalType, LocalTypes, Path, SelectedTypePolicy,
 };
+use crate::report::DomainDiagnostic;
+use crate::syntax::Import;
+use crate::syntax::naming::SymbolKind;
+use crate::syntax::selected::SelectedMembers;
 use rustc_hash::FxHashMap as HashMap;
-use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Snapshot an import's original resolution before selecting emitted declarations.
 #[derive(Clone)]

@@ -6,8 +6,9 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use pyo3_bindgen::SchemaIr;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{fs, time::Duration};
+use sha2::Sha256;
+use std::fs;
+use std::time::Duration;
 
 const NESTED: &str = "pyo3_bindgen.nested_classes";
 const SOURCE: &str = "
@@ -84,6 +85,8 @@ fn nested_depth_schema(owner_segments: usize) -> SchemaIr {
 }
 
 fn envelope(schema: &SchemaIr, schema_hash: Option<&str>) -> Vec<u8> {
+    use sha2::Digest as _;
+
     let schema_bytes = serde_json::to_vec(schema).expect("canonical SchemaIr bytes");
     let digest = format!("{:x}", Sha256::digest(&schema_bytes));
     let value = json!({
@@ -114,7 +117,12 @@ fn envelope(schema: &SchemaIr, schema_hash: Option<&str>) -> Vec<u8> {
 }
 
 fn report(directory: &TempDir, path: &str) -> Value {
-    serde_json::from_slice(&fs::read(directory.join(path)).unwrap()).unwrap()
+    let report_path = directory.join(path);
+    let bytes = fs::read(&report_path)
+        .unwrap_or_else(|error| panic!("analysis report {path:?} should be readable: {error}"));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        panic!("analysis report {path:?} should contain valid JSON: {error}")
+    })
 }
 
 #[test]
@@ -150,6 +158,8 @@ fn nested_classes_flag_is_listed_and_keeps_default_cli_surface() {
 
 #[test]
 fn live_capture_replay_selection_aliases_shadows_and_analysis_use_canonical_owner_paths() {
+    use sha2::Digest as _;
+
     let directory = TempDir::create("nested_classes_live_capture");
     fs::write(directory.join("sample.py"), SOURCE).unwrap();
 

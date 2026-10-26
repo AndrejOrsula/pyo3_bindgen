@@ -124,5 +124,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output.stdout,
         output.stderr
     );
-    assert_eq!(output.stdout.trim(), "analysis-consumer-ok");
+    assert_eq!(
+        output.stdout.trim(),
+        "analysis-consumer-ok",
+        "public analysis consumer should reach its completion marker"
+    );
 }

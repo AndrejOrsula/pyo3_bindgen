@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
-use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile, produce_stubs};
+use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile};
 use std::fs;
 
 #[path = "../test_support/bounded_consumer.rs"]
@@ -30,7 +30,7 @@ fn dotted_static_import_acquires_existing_parent_package_stubs() {
     )
     .unwrap();
 
-    let output = produce_stubs(options(&root, "host")).unwrap();
+    let output = pyo3_bindgen_engine::produce_stubs(options(&root, "host")).unwrap();
     assert!(output.complete(), "{:?}", output.diagnostics());
     let paths = output
         .sources()
@@ -92,7 +92,7 @@ fn dotted_import_alias_does_not_rewrite_attribute_segments() {
     )
     .unwrap();
 
-    let output = produce_stubs(options(&root, "host")).unwrap();
+    let output = pyo3_bindgen_engine::produce_stubs(options(&root, "host")).unwrap();
     assert!(output.complete(), "{:?}", output.diagnostics());
     let host = output
         .schema()
@@ -131,7 +131,7 @@ fn missing_parent_initializer_is_allowed_for_namespace_packages() {
     )
     .unwrap();
 
-    let output = produce_stubs(options(&root, "host")).unwrap();
+    let output = pyo3_bindgen_engine::produce_stubs(options(&root, "host")).unwrap();
     assert!(output.complete(), "{:?}", output.diagnostics());
     assert_eq!(
         output
@@ -144,10 +144,11 @@ fn missing_parent_initializer_is_allowed_for_namespace_packages() {
 
     fs::write(root.path().join("host.pyi"), "from ns import missing\n").unwrap();
     assert!(matches!(
-        produce_stubs(options(&root, "host")),
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host")),
         Err(StubFailure::Incomplete(_))
     ));
-    let partial = produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
+    let partial =
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
     assert!(partial.diagnostics().iter().any(|diagnostic| {
         diagnostic.code() == "unresolved_import" && diagnostic.path() == Some("host.pyi")
     }));
@@ -165,10 +166,11 @@ fn unresolved_named_import_is_diagnosed_alongside_namespace_submodules() {
     .unwrap();
 
     assert!(matches!(
-        produce_stubs(options(&root, "host")),
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host")),
         Err(StubFailure::Incomplete(_))
     ));
-    let partial = produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
+    let partial =
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
     assert!(partial.diagnostics().iter().any(|diagnostic| {
         diagnostic.code() == "unresolved_import" && diagnostic.path() == Some("host.pyi")
     }));
@@ -187,7 +189,7 @@ fn relative_import_resolves_from_a_namespace_package() {
     fs::write(root.path().join("ns/host.pyi"), "from . import sub\n").unwrap();
     fs::write(root.path().join("ns/sub.pyi"), "class Item: ...\n").unwrap();
 
-    let output = produce_stubs(options(&root, "ns.host")).unwrap();
+    let output = pyo3_bindgen_engine::produce_stubs(options(&root, "ns.host")).unwrap();
     assert!(output.complete(), "{:?}", output.diagnostics());
     assert_eq!(
         output
@@ -216,7 +218,7 @@ fn symlinked_parent_initializer_is_an_error() {
     fs::write(root.path().join("host.pyi"), "import pkg.sub\n").unwrap();
 
     assert!(matches!(
-        produce_stubs(options(&root, "host")),
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host")),
         Err(StubFailure::Symlink(path)) if path == "pkg/__init__.pyi"
     ));
 }
@@ -234,7 +236,7 @@ fn duplicate_parent_initializers_are_ambiguous() {
 
     let options = options(&first, "host").with_source_root(second.path());
     assert!(matches!(
-        produce_stubs(options),
+        pyo3_bindgen_engine::produce_stubs(options),
         Err(StubFailure::DuplicateModule(module)) if module == "pkg"
     ));
 }

@@ -1,7 +1,8 @@
 //! Independent terminal contracts for private semantic qualification.
 
 use super::ReferencedTypes;
-use crate::{Codegen, Config, GenerationOptions, emission::EmittedBindings};
+use crate::emission::EmittedBindings;
+use crate::{Codegen, Config, GenerationOptions};
 
 pub(super) fn assert_manifest_artifact(emitted: &EmittedBindings) {
     use sha2::{Digest, Sha256};
@@ -93,7 +94,12 @@ fn selection_alone_uses_distinct_canonical_identity() {
             ReferencedTypes::Dynamic,
             builders,
         );
-        let id = first.generated.report.operation_id.as_deref().unwrap();
+        let id = first
+            .generated
+            .report
+            .operation_id
+            .as_deref()
+            .expect("selected generation assigns an operation identity");
         assert!(id.starts_with("op:"), "selection identity: {id}");
         assert_ne!(
             first.generated.report.operation_id,
@@ -158,7 +164,8 @@ fn ir(schema: crate::SchemaIr, cfg: Config, roots: &[&str], builders: bool) -> E
 
 #[test]
 fn selected_semantic_terminal_enforces_the_inclusive_model_boundary() {
-    use crate::{GenerationBudget, PyBindgenError, ResourceKind, ResourcePhase};
+    use crate::resource::{ResourceKind, ResourcePhase};
+    use crate::{GenerationBudget, PyBindgenError};
     let schema: crate::SchemaIr = serde_json::from_value(serde_json::json!({"modules":[{
         "name":"semantic_budget", "is_package":false,
         "functions":[{"name":"semantic_budget.answer", "kind":"Function", "return_type":"int"}]
@@ -310,7 +317,8 @@ fn manifest_records_allocated_builder_collisions_without_class_false_positives()
 #[test]
 fn selected_builder_collisions_compile_and_run_in_both_editions() {
     use crate::bounded_consumer::{self, OwnedTempDir};
-    use std::{fs, process::Command};
+    use std::fs;
+    use std::process::Command;
 
     let cfg = Config {
         generate_properties: false,
@@ -713,7 +721,8 @@ fn manifest_live_flags_keep_value_semantics_and_unknown_ir_facts() {
 #[test]
 fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior() {
     use crate::bounded_consumer;
-    use std::{fs, process::Command};
+    use std::fs;
+    use std::process::Command;
 
     const CHILD: &str = "PYO3_BINDGEN_SEMANTIC_IR_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -735,6 +744,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
         );
         return;
     }
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
     let roots = [
         "pkg.b.D.foo",
@@ -772,6 +782,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
             .unwrap()
             .generate_selected_fixture()
             .unwrap();
+            // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
             assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
             assert_eq!(emitted.validation_lowering_passes, 1);
             assert_eq!(emitted.canonical_renders, 1);
@@ -811,5 +822,6 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
             }
         }
     }
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
 }

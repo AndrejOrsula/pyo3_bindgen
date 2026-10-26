@@ -11,20 +11,23 @@ use pyo3::prelude::*;
 
 macro_rules! check_forwarders {
     ($api:ident, $py:ident) => {{
-        use $api::{builder_child as child, builder_left as left};
+        use $api::builder_child as child;
         #[allow(unused_imports)]
-        use $api::{
-            builder_child::{CollisionMethods as _, DiamondMethods as _, OverrideMethods as _},
-            builder_left::LeftMethods as _,
-            builder_right::RightMethods as _,
+        use $api::builder_child::{
+            CollisionMethods as _, DiamondMethods as _, OverrideMethods as _,
         };
+        use $api::builder_left as left;
+        #[allow(unused_imports)]
+        use $api::builder_left::LeftMethods as _;
+        #[allow(unused_imports)]
+        use $api::builder_right::RightMethods as _;
         let py = $py;
         let instance =
             child::Diamond::from_py_any(py.import("builder_child")?.getattr("Diamond")?.call0()?)?;
         let token = left::Token::new_builder(py)?.call()?;
         let builder = instance.select_builder1(py, &token)?;
-        drop(instance);
-        drop(token);
+        std::mem::drop(instance);
+        std::mem::drop(token);
         let result: left::Token = builder.call()?;
         assert_eq!(
             result

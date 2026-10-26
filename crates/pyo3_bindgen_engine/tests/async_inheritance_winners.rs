@@ -1,7 +1,9 @@
 use pyo3_bindgen_engine::{Codegen, ExternalIrMetadata, GenerationOptions, SchemaIr};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -143,7 +145,7 @@ fn main() -> PyResult<()> {
         let a_code = std::ffi::CString::new(r#"
 class Base:
     async def f(self) -> int: return 41
-"#).unwrap();
+"#).expect("Python fixture source must not contain NUL");
         let a = pyo3::types::PyModule::from_code(
             py, a_code.as_c_str(), pyo3::ffi::c_str!("a.py"), pyo3::ffi::c_str!("a"),
         )?;
@@ -151,12 +153,12 @@ class Base:
         let b_code = std::ffi::CString::new(r#"
 class Other:
     async def f(self) -> str: return "wrong C3 winner"
-"#).unwrap();
+"#).expect("Python fixture source must not contain NUL");
         let b = pyo3::types::PyModule::from_code(
             py, b_code.as_c_str(), pyo3::ffi::c_str!("b.py"), pyo3::ffi::c_str!("b"),
         )?;
         modules.set_item("b", &b)?;
-        let c_code = std::ffi::CString::new("from a import Base\nfrom b import Other\nclass Mid(Base, Other): pass\n").unwrap();
+        let c_code = std::ffi::CString::new("from a import Base\nfrom b import Other\nclass Mid(Base, Other): pass\n").expect("C3 inheritance fixture source must not contain NUL");
         let c = pyo3::types::PyModule::from_code(
             py, c_code.as_c_str(), pyo3::ffi::c_str!("c.py"), pyo3::ffi::c_str!("c"),
         )?;
@@ -164,12 +166,12 @@ class Other:
         let d_code = std::ffi::CString::new(r#"from a import Base
 class SyncMid(Base):
     def f(self): return "sync shadow"
-"#).unwrap();
+"#).expect("Python fixture source must not contain NUL");
         let d = pyo3::types::PyModule::from_code(
             py, d_code.as_c_str(), pyo3::ffi::c_str!("d.py"), pyo3::ffi::c_str!("d"),
         )?;
         modules.set_item("d", &d)?;
-        let e_code = std::ffi::CString::new("from d import SyncMid\nclass SyncDerived(SyncMid): pass\ndef noop(): pass\n").unwrap();
+        let e_code = std::ffi::CString::new("from d import SyncMid\nclass SyncDerived(SyncMid): pass\ndef noop(): pass\n").expect("sync-derived fixture source must not contain NUL");
         let e = pyo3::types::PyModule::from_code(
             py, e_code.as_c_str(), pyo3::ffi::c_str!("e.py"), pyo3::ffi::c_str!("e"),
         )?;
@@ -190,15 +192,18 @@ fn cross_module_c3_and_sync_override_select_the_inherited_async_winner() {
     let artifact = artifact();
     let source = artifact.contents();
     let helpers = helpers_by_impl(source);
-    let mut consumer =
-        bounded_consumer::OwnedTempDir::allocate("async_inheritance_winners").unwrap();
-    fs::create_dir(consumer.path().join("src")).unwrap();
-    fs::write(consumer.path().join("src/bindings.rs"), artifact.bytes()).unwrap();
-    fs::write(consumer.path().join("src/main.rs"), CONSUMER).unwrap();
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("async_inheritance_winners")
+        .expect("temporary async inheritance consumer directory should be created");
+    fs::create_dir(consumer.path().join("src"))
+        .expect("temporary consumer source directory should be created");
+    fs::write(consumer.path().join("src/bindings.rs"), artifact.bytes())
+        .expect("generated bindings should be written to the consumer");
+    fs::write(consumer.path().join("src/main.rs"), CONSUMER)
+        .expect("async inheritance consumer source should be written");
     fs::write(consumer.path().join("Cargo.toml"), format!(
         "[package]\nname=\"async_inheritance_winners_consumer\"\nversion=\"0.0.0\"\nedition=\"2024\"\nrust-version=\"1.85\"\npublish=false\n[workspace]\n[dependencies]\npyo3={{version=\"={}\",default-features=false,features=[\"auto-initialize\",\"macros\"]}}\n",
         env!("PYO3_BINDGEN_PYO3_VERSION")
-    )).unwrap();
+    )).expect("temporary consumer manifest should be written");
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["run", "--offline", "--quiet"])

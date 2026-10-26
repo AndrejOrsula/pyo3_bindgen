@@ -3,17 +3,15 @@
 //! companion modules, and async task support paths.
 
 use super::{EmittedImport, GenerationState, Module, class_rust_ident, enum_rust_ident};
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::GeneratedCounts,
-    syntax::{
-        Class, FunctionImplementation, Ident, ImportMode, Path,
-        naming::{NameAllocator, SymbolKind, rust_ident},
-    },
-};
+use crate::annotation::AnnotationFacts;
+use crate::planning::PathQualification;
+use crate::report::GeneratedCounts;
+use crate::syntax::naming::{self, NameAllocator, SymbolKind};
+use crate::syntax::{Class, FunctionImplementation, Ident, ImportMode, ImportModeView, Path};
+use crate::{Config, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+#[must_use]
 fn embedded_source_code_fn(
     source_code: Option<&str>,
     module_name: &str,
@@ -109,6 +107,7 @@ impl NestedRustModule {
         }
     }
 
+    #[must_use]
     fn tokens(self, name: &str) -> proc_macro2::TokenStream {
         let ident = syn::parse_str::<syn::Ident>(name)
             .expect("nested companion namespace segments are allocated Rust identifiers");
@@ -120,6 +119,7 @@ impl NestedRustModule {
         }
     }
 
+    #[must_use]
     fn tokens_body(self) -> proc_macro2::TokenStream {
         let mut body = self.items.into_iter().collect::<proc_macro2::TokenStream>();
         for (child_name, child) in self.children {
@@ -136,6 +136,7 @@ impl NestedRustModule {
     }
 }
 
+#[must_use]
 fn async_task_type_path(
     support_ident: &syn::Ident,
     nested_module_depth: usize,
@@ -160,8 +161,9 @@ impl Module {
         import_mode: &ImportMode,
         state: &mut GenerationState<'_>,
     ) -> Result<proc_macro2::TokenStream> {
-        let rust_module_path = crate::syntax::naming::rust_path(&self.name, SymbolKind::Module)
-            .ok_or_else(|| {
+        let import_mode_view = ImportModeView::from(import_mode);
+        let rust_module_path =
+            naming::rust_path(&self.name, SymbolKind::Module).ok_or_else(|| {
                 crate::PyBindgenError::CodegenError(format!(
                     "module '{}' cannot be represented as a Rust path",
                     self.name
@@ -415,7 +417,7 @@ impl Module {
         if cfg.generate_classes {
             let empty_inherited_members = crate::syntax::class::InheritedMemberPlan::default();
             for class in &self.classes {
-                let inherited_members = if class.uses_dedup_model(import_mode) {
+                let inherited_members = if class.uses_dedup_model(&import_mode_view) {
                     state.inherited_members.get(&class.name).ok_or_else(|| {
                         crate::PyBindgenError::CodegenError(format!(
                             "inherited-member planning invariant violated: no plan for deduplicated class '{}'",
@@ -430,11 +432,11 @@ impl Module {
                     &local_types,
                     enum_types,
                     state.diagnostics,
-                    import_mode,
+                    &import_mode_view,
                     all_classes,
                     inherited_members,
                     &mut signatures,
-                    builder_types.clone(),
+                    builder_types.as_deref(),
                     state.builder_names.as_ref(),
                     state.selected.map(|selected| &selected.members),
                     state.selected.map(|_| &mut builder_decisions),
@@ -538,22 +540,27 @@ impl Module {
         if cfg.generate_functions {
             for function in &self.functions {
                 let generated = if let Some(selected) = state.selected {
-                    selected.members.function(
-                        function,
-                        None,
-                        cfg,
-                        &mut scoped_function_names,
-                        &local_types,
-                        state.diagnostics,
-                        import_mode,
-                        state.call_builders,
-                        state.explicit_none,
-                        state.annotations,
-                        state.async_callable_handle(
-                            &function.name.to_py(),
-                            crate::annotation::AsyncRole::Callable,
-                        ),
-                    )?
+                    let async_return_handle = state.async_callable_handle(
+                        &function.name.to_py(),
+                        crate::annotation::AsyncRole::Callable,
+                    );
+                    selected
+                        .members
+                        .function(super::super::selected::SelectedFunctionContext {
+                            function,
+                            bound_owner: None,
+                            cfg,
+                            name_allocator: &mut scoped_function_names,
+                            local_types: &local_types,
+                            diagnostics: state.diagnostics,
+                            import_mode: &import_mode_view,
+                            policy: super::super::selected::SelectedFunctionPolicy {
+                                call_builders: state.call_builders,
+                                explicit_none: state.explicit_none,
+                                annotations: state.annotations,
+                                async_return_handle,
+                            },
+                        })?
                 } else {
                     let observations = state.annotations.and_then(|facts| {
                         facts.get_selected_callable(
@@ -566,7 +573,7 @@ impl Module {
                         &mut scoped_function_names,
                         &local_types,
                         state.diagnostics,
-                        import_mode,
+                        &import_mode_view,
                         crate::syntax::function::FunctionGenerationPolicy {
                             call_builders: state.call_builders,
                             explicit_none: state.explicit_none,
@@ -594,12 +601,13 @@ impl Module {
                 }
             }
             if let Some(facts) = state.annotations {
-                for group in facts.overload_emission_groups().iter().filter(|group| {
+                let module_overload_groups = facts.overload_emission_groups().iter().filter(|group| {
                     matches!(
                         &group.owner,
                         crate::overload::CallableOwner::Module(owner) if owner == &self.name.to_py()
                     )
-                }) {
+                });
+                for group in module_overload_groups {
                     if state.selected.is_some_and(|selected| {
                         !selected.members.retains(&Path::from_py(&group.path))
                     }) {
@@ -616,7 +624,7 @@ impl Module {
                             &mut scoped_function_names,
                             &local_types,
                             state.diagnostics,
-                            import_mode,
+                            &import_mode_view,
                             crate::syntax::function::FunctionGenerationPolicy {
                                 call_builders: state.call_builders,
                                 explicit_none: state.explicit_none,
@@ -657,7 +665,7 @@ impl Module {
                         &mut scoped_function_names,
                         &local_types,
                         crate::syntax::selected::SelectedPropertyPolicy {
-                            import_mode,
+                            import_mode: &import_mode_view,
                             explicit_none: state.explicit_none,
                             annotations: state.annotations,
                             async_adapters: state.async_adapters,
@@ -680,7 +688,7 @@ impl Module {
                         cfg,
                         &mut scoped_function_names,
                         &local_types,
-                        import_mode,
+                        &import_mode_view,
                         property_annotations,
                     )?
                 };
@@ -759,7 +767,17 @@ impl Module {
                     body,
                     setters,
                     ..
-                } = shape.emit(signature, &builder, &entry, None, state.selected.is_some())?;
+                } = shape.emit(
+                    signature,
+                    &builder,
+                    &entry,
+                    None,
+                    if state.selected.is_some() {
+                        crate::syntax::call_builder::BuilderObservation::RecordManifestObservations
+                    } else {
+                        crate::syntax::call_builder::BuilderObservation::CodeOnly
+                    },
+                )?;
                 if state.selected.is_some() {
                     builder_decisions.push(
                         crate::syntax::common::function_definition::BuilderDecision {
@@ -884,7 +902,9 @@ impl Module {
 
         // Finalize the module with its content
         let name = self.name.name();
-        let module_ident: syn::Ident = if let Some(ident) = rust_ident(name, SymbolKind::Module) {
+        let module_ident: syn::Ident = if let Some(ident) =
+            naming::rust_ident(name, SymbolKind::Module)
+        {
             if TryInto::<syn::Ident>::try_into(name).is_err() {
                 crate::report::warn(
                     state.diagnostics,
@@ -977,7 +997,7 @@ impl Module {
                         let Some(class) = class else { continue };
                         let allocator = class_name_allocators
                             .entry(class_path.clone())
-                            .or_insert_with(|| class.member_name_allocator(cfg, import_mode));
+                            .or_insert_with(|| class.member_name_allocator(cfg, &import_mode_view));
                         let helper_ident = allocator.allocate(&format!("{raw_base}_task"));
                         let owner_ident = class_rust_ident(class).ok_or_else(|| {
                             crate::PyBindgenError::CodegenError(format!(
@@ -1247,7 +1267,7 @@ impl Module {
                 };
                 for derived in &helper_classes {
                     if derived.name == source_class
-                        || !derived.uses_dedup_model(import_mode)
+                        || !derived.uses_dedup_model(&import_mode_view)
                         || !derived.base_classes.contains(&source_class)
                         || state
                             .inherited_members
@@ -1270,7 +1290,7 @@ impl Module {
                     }
                     let allocator = class_name_allocators
                         .entry(derived.name.clone())
-                        .or_insert_with(|| derived.member_name_allocator(cfg, import_mode));
+                        .or_insert_with(|| derived.member_name_allocator(cfg, &import_mode_view));
                     let inherited_helper_ident = allocator.allocate(&format!("{raw_base}_task"));
                     let Some((_, derived_emitted_rust_path, _)) = Self::resolve_emitted_rust_path(
                         top_level_modules,
@@ -1297,8 +1317,8 @@ impl Module {
                         .parent()
                         .unwrap_or_default()
                         .to_rs();
-                    let derived_rust_path =
-                        rust_module_path.relative_to(&derived_emitted_rust_path, false);
+                    let derived_rust_path = rust_module_path
+                        .relative_to(&derived_emitted_rust_path, PathQualification::Minimal);
                     let inherited_impl_type: syn::Path = (&derived_rust_path).try_into()?;
                     let inherited_creation = quote::quote! {
                         #base_trait_path::#raw_ident(self, py, #(#args),*)

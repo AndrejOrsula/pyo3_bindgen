@@ -236,19 +236,18 @@ fn top_level_comma_in_subscript(text: &str) -> bool {
 }
 
 fn resolved_qualifier(head: &str, imports: &BTreeMap<String, String>) -> bool {
-    let Some((target, suffix)) = imports
+    let longest_matching_import = imports
         .iter()
         .filter_map(|(alias, target)| {
             let suffix = head.strip_prefix(alias)?;
             (suffix.is_empty() || suffix.starts_with('.')).then_some((alias, target, suffix))
         })
-        .max_by_key(|(alias, _, _)| alias.len())
-        .map(|(_, target, suffix)| (target.as_str(), suffix))
-    else {
+        .max_by_key(|(alias, _, _)| alias.len());
+    let Some((_, target, suffix)) = longest_matching_import else {
         return false;
     };
     matches!(
-        (target, suffix),
+        (target.as_str(), suffix),
         (
             "Final"
                 | "typing.Final"

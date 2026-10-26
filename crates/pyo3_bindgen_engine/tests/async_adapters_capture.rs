@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
+use pyo3_bindgen_engine::capture::{
+    CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
+};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationBudget, GenerationOptions,
-    capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions},
 };
 use serde_json::{Value, json};
 
@@ -27,11 +29,7 @@ class Box:
 "
 }
 
-fn capture(
-    source: &str,
-    async_adapters: bool,
-    allow_partial: bool,
-) -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture(source: &str, async_adapters: bool, allow_partial: bool) -> CaptureOutput {
     Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_async_adapters(async_adapters))
         .with_capture(CaptureOptions::default().with_allow_partial(allow_partial))
@@ -66,7 +64,10 @@ fn live_capture_emits_schema_bound_awaited_returns_and_replays_helpers() {
     let capture_extension = &envelope["extensions"]["pyo3_bindgen.capture"];
     let async_extension = &envelope["extensions"]["pyo3_bindgen.async"];
     async_validator().validate(async_extension).unwrap();
-    assert_eq!(async_extension["schema"], capture_extension["schema"]);
+    assert_eq!(
+        async_extension["schema"], capture_extension["schema"],
+        "async metadata must bind to the captured schema"
+    );
     assert_eq!(
         async_extension["callables"],
         json!([
@@ -92,8 +93,14 @@ fn live_capture_emits_schema_bound_awaited_returns_and_replays_helpers() {
     );
 
     let module = &captured.schema().modules[0];
-    assert_eq!(module.functions[0].return_type, "typing.Any");
-    assert_eq!(module.classes[0].properties[0].py_type, "typing.Any");
+    assert_eq!(
+        module.functions[0].return_type, "typing.Any",
+        "capture must preserve the unawaited callable return type"
+    );
+    assert_eq!(
+        module.classes[0].properties[0].py_type, "typing.Any",
+        "capture must preserve the unawaited property type"
+    );
     let extension_json = serde_json::to_vec(&envelope["extensions"]).unwrap();
     let metadata =
         ExternalIrMetadata::from_extensions_json(captured.schema(), &extension_json).unwrap();
@@ -106,9 +113,18 @@ fn live_capture_emits_schema_bound_awaited_returns_and_replays_helpers() {
         .generate()
         .unwrap()
         .to_string();
-    assert!(replay.contains("no_result_task"));
-    assert!(replay.contains("explicit_none_task"));
-    assert!(replay.contains("value_task"));
+    assert!(
+        replay.contains("no_result_task"),
+        "replay must emit no-result adapter"
+    );
+    assert!(
+        replay.contains("explicit_none_task"),
+        "replay must emit explicit-None adapter"
+    );
+    assert!(
+        replay.contains("value_task"),
+        "replay must emit async getter adapter"
+    );
 }
 
 #[test]
@@ -128,9 +144,16 @@ fn disabled_capture_keeps_baseline_bytes_and_reset_discards_async_extension() {
         enabled_then_reset.artifact().bytes(),
         baseline.artifact().bytes()
     );
-    assert_eq!(enabled_then_reset.raw_sha256(), baseline.raw_sha256());
+    assert_eq!(
+        enabled_then_reset.raw_sha256(),
+        baseline.raw_sha256(),
+        "reset capture must restore the baseline raw digest"
+    );
     let envelope: Value = serde_json::from_slice(enabled_then_reset.artifact().bytes()).unwrap();
-    assert!(envelope["extensions"].get("pyo3_bindgen.async").is_none());
+    assert!(
+        envelope["extensions"].get("pyo3_bindgen.async").is_none(),
+        "reset capture must remove the async metadata extension"
+    );
 }
 
 #[test]
@@ -152,7 +175,11 @@ opaque.__annotations__ = {"return": object()}
         .unwrap()
         .capture()
         .unwrap_err();
-    assert_eq!(strict.kind(), CaptureFailureKind::Incomplete);
+    assert_eq!(
+        strict.kind(),
+        CaptureFailureKind::Incomplete,
+        "strict capture must reject the unrepresentable awaited annotation"
+    );
     assert!(strict.assessment().unwrap().losses().iter().any(|loss| {
         loss.symbol() == "capture_async_opaque.opaque"
             && loss.reason() == CaptureLossReason::AnnotationUnavailable
@@ -170,13 +197,27 @@ opaque.__annotations__ = {"return": object()}
     let records = envelope["extensions"]["pyo3_bindgen.async"]["callables"]
         .as_array()
         .unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["path"], "capture_async_opaque.no_result");
-    assert_eq!(records[0]["awaited_return"], Value::Null);
-    assert!(partial.manifest().assessment().losses().iter().any(|loss| {
-        loss.symbol() == "capture_async_opaque.opaque"
-            && loss.reason() == CaptureLossReason::AnnotationUnavailable
-    }));
+    assert_eq!(
+        records.len(),
+        1,
+        "only the representable callable is recorded"
+    );
+    assert_eq!(
+        records[0]["path"], "capture_async_opaque.no_result",
+        "partial capture must retain the representable callable"
+    );
+    assert_eq!(
+        records[0]["awaited_return"],
+        Value::Null,
+        "missing awaited annotation must remain explicit null metadata"
+    );
+    assert!(
+        partial.manifest().assessment().losses().iter().any(|loss| {
+            loss.symbol() == "capture_async_opaque.opaque"
+                && loss.reason() == CaptureLossReason::AnnotationUnavailable
+        }),
+        "partial capture must report the opaque awaited annotation as a loss"
+    );
 }
 
 #[test]
@@ -193,7 +234,11 @@ fn async_capture_obeys_model_and_envelope_byte_budgets() {
         .unwrap()
         .capture()
         .unwrap_err();
-    assert_eq!(model_limited.code(), "resource_limit_exceeded");
+    assert_eq!(
+        model_limited.code(),
+        "resource_limit_exceeded",
+        "async capture must enforce the model-node budget"
+    );
 
     let complete = capture(safe_source(), true, true);
     let byte_limited = Codegen::new(config())
@@ -208,5 +253,9 @@ fn async_capture_obeys_model_and_envelope_byte_budgets() {
         .unwrap()
         .capture()
         .unwrap_err();
-    assert_eq!(byte_limited.code(), "capture_byte_limit_exceeded");
+    assert_eq!(
+        byte_limited.code(),
+        "capture_byte_limit_exceeded",
+        "async capture must enforce the envelope byte budget"
+    );
 }

@@ -5,15 +5,17 @@
 //! hierarchy validation pass reuse a member lowered for the same Rust namespace.
 
 use super::{
-    Function, FunctionImplementation, FunctionType, ImportMode, LocalTypes, Path, Property,
+    Function, FunctionImplementation, FunctionType, ImportModeView, LocalTypes, Path, Property,
     PropertyOwner,
 };
-use crate::{Config, Result, report::DomainDiagnostic};
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
-    rc::Rc,
-};
+use crate::annotation::{AnnotationFacts, AsyncRole, PropertyAccessor, RetainedAnnotationScope};
+use crate::emission::selected::SelectionAccounting;
+use crate::report::DomainDiagnostic;
+use crate::syntax::function::MethodType;
+use crate::{Config, Result};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// A live lookup can dispatch through a descendant while its annotations belong to an
 /// ancestor. These acquired facts never replace the function's runtime dispatch path.
@@ -43,7 +45,7 @@ impl CacheKey {
     fn new(
         member: &Path,
         local_types: &LocalTypes,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         builders: bool,
         source_member: &Path,
         dispatch: Option<FunctionType>,
@@ -94,15 +96,34 @@ pub(crate) struct SelectedMembers {
     scopes: BTreeMap<Path, MemberScope>,
     functions: RefCell<HashMap<CacheKey, CachedFunction>>,
     properties: RefCell<HashMap<CacheKey, FunctionImplementation>>,
-    accounting: Option<Rc<crate::emission::selected::SelectionAccounting>>,
+    accounting: Option<Rc<SelectionAccounting>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct SelectedPropertyPolicy<'a> {
-    pub(crate) import_mode: &'a ImportMode,
+    pub(crate) import_mode: &'a ImportModeView<'a>,
     pub(crate) explicit_none: bool,
-    pub(crate) annotations: Option<&'a crate::annotation::AnnotationFacts>,
+    pub(crate) annotations: Option<&'a AnnotationFacts>,
     pub(crate) async_adapters: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedFunctionPolicy<'a> {
+    pub(crate) call_builders: bool,
+    pub(crate) explicit_none: bool,
+    pub(crate) annotations: Option<&'a AnnotationFacts>,
+    pub(crate) async_return_handle: bool,
+}
+
+pub(crate) struct SelectedFunctionContext<'a, 'mode> {
+    pub(crate) function: &'a Function,
+    pub(crate) bound_owner: Option<&'a Path>,
+    pub(crate) cfg: &'a Config,
+    pub(crate) name_allocator: &'a mut super::naming::NameAllocator,
+    pub(crate) local_types: &'a LocalTypes,
+    pub(crate) diagnostics: &'a mut Vec<DomainDiagnostic>,
+    pub(crate) import_mode: &'a ImportModeView<'mode>,
+    pub(crate) policy: SelectedFunctionPolicy<'a>,
 }
 
 impl SelectedMembers {
@@ -116,10 +137,7 @@ impl SelectedMembers {
         }
     }
 
-    pub(crate) fn with_accounting(
-        mut self,
-        accounting: Rc<crate::emission::selected::SelectionAccounting>,
-    ) -> Self {
+    pub(crate) fn with_accounting(mut self, accounting: Rc<SelectionAccounting>) -> Self {
         self.accounting = Some(accounting);
         self
     }
@@ -149,7 +167,7 @@ impl SelectedMembers {
         function: &Function,
         name_allocator: &mut super::naming::NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
     ) {
         // Name allocation is deliberately replayed even when the lowered result is
         // cached or the member is omitted.  The allocator's full reservation state
@@ -162,10 +180,7 @@ impl SelectedMembers {
     fn empty_function(function: &Function) -> FunctionImplementation {
         match function.typ {
             FunctionType::Method {
-                typ:
-                    super::MethodType::InstanceMethod
-                    | super::MethodType::Callable
-                    | super::MethodType::Unknown,
+                typ: MethodType::InstanceMethod | MethodType::Callable | MethodType::Unknown,
                 ..
             } => FunctionImplementation::empty_method(),
             FunctionType::Function | FunctionType::Closure | FunctionType::Method { .. } => {
@@ -175,21 +190,26 @@ impl SelectedMembers {
     }
 
     /// Generate or replay one selected function.
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn function(
         &self,
-        function: &Function,
-        bound_owner: Option<&Path>,
-        cfg: &Config,
-        name_allocator: &mut super::naming::NameAllocator,
-        local_types: &LocalTypes,
-        diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
-        call_builders: bool,
-        explicit_none: bool,
-        annotations: Option<&crate::annotation::AnnotationFacts>,
-        async_return_handle: bool,
+        context: SelectedFunctionContext<'_, '_>,
     ) -> Result<FunctionImplementation> {
+        let SelectedFunctionContext {
+            function,
+            bound_owner,
+            cfg,
+            name_allocator,
+            local_types,
+            diagnostics,
+            import_mode,
+            policy,
+        } = context;
+        let SelectedFunctionPolicy {
+            call_builders,
+            explicit_none,
+            annotations,
+            async_return_handle,
+        } = policy;
         self.charge(1)?;
         let member = match (bound_owner, &function.typ) {
             (Some(owner), _) => owner.concat(&Path::from(function.name.name().clone())),
@@ -207,7 +227,7 @@ impl SelectedMembers {
         let signature_scope =
             annotations.and_then(|facts| facts.callable_annotation_scope(&function.name.to_py()));
         let annotation_scope = signature_scope
-            .map(crate::annotation::RetainedAnnotationScope::module_or_builtins)
+            .map(RetainedAnnotationScope::module_or_builtins)
             .or_else(|| scope.map(|scope| scope.annotation_scope.clone()));
         let declaration_owner = annotations.and_then(|facts| {
             facts
@@ -282,7 +302,7 @@ impl SelectedMembers {
                     && !matches!(
                         &function.typ,
                         FunctionType::Method {
-                            typ: crate::syntax::function::MethodType::Constructor,
+                            typ: MethodType::Constructor,
                             ..
                         }
                     ),
@@ -331,32 +351,20 @@ impl SelectedMembers {
         let scope = self.scopes.get(&member);
         let getter_owner = annotations.and_then(|facts| {
             facts
-                .property_annotation_owner(
-                    &member.to_py(),
-                    crate::annotation::PropertyAccessor::Getter,
-                )
+                .property_annotation_owner(&member.to_py(), PropertyAccessor::Getter)
                 .and_then(|owner| facts.verified_nested_annotation_owner(owner))
         });
         let setter_owner = annotations.and_then(|facts| {
             facts
-                .property_annotation_owner(
-                    &member.to_py(),
-                    crate::annotation::PropertyAccessor::Setter,
-                )
+                .property_annotation_owner(&member.to_py(), PropertyAccessor::Setter)
                 .and_then(|owner| facts.verified_nested_annotation_owner(owner))
         });
         let has_accessor_scope = annotations.is_some_and(|facts| {
             facts
-                .property_annotation_scope(
-                    &member.to_py(),
-                    crate::annotation::PropertyAccessor::Getter,
-                )
+                .property_annotation_scope(&member.to_py(), PropertyAccessor::Getter)
                 .is_some()
                 || facts
-                    .property_annotation_scope(
-                        &member.to_py(),
-                        crate::annotation::PropertyAccessor::Setter,
-                    )
+                    .property_annotation_scope(&member.to_py(), PropertyAccessor::Setter)
                     .is_some()
         });
         let scoped_types = scope
@@ -378,12 +386,9 @@ impl SelectedMembers {
         key.declaration_owner = getter_owner;
         key.setter_annotation_scope = annotations
             .and_then(|facts| {
-                facts.property_annotation_scope(
-                    &member.to_py(),
-                    crate::annotation::PropertyAccessor::Setter,
-                )
+                facts.property_annotation_scope(&member.to_py(), PropertyAccessor::Setter)
             })
-            .map(crate::annotation::RetainedAnnotationScope::module_or_builtins);
+            .map(RetainedAnnotationScope::module_or_builtins);
         key.setter_declaration_owner = setter_owner;
 
         if let Some(cached) = self.properties.borrow().get(&key).cloned() {
@@ -410,7 +415,7 @@ impl SelectedMembers {
             async_adapters
                 && annotations.is_some_and(|facts| {
                     facts
-                        .get_async_callable(&member.to_py(), crate::annotation::AsyncRole::Getter)
+                        .get_async_callable(&member.to_py(), AsyncRole::Getter)
                         .is_some()
                 }),
         );
@@ -431,10 +436,9 @@ impl SelectedMembers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        planning::Type,
-        syntax::{MethodType, naming::NameAllocator},
-    };
+    use crate::planning::Type;
+    use crate::syntax::naming::NameAllocator;
+    use crate::syntax::{ImportMode, MethodType};
 
     fn local_types() -> LocalTypes {
         LocalTypes::default().in_module(Path::from_py("selected_test"))
@@ -464,19 +468,23 @@ mod tests {
         );
         let selected = SelectedMembers::new(BTreeSet::from([member.clone()]));
         let implementation = selected
-            .function(
-                &function,
-                Some(&bound),
-                &Config::default(),
-                &mut NameAllocator::default(),
-                &local_types(),
-                &mut Vec::new(),
-                &ImportMode::Static(rustc_hash::FxHashSet::default()),
-                false,
-                false,
-                None,
-                false,
-            )
+            .function(SelectedFunctionContext {
+                function: &function,
+                bound_owner: Some(&bound),
+                cfg: &Config::default(),
+                name_allocator: &mut NameAllocator::default(),
+                local_types: &local_types(),
+                diagnostics: &mut Vec::new(),
+                import_mode: &ImportModeView::from(&ImportMode::Static(
+                    rustc_hash::FxHashSet::default(),
+                )),
+                policy: SelectedFunctionPolicy {
+                    call_builders: false,
+                    explicit_none: false,
+                    annotations: None,
+                    async_return_handle: false,
+                },
+            })
             .unwrap();
         let FunctionImplementation::Method(method) = implementation else {
             panic!("instance method");
@@ -505,19 +513,23 @@ mod tests {
         let selected = SelectedMembers::new(BTreeSet::new());
         let mut diagnostics = Vec::new();
         let implementation = selected
-            .function(
-                &function,
-                None,
-                &Config::default(),
-                &mut NameAllocator::default(),
-                &local_types(),
-                &mut diagnostics,
-                &ImportMode::Static(rustc_hash::FxHashSet::default()),
-                true,
-                false,
-                None,
-                false,
-            )
+            .function(SelectedFunctionContext {
+                function: &function,
+                bound_owner: None,
+                cfg: &Config::default(),
+                name_allocator: &mut NameAllocator::default(),
+                local_types: &local_types(),
+                diagnostics: &mut diagnostics,
+                import_mode: &ImportModeView::from(&ImportMode::Static(
+                    rustc_hash::FxHashSet::default(),
+                )),
+                policy: SelectedFunctionPolicy {
+                    call_builders: true,
+                    explicit_none: false,
+                    annotations: None,
+                    async_return_handle: false,
+                },
+            })
             .unwrap();
         assert_eq!((diagnostics).len(), 0);
         assert!(matches!(implementation, FunctionImplementation::Method(_)));
@@ -531,38 +543,43 @@ mod tests {
         let selected = SelectedMembers::new(BTreeSet::from([path]));
         let cfg = Config::default();
         let mode = ImportMode::Static(rustc_hash::FxHashSet::default());
+        let mode_view = ImportModeView::from(&mode);
 
         let mut first_diagnostics = Vec::new();
         let first = selected
-            .function(
-                &function,
-                None,
-                &cfg,
-                &mut NameAllocator::default(),
-                &local_types(),
-                &mut first_diagnostics,
-                &mode,
-                true,
-                false,
-                None,
-                false,
-            )
+            .function(SelectedFunctionContext {
+                function: &function,
+                bound_owner: None,
+                cfg: &cfg,
+                name_allocator: &mut NameAllocator::default(),
+                local_types: &local_types(),
+                diagnostics: &mut first_diagnostics,
+                import_mode: &mode_view,
+                policy: SelectedFunctionPolicy {
+                    call_builders: true,
+                    explicit_none: false,
+                    annotations: None,
+                    async_return_handle: false,
+                },
+            })
             .unwrap();
         let mut second_diagnostics = Vec::new();
         let second = selected
-            .function(
-                &function,
-                None,
-                &cfg,
-                &mut NameAllocator::default(),
-                &local_types(),
-                &mut second_diagnostics,
-                &mode,
-                true,
-                false,
-                None,
-                false,
-            )
+            .function(SelectedFunctionContext {
+                function: &function,
+                bound_owner: None,
+                cfg: &cfg,
+                name_allocator: &mut NameAllocator::default(),
+                local_types: &local_types(),
+                diagnostics: &mut second_diagnostics,
+                import_mode: &mode_view,
+                policy: SelectedFunctionPolicy {
+                    call_builders: true,
+                    explicit_none: false,
+                    annotations: None,
+                    async_return_handle: false,
+                },
+            })
             .unwrap();
 
         match (first, second) {
@@ -585,19 +602,23 @@ mod tests {
         let selected = SelectedMembers::new(BTreeSet::new());
         let mut diagnostics = Vec::new();
         let implementation = selected
-            .function(
-                &function,
-                None,
-                &Config::default(),
-                &mut NameAllocator::default(),
-                &local_types(),
-                &mut diagnostics,
-                &ImportMode::Static(rustc_hash::FxHashSet::default()),
-                false,
-                false,
-                None,
-                false,
-            )
+            .function(SelectedFunctionContext {
+                function: &function,
+                bound_owner: None,
+                cfg: &Config::default(),
+                name_allocator: &mut NameAllocator::default(),
+                local_types: &local_types(),
+                diagnostics: &mut diagnostics,
+                import_mode: &ImportModeView::from(&ImportMode::Static(
+                    rustc_hash::FxHashSet::default(),
+                )),
+                policy: SelectedFunctionPolicy {
+                    call_builders: false,
+                    explicit_none: false,
+                    annotations: None,
+                    async_return_handle: false,
+                },
+            })
             .unwrap();
         let FunctionImplementation::Function(tokens, signatures) = implementation else {
             panic!("module function must remain a function");

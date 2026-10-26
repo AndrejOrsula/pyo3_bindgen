@@ -1,6 +1,7 @@
 use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::{fmt::Write as _, fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -43,6 +44,8 @@ fn generated(deduplicate: bool, forwarders: bool) -> (String, &'static str) {
 
 #[test]
 fn small_hierarchy_preserves_base_trait_bounds_and_flat_opt_out() {
+    use std::fmt::Write as _;
+
     let cases = [
         ("dedup_forwarders", true, true),
         ("dedup_traits_only", true, false),
@@ -131,23 +134,27 @@ fn small_hierarchy_preserves_base_trait_bounds_and_flat_opt_out() {
 
     let mut consumer = bounded_consumer::OwnedTempDir::allocate("inheritance_base_traits")
         .expect("consumer tempdir should be allocated");
-    fs::create_dir(consumer.path().join("src")).unwrap();
+    fs::create_dir(consumer.path().join("src"))
+        .expect("consumer source directory should be created");
     for (name, source) in &sources {
         fs::write(
             consumer.path().join("src").join(format!("{name}.rs")),
             source,
         )
-        .unwrap();
+        .expect("generated hierarchy bindings should be written");
     }
     let mut modules = String::new();
     for (name, _) in &sources {
-        writeln!(modules, "#[path = \"{name}.rs\"] mod {name};").unwrap();
+        writeln!(modules, "#[path = \"{name}.rs\"] mod {name};")
+            .expect("module declarations should be formatted");
     }
     let mut generic_bounds = String::new();
     for (name, _, _) in cases.iter().filter(|(_, deduplicate, _)| *deduplicate) {
-        writeln!(generic_bounds, "fn base_only_{name}<T: {name}::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.area(py) }}").unwrap();
+        writeln!(generic_bounds, "fn base_only_{name}<T: {name}::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.area(py) }}")
+            .expect("base-trait consumer helper should be formatted");
     }
-    writeln!(generic_bounds, "fn base_only_selected_circle<T: selected_circle::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.observed_area(py) }}").unwrap();
+    writeln!(generic_bounds, "fn base_only_selected_circle<T: selected_circle::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.observed_area(py) }}")
+        .expect("selected base-trait consumer helper should be formatted");
     let mut invocations = String::new();
     for (name, deduplicate, forwarders) in &cases {
         for class in ["Circle", "Square"] {
@@ -172,19 +179,23 @@ fn small_hierarchy_preserves_base_trait_bounds_and_flat_opt_out() {
                 String::new()
             };
             let expected = if class == "Circle" { 64 } else { 42 };
-            writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"{class}\")?; let {variable} = {name}::inheritance_base_traits::{class}::from_py_any(class.call0()?)?; {generic}{dot_call} let value = {name}::inheritance_base_traits::{trait_name}::area(&{variable}, py)?; assert_eq!(value, {expected}); }}").unwrap();
+            writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"{class}\")?; let {variable} = {name}::inheritance_base_traits::{class}::from_py_any(class.call0()?)?; {generic}{dot_call} let value = {name}::inheritance_base_traits::{trait_name}::area(&{variable}, py)?; assert_eq!(value, {expected}); }}")
+                .expect("generated hierarchy invocation should be formatted");
         }
     }
-    writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"Circle\")?; let circle = selected_circle::inheritance_base_traits::Circle::from_py_any(class.call0()?)?; assert_eq!(base_only_selected_circle(&circle, py)?, 64); }}").unwrap();
+    writeln!(invocations, "{{ let class = py.import(\"inheritance_base_traits\")?.getattr(\"Circle\")?; let circle = selected_circle::inheritance_base_traits::Circle::from_py_any(class.call0()?)?; assert_eq!(base_only_selected_circle(&circle, py)?, 64); }}")
+        .expect("selected hierarchy invocation should be formatted");
     let consumer_source = format!(
         r#"
-use pyo3::{{prelude::*, types::PyModule}};
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
 {modules}
 {generic_bounds}
 #[test]
 fn generated_hierarchy_runs() -> PyResult<()> {{
     Python::attach(|py| {{
-        let code = std::ffi::CString::new({SOURCE:?}).unwrap();
+        let code = std::ffi::CString::new({SOURCE:?})
+            .expect("fixed hierarchy Python source must not contain NUL bytes");
         let module = PyModule::from_code(
             py,
             &code,
@@ -198,7 +209,8 @@ fn generated_hierarchy_runs() -> PyResult<()> {{
 }}
 "#
     );
-    fs::write(consumer.path().join("src/lib.rs"), consumer_source).unwrap();
+    fs::write(consumer.path().join("src/lib.rs"), consumer_source)
+        .expect("generated hierarchy consumer source should be written");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     fs::write(
         consumer.path().join("Cargo.toml"),
@@ -206,7 +218,7 @@ fn generated_hierarchy_runs() -> PyResult<()> {{
             "[package]\nname = \"pyo3_bindgen_inheritance_base_traits_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={pyo3_version}\", features = [\"auto-initialize\"] }}\n"
         ),
     )
-    .unwrap();
+    .expect("generated hierarchy consumer manifest should be written");
 
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command

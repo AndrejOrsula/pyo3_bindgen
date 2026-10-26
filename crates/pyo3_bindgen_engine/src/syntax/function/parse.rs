@@ -1,21 +1,81 @@
 //! Live callable acquisition: overload declarations, materialized annotations, and
 //! `Function::parse`.
 
-use super::{Function, FunctionType, MethodType, Parameter, ParameterKind};
-use crate::{
-    Config, Result,
-    annotation::{
-        AnnotationFacts, AnnotationObservation, CallableKey, CallableKind, CallableObservations,
-        ParameterBinding, ParameterObservation, UninspectedReason,
-    },
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::{Ident, Path},
+use super::{
+    CallableObjectProjection, Function, FunctionType, MethodType, Parameter, ParameterKind,
 };
-use pyo3::{
-    prelude::*,
-    types::{PyDict, PyFunction},
+use crate::annotation::{
+    AnnotationFacts, AnnotationObservation, CallableKey, CallableKind, CallableObservations,
+    ParameterBinding, ParameterObservation, UninspectedReason,
 };
+use crate::live_operation::DefinitionOwner;
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{Ident, Path};
+use crate::{Config, Result};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyFunction, PyType};
+
+#[must_use]
+pub(crate) fn literal_spelling_has_local_shadow(
+    spelling: &str,
+    local_types: &super::super::LocalTypes,
+) -> bool {
+    let mut chars = spelling.char_indices().peekable();
+    let mut previous_non_whitespace = None;
+    while let Some((index, character)) = chars.next() {
+        if let Some(end) = crate::lexical::quoted_span_end(spelling, index) {
+            while chars.next_if(|(next_index, _)| *next_index < end).is_some() {}
+            previous_non_whitespace = Some(character);
+            continue;
+        }
+        if character == '_' || character.is_alphabetic() {
+            let start = index;
+            let mut end = index + character.len_utf8();
+            while let Some((next_index, next)) =
+                chars.next_if(|(_, next)| *next == '_' || next.is_alphanumeric())
+            {
+                end = next_index + next.len_utf8();
+            }
+            let token = &spelling[start..end];
+            let followed_by_dot =
+                spelling[end..].chars().find(|next| !next.is_whitespace()) == Some('.');
+            let unqualified = previous_non_whitespace != Some('.') && !followed_by_dot;
+            if unqualified
+                && matches!(
+                    token,
+                    "Literal" | "Union" | "Optional" | "int" | "bool" | "str"
+                )
+                && local_types.get(&Path::from_py(token)).is_some()
+            {
+                return true;
+            }
+            previous_non_whitespace = token.chars().last();
+        } else if !character.is_whitespace() {
+            previous_non_whitespace = Some(character);
+        }
+    }
+    false
+}
+
+impl TryFrom<u8> for ParameterKind {
+    type Error = crate::PyBindgenError;
+
+    fn try_from(kind: u8) -> std::result::Result<Self, Self::Error> {
+        match kind {
+            0 => Ok(Self::PositionalOnly),
+            1 => Ok(Self::PositionalOrKeyword),
+            2 => Ok(Self::VarPositional),
+            3 => Ok(Self::KeywordOnly),
+            4 => Ok(Self::VarKeyword),
+            other => Err(crate::PyBindgenError::CodegenError(format!(
+                "unsupported Python parameter kind {other} reported by `inspect.Parameter.kind`; \
+                 expected 0-4 (positional-only, positional-or-keyword, var-positional, \
+                 keyword-only, var-keyword). This can happen with a custom `__signature__`."
+            ))),
+        }
+    }
+}
 
 type OverloadDeclaration<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>);
 
@@ -25,14 +85,20 @@ enum MaterializedAsyncReturn<'py> {
     Declared(Bound<'py, PyAny>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverloadInspection {
+    Collect,
+    ParseDeclaration,
+}
+
 impl Function {
     fn unwrap_overload_declaration<'py>(
         py: Python<'py>,
         declaration: &Bound<'py, PyAny>,
-        typ: &FunctionType,
+        function_type: &FunctionType,
         original_callable: &Bound<'py, PyAny>,
     ) -> Result<Option<OverloadDeclaration<'py>>> {
-        let expected_descriptor = match typ {
+        let expected_descriptor = match function_type {
             FunctionType::Method {
                 typ: MethodType::ClassMethod,
                 ..
@@ -75,10 +141,12 @@ impl Function {
             let annotation_source = function
                 .is_exact_instance_of::<PyFunction>()
                 .then(|| function.clone());
-            return Ok(
-                Self::bind_classmethod_overload(function, typ, original_callable)?
-                    .map(|callable| (callable, annotation_source)),
-            );
+            return Ok(Self::bind_classmethod_overload(
+                function,
+                function_type,
+                original_callable,
+            )?
+            .map(|callable| (callable, annotation_source)));
         }
         if !declaration.is_callable() {
             return Ok(None);
@@ -87,21 +155,21 @@ impl Function {
             .is_exact_instance_of::<PyFunction>()
             .then(|| declaration.clone());
         Ok(
-            Self::bind_classmethod_overload(declaration.clone(), typ, original_callable)?
+            Self::bind_classmethod_overload(declaration.clone(), function_type, original_callable)?
                 .map(|callable| (callable, annotation_source)),
         )
     }
 
     fn bind_classmethod_overload<'py>(
         function: Bound<'py, PyAny>,
-        typ: &FunctionType,
+        function_type: &FunctionType,
         original_callable: &Bound<'py, PyAny>,
     ) -> Result<Option<Bound<'py, PyAny>>> {
         if !function.is_callable() {
             return Ok(None);
         }
         if !matches!(
-            typ,
+            function_type,
             FunctionType::Method {
                 typ: MethodType::ClassMethod,
                 ..
@@ -124,6 +192,7 @@ impl Function {
     /// deferred evaluator can run. On Python 3.14+, `__annotations__` may otherwise
     /// invoke PEP 649/749 evaluation; recursive overload parsing must keep the normal
     /// STRING-format inspection path in that case.
+    #[must_use]
     fn materialized_function_annotations<'py>(
         function: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyDict>> {
@@ -144,6 +213,7 @@ impl Function {
     }
 
     /// Preserve an assigned runtime return object without evaluating deferred annotations.
+    #[must_use]
     fn materialized_async_return_annotation<'py>(
         callable: &Bound<'py, PyAny>,
     ) -> MaterializedAsyncReturn<'py> {
@@ -166,11 +236,43 @@ impl Function {
         cfg: &Config,
         function: &Bound<'_, PyAny>,
         name: Path,
-        typ: FunctionType,
+        function_type: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
-        Self::parse_internal(cfg, function, name, typ, diagnostics, facts, None, true)
+        Self::parse_internal(
+            cfg,
+            function,
+            name,
+            function_type,
+            diagnostics,
+            facts,
+            None,
+            None,
+            OverloadInspection::Collect,
+        )
+    }
+
+    pub(crate) fn parse_with_owner<'py>(
+        cfg: &Config,
+        function: &Bound<'py, PyAny>,
+        name: Path,
+        function_type: FunctionType,
+        class_owner: &Bound<'py, PyType>,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
+    ) -> Result<Self> {
+        Self::parse_internal(
+            cfg,
+            function,
+            name,
+            function_type,
+            diagnostics,
+            facts,
+            Some(class_owner),
+            None,
+            OverloadInspection::Collect,
+        )
     }
 
     // Recursive overload parsing carries configuration, selected facts, and the
@@ -181,14 +283,18 @@ impl Function {
         cfg: &Config,
         function: &Bound<'py, PyAny>,
         name: Path,
-        mut typ: FunctionType,
+        mut function_type: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
+        class_owner: Option<&Bound<'py, PyType>>,
         annotation_source: Option<&Bound<'py, PyAny>>,
-        inspect_overloads: bool,
+        overload_inspection: OverloadInspection,
     ) -> Result<Self> {
         let py = function.py();
-        let raw_overload_annotations = if !inspect_overloads && py.version_info() >= (3, 14) {
+        let raw_overload_annotations = if overload_inspection
+            == OverloadInspection::ParseDeclaration
+            && py.version_info() >= (3, 14)
+        {
             annotation_source.and_then(|source| Self::materialized_function_annotations(source))
         } else {
             None
@@ -205,7 +311,11 @@ impl Function {
         };
 
         let inspect = crate::runtime_sentinels::inspect_module(py)?;
-        let signature_chain = Self::signature_annotation_chain(&inspect, function, false);
+        let signature_chain = Self::signature_annotation_chain(
+            &inspect,
+            function,
+            CallableObjectProjection::Disabled,
+        );
         facts.record_callable_annotation_scope(
             name.to_py(),
             signature_chain
@@ -225,8 +335,16 @@ impl Function {
         // call signature. Resolve it first so a signature-less C descriptor still emits
         // the correct instance/static/class API instead of remaining `Unknown` and being
         // dropped during generation.
-        let inferred_live_instance_method =
-            Self::infer_live_method_type(py, &inspect, function, &name, &mut typ);
+        let inferred_live_instance_method = class_owner.is_some_and(|class_owner| {
+            Self::infer_live_method_type(
+                py,
+                &inspect,
+                class_owner,
+                function,
+                &name,
+                &mut function_type,
+            )
+        });
 
         // Calling an async function returns a coroutine/async-generator object, not the
         // function's annotated awaited/yield type. Keep that live object as `PyAny`; a
@@ -240,97 +358,96 @@ impl Function {
             Ok(function_signature) => {
                 let mut observations = Vec::new();
                 // Extract the parameters of the function
-                let mut parameters = function_signature
+                let mut parameters = Vec::new();
+                for param in function_signature
                     .getattr(pyo3::intern!(py, "parameters"))?
                     .call_method0(pyo3::intern!(py, "values"))?
                     .try_iter()?
-                    .map(|param| {
-                        let param = param?;
+                {
+                    let param = param?;
 
-                        // The parameter name is taken verbatim, with no normalization and no
-                        // duplicate check, because `inspect` is only NEARLY a guarantee of
-                        // both: a source-defined parameter is NFKC by construction (CPython
-                        // normalizes identifiers at compile time, PEP 3131), so two source
-                        // parameters can never differ by normalization alone -- but a
-                        // hand-assigned `__signature__` can carry such a pair, since
-                        // `inspect.Parameter` validates its name with `str.isidentifier()`
-                        // alone, which does not normalize. The canonical-binding pass at the
-                        // end of `finalize_parameters` is the backstop for that case.
-                        let parameter_name = Ident::try_from_py(
-                            &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
-                            || format!("function '{name}' has a parameter with an empty name"),
-                        )?;
-                        let kind = ParameterKind::try_from(
-                            param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
-                        )?;
-                        let (annotation, observation) = match kind {
-                            ParameterKind::VarPositional => (
-                                Type::PyTuple(vec![Type::Unknown]),
-                                AnnotationObservation::Uninspected(UninspectedReason::Variadic),
-                            ),
-                            ParameterKind::VarKeyword => (
-                                Type::Optional(Box::new(Type::PyDict {
-                                    key_type: Box::new(Type::Unknown),
-                                    value_type: Box::new(Type::Unknown),
-                                })),
-                                AnnotationObservation::Uninspected(UninspectedReason::Variadic),
-                            ),
-                            _ => {
-                                let annotation = if let Some(annotations) =
-                                    raw_overload_annotations.as_ref()
-                                {
-                                    annotations.get_item(parameter_name.as_py())?
-                                } else {
-                                    let annotation =
-                                        param.getattr(pyo3::intern!(py, "annotation"))?;
-                                    (!annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?))
-                                        .then_some(annotation)
-                                };
-                                match annotation {
-                                    Some(annotation) => Self::parse_signature_annotation_observed(
-                                        annotation,
-                                        signature_chain.as_deref(),
-                                        diagnostics,
-                                        &name,
-                                        format!(
-                                            "Parameter '{}' annotation of function '{}'",
-                                            parameter_name.as_py(),
-                                            name
-                                        ),
-                                        facts.typed_numpy_normalization(),
-                                        facts.literal_union_normalization(),
+                    // The parameter name is taken verbatim, with no normalization and no
+                    // duplicate check, because `inspect` is only NEARLY a guarantee of
+                    // both: a source-defined parameter is NFKC by construction (CPython
+                    // normalizes identifiers at compile time, PEP 3131), so two source
+                    // parameters can never differ by normalization alone -- but a
+                    // hand-assigned `__signature__` can carry such a pair, since
+                    // `inspect.Parameter` validates its name with `str.isidentifier()`
+                    // alone, which does not normalize. The canonical-binding pass at the
+                    // end of `finalize_parameters` is the backstop for that case.
+                    let parameter_name = Ident::try_from_py(
+                        &param.getattr(pyo3::intern!(py, "name"))?.to_string(),
+                        || format!("function '{name}' has a parameter with an empty name"),
+                    )?;
+                    let kind = ParameterKind::try_from(
+                        param.getattr(pyo3::intern!(py, "kind"))?.extract::<u8>()?,
+                    )?;
+                    let (annotation, observation) = match kind {
+                        ParameterKind::VarPositional => (
+                            Type::PyTuple(vec![Type::Unknown]),
+                            AnnotationObservation::Uninspected(UninspectedReason::Variadic),
+                        ),
+                        ParameterKind::VarKeyword => (
+                            Type::Optional(Box::new(Type::PyDict {
+                                key_type: Box::new(Type::Unknown),
+                                value_type: Box::new(Type::Unknown),
+                            })),
+                            AnnotationObservation::Uninspected(UninspectedReason::Variadic),
+                        ),
+                        _ => {
+                            let annotation = if let Some(annotations) =
+                                raw_overload_annotations.as_ref()
+                            {
+                                annotations.get_item(parameter_name.as_py())?
+                            } else {
+                                let annotation = param.getattr(pyo3::intern!(py, "annotation"))?;
+                                (!annotation.is(&param.getattr(pyo3::intern!(py, "empty"))?))
+                                    .then_some(annotation)
+                            };
+                            match annotation {
+                                Some(annotation) => Self::parse_signature_annotation_observed(
+                                    annotation,
+                                    signature_chain.as_deref(),
+                                    diagnostics,
+                                    &name,
+                                    format!(
+                                        "Parameter '{}' annotation of function '{}'",
+                                        parameter_name.as_py(),
+                                        name
                                     ),
-                                    None => (Type::Unknown, AnnotationObservation::Absent),
-                                }
+                                    facts.typed_numpy_normalization(),
+                                    facts.literal_union_normalization(),
+                                ),
+                                None => (Type::Unknown, AnnotationObservation::Absent),
                             }
-                        };
+                        }
+                    };
 
-                        let has_default = {
-                            let default = param.getattr(pyo3::intern!(py, "default"))?;
-                            !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
-                        };
+                    let has_default = {
+                        let default = param.getattr(pyo3::intern!(py, "default"))?;
+                        !default.is(&param.getattr(pyo3::intern!(py, "empty"))?)
+                    };
 
-                        observations.push(ParameterObservation {
-                            python_name: parameter_name.as_py().to_owned(),
-                            kind,
-                            has_default,
-                            annotation: observation,
-                        });
+                    observations.push(ParameterObservation {
+                        python_name: parameter_name.as_py().to_owned(),
+                        kind,
+                        has_default,
+                        annotation: observation,
+                    });
 
-                        Result::Ok(Parameter {
-                            name: parameter_name,
-                            kind,
-                            annotation,
-                            has_default,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                    parameters.push(Parameter {
+                        name: parameter_name,
+                        kind,
+                        annotation,
+                        has_default,
+                    });
+                }
 
                 // Extract the return annotation of the function
                 let (return_annotation, return_observation) = if returns_async_handle {
                     if facts.async_normalization()
                         && !matches!(
-                            &typ,
+                            &function_type,
                             FunctionType::Method {
                                 typ: MethodType::Constructor,
                                 ..
@@ -393,20 +510,21 @@ impl Function {
                             .as_deref()
                             .and_then(Self::signature_annotation_scope)
                             .map(|module| module.to_py());
-                        let source_module = annotation_module.unwrap_or_else(|| match &typ {
-                            FunctionType::Method { class_path, .. } => {
-                                class_path.to_py().rsplit_once('.').map_or_else(
-                                    || class_path.to_py(),
-                                    |(module, _)| module.to_owned(),
-                                )
-                            }
-                            FunctionType::Function | FunctionType::Closure => {
-                                source_path.rsplit_once('.').map_or_else(
-                                    || source_path.clone(),
-                                    |(module, _)| module.to_owned(),
-                                )
-                            }
-                        });
+                        let source_module =
+                            annotation_module.unwrap_or_else(|| match &function_type {
+                                FunctionType::Method { class_path, .. } => {
+                                    class_path.to_py().rsplit_once('.').map_or_else(
+                                        || class_path.to_py(),
+                                        |(module, _)| module.to_owned(),
+                                    )
+                                }
+                                FunctionType::Function | FunctionType::Closure => {
+                                    source_path.rsplit_once('.').map_or_else(
+                                        || source_path.clone(),
+                                        |(module, _)| module.to_owned(),
+                                    )
+                                }
+                            });
                         facts.record_async_callable(crate::annotation::AsyncCallableFact {
                             source_path,
                             source_module,
@@ -460,7 +578,7 @@ impl Function {
                     // Live instance inference always produces a method.
                     if let FunctionType::Method {
                         typ: method_type, ..
-                    } = &mut typ
+                    } = &mut function_type
                     {
                         *method_type = MethodType::StaticMethod;
                     }
@@ -469,12 +587,16 @@ impl Function {
                 // Run the shared post-extraction parameter finalize/validate logic
                 // (self/cls stripping, '_' filtering, non-first-'self' handling). This is
                 // factored so the IR path (`from_ir`) produces byte-identical output.
-                let origins =
-                    Self::finalize_parameters(&mut parameters, &mut typ, &name, diagnostics);
+                let origins = Self::finalize_parameters(
+                    &mut parameters,
+                    &mut function_type,
+                    &name,
+                    diagnostics,
+                );
 
                 let function = Self {
                     name,
-                    typ,
+                    typ: function_type,
                     parameters,
                     return_annotation,
                     docstring,
@@ -485,7 +607,7 @@ impl Function {
             Err(_) => {
                 let function = Self {
                     name,
-                    typ,
+                    typ: function_type,
                     // The generated fallback invokes a receiver/class-bound dispatcher.
                     // These synthetic wildcards therefore model only caller-visible
                     // arguments, after any implicit `self`/`cls`; do not run
@@ -505,19 +627,21 @@ impl Function {
             }
         };
         let parsed = parsed?;
-        let capture_has_stdlib_overload_api =
-            (inspect_overloads && facts.overload_normalization() && facts.capture().is_some())
-                .then(|| {
-                    crate::runtime_sentinels::optional_attr(
-                        py,
-                        crate::runtime_sentinels::StdlibModule::Typing,
-                        "get_overloads",
-                    )
-                    .map(|attribute| attribute.is_some())
-                })
-                .transpose()?;
-        let observed_overloads = (inspect_overloads && facts.overload_normalization())
-            .then(|| crate::live_overloads::inspect(py, function));
+        let capture_has_stdlib_overload_api = (overload_inspection == OverloadInspection::Collect
+            && facts.overload_normalization()
+            && facts.capture().is_some())
+        .then(|| {
+            crate::runtime_sentinels::optional_attr(
+                py,
+                crate::runtime_sentinels::StdlibModule::Typing,
+                "get_overloads",
+            )
+            .map(|attribute| attribute.is_some())
+        })
+        .transpose()?;
+        let observed_overloads = (overload_inspection == OverloadInspection::Collect
+            && facts.overload_normalization())
+        .then(|| crate::live_overloads::inspect(py, function));
         if let Some(crate::live_overloads::LiveOverloads::Present(declarations)) =
             observed_overloads.as_ref()
         {
@@ -580,8 +704,9 @@ impl Function {
                     parsed.typ.clone(),
                     diagnostics,
                     &mut signature_facts,
+                    class_owner,
                     annotation_source.as_ref(),
-                    false,
+                    OverloadInspection::ParseDeclaration,
                 )?;
                 let observations = signature_facts
                     .get_selected_callable(&parsed.name.to_py(), callable_kind)
@@ -709,7 +834,7 @@ impl Function {
                 }
             }
         }
-        if inspect_overloads {
+        if overload_inspection == OverloadInspection::Collect {
             let capture_overloads = observed_overloads.as_ref().map(|observed| match observed {
                 crate::live_overloads::LiveOverloads::Unreadable => {
                     crate::annotation::OverloadObservation::Unreadable
@@ -730,7 +855,12 @@ impl Function {
             crate::live_operation::observe_capture_callable_with_overloads(
                 function,
                 &parsed.name,
-                matches!(parsed.typ, FunctionType::Method { .. }),
+                match &parsed.typ {
+                    FunctionType::Method { .. } => DefinitionOwner::ClassMember,
+                    FunctionType::Function | FunctionType::Closure => {
+                        DefinitionOwner::ClassDefinition
+                    }
+                },
                 crate::annotation::CaptureMember::Callable,
                 capture_overloads,
                 facts,

@@ -1,5 +1,6 @@
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -63,20 +64,24 @@ fn inherited_optional_class_property_compiles_and_runs_in_consumer() {
         );
     }
 
-    let mut consumer = bounded_consumer::OwnedTempDir::allocate("gym_inheritance").unwrap();
-    fs::create_dir(consumer.path().join("src")).unwrap();
-    fs::write(consumer.path().join("src/bindings_default.rs"), generated).unwrap();
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("gym_inheritance")
+        .expect("inheritance consumer tempdir should be allocated");
+    fs::create_dir(consumer.path().join("src"))
+        .expect("inheritance consumer source directory should be created");
+    fs::write(consumer.path().join("src/bindings_default.rs"), generated)
+        .expect("default generated bindings should be written");
     fs::write(
         consumer.path().join("src/bindings_nested_classes.rs"),
         nested_classes_generated,
     )
-    .unwrap();
+    .expect("nested-class generated bindings should be written");
     let python_source = format!(
         "import sys, types\nfor name in ('gymnasium_inheritance', 'gymnasium_inheritance.types'):\n    package = types.ModuleType(name)\n    package.__path__ = []\n    sys.modules[name] = package\ntypes_module = types.ModuleType('gymnasium_inheritance.types')\nexec({TYPES_SOURCE:?}, types_module.__dict__)\nsys.modules[types_module.__name__] = types_module\nroot_module = types.ModuleType('gymnasium_inheritance')\nroot_module.__path__ = []\nexec({root_source:?}, root_module.__dict__)\nsys.modules[root_module.__name__] = root_module\nchild_module = types.ModuleType('gymnasium_inheritance.child')\nexec({CHILD_SOURCE:?}, child_module.__dict__)\nsys.modules[child_module.__name__] = child_module\n"
     );
     let consumer_source = format!(
         r#"
-use pyo3::{{prelude::*, types::PyModule}};
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
 #[path = "bindings_default.rs"]
 mod default_bindings;
 #[path = "bindings_nested_classes.rs"]
@@ -84,7 +89,8 @@ mod nested_classes_bindings;
 #[test]
 fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
     Python::attach(|py| {{
-        let code = std::ffi::CString::new({python_source:?}).unwrap();
+        let code = std::ffi::CString::new({python_source:?})
+            .expect("fixed inheritance Python source must not contain NUL bytes");
         let module = PyModule::from_code(
             py,
             &code,
@@ -98,19 +104,23 @@ fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
             class.call0()?,
         )?;
         let value: Option<Bound<'_, PyAny>> = child.spec(py)?;
-        assert!(value.is_none());
+        assert!(value.is_none(), "default generated property should preserve None");
         let child = nested_classes_bindings::gymnasium_inheritance::child::ChildWrapper::from_py_any(
             class.call0()?,
         )?;
         let value: Option<Bound<'_, PyAny>> = child.spec(py)?;
-        assert!(value.is_none());
+        assert!(
+            value.is_none(),
+            "nested-class generated property should preserve None"
+        );
         println!("inherited-optional-property-runtime-ok");
         Ok(())
     }})
 }}
 "#
     );
-    fs::write(consumer.path().join("src/lib.rs"), consumer_source).unwrap();
+    fs::write(consumer.path().join("src/lib.rs"), consumer_source)
+        .expect("inheritance consumer source should be written");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     fs::write(
         consumer.path().join("Cargo.toml"),
@@ -118,7 +128,7 @@ fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
             "[package]\nname = \"pyo3_bindgen_gym_inheritance_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={pyo3_version}\", features = [\"auto-initialize\"] }}\n"
         ),
     )
-    .unwrap();
+    .expect("inheritance consumer manifest should be written");
 
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
@@ -130,7 +140,7 @@ fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
         .env("CARGO_INCREMENTAL", "0");
     let result = consumer
         .run(&mut command, bounded_consumer::cargo_command_timeout())
-        .unwrap();
+        .expect("bounded inheritance consumer Cargo process should run");
     assert!(
         result.status.success(),
         "generated inheritance consumer failed:\n{}\n{}",

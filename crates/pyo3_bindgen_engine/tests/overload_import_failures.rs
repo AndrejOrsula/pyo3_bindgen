@@ -1,8 +1,6 @@
 use pyo3::types::{PyAnyMethods, PyModule};
-use pyo3_bindgen_engine::{
-    Codegen, Config, GenerationOptions,
-    capture::{CaptureLossReason, CaptureOptions},
-};
+use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use std::process::Command;
 
 const CHILD_CASE_ENV: &str = "PYO3_BINDGEN_OVERLOAD_IMPORT_FAILURE_CASE";

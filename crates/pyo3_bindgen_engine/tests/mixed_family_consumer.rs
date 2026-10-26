@@ -1,14 +1,17 @@
 //! Cross-family runtime consumer regression covering nested async methods, awaited Literal and
 //! dynamic results, enum conversions, call-builder collisions, and selected portable replay.
 
-use pyo3::types::PyAnyMethods as _;
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
+use pyo3_bindgen_engine::capture::CaptureOptions;
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
-    SchemaIr, analysis::AnalysisOutputOptions, capture::CaptureOptions,
-    selection::SelectionOptions,
+    SchemaIr,
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -124,6 +127,8 @@ fn options(enabled: bool) -> GenerationOptions {
 }
 
 fn clear_python_modules() {
+    use pyo3::types::PyAnyMethods as _;
+
     pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
         let modules = py.import("sys")?.getattr("modules")?;
         for name in [OWNER_MODULE, RUNTIME_MODULE] {
@@ -280,8 +285,15 @@ fn combined_families_replay_and_run_with_selected_roots() {
     let disabled = register_live(Codegen::new(config()).with_generation_options(options(false)))
         .generate_artifact_with_report()
         .expect("generate explicitly disabled baseline");
-    assert_eq!(baseline.artifact.bytes(), disabled.artifact.bytes());
-    assert_eq!(baseline.report.operation_id, disabled.report.operation_id);
+    assert_eq!(
+        baseline.artifact.bytes(),
+        disabled.artifact.bytes(),
+        "default and explicitly disabled options must emit identical bindings"
+    );
+    assert_eq!(
+        baseline.report.operation_id, disabled.report.operation_id,
+        "default and explicitly disabled options must have the same operation identity"
+    );
     clear_python_modules();
 
     let live = selected_artifact(None, None);
@@ -295,7 +307,10 @@ fn combined_families_replay_and_run_with_selected_roots() {
     )
     .capture()
     .expect("capture combined enum, async, and nested metadata");
-    assert!(capture.manifest().assessment().discovery().complete());
+    assert!(
+        capture.manifest().assessment().discovery().complete(),
+        "combined family metadata discovery must be complete"
+    );
     let metadata =
         ExternalIrMetadata::from_envelope_json(capture.schema(), capture.artifact().bytes())
             .expect("read combined portable metadata");
@@ -304,7 +319,11 @@ fn combined_families_replay_and_run_with_selected_roots() {
         MetadataFamily::EnumValues,
         MetadataFamily::NestedClasses,
     ] {
-        assert_eq!(metadata.status(family), MetadataStatus::Recognized);
+        assert_eq!(
+            metadata.status(family),
+            MetadataStatus::Recognized,
+            "captured {family:?} metadata must be recognized during replay"
+        );
     }
     clear_python_modules();
 
@@ -338,21 +357,21 @@ fn nested_async_awaited_analysis_maps_to_companion_helper() {
     assert!(
         sidecar["positions"]
             .as_array()
-            .unwrap()
+            .expect("analysis sidecar positions should be an array")
             .iter()
             .any(|position| {
                 position["identity"]["symbol"] == "mixed_family_runtime.Outer.Inner.finish"
                     && position["identity"]["position"]["kind"] == "awaited_return"
                     && position["mappings"]
                         .as_array()
-                        .unwrap()
+                        .expect("analysis position mappings should be an array")
                         .iter()
                         .any(|mapping| {
                             mapping["rust_module"]
                                 == "mixed_family_runtime::__nested_classes::Outer::Inner"
                                 && mapping["locations"]
                                     .as_array()
-                                    .unwrap()
+                                    .expect("analysis mapping locations should be an array")
                                     .iter()
                                     .any(|location| {
                                         location["member"] == "finish_task"
@@ -407,7 +426,7 @@ macro_rules! progress {
             $loop_.call_method1("call_soon", ($py.eval(c"lambda: None", None, None)?,))?;
             $loop_.call_method0("_run_once")?;
         }
-        assert!(($task).is_done()?);
+         assert!(($task).is_done()?, "task did not complete within eight event-loop turns");
     }};
 }
 

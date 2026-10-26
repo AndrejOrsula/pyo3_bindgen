@@ -5,12 +5,10 @@
 //! keeping a separate counter so ordinary normalization and selection cannot accidentally share
 //! an observed shape.  This module deliberately has no public budget surface.
 
-use crate::{
-    PyBindgenError,
-    resource::{
-        BudgetTracker, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
-        ResourcePhase,
-    },
+use crate::PyBindgenError;
+use crate::resource::{
+    BudgetTracker, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
+    ResourcePhase,
 };
 
 /// A typed private selection accounting failure.

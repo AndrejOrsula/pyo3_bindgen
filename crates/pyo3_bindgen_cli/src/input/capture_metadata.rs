@@ -1,13 +1,13 @@
 //! Advisory capture provenance. It never supplies replay configuration or Python input.
 
+use pyo3_bindgen::selection::ProducerAssessment;
 use pyo3_bindgen::{Config, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, SchemaIr};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 const EXTENSION: &str = "pyo3_bindgen.capture";
 const PATH: &str = "extensions.pyo3_bindgen.capture";
@@ -31,10 +31,7 @@ pub(crate) enum CaptureMetadata {
 }
 
 impl CaptureMetadata {
-    pub(crate) fn producer_assessment(
-        &self,
-    ) -> Result<pyo3_bindgen::selection::ProducerAssessment, String> {
-        use pyo3_bindgen::selection::ProducerAssessment;
+    pub(crate) fn producer_assessment(&self) -> Result<ProducerAssessment, String> {
         Ok(match self {
             Self::Absent => ProducerAssessment::absent(),
             Self::Invalid => ProducerAssessment::invalid(),

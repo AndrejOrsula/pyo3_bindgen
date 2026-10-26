@@ -1,10 +1,8 @@
 //! Bounded correlated overload facts shared by live inspection, stubs, capture, and emission.
 
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -412,7 +410,8 @@ impl OverloadMetadata {
         if !(2..=MAX_SIGNATURES_PER_GROUP).contains(&group.signatures().len()) {
             return Err(OverloadError::Limit("signatures per group"));
         }
-        for (index, signature) in group.signatures().iter().enumerate() {
+        let signatures_with_indices = group.signatures().iter().enumerate();
+        for (index, signature) in signatures_with_indices {
             if signature.parameters().len() > MAX_PARAMETERS {
                 return Err(OverloadError::Limit("parameters per signature"));
             }
@@ -452,7 +451,8 @@ impl OverloadMetadata {
             return Err(OverloadError::InputTooLarge);
         }
 
-        let mut deserializer = serde_json::Deserializer::from_str(input);
+        let normalized = crate::raw_json_number::normalize_integral_numbers(input.as_bytes());
+        let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
         let signatures = Cell::new(0);
         let parsed = JsonSeed::new(0, &signatures)
             .deserialize(&mut deserializer)
@@ -472,7 +472,8 @@ impl OverloadMetadata {
             return Err(OverloadError::Limit("groups"));
         }
         let mut signatures_total = 0usize;
-        for (index, group) in raw_groups.iter().enumerate() {
+        let groups_with_indices = raw_groups.iter().enumerate();
+        for (index, group) in groups_with_indices {
             let signatures = group
                 .get("signatures")
                 .and_then(serde_json::Value::as_array)
@@ -505,7 +506,8 @@ impl OverloadMetadata {
             .map_err(|error| OverloadError::Json(error.to_string()))?;
         let mut parsed = Vec::with_capacity(groups.len());
         let mut previous_path: Option<String> = None;
-        for (index, group) in groups.into_iter().enumerate() {
+        let groups_with_indices = groups.into_iter().enumerate();
+        for (index, group) in groups_with_indices {
             let kind = parse_function_kind(&group.kind)?;
             if group.path.is_empty()
                 || group.path.len() > MAX_PATH_BYTES
@@ -527,7 +529,8 @@ impl OverloadMetadata {
             }
             previous_path = Some(group.path.clone());
             let mut signatures = Vec::with_capacity(group.signatures.len());
-            for (signature_index, signature) in group.signatures.into_iter().enumerate() {
+            let signatures_with_indices = group.signatures.into_iter().enumerate();
+            for (signature_index, signature) in signatures_with_indices {
                 validate_signature(&group.path, signature_index, &signature)?;
                 signatures.push(OverloadSignature {
                     parameters: signature
@@ -555,7 +558,8 @@ impl OverloadMetadata {
         if input.len() > MAX_BYTES {
             return Err(OverloadError::InputTooLarge);
         }
-        let mut deserializer = serde_json::Deserializer::from_str(input);
+        let normalized = crate::raw_json_number::normalize_integral_numbers(input.as_bytes());
+        let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
         let signatures = Cell::new(0);
         let parsed = JsonSeed::new(1, &signatures)
             .deserialize(&mut deserializer)
@@ -586,7 +590,8 @@ impl OverloadMetadata {
 
     pub(crate) fn union(&self, other: &Self) -> Result<Self, OverloadError> {
         let mut groups = BTreeMap::<String, OverloadGroup>::new();
-        for group in self.groups.iter().chain(&other.groups) {
+        let combined_groups = self.groups.iter().chain(&other.groups);
+        for group in combined_groups {
             match groups.entry(group.path.clone()) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     let previous = entry.get_mut();
@@ -808,7 +813,8 @@ pub(crate) fn lower_for_emission(
             FunctionKindIr::Function | FunctionKindIr::Closure => None,
         };
         let mut signatures = Vec::with_capacity(group.signatures.len());
-        for (index, signature) in group.signatures.iter().enumerate() {
+        let signatures_with_indices = group.signatures.iter().enumerate();
+        for (index, signature) in signatures_with_indices {
             let function_ir = crate::schema::FunctionIr {
                 name: group.path.clone(),
                 kind: kind.clone(),
@@ -1004,7 +1010,8 @@ fn validate_receivers(group: &OverloadGroup, kind: &FunctionKindIr) -> Result<()
     if !needs_receiver {
         return Ok(());
     }
-    for (index, signature) in group.signatures.iter().enumerate() {
+    let signatures_with_indices = group.signatures.iter().enumerate();
+    for (index, signature) in signatures_with_indices {
         let valid = signature.parameters.first().is_some_and(|parameter| {
             matches!(
                 parameter.kind,
@@ -1206,7 +1213,8 @@ mod tests {
             "is_package": false
         }))
         .unwrap();
-        for index in (0..depth - 1).rev() {
+        let indices = (0..depth - 1).rev();
+        for index in indices {
             let mut parent: ModuleIr = serde_json::from_value(serde_json::json!({
                 "name": format!("m{index}"),
                 "is_package": true
@@ -1349,6 +1357,39 @@ mod tests {
             bytes.len()
         );
         assert!(OverloadMetadata::parse_associated_manifest(&boundary_manifest, &boundary).is_ok());
+    }
+
+    #[test]
+    fn associated_manifest_integer_spellings_are_exact() {
+        let schema = SchemaIr {
+            modules: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&schema).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        for count in [format!("{}.0", bytes.len()), format!("{}e0", bytes.len())] {
+            let manifest = format!(
+                r#"{{"schema_identity":{{"algorithm":"pyo3_bindgen.schema_ir.serde_json","sha256":"{sha}","bytes":{count}}},"groups":[]}}"#
+            );
+            assert!(OverloadMetadata::parse_associated_manifest(&manifest, &schema).is_ok());
+        }
+        for token in [
+            "1.5",
+            "1.0000000000000001",
+            "-1.0",
+            "18446744073709551616.0",
+        ] {
+            let manifest = format!(
+                r#"{{"schema_identity":{{"algorithm":"pyo3_bindgen.schema_ir.serde_json","sha256":"{sha}","bytes":{token}}},"groups":[]}}"#,
+            );
+            assert!(
+                OverloadMetadata::parse_associated_manifest(&manifest, &schema).is_err(),
+                "{token}"
+            );
+        }
+        let bad_count = format!(
+            r#"{{"schema_identity":{{"algorithm":"pyo3_bindgen.schema_ir.serde_json","sha256":"{sha}","bytes":1.5}},"groups":[]}}"#
+        );
+        assert!(OverloadMetadata::parse_associated_manifest(&bad_count, &schema).is_err());
     }
 
     #[test]

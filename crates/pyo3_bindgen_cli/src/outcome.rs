@@ -9,6 +9,7 @@ use pyo3_bindgen::publication::{Outcome, Session};
 
 pub(crate) enum ProducerRun {
     Delivery(Outcome),
+    // The session ended before any output attempt, so delivery uncertainty does not apply.
     BeforeDelivery { code: &'static str, message: String },
 }
 

@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::{
-    Codegen, Config, ExternalIrMetadata, GenerationOptions, capture::CaptureOptions,
-};
+use pyo3_bindgen_engine::capture::CaptureOptions;
+use pyo3_bindgen_engine::{Codegen, Config, ExternalIrMetadata, GenerationOptions};
 use serde_json::Value;
-use std::fmt::Write as _;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -167,14 +166,20 @@ fn captured_replay_source() -> String {
         .expect("register derived module")
         .capture()
         .expect("capture live modules");
-    let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
+    let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
+        .expect("captured async artifact is a JSON envelope");
     let records = envelope["extensions"]["pyo3_bindgen.async"]["callables"]
         .as_array()
         .expect("async metadata records");
     assert_eq!(records.len(), 5, "one record per emitted callable site");
     let paths = records
         .iter()
-        .map(|record| record["path"].as_str().unwrap().to_owned())
+        .map(|record| {
+            record["path"]
+                .as_str()
+                .expect("captured async callable has a string path")
+                .to_owned()
+        })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         paths,
@@ -194,20 +199,27 @@ fn captured_replay_source() -> String {
 
     let metadata = ExternalIrMetadata::from_extensions_json(
         captured.schema(),
-        &serde_json::to_vec(&envelope["extensions"]).unwrap(),
+        &serde_json::to_vec(&envelope["extensions"])
+            .expect("captured async extensions serialize as JSON"),
     )
     .expect("validate captured async metadata");
     let replay = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_async_adapters(true))
         .with_external_ir_metadata(metadata)
-        .unwrap()
+        .expect("fresh codegen accepts captured async metadata before source registration")
         .modules_from_ir(captured.schema().clone())
-        .unwrap()
+        .expect("captured external IR schema registers")
         .generate()
-        .unwrap()
+        .expect("captured external IR generates Rust bindings")
         .to_string();
-    assert!(replay.contains("static_fetch_task"));
-    assert!(replay.contains("class_fetch_task"));
+    assert!(
+        replay.contains("static_fetch_task"),
+        "external replay must emit the inherited static adapter"
+    );
+    assert!(
+        replay.contains("class_fetch_task"),
+        "external replay must emit the inherited class adapter"
+    );
     replay
 }
 
@@ -241,8 +253,14 @@ fn inherited_async_alias_uses_declaring_module_scope_selected_and_unselected() {
         .flat_map(|position| position["mappings"].as_array().expect("awaited mappings"))
         .find(|mapping| mapping["bound_symbol"] == format!("{DERIVED_NAME}.Derived.fetch"))
         .expect("Derived helper mapping");
-    assert_eq!(derived["rust_module"], DERIVED_NAME);
-    assert_eq!(derived["locations"][0]["member"], "fetch_task");
+    assert_eq!(
+        derived["rust_module"], DERIVED_NAME,
+        "analysis must map the inherited helper into the derived module"
+    );
+    assert_eq!(
+        derived["locations"][0]["member"], "fetch_task",
+        "analysis must locate the generated task helper"
+    );
 }
 
 #[test]
@@ -269,13 +287,15 @@ fn inherited_async_declaring_type_runs_selected_unselected_and_replay_consumers(
 }
 
 fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
+    use std::fmt::Write as _;
+
     let mut generated = String::new();
     for (namespace, source) in generated_sources {
         writeln!(
             generated,
             "pub mod {namespace} {{ pub mod arbitrary_outer {{\n{source}\n}} }}"
         )
-        .unwrap();
+        .expect("writing generated modules into a String cannot fail");
     }
     let source = RUNTIME_CONSUMER_SOURCE.replace("/* GENERATED MODULES */", &generated);
     let mut directory = bounded_consumer::OwnedTempDir::allocate("async_declaring_scope")

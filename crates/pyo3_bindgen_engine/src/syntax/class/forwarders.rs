@@ -1,16 +1,14 @@
 //! Inherited-member collisions: forwarder identity validation, inherent forwarders,
 //! and the detection-only diagnostic used when forwarders are disabled.
 
-use super::{
-    Class, ClassMemberGenerationPolicy, InheritedMemberPlan, ValidatedAncestorForwarders,
-    methods_trait_path,
+use super::{Class, InheritedMemberPlan, ValidatedAncestorForwarders};
+use crate::report::{self, DomainDiagnostic};
+use crate::syntax::common::function_definition::{EmittedSignature, MemberLocation};
+use crate::syntax::naming::{self, INHERENT_CLASS_METHODS, RESERVED_ROOT_TRAIT_METHODS};
+use crate::syntax::{
+    Forwarder, Ident, ImportModeView, LocalTypes, Path, PyLifetime, SelectedMembers,
 };
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::DomainDiagnostic,
-    syntax::{Ident, ImportMode, Path, SelectedMembers},
-};
+use crate::{Config, PyBindgenError, Result};
 
 impl Class {
     /// Reject an inherited trait surface on which two distinct Python members become
@@ -28,27 +26,31 @@ impl Class {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn validate_forwarder_ident_collisions(
         &self,
-        local_types: &crate::syntax::LocalTypes,
+        local_types: &LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
         all_classes: &rustc_hash::FxHashMap<Path, &Self>,
         cfg: &Config,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         inherited_members: &InheritedMemberPlan,
-        call_builders: bool,
-        selected: Option<&SelectedMembers>,
-        explicit_none: bool,
-        annotations: Option<&AnnotationFacts>,
+        policy: super::ClassMemberGenerationPolicy<'_>,
     ) -> Result<ValidatedAncestorForwarders> {
+        let super::ClassMemberGenerationPolicy {
+            call_builders,
+            selected,
+            explicit_none,
+            annotations,
+            ..
+        } = policy;
         let mut validated = ValidatedAncestorForwarders::default();
         // canonical Rust ident -> (Python name, defining class)
         let mut emitted: rustc_hash::FxHashMap<String, (String, String)> =
             rustc_hash::FxHashMap::default();
         let class_name = self.name.to_py();
         let mut register = |python_name: &str, rust_ident: &str, owner: &str| -> Result<()> {
-            let canonical_ident = crate::syntax::naming::canonical_rust_name(rust_ident);
+            let canonical_ident = naming::canonical_rust_name(rust_ident);
             if let Some((previous_python_name, previous_owner)) = emitted.get(&canonical_ident) {
                 if previous_python_name != python_name {
-                    return Err(crate::PyBindgenError::CodegenError(format!(
+                    return Err(PyBindgenError::CodegenError(format!(
                         "Class '{class_name}' exposes distinct Python members \
                          '{previous_python_name}' (from '{previous_owner}') and \
                          '{python_name}' (from '{owner}') as the same canonical Rust method \
@@ -66,7 +68,7 @@ impl Class {
         // each ancestor's own member allocation to compare the exact emitted idents,
         // including deterministic getter/setter and reserved-name renames.
         for base in &self.base_classes {
-            if methods_trait_path(base, local_types, enum_types).is_none() {
+            if super::methods_trait_path(base, local_types, enum_types).is_none() {
                 continue;
             }
             if selected.is_some_and(|selected| !selected.retains(base)) {
@@ -91,7 +93,7 @@ impl Class {
                 &ancestor_local_types,
                 &mut Vec::new(),
                 import_mode,
-                ClassMemberGenerationPolicy {
+                super::ClassMemberGenerationPolicy {
                     call_builders,
                     selected,
                     explicit_none,
@@ -157,15 +159,15 @@ impl Class {
         &self,
         struct_ident: &syn::Ident,
         trait_ident: &syn::Ident,
-        member_forwarders: &[(String, Vec<crate::syntax::Forwarder>)],
+        member_forwarders: &[(String, Vec<Forwarder>)],
         own_resolved_members: &[(String, String)],
-        local_types: &crate::syntax::LocalTypes,
+        local_types: &LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
         inherited_members: &InheritedMemberPlan,
         validated: &ValidatedAncestorForwarders,
         selected: Option<&SelectedMembers>,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        signatures: &mut Vec<crate::syntax::common::function_definition::EmittedSignature>,
+        signatures: &mut Vec<EmittedSignature>,
     ) -> Result<proc_macro2::TokenStream> {
         // Every inherent identifier already present on the newtype, so a synthesized
         // rule-(b) forwarder can never collide (which would be E0201). Seed with the
@@ -174,36 +176,33 @@ impl Class {
         // constructors, static and class methods land on the inherent `impl` under a
         // Rust ident (`__init__` -> `new`) that `owns_name` (which compares Python
         // names) cannot see.
-        let mut emitted: rustc_hash::FxHashSet<String> =
-            crate::syntax::naming::INHERENT_CLASS_METHODS
-                .iter()
-                .chain(crate::syntax::naming::RESERVED_ROOT_TRAIT_METHODS.iter())
-                .map(|name| crate::syntax::naming::canonical_rust_name(name))
-                .chain(
-                    own_resolved_members
-                        .iter()
-                        .map(|(_, name)| crate::syntax::naming::canonical_rust_name(name)),
-                )
-                .collect();
+        let mut emitted: rustc_hash::FxHashSet<String> = INHERENT_CLASS_METHODS
+            .iter()
+            .chain(RESERVED_ROOT_TRAIT_METHODS.iter())
+            .map(|name| naming::canonical_rust_name(name))
+            .chain(
+                own_resolved_members
+                    .iter()
+                    .map(|(_, name)| naming::canonical_rust_name(name)),
+            )
+            .collect();
 
-        let render = |forwarder: &crate::syntax::Forwarder,
-                      trait_path: &proc_macro2::TokenStream| {
-            let crate::syntax::Forwarder {
+        let render = |forwarder: &Forwarder, trait_path: &proc_macro2::TokenStream| {
+            let Forwarder {
                 ident,
                 params,
                 args,
-                ret,
+                return_type,
                 ..
             } = forwarder;
-            let crate::syntax::PyLifetime { generics, lifetime } =
-                crate::syntax::PyLifetime::for_uses([params, ret]);
+            let PyLifetime { generics, lifetime } = PyLifetime::for_uses([params, return_type]);
             quote::quote! {
                 #[inline]
                 pub fn #ident #generics(
                     &self,
                     py: ::pyo3::marker::Python<#lifetime>,
                     #params
-                ) -> ::pyo3::PyResult<#ret> {
+                ) -> ::pyo3::PyResult<#return_type> {
                     <Self as #trait_path>::#ident(self, py, #args)
                 }
             }
@@ -215,22 +214,18 @@ impl Class {
         // Rule (a): this class's own members. Their idents come from the same
         // allocator that reserved the boilerplate, so they are collision-free.
         let own_trait_path = quote::quote! { #trait_ident };
-        for (_py_name, fwds) in member_forwarders {
-            for forwarder in fwds {
-                emitted.insert(crate::syntax::naming::canonical_rust_name(
-                    &forwarder.ident.to_string(),
-                ));
+        for (_py_name, forwarders) in member_forwarders {
+            for forwarder in forwarders {
+                emitted.insert(naming::canonical_rust_name(&forwarder.ident.to_string()));
                 forwarders_tokens.extend(render(forwarder, &own_trait_path));
                 signatures.push(Self::emitted_signature(
                     &signature_owners,
                     forwarder.signature.clone(),
                     &self.name,
-                    vec![
-                        crate::syntax::common::function_definition::MemberLocation::Inherent {
-                            class: struct_ident.clone(),
-                            delegate: Some(own_trait_path.clone()),
-                        },
-                    ],
+                    vec![MemberLocation::Inherent {
+                        class: struct_ident.clone(),
+                        delegate: Some(own_trait_path.clone()),
+                    }],
                 ));
             }
         }
@@ -249,7 +244,8 @@ impl Class {
                     continue;
                 }
             }
-            let Some(winner_trait_path) = methods_trait_path(winner_base, local_types, enum_types)
+            let Some(winner_trait_path) =
+                super::methods_trait_path(winner_base, local_types, enum_types)
             else {
                 // A genuine multi-ancestor collision whose MRO-nearest declarer
                 // does not resolve to a `*Methods` trait (it is an enum, a type-var, or
@@ -257,7 +253,7 @@ impl Class {
                 // synthesized. The name stays ambiguous (E0034) for a caller importing the
                 // other resolvable ancestors' traits. Surface it instead of dropping it
                 // silently. Byte-neutral: `warn` only appends to the diagnostics vec.
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_diamond_winner_unresolved",
                     self.name.to_py(),
@@ -270,7 +266,7 @@ impl Class {
             };
             let winner_trait_tokens = quote::quote! { #winner_trait_path };
             let winner_members = validated.members.get(winner_base).ok_or_else(|| {
-                crate::PyBindgenError::CodegenError(format!(
+                PyBindgenError::CodegenError(format!(
                     "inherited-member planning invariant violated: no validated signatures for winner '{}' of class '{}'",
                     winner_base, self.name
                 ))
@@ -279,7 +275,7 @@ impl Class {
             // the winner's owner-module annotation scope with descendant-relative
             // Rust paths. Reusing them preserves renames and avoids regenerating all
             // of the winner's members once for every colliding Python name.
-            let Some((_, fwds)) = winner_members
+            let Some((_, winner_forwarders)) = winner_members
                 .iter()
                 .find(|(member_name, _)| member_name == name)
             else {
@@ -292,7 +288,7 @@ impl Class {
                 // ambiguity (E0034). Surface it instead of leaving the diamond silently
                 // unresolved -- the call must go through the resolving type or a specific
                 // trait, e.g. `<Winner>::name(...)`.
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_forwarder_winner_not_callable",
                     self.name.to_py(),
@@ -305,13 +301,13 @@ impl Class {
                 );
                 continue;
             };
-            for forwarder in fwds {
+            for forwarder in winner_forwarders {
                 let ident = forwarder.ident.to_string();
-                if !emitted.insert(crate::syntax::naming::canonical_rust_name(&ident)) {
+                if !emitted.insert(naming::canonical_rust_name(&ident)) {
                     // An inherited name whose Rust ident already exists on the newtype
                     // (another forwarder or boilerplate). Skip rather than emit a
                     // duplicate inherent method (E0201).
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_forwarder_ident_conflict",
                         self.name.to_py(),
@@ -331,12 +327,10 @@ impl Class {
                     &signature_owners,
                     forwarder.signature.clone(),
                     winner_base,
-                    vec![
-                        crate::syntax::common::function_definition::MemberLocation::Inherent {
-                            class: struct_ident.clone(),
-                            delegate: Some(winner_trait_tokens.clone()),
-                        },
-                    ],
+                    vec![MemberLocation::Inherent {
+                        class: struct_ident.clone(),
+                        delegate: Some(winner_trait_tokens.clone()),
+                    }],
                 ));
             }
         }
@@ -370,7 +364,7 @@ impl Class {
                     continue;
                 }
             }
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "class_ambiguous_without_forwarders",
                 self.name.to_py(),

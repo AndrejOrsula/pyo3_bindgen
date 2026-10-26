@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,16 +16,54 @@ impl Drop for TestDirectory {
 }
 
 fn workspace_root() -> Option<PathBuf> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|directory| {
-            std::fs::read_to_string(directory.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.contains("[workspace]"))
-        })
-        .map(Path::to_path_buf)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source_tree_shape = manifest_dir
+        .file_name()
+        .is_some_and(|name| name == "pyo3_bindgen_cli")
+        && manifest_dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "crates");
+    if source_tree_shape {
+        let root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("CLI source-tree manifest must have a workspace parent");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
+            panic!(
+                "release identity test requires the source workspace manifest {}: {error}",
+                root.join("Cargo.toml").display()
+            )
+        });
+        assert!(
+            manifest.contains("[workspace]"),
+            "release identity test requires a [workspace] manifest at {}",
+            root.join("Cargo.toml").display()
+        );
+        return Some(root.to_path_buf());
+    }
+
+    let root = manifest_dir.ancestors().find(|directory| {
+        std::fs::read_to_string(directory.join("Cargo.toml"))
+            .is_ok_and(|manifest| manifest.contains("[workspace]"))
+    });
+    if let Some(root) = root {
+        return Some(root.to_path_buf());
+    }
+
+    assert!(
+        std::env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
+        "release identity test requires the source workspace; packaged-archive runs may omit it only when PYO3_BINDGEN_REQUIRE_WORKSPACE is unset"
+    );
+    eprintln!(
+        "SKIP release_identity_is_pinned_and_checked_offline: source workspace unavailable (expected for an installed package archive)"
+    );
+    None
 }
 
 fn write_executable(path: &Path, source: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
     std::fs::write(path, source).expect("release fixture should be writable");
     let mut permissions = std::fs::metadata(path)
         .expect("release fixture metadata should be readable")

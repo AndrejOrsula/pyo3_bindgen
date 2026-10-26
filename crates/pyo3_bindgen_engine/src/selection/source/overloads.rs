@@ -5,16 +5,13 @@
 //! private selection graph.
 
 use super::{
-    Availability, CallableKind, Declaration, DeclarationKind, EdgeKind, SourceInventory,
-    function_kind,
+    Availability, CallableKind, Declaration, DeclarationKind, EdgeKind, SourceInventory, inventory,
 };
-use crate::{
-    overload::{CallableOwner, ResolvedOverloadGroup},
-    schema::FunctionKindIr,
-    selection::meter::{SelectionMeter, SelectionResourceError},
-    syntax::Path,
-    typing::Type,
-};
+use crate::overload::{CallableOwner, ResolvedOverloadGroup};
+use crate::schema::FunctionKindIr;
+use crate::selection::meter::{SelectionMeter, SelectionResourceError};
+use crate::syntax::Path;
+use crate::typing::Type;
 
 impl SourceInventory {
     /// Add enabled awaited-result dependencies without changing raw callable declarations.
@@ -173,7 +170,9 @@ impl SourceInventory {
 
             let (kind_matches_owner, callable_kind) = match (is_class, group.kind.as_ref()) {
                 (false, Some(kind @ (FunctionKindIr::Function | FunctionKindIr::Closure)))
-                | (true, Some(kind @ FunctionKindIr::Method { .. })) => (true, function_kind(kind)),
+                | (true, Some(kind @ FunctionKindIr::Method { .. })) => {
+                    (true, inventory::function_kind(kind))
+                }
                 _ => (false, CallableKind::Unknown),
             };
             let declaration_kind = if is_class {
@@ -518,17 +517,16 @@ mod tests {
             "bare"
         );
     }
-    use crate::{
-        Config,
-        annotation::AnnotationFacts,
-        normalized::{AcquisitionFacts, NormalizationInput, normalize},
-        overload::OverloadSignature,
-        resource::{BudgetTracker, GenerationBudget, ResourceKind},
-        schema::{ClassIr, FunctionIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr},
-        schema_validation::validate_schema,
-        selection::{ReferencedTypes, source::SourceSelectionError},
-        syntax::{IrSchemaAnnotations, Module},
-    };
+    use crate::Config;
+    use crate::annotation::AnnotationFacts;
+    use crate::normalized::{AcquisitionFacts, NormalizationInput, normalize};
+    use crate::overload::OverloadSignature;
+    use crate::resource::{BudgetTracker, GenerationBudget, ResourceKind};
+    use crate::schema::{ClassIr, FunctionIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr};
+    use crate::schema_validation::validate_schema;
+    use crate::selection::ReferencedTypes;
+    use crate::selection::source::SourceSelectionError;
+    use crate::syntax::{IrSchemaAnnotations, Module};
 
     fn schema() -> SchemaIr {
         SchemaIr {
@@ -598,7 +596,8 @@ mod tests {
     fn prepared() -> (SourceInventory, Vec<Module>, Config) {
         let schema = schema();
         let cfg = Config::default();
-        let inventory = SourceInventory::from_validated(validate_schema(&schema, &cfg).unwrap());
+        let validated = validate_schema(&schema, &cfg).unwrap();
+        let inventory = SourceInventory::from_validated(&validated);
         let annotations = IrSchemaAnnotations::new(&schema.modules);
         let mut facts = AnnotationFacts::default();
         let modules = schema

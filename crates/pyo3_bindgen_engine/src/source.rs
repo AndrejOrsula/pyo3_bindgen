@@ -4,8 +4,9 @@
 //! canonicalization, and emission remain behind [`crate::Codegen`], so adapters do not
 //! depend on the orchestrator or its private domain model.
 
-use crate::{PyBindgenResult, SchemaIr};
 use serde::{Deserialize, Serialize};
+
+use crate::{PyBindgenResult, SchemaIr};
 
 /// Exact transport facts for a bounded external-IR acquisition.
 ///
@@ -26,7 +27,7 @@ impl ExternalIrSourceContext {
     ///
     /// # Errors
     ///
-    /// The error reports invalid source context or a source acquisition failure.
+    /// The error reports invalid source-context facts.
     pub fn bounded(
         sha256: impl Into<String>,
         content_bytes: usize,
@@ -64,18 +65,22 @@ impl ExternalIrSourceContext {
         })
     }
 
+    #[must_use]
     pub(crate) fn sha256(&self) -> &str {
         &self.sha256
     }
 
+    #[must_use]
     pub(crate) const fn content_bytes(&self) -> usize {
         self.content_bytes
     }
 
+    #[must_use]
     pub(crate) const fn byte_limit(&self) -> usize {
         self.byte_limit
     }
 
+    #[must_use]
     pub(crate) fn provenance(&self) -> &str {
         &self.provenance
     }

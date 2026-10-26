@@ -5,13 +5,14 @@
 //! reconstructed from a capture or selected by a test double.
 
 use super::*;
-use crate::{
-    Codegen, Config, GenerationBudget, GenerationOptions, RustArtifact,
-    bounded_consumer::{self, OwnedTempDir},
-    emission::{EmittedBindings, candidate_observation},
-};
+use crate::bounded_consumer::{self, OwnedTempDir};
+use crate::emission::{EmittedBindings, candidate_observation};
+use crate::{Codegen, Config, GenerationBudget, GenerationOptions, RustArtifact};
 use pyo3::types::PyModule;
-use std::{ffi::CString, fs, process::Command, sync::Mutex};
+use std::ffi::CString;
+use std::fs;
+use std::process::Command;
+use std::sync::Mutex;
 
 const LIVE_CANDIDATES_SOURCE: &str =
     include_str!("../../tests/fixtures/selection/live_candidates.py");
@@ -352,24 +353,32 @@ fn live_hierarchy_is_default_and_flat_remains_an_explicit_opt_out() {
                 assert_eq!(adaptive.canonical_renders, 1);
                 assert_eq!(adaptive.module_tree_clones, 0);
                 semantic_tests::assert_manifest_artifact(&adaptive);
-                let semantic = adaptive.semantic.as_ref().unwrap();
+                let semantic = adaptive
+                    .semantic
+                    .as_ref()
+                    .expect("adaptive selection returns a semantic manifest");
                 assert_eq!(semantic.selected_model, "deduplicated");
                 let has_supertrait_contract = semantic.interfaces.iter().any(|item| {
                     item.kind == "trait"
                         && item.path.ends_with("Methods")
                         && !item.supertraits.is_empty()
                 });
-                assert!(has_supertrait_contract);
+                assert!(
+                    has_supertrait_contract,
+                    "generated interfaces omitted the inherited methods contract for the shadowed class"
+                );
                 let wrapper = semantic
                     .wrappers
                     .iter()
                     .find(|wrapper| wrapper.python_path == "live_candidates_pkg.b.B")
-                    .unwrap();
+                    .expect("shadowed class is present in the semantic hierarchy");
                 assert!(
                     wrapper
                         .direct_bases
                         .iter()
-                        .any(|base| base == "live_candidates_pkg.a.A")
+                        .any(|base| base == "live_candidates_pkg.a.A"),
+                    "expected live_candidates_pkg.b.B to inherit live_candidates_pkg.a.A; found {:?}",
+                    wrapper.direct_bases
                 );
                 assert_eq!(wrapper.hierarchy_complete, Some(true));
 
@@ -519,14 +528,11 @@ fn live_analysis_and_output_budget_keep_the_hierarchy_context() {
         .find(|observation| observation.model == "deduplicated")
         .expect("bounded deduplicated candidate must be observed");
     assert_eq!(bounded_observations.len(), 1);
-    assert!(
-        bounded_deduplicated.result.is_ok(),
-        "the exact selected output budget must admit deduplicated emission"
-    );
-    assert_eq!(
-        bounded_deduplicated.result.as_ref().unwrap().artifact.len(),
-        deduplicated.artifact.len()
-    );
+    let bounded_output = bounded_deduplicated
+        .result
+        .as_ref()
+        .expect("exact output budget must admit the deduplicated candidate");
+    assert_eq!(bounded_output.artifact.len(), deduplicated.artifact.len());
     assert_eq!(bounded.selected_model, "deduplicated");
     assert_eq!(
         bounded.artifact.contents(),
@@ -551,5 +557,8 @@ fn live_analysis_and_output_budget_keep_the_hierarchy_context() {
         "one byte below output size must fail"
     );
     assert_eq!(too_small_observations.len(), 1);
-    assert!(too_small_observations[0].result.is_err());
+    assert!(
+        too_small_observations[0].result.is_err(),
+        "candidate observer must record the over-budget generation failure"
+    );
 }

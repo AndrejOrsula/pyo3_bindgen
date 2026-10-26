@@ -1,9 +1,11 @@
-use std::{fs, io, io::Write, path::PathBuf};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
 
+use pyo3_bindgen::publication::Request;
 use pyo3_bindgen::{
     ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass,
     GenerationReport, OperationCode, OperationFailure, RunOutcome, RustArtifact,
-    publication::Request,
 };
 
 #[path = "test_support/bounded_consumer.rs"]
@@ -24,18 +26,23 @@ fn conditional_publication_guards_mode_and_preserves_update_outcome() {
     let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-publication");
     let output = workspace.path().join("bindings.rs");
     let expected = artifact("pub fn conditional() {}");
-    expected.write(&output).unwrap();
+    expected
+        .write(&output)
+        .expect("initial conditional artifact should be written");
     let mut session = request(Some(output.clone()), false)
         .with_write_if_changed(true)
         .start()
-        .unwrap();
+        .expect("conditional file publication request should start");
     assert_eq!(
         session.publish_output(&expected).unwrap_err().code,
         OperationCode::InvalidArguments
     );
     let result = session.publish_output_if_changed(&expected);
     if cfg!(unix) {
-        assert_eq!(result.unwrap(), ArtifactUpdate::Unchanged);
+        assert_eq!(
+            result.expect("equal conditional publication should succeed"),
+            ArtifactUpdate::Unchanged
+        );
     } else {
         assert_eq!(
             result.unwrap_err().code,
@@ -57,7 +64,9 @@ fn conditional_publication_guards_mode_and_preserves_update_outcome() {
     let legacy: RunOutcome = outcome.into();
     assert!(matches!(legacy.state().output, DeliveryState::Published(_)));
 
-    let mut ordinary = request(Some(output), false).start().unwrap();
+    let mut ordinary = request(Some(output), false)
+        .start()
+        .expect("ordinary file publication request should start");
     assert_eq!(
         ordinary
             .publish_output_if_changed(&expected)
@@ -79,7 +88,11 @@ fn conditional_request_requires_a_non_check_file_target() {
             panic!("invalid conditional mode was accepted")
         };
         assert_eq!(
-            outcome.failure().unwrap().primary.code,
+            outcome
+                .failure()
+                .expect("invalid conditional request should retain its failure")
+                .primary
+                .code,
             OperationCode::InvalidArguments
         );
         assert_eq!(outcome.output_update(), None);
@@ -94,15 +107,20 @@ fn conditional_publication_revalidates_report_alias_before_accepting_equal_bytes
     let output = workspace.path().join("bindings.rs");
     let report = workspace.path().join("report.json");
     let expected = artifact("pub fn unchanged() {}");
-    expected.write(&output).unwrap();
+    expected
+        .write(&output)
+        .expect("initial output artifact should be written");
     let mut session = Request::new(None, Some(output.clone()), Some(report.clone()), false)
         .with_write_if_changed(true)
         .start()
-        .unwrap();
-    fs::hard_link(&output, &report).unwrap();
+        .expect("conditional request with report target should start");
+    fs::hard_link(&output, &report).expect("report alias fixture should be created");
     let failure = session.publish_output_if_changed(&expected).unwrap_err();
     assert_eq!(failure.code, OperationCode::ArtifactRevalidationFailed);
-    assert_eq!(fs::read(&output).unwrap(), expected.bytes());
+    assert_eq!(
+        fs::read(&output).expect("revalidation should preserve the original output"),
+        expected.bytes()
+    );
     let outcome = session.finish(vec![failure]);
     assert_eq!(outcome.exit_class(), ExitClass::Failure);
     assert_eq!(outcome.output_update(), None);
@@ -113,17 +131,21 @@ fn conditional_publication_compares_multiple_chunks_and_last_byte() {
     let workspace = bounded_consumer::ConsumerWorkspace::new("conditional-chunks");
     let output = workspace.path().join("bindings.rs");
     let expected = artifact(&format!("pub const DATA: &str = {:?};", "x".repeat(32_768)));
-    expected.write(&output).unwrap();
+    expected
+        .write(&output)
+        .expect("initial large artifact should be written");
     for changed in [false, true] {
         if changed {
             let mut bytes = expected.bytes().to_vec();
-            *bytes.last_mut().unwrap() = b'x';
-            fs::write(&output, bytes).unwrap();
+            *bytes
+                .last_mut()
+                .expect("generated artifact fixture must be non-empty") = b'x';
+            fs::write(&output, bytes).expect("changed artifact fixture should be written");
         }
         let mut session = request(Some(output.clone()), false)
             .with_write_if_changed(true)
             .start()
-            .unwrap();
+            .expect("conditional output request should start");
         let result = session.publish_output_if_changed(&expected);
         let failures = result.err().into_iter().collect();
         let outcome = session.finish(failures);
@@ -143,28 +165,47 @@ fn conditional_publication_compares_multiple_chunks_and_last_byte() {
                 ExitClass::PartialPublication
             }
         );
-        assert_eq!(fs::read(&output).unwrap(), expected.bytes());
+        assert_eq!(
+            fs::read(&output).expect("conditional publication should leave readable output"),
+            expected.bytes()
+        );
     }
 }
 
 #[test]
 fn finish_rejects_unfinished_requested_deliveries() {
-    let outcome = request(None, false).start().unwrap().finish(Vec::new());
+    let outcome = request(None, false)
+        .start()
+        .expect("stdout request should start")
+        .finish(Vec::new());
     assert_eq!(
-        outcome.failure().unwrap().primary.code,
+        outcome
+            .failure()
+            .expect("unfinished stdout request should retain its failure")
+            .primary
+            .code,
         OperationCode::InvalidArguments
     );
     let workspace = bounded_consumer::ConsumerWorkspace::new("unfinished-deliveries");
     let output = workspace.path().join("bindings.rs");
     let expected = artifact("pub fn expected() {}");
-    fs::write(&output, "different").unwrap();
-    let mut session = request(Some(output), true).start().unwrap();
+    fs::write(&output, "different").expect("drift fixture should be written");
+    let mut session = request(Some(output), true)
+        .start()
+        .expect("output check request should start");
     assert_eq!(
-        session.check_output(&expected, true).unwrap(),
+        session
+            .check_output(&expected, true)
+            .expect("drifted output check should complete"),
         ArtifactStatus::Drifted
     );
     assert_eq!(
-        session.finish(Vec::new()).failure().unwrap().primary.code,
+        session
+            .finish(Vec::new())
+            .failure()
+            .expect("unfinished output check should retain its failure")
+            .primary
+            .code,
         OperationCode::InvalidArguments
     );
     let mut session = Request::new(
@@ -174,12 +215,18 @@ fn finish_rejects_unfinished_requested_deliveries() {
         false,
     )
     .start()
-    .unwrap();
-    session.write_stdout(&expected, &mut Vec::new()).unwrap();
+    .expect("report publication request should start");
+    session
+        .write_stdout(&expected, &mut Vec::new())
+        .expect("stdout artifact should be written");
     let outcome = session.finish(Vec::new());
     assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
     assert_eq!(
-        outcome.failure().unwrap().primary.code,
+        outcome
+            .failure()
+            .expect("unfinished report request should retain its failure")
+            .primary
+            .code,
         OperationCode::InvalidArguments
     );
 }
@@ -189,12 +236,16 @@ fn check_errors_preserve_guard_and_io_codes() {
     let workspace = bounded_consumer::ConsumerWorkspace::new("typed-check-errors");
     let output = workspace.path().join("bindings.rs");
     let expected = artifact("pub fn checked() {}");
-    let mut wrong_mode = request(None, false).start().unwrap();
+    let mut wrong_mode = request(None, false)
+        .start()
+        .expect("stdout request should start before wrong-mode check");
     assert_eq!(
         wrong_mode.check_output(&expected, true).unwrap_err().code,
         OperationCode::InvalidArguments
     );
-    let mut missing = request(Some(output.clone()), true).start().unwrap();
+    let mut missing = request(Some(output.clone()), true)
+        .start()
+        .expect("missing-output check request should start");
     let failure = missing.check_output(&expected, true).unwrap_err();
     assert_eq!(failure.code, OperationCode::OutputCheckFailed);
     assert_eq!(
@@ -205,15 +256,19 @@ fn check_errors_preserve_guard_and_io_codes() {
         missing
             .finish(vec![failure])
             .failure()
-            .unwrap()
+            .expect("failed output check should remain in the outcome")
             .primary
             .code,
         OperationCode::OutputCheckFailed
     );
-    fs::write(&output, expected.bytes()).unwrap();
-    let mut current = request(Some(output), true).start().unwrap();
+    fs::write(&output, expected.bytes()).expect("current output fixture should be written");
+    let mut current = request(Some(output), true)
+        .start()
+        .expect("current output check request should start");
     assert_eq!(
-        current.check_output(&expected, true).unwrap(),
+        current
+            .check_output(&expected, true)
+            .expect("current output check should complete"),
         ArtifactStatus::Current
     );
     let repeat = current.check_output(&expected, true).unwrap_err();
@@ -226,10 +281,12 @@ fn check_errors_preserve_guard_and_io_codes() {
 fn report_publication_adopts_and_preserves_correlation() {
     let mut report = GenerationReport::empty();
     report.operation_id = Some("op:automatic-correlation".to_owned());
-    let mut session = request(None, false).start().unwrap();
+    let mut session = request(None, false)
+        .start()
+        .expect("stdout correlation request should start");
     session
         .write_stdout(&artifact("pub fn correlated() {}"), &mut Vec::new())
-        .unwrap();
+        .expect("correlated artifact should be written to stdout");
     assert!(session.publish_report(&report).is_none());
     let mut uncorrelated = GenerationReport::empty();
     uncorrelated.operation_id = None;
@@ -257,7 +314,11 @@ fn rejected_report_adopts_correlation_even_without_safe_delivery() {
         );
         assert_eq!(outcome.operation_id(), "op:rejection-correlation");
         assert_eq!(
-            outcome.failure().unwrap().primary.code,
+            outcome
+                .failure()
+                .expect("rejected report should retain caller failure")
+                .primary
+                .code,
             OperationCode::GenerationFailed
         );
     }
@@ -271,7 +332,7 @@ fn start_rejects_invalid_check_before_unsafe_path_io() {
             Ok(_) => panic!("invalid check arguments must win before path validation"),
             Err(outcome) => outcome.into(),
         };
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert_eq!(
         outcome
             .failure()
@@ -348,7 +409,14 @@ fn reject_with_report_safe_path_delivers_report_but_keeps_caller_primary() {
             .code,
         OperationCode::GenerationFailed
     );
-    assert_eq!(outcome.failure().unwrap().primary.message, "caller primary");
+    assert_eq!(
+        outcome
+            .failure()
+            .expect("report recovery should retain caller failure")
+            .primary
+            .message,
+        "caller primary"
+    );
     assert_eq!(
         outcome.exit_class(),
         if cfg!(unix) {
@@ -418,22 +486,25 @@ fn reject_with_report_unsafe_path_keeps_primary_and_does_not_write() {
 fn rejected_check_keeps_primary_and_frozen_paths_when_report_lock_is_held() {
     let workspace = bounded_consumer::ConsumerWorkspace::new("rejected-check-report-lock");
     let normal = workspace.path().join("report.json");
-    fs::create_dir(workspace.path().join("parent")).unwrap();
+    fs::create_dir(workspace.path().join("parent"))
+        .expect("parent directory fixture should be created");
     let requested = workspace.path().join("parent/../report.json");
     let _owner = Request::new(None, None, Some(normal.clone()), false)
         .start()
-        .unwrap();
+        .expect("report lock owner request should start");
     let outcome: RunOutcome = Request::new(None, None, Some(requested), true)
         .reject_with_report(
             OperationFailure::new(OperationCode::InvalidArguments, "invalid check"),
             GenerationReport::empty(),
         )
         .into();
-    let failure = outcome.failure().unwrap();
+    let failure = outcome
+        .failure()
+        .expect("rejected check should retain its primary failure");
     assert_eq!(failure.primary.code, OperationCode::InvalidArguments);
     assert_eq!(failure.related.len(), 1);
     assert_eq!(failure.related[0].code, OperationCode::ArtifactLockFailed);
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert!(matches!(
         outcome.state().output,
         DeliveryState::NotRequested
@@ -517,7 +588,11 @@ fn output_file_checks_track_current_drift_and_acceptance() {
         .into();
     assert_eq!(drift.exit_class(), ExitClass::Failure);
     assert_eq!(
-        drift.failure().unwrap().primary.code,
+        drift
+            .failure()
+            .expect("drifted output check should retain its failure")
+            .primary
+            .code,
         OperationCode::OutputCheckFailed
     );
     assert!(matches!(
@@ -591,7 +666,11 @@ fn stdout_success_and_prefix_failure_have_typed_delivery_outcomes() {
     let uncertain: RunOutcome = failure_session.finish(vec![failure]).into();
     assert_eq!(uncertain.exit_class(), ExitClass::PartialPublication);
     assert_eq!(
-        uncertain.failure().unwrap().primary.code,
+        uncertain
+            .failure()
+            .expect("uncertain stdout outcome should retain its failure")
+            .primary
+            .code,
         OperationCode::OutputPublicationUncertain
     );
     assert!(matches!(
@@ -632,7 +711,11 @@ fn stdout_revalidation_failure_happens_before_writer() {
     let outcome: RunOutcome = session.finish(vec![failure]).into();
     assert_eq!(outcome.exit_class(), ExitClass::Failure);
     assert_eq!(
-        outcome.failure().unwrap().primary.code,
+        outcome
+            .failure()
+            .expect("stdout revalidation outcome should retain its failure")
+            .primary
+            .code,
         OperationCode::ArtifactRevalidationFailed
     );
     assert!(matches!(
@@ -647,7 +730,9 @@ fn stdout_revalidation_failure_happens_before_writer() {
 #[test]
 fn repeated_stdout_attempt_preserves_uncertain_prefix() {
     let generated = artifact("pub fn uncertain_stdout() -> bool { true }");
-    let mut session = request(None, false).start().unwrap();
+    let mut session = request(None, false)
+        .start()
+        .expect("stdout retry request should start");
     let mut first_writer = PrefixThenFailWriter {
         bytes: Vec::new(),
         prefix_len: 4,
@@ -666,7 +751,11 @@ fn repeated_stdout_attempt_preserves_uncertain_prefix() {
     let outcome: RunOutcome = session.finish(vec![initial, repeat]).into();
     assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
     assert_eq!(
-        outcome.failure().unwrap().primary.code,
+        outcome
+            .failure()
+            .expect("repeated stdout outcome should retain its first failure")
+            .primary
+            .code,
         OperationCode::OutputPublicationUncertain
     );
     assert!(matches!(
@@ -724,7 +813,7 @@ fn observe_report_preserves_operation_id_in_final_outcome() {
     session.observe_report(&report);
     session
         .write_stdout(&artifact("pub fn observed() {}"), &mut Vec::new())
-        .unwrap();
+        .expect("observed artifact should be written to stdout");
 
     let outcome: RunOutcome = session.finish(Vec::new()).into();
     assert_eq!(outcome.exit_class(), ExitClass::Success);
@@ -756,7 +845,7 @@ fn write_stdout_rejects_file_output_without_mutating_writer_or_state() {
     );
 
     let outcome: RunOutcome = session.finish(vec![failure]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert_eq!(
         outcome
             .failure()
@@ -856,11 +945,19 @@ fn repeated_output_attempt_preserves_initial_uncertain_outcome() {
                 )
     ));
     assert_eq!(
-        outcome.failure().unwrap().primary.code,
+        outcome
+            .failure()
+            .expect("durability outcome should retain its primary failure")
+            .primary
+            .code,
         OperationCode::OutputDurabilityFailed
     );
     assert_eq!(
-        outcome.failure().unwrap().related[0].code,
+        outcome
+            .failure()
+            .expect("durability outcome should retain related retry failure")
+            .related[0]
+            .code,
         OperationCode::InvalidArguments
     );
 }

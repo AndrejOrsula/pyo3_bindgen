@@ -10,7 +10,8 @@ fn main() -> PyResult<()> {
     Python::attach(|py| -> PyResult<()> {
         let fixture = PyModule::from_code(
             py,
-            &CString::new(include_str!("acquisition.py")).unwrap(),
+            &CString::new(include_str!("acquisition.py"))
+                .expect("acquisition.py fixture must not contain NUL bytes"),
             c"capture_recovery_setup.py",
             c"capture_recovery_setup",
         )?;

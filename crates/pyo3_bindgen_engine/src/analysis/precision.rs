@@ -1,14 +1,14 @@
 //! Precision policy over canonical positions from the selected emission.
 
 use super::{AnalyzedArtifact, GenerationAnalysis, Reason};
-use crate::{
-    GeneratedArtifactFailure, GenerationReport, PyBindgenError, Result,
-    resource::{BudgetTracker, ResourceKind, ResourcePhase},
-};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
+use crate::{GeneratedArtifactFailure, GenerationReport, PyBindgenError, Result};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Validated selection and inclusive limit for an opt-in precision operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct PrecisionPolicy {
     maximum: usize,
     reasons: Vec<Reason>,
@@ -283,6 +283,7 @@ impl PrecisionAssessment {
 
 /// An analyzed artifact whose selected canonical positions satisfy its policy.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct PrecisionArtifact {
     analyzed: AnalyzedArtifact,
     assessment: PrecisionAssessment,
@@ -333,6 +334,7 @@ impl PrecisionFailureKind {
 
 /// Generation failure or rejected precision, without a publishable artifact.
 #[derive(Debug)]
+#[must_use]
 pub struct PrecisionFailure {
     inner: FailureData,
 }
@@ -600,7 +602,8 @@ fn probe(
 #[cfg(test)]
 mod tests {
     use super::{PrecisionPolicy, SymbolSelection};
-    use crate::{GenerationBudget, resource::BudgetTracker};
+    use crate::GenerationBudget;
+    use crate::resource::BudgetTracker;
     use std::cell::Cell;
 
     thread_local! {

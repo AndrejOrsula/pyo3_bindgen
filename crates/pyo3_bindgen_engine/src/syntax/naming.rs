@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 /// Canonical spelling rustc uses when comparing Unicode identifiers.
+#[must_use]
 pub(crate) fn canonical_rust_name(name: &str) -> String {
     // A raw identifier (`r#foo`) names the SAME symbol as its bare spelling `foo` to
     // rustc, so strip a leading `r#` before comparison. Without this, the `*Methods`
@@ -37,12 +38,14 @@ pub(crate) enum SymbolKind {
 }
 
 impl SymbolKind {
+    #[must_use]
     pub(crate) const fn is_value(self) -> bool {
         matches!(self, Self::Function)
     }
 }
 
 impl SymbolKind {
+    #[must_use]
     const fn fallback_prefix(self) -> &'static str {
         match self {
             Self::Module => "m_",
@@ -58,6 +61,7 @@ impl SymbolKind {
 ///
 /// Definitions, references, and collision validation must all cross this seam so a
 /// fallback rename cannot drift between them.
+#[must_use]
 pub(crate) fn rust_ident(name: &Ident, kind: SymbolKind) -> Option<syn::Ident> {
     if let Ok(ident) = name.try_into() {
         return Some(ident);
@@ -77,6 +81,7 @@ pub(crate) fn rust_ident(name: &Ident, kind: SymbolKind) -> Option<syn::Ident> {
 /// caller-provided item kind. Keeping definition and reference lowering behind this
 /// seam prevents a sanitized definition (for example, `pkg.Self` -> `pkg::s_Self`)
 /// from being referenced under its raw, invalid Python spelling.
+#[must_use]
 pub(crate) fn rust_path(path: &Path, final_kind: SymbolKind) -> Option<Path> {
     let final_index = path.len().checked_sub(1)?;
     let segments = path
@@ -114,6 +119,7 @@ pub(crate) const PROVENANCE_VALUES: [&str; 3] = [
 
 pub(crate) const EMBED_SOURCE_FUNCTION: &str = "pyo3_embed_python_source_code";
 
+#[must_use]
 pub(crate) fn conflicts_with_inherent_class_method(name: &Ident) -> bool {
     INHERENT_CLASS_METHODS.contains(&name.as_py())
 }
@@ -133,6 +139,7 @@ pub(crate) const RESERVED_ROOT_TRAIT_METHODS: [&str; 6] = [
     "PY_CLASS",
 ];
 
+#[must_use]
 pub(crate) fn conflicts_with_root_trait_method(name: &Ident) -> bool {
     RESERVED_ROOT_TRAIT_METHODS.contains(&name.as_py())
 }
@@ -146,6 +153,7 @@ pub(crate) fn conflicts_with_root_trait_method(name: &Ident) -> bool {
 /// or erase an entirely non-ASCII member down to nothing. Anything the case
 /// mapping still leaves invalid as a Rust identifier is rejected by the `syn` parse
 /// below, exactly as before.
+#[must_use]
 pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
     let mut rust_name = String::new();
     let mut uppercase_next = true;
@@ -202,10 +210,12 @@ pub struct EnumVariantPlan {
     pub rust_name: String,
 }
 
+#[must_use]
 pub(crate) fn enum_variant_ident_string(python_name: &str) -> Option<String> {
     enum_variant_ident(python_name).map(|ident| ident.to_string())
 }
 
+#[must_use]
 pub(crate) fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
     let mut used_rust_names = HashSet::default();
 
@@ -232,6 +242,7 @@ pub(crate) struct SymbolTable {
 }
 
 impl SymbolTable {
+    #[must_use]
     pub(crate) fn new(namespace: &'static str) -> Self {
         Self {
             namespace,
@@ -251,6 +262,7 @@ impl SymbolTable {
         Ok(())
     }
 
+    #[must_use]
     pub(crate) fn into_name_allocator(self) -> NameAllocator {
         NameAllocator {
             occupied: self.symbols.into_keys().collect(),
@@ -272,6 +284,7 @@ pub(crate) struct NameAllocator {
 }
 
 impl NameAllocator {
+    #[must_use]
     pub(crate) fn from_python_names<'a>(
         names: impl IntoIterator<Item = &'a Ident>,
         kind: SymbolKind,
@@ -332,6 +345,7 @@ impl NameAllocator {
         self.generated.insert(canonical_rust_name(name));
     }
 
+    #[must_use]
     pub(crate) fn is_generated(&self, name: &Ident) -> bool {
         self.generated.contains(&canonical_rust_name(name.as_rs()))
     }
@@ -341,6 +355,7 @@ impl NameAllocator {
             .insert(python_name.as_py().to_owned(), rust_ident.clone());
     }
 
+    #[must_use]
     pub(crate) fn resolved(&self, python_name: &Ident) -> Option<syn::Ident> {
         self.resolved.get(python_name.as_py()).cloned()
     }
@@ -350,6 +365,7 @@ impl NameAllocator {
     /// Keeping the origin name alongside the emitted identifier lets class-hierarchy
     /// validation distinguish an ordinary override of the SAME Python member from two
     /// DISTINCT Python members that rustc normalizes to one method identifier.
+    #[must_use]
     pub(crate) fn resolved_members(&self) -> Vec<(String, String)> {
         let mut resolved = self
             .resolved
@@ -386,11 +402,13 @@ impl NameAllocator {
         Ok(())
     }
 
+    #[must_use]
     pub(crate) fn claim(&mut self, ident: &syn::Ident) -> bool {
         self.occupied
             .insert(canonical_rust_name(&ident.to_string()))
     }
 
+    #[must_use = "the returned identifier is the collision-free prefixed name reserved for this symbol"]
     pub(crate) fn allocate_prefixed(
         &mut self,
         prefix: &str,
@@ -402,6 +420,7 @@ impl NameAllocator {
         Some(self.allocate(&format!("{prefix}{fragment}")))
     }
 
+    #[must_use = "the returned identifier is the collision-free name reserved for this symbol"]
     pub(crate) fn allocate(&mut self, preferred: &str) -> syn::Ident {
         let mut suffix = 0usize;
         loop {

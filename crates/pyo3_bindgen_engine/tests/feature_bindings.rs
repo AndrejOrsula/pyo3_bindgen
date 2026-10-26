@@ -11,6 +11,16 @@ mod bounded_consumer;
 #[path = "../test_support/generated_text.rs"]
 mod generated_text;
 
+struct DisabledImportOriginCase {
+    name: &'static str,
+    config: Config,
+    child_functions: Vec<FunctionIr>,
+    child_properties: Vec<PropertyIr>,
+    child_type_vars: Vec<String>,
+    parent_functions: Vec<FunctionIr>,
+    parent_properties: Vec<PropertyIr>,
+}
+
 fn generated_function(annotation: &str, builders: bool) -> String {
     let module = ModuleIr {
         name: "feature_types".to_owned(),
@@ -494,29 +504,21 @@ fn disabled_import_alias_is_not_mapped_as_a_local_type() {
 
 #[test]
 fn disabled_value_and_type_var_import_origins_are_not_emitted() {
-    for (
-        case,
-        cfg,
-        child_functions,
-        child_properties,
-        child_type_vars,
-        parent_functions,
-        parent_properties,
-    ) in [
-        (
-            "function",
-            Config::builder().generate_functions(false).build(),
-            vec![FunctionIr {
+    for case in [
+        DisabledImportOriginCase {
+            name: "function",
+            config: Config::builder().generate_functions(false).build(),
+            child_functions: vec![FunctionIr {
                 name: "disabled_origins.child.C".to_owned(),
                 kind: FunctionKindIr::Function,
                 params: vec![],
                 return_type: "int".to_owned(),
                 docstring: None,
             }],
-            vec![],
-            vec![],
-            vec![],
-            vec![PropertyIr {
+            child_properties: vec![],
+            child_type_vars: vec![],
+            parent_functions: vec![],
+            parent_properties: vec![PropertyIr {
                 name: "disabled_origins.value".to_owned(),
                 py_type: "Alias".to_owned(),
                 setter_type: None,
@@ -524,12 +526,12 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
                 docstring: None,
                 setter_docstring: None,
             }],
-        ),
-        (
-            "property",
-            Config::builder().generate_properties(false).build(),
-            vec![],
-            vec![PropertyIr {
+        },
+        DisabledImportOriginCase {
+            name: "property",
+            config: Config::builder().generate_properties(false).build(),
+            child_functions: vec![],
+            child_properties: vec![PropertyIr {
                 name: "disabled_origins.child.C".to_owned(),
                 py_type: "int".to_owned(),
                 setter_type: None,
@@ -537,31 +539,31 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
                 docstring: None,
                 setter_docstring: None,
             }],
-            vec![],
-            vec![FunctionIr {
+            child_type_vars: vec![],
+            parent_functions: vec![FunctionIr {
                 name: "disabled_origins.make".to_owned(),
                 kind: FunctionKindIr::Function,
                 params: vec![],
                 return_type: "Alias".to_owned(),
                 docstring: None,
             }],
-            vec![],
-        ),
-        (
-            "type_var",
-            Config::builder().generate_type_vars(false).build(),
-            vec![],
-            vec![],
-            vec!["disabled_origins.child.C".to_owned()],
-            vec![FunctionIr {
+            parent_properties: vec![],
+        },
+        DisabledImportOriginCase {
+            name: "type_var",
+            config: Config::builder().generate_type_vars(false).build(),
+            child_functions: vec![],
+            child_properties: vec![],
+            child_type_vars: vec!["disabled_origins.child.C".to_owned()],
+            parent_functions: vec![FunctionIr {
                 name: "disabled_origins.make".to_owned(),
                 kind: FunctionKindIr::Function,
                 params: vec![],
                 return_type: "Alias".to_owned(),
                 docstring: None,
             }],
-            vec![],
-        ),
+            parent_properties: vec![],
+        },
     ] {
         let child = ModuleIr {
             name: "disabled_origins.child".to_owned(),
@@ -569,12 +571,12 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
             is_package: false,
             classes: vec![],
             enums: vec![],
-            functions: child_functions,
-            properties: child_properties,
+            functions: case.child_functions,
+            properties: case.child_properties,
             submodules: vec![],
             prelude: vec![],
             imports: vec![],
-            type_vars: child_type_vars,
+            type_vars: case.child_type_vars,
         };
         let module = ModuleIr {
             name: "disabled_origins".to_owned(),
@@ -582,8 +584,8 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
             is_package: true,
             classes: vec![],
             enums: vec![],
-            functions: parent_functions,
-            properties: parent_properties,
+            functions: case.parent_functions,
+            properties: case.parent_properties,
             submodules: vec![child],
             prelude: vec![],
             imports: vec![ImportIr {
@@ -593,7 +595,7 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
             type_vars: vec![],
         };
 
-        let tokens = Codegen::new(cfg)
+        let tokens = Codegen::new(case.config)
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
@@ -602,9 +604,13 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
             .unwrap();
         let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
 
-        assert!(!generated.contains("pub use"), "case {case}: {generated}");
+        assert!(
+            !generated.contains("pub use"),
+            "case {}: {generated}",
+            case.name
+        );
         assert_generated_crate_checks(
-            &format!("pyo3_bindgen_disabled_{case}_origin"),
+            &format!("pyo3_bindgen_disabled_{}_origin", case.name),
             "num_complex_consumer",
             &generated,
         );

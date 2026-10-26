@@ -1,16 +1,16 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::{
-    Codegen, SchemaIr,
-    analysis::{AnalysisOutputFailureKind, AnalysisOutputOptions, PrecisionPolicy},
+use pyo3_bindgen_engine::analysis::{
+    AnalysisOutputFailureKind, AnalysisOutputOptions, PrecisionPolicy,
 };
+use pyo3_bindgen_engine::{Codegen, Config, SchemaIr};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 fn codegen() -> Codegen {
-    configured_codegen(pyo3_bindgen_engine::Config::default())
+    configured_codegen(Config::default())
 }
 
-fn configured_codegen(config: pyo3_bindgen_engine::Config) -> Codegen {
+fn configured_codegen(config: Config) -> Codegen {
     let schema: SchemaIr = serde_json::from_str(
         r#"{"modules":[{"name":"analysis_output","is_package":false,"functions":[
           {"name":"analysis_output.f","kind":"Function","params":[
@@ -25,6 +25,7 @@ fn configured_codegen(config: pyo3_bindgen_engine::Config) -> Codegen {
 
 #[test]
 fn canonical_sidecar_keeps_selected_rust_and_analysis_identity() {
+    use sha2::Digest;
     let reference = codegen().generate_artifact_with_analysis().unwrap();
     let output = codegen()
         .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
@@ -171,10 +172,10 @@ fn strict_schema_accepts_the_corpus_and_rejects_independent_invalid_documents() 
         .unwrap();
     let reference: Value = serde_json::from_slice(generated.sidecar().bytes()).unwrap();
     documents.push(reference.clone());
-    let live = Codegen::new(pyo3_bindgen_engine::Config {
+    let live = Codegen::new(Config {
         generate_dependencies: false,
         traverse_submodules: false,
-        ..pyo3_bindgen_engine::Config::default()
+        ..Config::default()
     })
     .with_analysis()
     .unwrap()
@@ -271,10 +272,10 @@ fn canonical_options_and_scoped_positions_survive_wire_projection() {
 
 #[test]
 fn sidecar_exposes_the_ownership_option_that_already_changes_identity() {
-    let config = pyo3_bindgen_engine::Config {
+    let config = Config {
         generate_dependencies: false,
         traverse_submodules: false,
-        ..pyo3_bindgen_engine::Config::default()
+        ..Config::default()
     };
     let plain = Codegen::new(config);
     let opted = plain.clone().with_analysis().unwrap();
@@ -331,7 +332,8 @@ fn delivery_limits_do_not_replace_rust_limits_or_generation_errors() {
 #[cfg(not(any(PyPy, GraalPy)))]
 #[test]
 fn byte_limited_analysis_retains_artifact_without_reexecuting_live_source() {
-    use pyo3::prelude::*;
+    use pyo3::Python;
+    use pyo3::types::PyAnyMethods;
 
     const PROBE: &str = "_pyo3_bindgen_analysis_output_source_count";
     Python::initialize();
@@ -341,7 +343,7 @@ fn byte_limited_analysis_retains_artifact_without_reexecuting_live_source() {
         let source = format!(
             "import sys\nsys.modules['{PROBE}'] = sys.modules.get('{PROBE}', 0) + 1\ndef answer(value: int) -> int: return value\n"
         );
-        let codegen = Codegen::new(pyo3_bindgen_engine::Config::default())
+        let codegen = Codegen::new(Config::default())
             .with_analysis()
             .unwrap()
             .module_from_str(&source, "analysis_output_source_count")
@@ -358,7 +360,10 @@ fn byte_limited_analysis_retains_artifact_without_reexecuting_live_source() {
             *failure.report()
         );
         let count: usize = modules.get_item(PROBE).unwrap().extract().unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(
+            count, 1,
+            "live source should execute once during generation"
+        );
         let _ = modules.call_method1("pop", (PROBE, py.None()));
     });
 }

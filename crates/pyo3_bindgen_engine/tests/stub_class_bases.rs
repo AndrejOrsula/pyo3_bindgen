@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
-use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile, produce_stubs};
+use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile};
 use std::fs;
+use std::path::Path;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -11,7 +12,7 @@ fn profile() -> StubTargetProfile {
     StubTargetProfile::new(3, 12, "linux").unwrap()
 }
 
-fn write_source(root: &std::path::Path, name: &str, source: &str) {
+fn write_source(root: &Path, name: &str, source: &str) {
     fs::write(root.join(name), source).unwrap();
 }
 
@@ -27,12 +28,15 @@ fn unsupported_class_bases_fail_strict_and_are_omitted_in_partial_ir() {
         .with_source_root(temp.path())
         .with_module_name("bases");
 
-    assert!(matches!(
-        produce_stubs(options.clone()),
-        Err(StubFailure::Incomplete(_))
-    ));
+    assert!(
+        matches!(
+            pyo3_bindgen_engine::produce_stubs(options.clone()),
+            Err(StubFailure::Incomplete(_))
+        ),
+        "unsupported class bases should fail strict stub parsing"
+    );
 
-    let partial = produce_stubs(options.allow_partial(true)).unwrap();
+    let partial = pyo3_bindgen_engine::produce_stubs(options.allow_partial(true)).unwrap();
     assert!(!partial.complete());
     assert_eq!(partial.diagnostics().len(), 4);
     let module = partial
@@ -87,7 +91,7 @@ fn aliased_nominal_class_bases_remain_resolved_and_replayable() {
         "host.pyi",
         "from base_types import Base as Parent\nclass Child(Parent): ...\n",
     );
-    let output = produce_stubs(
+    let output = pyo3_bindgen_engine::produce_stubs(
         StubOptions::new(profile())
             .with_source_root(temp.path())
             .with_module_name("host"),

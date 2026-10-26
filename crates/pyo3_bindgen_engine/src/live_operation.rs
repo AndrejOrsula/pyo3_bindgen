@@ -16,14 +16,12 @@
 //! cleanup errors propagate (cleanup errors take precedence or are aggregated), and `Drop` is
 //! retained only as the best-effort partial-setup or panic/unwind fallback.
 
-use crate::{
-    Config, PyBindgenError, Result,
-    planning::{ImportPrefixes, Path},
-    report::{
-        DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, PythonMetadata,
-    },
-    syntax::{Ident, Module},
+use crate::planning::{ImportPrefixes, Path};
+use crate::report::{
+    DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, PythonMetadata,
 };
+use crate::syntax::{Ident, Module};
+use crate::{Config, PyBindgenError, Result};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rustc_hash::FxHashMap as HashMap;
@@ -172,6 +170,7 @@ pub(crate) struct LiveDependencyOutput {
     pub(crate) diagnostics: Vec<DomainDiagnostic>,
 }
 
+#[must_use = "dependency resolution carries discovery failures and skip outcomes"]
 enum DependencyResolution<'py> {
     Resolved(ResolvedDependency<'py>),
     Failed(String),
@@ -401,7 +400,8 @@ impl<'py> LiveSession<'py> {
         };
 
         let mut truncation = None;
-        for (index, path) in origin.iter().enumerate().skip(1) {
+        let origin_segments = origin.iter().enumerate().skip(1);
+        for (index, path) in origin_segments {
             let is_final = index + 1 == origin.len();
             match last_module.getattr(path.as_py()) {
                 Ok(attr) => match attr.cast_into::<PyModule>() {
@@ -468,11 +468,7 @@ impl<'py> LiveSession<'py> {
                 ));
             }
         };
-        if !config.is_attr_allowed(
-            &Ident::from_py(&module_name),
-            &module_origin,
-            &self.py.get_type::<PyModule>(),
-        ) {
+        if !config.is_attr_allowed(&Ident::from_py(&module_name), &module_origin) {
             return DependencyResolution::Skipped(format!(
                 "Resolved dependency module '{module_name}' was excluded by configuration policy."
             ));
@@ -567,7 +563,7 @@ impl<'py> LiveSession<'py> {
                         facts,
                         &origin_path,
                         crate::selection::acquisition::BlockedKind::Unacquired,
-                        true,
+                        crate::selection::acquisition::DescendantScope::Subtree,
                     );
                     diagnostics.push(dependency_outcome(origin, DiscoveryOutcome::Failed, detail));
                     continue;
@@ -582,7 +578,7 @@ impl<'py> LiveSession<'py> {
                         } else {
                             crate::selection::acquisition::BlockedKind::Unacquired
                         },
-                        true,
+                        crate::selection::acquisition::DescendantScope::Subtree,
                     );
                     diagnostics.push(dependency_outcome(
                         origin,
@@ -603,7 +599,7 @@ impl<'py> LiveSession<'py> {
                             facts,
                             &Path::from_py(&module_name),
                             crate::selection::acquisition::BlockedKind::Unacquired,
-                            true,
+                            crate::selection::acquisition::DescendantScope::Subtree,
                         );
                         diagnostics.push(dependency_outcome(
                             origin,
@@ -620,7 +616,7 @@ impl<'py> LiveSession<'py> {
                                 facts,
                                 &origin_path,
                                 crate::selection::acquisition::BlockedKind::Unacquired,
-                                true,
+                                crate::selection::acquisition::DescendantScope::Subtree,
                             );
                             diagnostics.push(dependency_outcome(
                                 origin,
@@ -658,7 +654,7 @@ impl<'py> LiveSession<'py> {
                                 facts,
                                 &origin_path,
                                 crate::selection::acquisition::BlockedKind::Unacquired,
-                                true,
+                                crate::selection::acquisition::DescendantScope::Subtree,
                             );
                             diagnostics.push(dependency_outcome(
                                 origin,
@@ -681,7 +677,7 @@ impl<'py> LiveSession<'py> {
                         facts,
                         &Path::from_py(&module_name),
                         crate::selection::acquisition::BlockedKind::Unacquired,
-                        true,
+                        crate::selection::acquisition::DescendantScope::Subtree,
                     );
                     let detail =
                         format!("Could not parse dependency module '{module_name}': {error}");
@@ -792,10 +788,16 @@ impl<'py> LiveSession<'py> {
 }
 
 /// Record only bounded ownership shape, never an arbitrary Python spelling.
+#[derive(Clone, Copy)]
+pub(crate) enum DefinitionOwner {
+    ClassDefinition,
+    ClassMember,
+}
+
 pub(crate) fn observe_capture_definition(
     value: &Bound<'_, PyAny>,
     path: &Path,
-    class_member: bool,
+    owner: DefinitionOwner,
     facts: &mut crate::annotation::AnnotationFacts,
 ) {
     use crate::annotation::{CaptureKey, CaptureMember, CaptureObservation};
@@ -809,7 +811,7 @@ pub(crate) fn observe_capture_definition(
             member: CaptureMember::Definition,
         },
         CaptureObservation {
-            ownership: capture_qualified_ownership(value, path, class_member, nested_classes),
+            ownership: capture_qualified_ownership(value, path, owner, nested_classes),
             overloads: None,
         },
     );
@@ -820,7 +822,7 @@ fn record_selection_boundary(
     facts: &mut crate::annotation::AnnotationFacts,
     path: &Path,
     kind: crate::selection::acquisition::BlockedKind,
-    descendants: bool,
+    descendants: crate::selection::acquisition::DescendantScope,
 ) {
     if path.is_empty() {
         return;
@@ -833,7 +835,7 @@ fn record_selection_boundary(
 fn capture_qualified_ownership(
     value: &Bound<'_, PyAny>,
     path: &Path,
-    class_member: bool,
+    owner: DefinitionOwner,
     nested_classes: bool,
 ) -> crate::annotation::QualifiedOwnership {
     use crate::annotation::QualifiedOwnership;
@@ -846,7 +848,7 @@ fn capture_qualified_ownership(
             if name.is_empty() || name.len() > 4096 {
                 return None;
             }
-            let fits = if class_member && nested_classes {
+            let fits = if matches!(owner, DefinitionOwner::ClassMember) && nested_classes {
                 let module = value
                     .getattr(pyo3::intern!(value.py(), "__module__"))
                     .ok()?
@@ -856,7 +858,8 @@ fn capture_qualified_ownership(
                 let relative_depth = path.len().checked_sub(module.len())?;
                 name.split('.').count() == relative_depth
             } else {
-                name.matches('.').count() <= usize::from(class_member)
+                name.matches('.').count()
+                    <= usize::from(matches!(owner, DefinitionOwner::ClassMember))
             };
             Some(if fits {
                 QualifiedOwnership::FitsBinding
@@ -871,17 +874,17 @@ fn capture_qualified_ownership(
 pub(crate) fn observe_capture_callable(
     value: &Bound<'_, PyAny>,
     path: &Path,
-    class_member: bool,
+    owner: DefinitionOwner,
     member: crate::annotation::CaptureMember,
     facts: &mut crate::annotation::AnnotationFacts,
 ) -> Result<()> {
-    observe_capture_callable_with_overloads(value, path, class_member, member, None, facts)
+    observe_capture_callable_with_overloads(value, path, owner, member, None, facts)
 }
 
 pub(crate) fn observe_capture_callable_with_overloads(
     value: &Bound<'_, PyAny>,
     path: &Path,
-    class_member: bool,
+    owner: DefinitionOwner,
     member: crate::annotation::CaptureMember,
     overloads: Option<crate::annotation::OverloadObservation>,
     facts: &mut crate::annotation::AnnotationFacts,
@@ -923,7 +926,7 @@ pub(crate) fn observe_capture_callable_with_overloads(
                 member,
             },
             CaptureObservation {
-                ownership: capture_qualified_ownership(value, path, class_member, nested_classes),
+                ownership: capture_qualified_ownership(value, path, owner, nested_classes),
                 overloads: Some(observation),
             },
         );
@@ -1013,7 +1016,7 @@ mod tests {
         #[cfg(not(any(PyPy, GraalPy)))]
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            verify_interpreter(py).unwrap();
+            verify_interpreter(py).expect("current interpreter identity must be accepted");
             let sys = py.import(pyo3::intern!(py, "sys"))?;
             let token = sys.getattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN))?;
             // A fresh `sys` stands in for a subinterpreter's or a reinitialized one's; it
@@ -1032,11 +1035,11 @@ mod tests {
                 "a different token must be rejected"
             );
             other.setattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN), &token)?;
-            verify_interpreter_sys(&other).unwrap();
-            verify_interpreter(py).unwrap();
+            verify_interpreter_sys(&other).expect("copied interpreter token must be accepted");
+            verify_interpreter(py).expect("current interpreter identity must remain accepted");
             Ok(())
         })
-        .unwrap();
+        .expect("interpreter identity test must complete in Python");
     }
 
     #[test]
@@ -1080,7 +1083,7 @@ mod tests {
             PyDictMethods::del_item(&modules, source_replaces)?;
             PyDictMethods::del_item(&modules, "pyo3_bindgen_test_foreign")?;
             Ok(())
-        }).unwrap();
+        }).expect("embedded-source lifecycle test must complete in Python");
     }
 
     #[test]
@@ -1096,18 +1099,23 @@ mod tests {
             let value = fixture.getattr("value")?;
             let mut facts = crate::annotation::AnnotationFacts::default();
             let path = Path::from_py("capture_disabled.value");
-            observe_capture_definition(&value, &path, false, &mut facts);
+            observe_capture_definition(
+                &value,
+                &path,
+                DefinitionOwner::ClassDefinition,
+                &mut facts,
+            );
             observe_capture_callable(
                 &value,
                 &path,
-                false,
+                DefinitionOwner::ClassDefinition,
                 crate::annotation::CaptureMember::Callable,
                 &mut facts,
             )?;
             assert_eq!(fixture.getattr("reads")?.len()?, 0);
             assert!(facts.capture().is_none());
             Ok(())
-        }).unwrap();
+        }).expect("disabled capture test must complete in Python");
     }
 
     #[test]
@@ -1118,16 +1126,17 @@ mod tests {
         #[cfg(not(any(PyPy, GraalPy)))]
         Python::initialize();
         Python::attach(|py| {
-            let _permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-            prime(py).unwrap();
-            let inspect = py.import("inspect").unwrap();
-            let typing = py.import("typing").unwrap();
+            let _permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("capture failure test must acquire the runtime permit");
+            prime(py).expect("capture failure test must prime runtime sentinels");
+            let inspect = py.import("inspect").expect("inspect module must import");
+            let typing = py.import("typing").expect("typing module must import");
             let _signature_restore =
                 crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature")
-                    .unwrap();
+                    .expect("inspect.signature restoration guard must be created");
             let _overloads_restore =
                 crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
-                    .unwrap();
+                    .expect("typing.get_overloads restoration guard must be created");
             let mut facts = crate::annotation::AnnotationFacts::default();
             facts.enable_capture();
             let result: Result<()> = with_session(
@@ -1144,7 +1153,7 @@ mod tests {
                     observe_capture_callable(
                         &fixture.getattr("value")?,
                         &Path::from_py("capture_failure.value"),
-                        false,
+                        DefinitionOwner::ClassDefinition,
                         CaptureMember::Callable,
                         &mut facts,
                     )?;
@@ -1156,18 +1165,26 @@ mod tests {
             assert!(result.is_err());
             // Raw readback under the permit, without a restoration helper that could
             // repair a broken cleanup and hide the regression.
-            assert!(!inspect.getattr("signature").unwrap().is_callable());
+            assert!(
+                !inspect
+                    .getattr("signature")
+                    .expect("restored inspect.signature must remain readable")
+                    .is_callable()
+            );
             assert_eq!(
                 typing
                     .getattr("get_overloads")
-                    .unwrap()
+                    .expect("restored typing.get_overloads must be readable")
                     .call1((py.None(),))
-                    .unwrap()
+                    .expect("restored overload function must accept a value")
                     .len()
-                    .unwrap(),
+                    .expect("restored overload result must be sized"),
                 1
             );
-            let observation = &facts.capture().unwrap().observations[&CaptureKey {
+            let observation = &facts
+                .capture()
+                .expect("capture mode must retain its observations")
+                .observations[&CaptureKey {
                 path: "capture_failure.value".into(),
                 member: CaptureMember::Callable,
             }];
@@ -1189,11 +1206,12 @@ mod tests {
         use crate::annotation::{CaptureKey, CaptureMember, OverloadObservation};
         Python::initialize();
         Python::attach(|py| {
-            let _permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-            let typing = py.import("typing").unwrap();
+            let _permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("overload capture test must acquire the runtime permit");
+            let typing = py.import("typing").expect("typing module must import");
             let _overloads_restore =
                 crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
-                    .unwrap();
+                    .expect("typing.get_overloads restoration guard must be created");
             with_session(LivePolicy::from_config(&Config::default()), |session| {
             let fixture = PyModule::from_code(
                 session.py,
@@ -1206,15 +1224,18 @@ mod tests {
             observe_capture_callable(
                 &fixture.getattr("plain")?,
                 &Path::from_py("capture_replaced_api.plain"),
-                false,
+                DefinitionOwner::ClassDefinition,
                 CaptureMember::Callable,
                 &mut facts,
             )?;
-            assert_eq!(facts.capture().unwrap().observations[&CaptureKey {
+            assert_eq!(facts
+                .capture()
+                .expect("capture mode must retain its observations")
+                .observations[&CaptureKey {
                 path: "capture_replaced_api.plain".into(), member: CaptureMember::Callable
             }].overloads, Some(if cfg!(Py_3_11) { OverloadObservation::Empty } else { OverloadObservation::Unavailable }));
             Ok(())
-        }).unwrap();
+        }).expect("overload capture observation must complete");
         });
     }
 
@@ -1229,7 +1250,8 @@ mod tests {
         Python::attach(|py| {
             if !crate::runtime_sentinels::is_primed(py) {
                 let error = with_preloaded(
-                    &PyModule::new(py, "unprimed_target").unwrap(),
+                    &PyModule::new(py, "unprimed_target")
+                        .expect("unprimed target fixture module must be created"),
                     LivePolicy::from_config(&Config::default()),
                     |_| Ok(()),
                 )

@@ -1,10 +1,11 @@
+use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
-    capture::{CaptureLossReason, CaptureOptions},
-    selection::SelectionOptions,
 };
 use quote::ToTokens;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -244,6 +245,57 @@ from __MODULE__ import Outer as OuterAlias
 
 def echo_alias(value: OuterAlias.Inner) -> OuterAlias.Inner:
     return value
+"#;
+
+const INHERITED_ROLE_BASE: &str = r#"
+class Base:
+    @classmethod
+    def class_role(cls, self: int, value: str) -> str:
+        return f"{cls.__name__}:{self}:{value}"
+"#;
+
+const INHERITED_ROLE_CHILD: &str = r"
+from __BASE_MODULE__ import Base
+
+class Outer:
+    class Inner(Base):
+        pass
+";
+
+const METHOD_ROLES_SOURCE: &str = r#"
+class RoleControls:
+    @classmethod
+    def class_role(cls, self: int, value: str) -> str:
+        return f"{cls.__name__}:{self}:{value}"
+
+    @staticmethod
+    def static_role(self: int, value: str) -> str:
+        return f"{self}:{value}"
+
+    def instance_role(self, value: int) -> int:
+        return value + 1
+
+class Outer:
+    class Inner:
+        def __init__(self, value: int):
+            self.value = value
+
+        @classmethod
+        def class_role(cls, self: int, value: str) -> str:
+            return f"{cls.__name__}:{self}:{value}"
+
+        @staticmethod
+        def static_role(self: int, value: str) -> str:
+            return f"{self}:{value}"
+
+        def instance_role(self, value: int) -> int:
+            return self.value + value
+
+    class CDict(dict):
+        pass
+
+    class CBytes(bytes):
+        pass
 "#;
 
 fn config() -> Config {
@@ -788,6 +840,86 @@ fn nested_wrappers_run_real_python_lookup_in_both_rust_editions() {
 }
 
 #[test]
+fn nested_python_and_c_descriptors_keep_method_roles_and_explicit_self() {
+    let generated = artifact(
+        Codegen::new(config())
+            .with_generation_options(options())
+            .module_from_str(METHOD_ROLES_SOURCE, "nested_method_roles")
+            .expect("register nested method-role source"),
+    );
+    for edition in ["2021", "2024"] {
+        run_method_roles_consumer(&generated, edition);
+    }
+}
+
+#[test]
+fn inherited_nested_classmethod_uses_actual_child_owner_across_modules() {
+    let captured = Codegen::new(config())
+        .with_generation_options(options())
+        .with_capture(CaptureOptions::default().with_allow_partial(true))
+        .expect("enable cross-module nested capture")
+        .module_from_str(INHERITED_ROLE_BASE, "nested_method_base_capture")
+        .expect("register captured base module")
+        .module_from_str(
+            &INHERITED_ROLE_CHILD.replace("__BASE_MODULE__", "nested_method_base_capture"),
+            "nested_method_child_capture",
+        )
+        .expect("register captured nested child module")
+        .capture()
+        .expect("capture inherited nested classmethod");
+    let captured_schema = serde_json::to_value(captured.schema())
+        .expect("serialize captured nested classmethod schema");
+    let inner = captured_schema["modules"]
+        .as_array()
+        .expect("captured modules")
+        .iter()
+        .flat_map(|module| module["classes"].as_array().into_iter().flatten())
+        .find(|class| {
+            class["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with(".Outer.Inner"))
+        })
+        .expect("captured schema contains nested child class");
+    let class_method = inner["methods"]
+        .as_array()
+        .expect("captured methods")
+        .iter()
+        .find(|method| {
+            method["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with(".class_role"))
+        })
+        .expect("captured schema contains inherited classmethod");
+    assert_eq!(
+        class_method["kind"]["Method"]["method_type"], "Class",
+        "capture must retain classmethod binding: {class_method}",
+    );
+    assert!(
+        class_method["params"]
+            .as_array()
+            .is_some_and(|params| params.iter().any(|parameter| parameter["name"] == "self")),
+        "capture must retain explicit self argument: {class_method}",
+    );
+
+    let base_name = "nested_method_base_runtime";
+    let child_name = "nested_method_child_runtime";
+    let generated = artifact(
+        Codegen::new(config())
+            .with_generation_options(options())
+            .module_from_str(INHERITED_ROLE_BASE, base_name)
+            .expect("register runtime base module")
+            .module_from_str(
+                &INHERITED_ROLE_CHILD.replace("__BASE_MODULE__", base_name),
+                child_name,
+            )
+            .expect("register runtime nested child module"),
+    );
+    for edition in ["2021", "2024"] {
+        run_inherited_nested_classmethod_consumer(&generated, edition, base_name, child_name);
+    }
+}
+
+#[test]
 fn flat_nested_self_alias_survives_same_name_descendant() {
     let generated = artifact(
         Codegen::new(config_with_inheritance_deduplication(false))
@@ -896,6 +1028,190 @@ fn run_compile_consumer(generated: &str, edition: &str) {
             output.stderr,
         );
     }
+}
+
+fn run_inherited_nested_classmethod_consumer(
+    generated: &str,
+    edition: &str,
+    base_name: &str,
+    child_name: &str,
+) {
+    let mut directory = bounded_consumer::OwnedTempDir::allocate(&format!(
+        "nested_inherited_classmethod_{edition}"
+    ))
+    .expect("allocate inherited nested-classmethod consumer directory");
+    let root = directory.path().to_path_buf();
+    fs::create_dir(root.join("src")).expect("create inherited consumer source directory");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"nested_inherited_classmethod_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.30.1\", features = [\"auto-initialize\"] }}\n"
+        ),
+    )
+    .expect("write inherited consumer manifest");
+    let consumer_source = format!(
+        r#"
+mod arbitrary_outer {{
+{generated}
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn inherited_nested_classmethod_binds_child_and_keeps_explicit_self() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            super::arbitrary_outer::{base_name}::pyo3_embed_python_source_code(py)?;
+            super::arbitrary_outer::{child_name}::pyo3_embed_python_source_code(py)?;
+            let result = super::arbitrary_outer::{child_name}::__nested_classes::Outer::Inner::InnerClass::class_role(
+                py,
+                73,
+                "cross-module",
+            )?;
+            assert_eq!(result, "Inner:73:cross-module");
+            Ok(())
+        }})
+    }}
+}}
+"#
+    );
+    fs::write(root.join("src/lib.rs"), consumer_source).expect("write inherited consumer source");
+
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command
+        .args(["test", "--offline", "--quiet"])
+        .current_dir(&root)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_BUILD_JOBS", "2")
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_TARGET_DIR", root.join("target"));
+    let output = directory
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
+        .unwrap_or_else(|error| panic!("bounded inherited consumer failed: {error}"));
+    assert!(
+        output.status.success(),
+        "edition {edition} inherited nested-classmethod consumer failed\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("1 passed"),
+        "edition {edition} inherited consumer did not execute runtime assertions:\n{}",
+        output.stdout
+    );
+}
+
+fn run_method_roles_consumer(generated: &str, edition: &str) {
+    let mut directory =
+        bounded_consumer::OwnedTempDir::allocate(&format!("nested_method_roles_{edition}"))
+            .expect("allocate nested method-role consumer directory");
+    let root = directory.path().to_path_buf();
+    fs::create_dir(root.join("src")).expect("create method-role consumer source directory");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"nested_method_roles_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.30.1\", features = [\"auto-initialize\"] }}\n"
+        ),
+    )
+    .expect("write method-role consumer manifest");
+    let consumer_source = format!(
+        r#"
+mod arbitrary_outer {{
+{generated}
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::arbitrary_outer::nested_method_roles;
+    use super::arbitrary_outer::nested_method_roles::RoleControlsMethods;
+    use super::arbitrary_outer::nested_method_roles::__nested_classes::Outer::Inner::InnerClassMethods;
+    use pyo3::types::PyAnyMethods;
+
+    #[test]
+    fn nested_roles_preserve_receiver_and_explicit_self() -> pyo3::PyResult<()> {{
+        pyo3::Python::attach(|py| {{
+            nested_method_roles::pyo3_embed_python_source_code(py)?;
+
+            let inner = nested_method_roles::__nested_classes::Outer::Inner::InnerClass::new(py, 9)?;
+            assert_eq!(inner.instance_role(py, 4)?, 13);
+            assert_eq!(
+                nested_method_roles::__nested_classes::Outer::Inner::InnerClass::class_role(
+                    py,
+                    31,
+                    "nested",
+                )?,
+                "Inner:31:nested",
+            );
+            assert_eq!(
+                nested_method_roles::__nested_classes::Outer::Inner::InnerClass::static_role(
+                    py,
+                    32,
+                    "static",
+                )?,
+                "32:static",
+            );
+
+            let controls = nested_method_roles::RoleControls::from_py_any(
+                py.import("nested_method_roles")?.getattr("RoleControls")?.call0()?,
+            )?;
+            assert_eq!(controls.instance_role(py, 4)?, 5);
+            assert_eq!(
+                nested_method_roles::RoleControls::class_role(py, 33, "top")?,
+                "RoleControls:33:top",
+            );
+            assert_eq!(
+                nested_method_roles::RoleControls::static_role(py, 34, "top")?,
+                "34:top",
+            );
+
+            let fromkeys = nested_method_roles::__nested_classes::Outer::CDict::CDictClass::fromkeys(
+                py,
+                ["nested"],
+                7_i64,
+            )?;
+            assert_eq!(
+                fromkeys.extract::<std::collections::HashMap<String, i64>>()?,
+                std::collections::HashMap::from([("nested".to_owned(), 7_i64)]),
+            );
+            let from = pyo3::types::PyBytes::new(py, b"ab");
+            let to = pyo3::types::PyBytes::new(py, b"cd");
+            let table = nested_method_roles::__nested_classes::Outer::CBytes::CBytesClass::maketrans(
+                py,
+                from.as_any(),
+                to.as_any(),
+            )?;
+            let table = table.extract::<Vec<u8>>()?;
+            assert_eq!(table[b'a' as usize], b'c');
+            assert_eq!(table[b'b' as usize], b'd');
+            Ok(())
+        }})
+    }}
+}}
+"#
+    );
+    fs::write(root.join("src/lib.rs"), consumer_source).expect("write method-role consumer source");
+
+    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    command
+        .args(["test", "--offline", "--quiet"])
+        .current_dir(&root)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_BUILD_JOBS", "2")
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_TARGET_DIR", root.join("target"));
+    let output = directory
+        .run(&mut command, bounded_consumer::cargo_command_timeout())
+        .unwrap_or_else(|error| panic!("bounded method-role consumer failed: {error}"));
+    assert!(
+        output.status.success(),
+        "edition {edition} nested method-role consumer failed\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("1 passed"),
+        "edition {edition} method-role consumer did not execute runtime assertions:\n{}",
+        output.stdout
+    );
 }
 
 fn run_selected_property_consumer(generated: &str) {
@@ -1058,7 +1374,6 @@ mod tests {{
             inner.set_value(py, 8)?;
             assert_eq!(inner.add(py, 4)?, 12);
             assert_eq!(__nested_classes::Outer::Inner::InnerClass::twice(py, 6)?, 12);
-
             let from_class = __nested_classes::Outer::Inner::InnerClass::from_value(py, 13)?;
             assert_eq!(from_class.value(py)?, 13);
 

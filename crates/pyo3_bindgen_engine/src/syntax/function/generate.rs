@@ -5,56 +5,37 @@ use super::{
     Function, FunctionGenerationPolicy, FunctionType, MethodType, Parameter, ParameterKind,
     literal_spelling_has_local_shadow, param_binding_suffix,
 };
-use crate::{
-    Config, Result,
-    annotation::{AnnotationFacts, CallableKind},
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::{Forwarder, FunctionImplementation, Ident, ImportMode, TraitMethod},
-};
-use itertools::Itertools;
+use crate::annotation::{AnnotationFacts, CallableKind, CallableObservations};
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{Forwarder, FunctionImplementation, Ident, ImportModeView, TraitMethod};
+use crate::{Config, Result};
 use proc_macro2::TokenStream;
 
+struct LoweredFunctionSignature {
+    param_idents: Vec<syn::Ident>,
+    param_types: Vec<crate::typing::into_rs::LoweredType>,
+    param_preprocessing: Vec<TokenStream>,
+    return_type: crate::typing::into_rs::LoweredType,
+    return_declared: bool,
+    return_is_none: bool,
+}
+
+struct FunctionAssemblyContext<'a, 'mode> {
+    diagnostics: &'a mut Vec<DomainDiagnostic>,
+    import_mode: &'a ImportModeView<'mode>,
+    call_builders: bool,
+    signature_ordinal: Option<usize>,
+}
+
 impl Function {
-    pub(crate) fn generate(
+    fn lower_signature(
         &self,
-        cfg: &Config,
-        name_allocator: &mut crate::syntax::naming::NameAllocator,
         local_types: &crate::syntax::LocalTypes,
-        diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
-        policy: FunctionGenerationPolicy<'_>,
-    ) -> Result<FunctionImplementation> {
-        use crate::syntax::common::function_definition::{MemberKind, Signature, SignatureResult};
-        let FunctionGenerationPolicy {
-            call_builders,
-            explicit_none,
-            observations,
-            signature_ordinal,
-            rust_name_override,
-            async_return_handle,
-        } = policy;
-        let mut impl_fn = TokenStream::new();
-
-        // Documentation
-        if cfg.generate_docs {
-            if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
-                impl_fn.extend(quote::quote! {
-                    #[doc = #docstring]
-                });
-            }
-        }
-
-        // Function signature
-        let Some((function_ident, method_ident)) = self.allocate_names_with_override(
-            name_allocator,
-            diagnostics,
-            import_mode,
-            rust_name_override.as_ref(),
-        ) else {
-            return Ok(FunctionImplementation::empty_function());
-        };
+        observations: Option<&CallableObservations>,
+        explicit_none: bool,
+        async_return_handle: bool,
+    ) -> Result<LoweredFunctionSignature> {
         let param_idents: Vec<syn::Ident> = self
             .parameters
             .iter()
@@ -254,6 +235,212 @@ impl Function {
         } else {
             return_annotation.into_rs_owned_observed(local_types)
         };
+        Ok(LoweredFunctionSignature {
+            param_idents,
+            param_types,
+            param_preprocessing,
+            return_type,
+            return_declared,
+            return_is_none,
+        })
+    }
+
+    fn call_arguments(&self, function_dispatcher: &TokenStream) -> Result<TokenStream> {
+        let positional_args_idents: Vec<syn::Ident> = self
+            .parameters
+            .iter()
+            .filter(|param| {
+                [
+                    ParameterKind::PositionalOnly,
+                    ParameterKind::PositionalOrKeyword,
+                ]
+                .contains(&param.kind)
+            })
+            .map(|param| {
+                Ok(
+                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                        .try_into()?,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let var_positional_args_ident: Option<syn::Ident> = self
+            .parameters
+            .iter()
+            .find(|param| param.kind == ParameterKind::VarPositional)
+            .and_then(|param| {
+                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                    .try_into()
+                    .ok()
+            });
+        let has_positional_args =
+            !positional_args_idents.is_empty() || var_positional_args_ident.is_some();
+        let positional_args = if let Some(var_positional_args_ident) =
+            var_positional_args_ident.as_ref()
+        {
+            if positional_args_idents.is_empty() {
+                quote::quote! {
+                    #var_positional_args_ident
+                }
+            } else {
+                let n_args_fixed = positional_args_idents.len();
+                quote::quote! {
+                    {
+                        let mut __internal__args = ::std::vec::Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
+                        __internal__args.extend([#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*]);
+                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
+                        ::pyo3::types::PyTuple::new(
+                            py,
+                            __internal__args,
+                        )?
+                    }
+                }
+            }
+        } else if positional_args_idents.is_empty() {
+            quote::quote! {
+                ()
+            }
+        } else {
+            quote::quote! {
+                ::pyo3::types::PyTuple::new(
+                    py,
+                    [#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*],
+                )?
+            }
+        };
+        let keyword_args: Vec<&Parameter> = self
+            .parameters
+            .iter()
+            .filter(|param| param.kind == ParameterKind::KeywordOnly)
+            .collect();
+        let keyword_args_names: Vec<&str> = keyword_args
+            .iter()
+            .map(|param| param.name.as_py())
+            .collect();
+        let keyword_args_idents: Vec<syn::Ident> = keyword_args
+            .iter()
+            .map(|param| {
+                Ok(
+                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                        .try_into()?,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let var_keyword_args_ident: Option<syn::Ident> = self
+            .parameters
+            .iter()
+            .find(|param| param.kind == ParameterKind::VarKeyword)
+            .and_then(|param| {
+                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
+                    .try_into()
+                    .ok()
+            });
+        let has_keyword_args = !keyword_args_idents.is_empty() || var_keyword_args_ident.is_some();
+        let keyword_args = if let Some(var_keyword_args_ident) = var_keyword_args_ident.as_ref() {
+            if keyword_args_idents.is_empty() {
+                quote::quote! {
+                    #var_keyword_args_ident
+                }
+            } else {
+                quote::quote! {
+                    {
+                        let __internal__kwargs =
+                            ::pyo3::types::PyDictMethods::copy(&#var_keyword_args_ident)?;
+                        #(
+                            if ::pyo3::types::PyDictMethods::contains(
+                                &__internal__kwargs,
+                                ::pyo3::intern!(py, #keyword_args_names),
+                            )? {
+                                return ::std::result::Result::Err(
+                                    ::pyo3::exceptions::PyTypeError::new_err(
+                                        ::std::format!(
+                                            "got multiple values for keyword argument '{}'",
+                                            #keyword_args_names,
+                                        ),
+                                    ),
+                                );
+                            }
+                            ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
+                        )*
+                        __internal__kwargs
+                    }
+                }
+            }
+        } else if keyword_args_idents.is_empty() {
+            quote::quote! {
+                ::pyo3::types::PyDict::new(py)
+            }
+        } else {
+            quote::quote! {
+                {
+                    let __internal__kwargs = ::pyo3::types::PyDict::new(py);
+                    #(
+                        ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
+                    )*
+                    __internal__kwargs
+                }
+            }
+        };
+        let call = if let FunctionType::Method {
+            typ: MethodType::Constructor | MethodType::Callable,
+            ..
+        } = &self.typ
+        {
+            if has_keyword_args {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher, #positional_args, ::core::option::Option::Some(&#keyword_args))
+                }
+            } else if has_positional_args {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call1(#function_dispatcher, #positional_args)
+                }
+            } else {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call0(#function_dispatcher)
+                }
+            }
+        } else {
+            let method_name = self.name.name().as_py();
+            if has_keyword_args {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args, ::core::option::Option::Some(&#keyword_args))
+                }
+            } else if has_positional_args {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call_method1(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args)
+                }
+            } else {
+                quote::quote! {
+                    ::pyo3::types::PyAnyMethods::call_method0(#function_dispatcher, ::pyo3::intern!(py, #method_name))
+                }
+            }
+        };
+
+        Ok(call)
+    }
+
+    fn assemble(
+        &self,
+        function_ident: syn::Ident,
+        method_ident: syn::Ident,
+        lowered: LoweredFunctionSignature,
+        mut impl_fn: TokenStream,
+        context: FunctionAssemblyContext<'_, '_>,
+    ) -> Result<FunctionImplementation> {
+        use crate::syntax::common::function_definition::{MemberKind, Signature, SignatureResult};
+        let FunctionAssemblyContext {
+            diagnostics,
+            import_mode,
+            call_builders,
+            signature_ordinal,
+        } = context;
+        let LoweredFunctionSignature {
+            param_idents,
+            param_types,
+            param_preprocessing,
+            return_type,
+            return_declared,
+            return_is_none,
+        } = lowered;
         let sized_receiver = matches!(
             self.typ,
             FunctionType::Method {
@@ -395,176 +582,7 @@ impl Function {
             quote::quote! { #function_dispatcher.as_any() }
         };
 
-        // Function body: positional args
-        let positional_args_idents: Vec<syn::Ident> = self
-            .parameters
-            .iter()
-            .filter(|param| {
-                [
-                    ParameterKind::PositionalOnly,
-                    ParameterKind::PositionalOrKeyword,
-                ]
-                .contains(&param.kind)
-            })
-            .map(|param| {
-                Ok(
-                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
-                        .try_into()?,
-                )
-            })
-            .collect::<Result<_>>()?;
-        let var_positional_args_ident: Option<syn::Ident> = self
-            .parameters
-            .iter()
-            .find(|param| param.kind == ParameterKind::VarPositional)
-            .and_then(|param| {
-                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
-                    .try_into()
-                    .ok()
-            });
-        let has_positional_args =
-            !positional_args_idents.is_empty() || var_positional_args_ident.is_some();
-        let positional_args = if let Some(var_positional_args_ident) = var_positional_args_ident {
-            if positional_args_idents.is_empty() {
-                quote::quote! {
-                    #var_positional_args_ident
-                }
-            } else {
-                let n_args_fixed = positional_args_idents.len();
-                quote::quote! {
-                    {
-                        let mut __internal__args = ::std::vec::Vec::with_capacity(#n_args_fixed + ::pyo3::types::PyTupleMethods::len(#var_positional_args_ident));
-                        __internal__args.extend([#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*]);
-                        __internal__args.extend(::pyo3::types::PyTupleMethods::iter(#var_positional_args_ident).map(|__internal__arg| __internal__arg.into_any()));
-                        ::pyo3::types::PyTuple::new(
-                            py,
-                            __internal__args,
-                        )?
-                    }
-                }
-            }
-        } else if positional_args_idents.is_empty() {
-            quote::quote! {
-                ()
-            }
-        } else {
-            quote::quote! {
-                ::pyo3::types::PyTuple::new(
-                    py,
-                    [#(::pyo3::IntoPyObjectExt::into_bound_py_any(#positional_args_idents, py)?),*],
-                )?
-            }
-        };
-        // Function body: keyword args
-        let keyword_args: Vec<&Parameter> = self
-            .parameters
-            .iter()
-            .filter(|param| [ParameterKind::KeywordOnly].contains(&param.kind))
-            .collect_vec();
-        let keyword_args_names: Vec<&str> = keyword_args
-            .iter()
-            .map(|param| param.name.as_py())
-            .collect();
-        let keyword_args_idents: Vec<syn::Ident> = keyword_args
-            .iter()
-            .map(|param| {
-                Ok(
-                    Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
-                        .try_into()?,
-                )
-            })
-            .collect::<Result<_>>()?;
-        let var_keyword_args_ident: Option<syn::Ident> = self
-            .parameters
-            .iter()
-            .find(|param| param.kind == ParameterKind::VarKeyword)
-            .and_then(|param| {
-                Ident::from_py(&format!("p_{}", param_binding_suffix(&param.name)))
-                    .try_into()
-                    .ok()
-            });
-        let has_keyword_args = !keyword_args_idents.is_empty() || var_keyword_args_ident.is_some();
-        let keyword_args = if let Some(var_keyword_args_ident) = var_keyword_args_ident {
-            if keyword_args_idents.is_empty() {
-                quote::quote! {
-                    #var_keyword_args_ident
-                }
-            } else {
-                quote::quote! {
-                    {
-                        let __internal__kwargs =
-                            ::pyo3::types::PyDictMethods::copy(&#var_keyword_args_ident)?;
-                        #(
-                            if ::pyo3::types::PyDictMethods::contains(
-                                &__internal__kwargs,
-                                ::pyo3::intern!(py, #keyword_args_names),
-                            )? {
-                                return ::std::result::Result::Err(
-                                    ::pyo3::exceptions::PyTypeError::new_err(
-                                        ::std::format!(
-                                            "got multiple values for keyword argument '{}'",
-                                            #keyword_args_names,
-                                        ),
-                                    ),
-                                );
-                            }
-                            ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
-                        )*
-                        __internal__kwargs
-                    }
-                }
-            }
-        } else if keyword_args_idents.is_empty() {
-            quote::quote! {
-                ::pyo3::types::PyDict::new(py)
-            }
-        } else {
-            quote::quote! {
-                {
-                    let __internal__kwargs = ::pyo3::types::PyDict::new(py);
-                    #(
-                        ::pyo3::types::PyDictMethods::set_item(&__internal__kwargs, ::pyo3::intern!(py, #keyword_args_names), #keyword_args_idents)?;
-                    )*
-                    __internal__kwargs
-                }
-            }
-        };
-        // Function body: call
-        let call = if let FunctionType::Method {
-            typ: MethodType::Constructor | MethodType::Callable,
-            ..
-        } = &self.typ
-        {
-            if has_keyword_args {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call(#function_dispatcher, #positional_args, ::core::option::Option::Some(&#keyword_args))
-                }
-            } else if has_positional_args {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call1(#function_dispatcher, #positional_args)
-                }
-            } else {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call0(#function_dispatcher)
-                }
-            }
-        } else {
-            let method_name = self.name.name().as_py();
-            if has_keyword_args {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args, ::core::option::Option::Some(&#keyword_args))
-                }
-            } else if has_positional_args {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method1(#function_dispatcher, ::pyo3::intern!(py, #method_name), #positional_args)
-                }
-            } else {
-                quote::quote! {
-                    ::pyo3::types::PyAnyMethods::call_method0(#function_dispatcher, ::pyo3::intern!(py, #method_name))
-                }
-            }
-        };
-
+        let call = self.call_arguments(&function_dispatcher)?;
         // PyO3 deliberately has no FromPyObject implementation for unit. Check the
         // Python result directly so only the singleton None is accepted.
         let return_conversion = if return_declared
@@ -683,7 +701,7 @@ impl Function {
                             ident: method_ident,
                             params: forwarder_params,
                             args: forwarder_args,
-                            ret: forwarder_return,
+                            return_type: forwarder_return,
                             signature: signature.clone(),
                         }],
                         signatures: vec![signature],
@@ -699,5 +717,79 @@ impl Function {
             }
             _ => FunctionImplementation::Function(impl_fn, vec![signature]),
         })
+    }
+}
+
+impl Function {
+    pub(crate) fn generate(
+        &self,
+        cfg: &Config,
+        name_allocator: &mut crate::syntax::naming::NameAllocator,
+        local_types: &crate::syntax::LocalTypes,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        import_mode: &ImportModeView<'_>,
+        policy: FunctionGenerationPolicy<'_>,
+    ) -> Result<FunctionImplementation> {
+        let FunctionGenerationPolicy {
+            call_builders,
+            explicit_none,
+            observations,
+            signature_ordinal,
+            rust_name_override,
+            async_return_handle,
+        } = policy;
+        let mut impl_fn = TokenStream::new();
+
+        // Documentation
+        if cfg.generate_docs {
+            if let Some(mut docstring) = self.docstring.clone() {
+                crate::utils::text::format_docstring(&mut docstring);
+                impl_fn.extend(quote::quote! {
+                    #[doc = #docstring]
+                });
+            }
+        }
+
+        // Function signature
+        let Some((function_ident, method_ident)) = self.allocate_names_with_override(
+            name_allocator,
+            diagnostics,
+            import_mode,
+            rust_name_override.as_ref(),
+        ) else {
+            return Ok(FunctionImplementation::empty_function());
+        };
+        let LoweredFunctionSignature {
+            param_idents,
+            param_types,
+            param_preprocessing,
+            return_type,
+            return_declared,
+            return_is_none,
+        } = self.lower_signature(
+            local_types,
+            observations,
+            explicit_none,
+            async_return_handle,
+        )?;
+        self.assemble(
+            function_ident,
+            method_ident,
+            LoweredFunctionSignature {
+                param_idents,
+                param_types,
+                param_preprocessing,
+                return_type,
+                return_declared,
+                return_is_none,
+            },
+            impl_fn,
+            FunctionAssemblyContext {
+                diagnostics,
+                import_mode,
+                call_builders,
+                signature_ordinal,
+            },
+        )
     }
 }

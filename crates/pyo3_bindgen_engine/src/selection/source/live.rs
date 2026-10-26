@@ -5,11 +5,10 @@ use super::{
     DeclarationKind, EdgeKind, LiveInventory, Module, Path, SelectionMeter, SelectionResourceError,
     SourceInventory, SourceSelectionError,
 };
-use crate::{
-    annotation::AnnotationFacts,
-    selection::acquisition::{BlockedKind, BlockedLookup},
-    syntax::{FunctionType, MethodType, selected::MemberScope},
-};
+use crate::annotation::AnnotationFacts;
+use crate::selection::acquisition::{BlockedKind, BlockedLookup};
+use crate::syntax::selected::MemberScope;
+use crate::syntax::{FunctionType, MethodType};
 
 impl LiveInventory {
     pub(super) fn blocked_availability(

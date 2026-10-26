@@ -8,9 +8,13 @@
 //! Copy a reviewed file from there to update a fixture; tests never overwrite their oracles.
 #![allow(clippy::unwrap_used)]
 
-use pyo3::{prelude::*, types::PyModule};
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
 use pyo3_bindgen_engine::{Codegen, Config, GeneratedArtifact, SchemaIr};
-use std::{ffi::CString, fs, path::PathBuf, process::Command};
+use std::ffi::CString;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -245,25 +249,35 @@ fn disabled_enums_keep_dynamic_references_and_discovery_completeness() {
                 ..fixture_config()
             },
         );
-        assert!(generated.report.complete);
+        assert!(
+            generated.report.complete,
+            "{acquisition:?}: disabled-enum report must remain complete"
+        );
         assert!(
             generated
                 .report
                 .modules
                 .iter()
-                .all(|module| module.enums.is_empty())
+                .all(|module| module.enums.is_empty()),
+            "{acquisition:?}: disabled-enum report must not contain enum facts"
         );
-        assert!(!generated.artifact.as_ref().contains("pub enum Color"));
-        assert!(!generated.artifact.as_ref().contains("pub struct Color"));
+        assert!(
+            !generated.artifact.as_ref().contains("pub enum Color"),
+            "{acquisition:?}: disabled-enum output must not emit Color as an enum"
+        );
+        assert!(
+            !generated.artifact.as_ref().contains("pub struct Color"),
+            "{acquisition:?}: disabled-enum output must not emit a Color fallback struct"
+        );
         let signature = generated
             .artifact
             .as_ref()
             .split("pub fn paint")
             .nth(1)
-            .unwrap()
+            .expect("generated paint function should have a signature")
             .split('{')
             .next()
-            .unwrap();
+            .expect("generated paint function should have a signature body");
         assert!(
             signature.contains("impl ::pyo3::IntoPyObject"),
             "{acquisition:?}: {signature}"

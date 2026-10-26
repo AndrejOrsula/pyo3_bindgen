@@ -3,18 +3,25 @@
 
 #[cfg(test)]
 use super::MEMBER_GENERATION_CALLS;
-use super::{
-    Class, ClassMemberGenerationPolicy, GeneratedMembers, InheritedMemberPlan, methods_trait_path,
+use super::{Class, ClassMemberGenerationPolicy, GeneratedMembers, InheritedMemberPlan};
+use crate::annotation::AnnotationFacts;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{
+    Function, FunctionImplementation, FunctionType, Ident, ImportModeView, MethodType, Path,
+    Property,
 };
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::DomainDiagnostic,
-    syntax::{
-        Function, FunctionImplementation, FunctionType, Ident, ImportMode, MethodType, Path,
-        Property,
-    },
-};
+use crate::{Config, Result};
+
+pub(super) struct BuilderReservationContext<'a, 'mode> {
+    pub(super) cfg: &'a Config,
+    pub(super) import_mode: &'a ImportModeView<'mode>,
+    pub(super) struct_ident: &'a syn::Ident,
+    pub(super) local_types: &'a crate::syntax::LocalTypes,
+    pub(super) enum_types: &'a rustc_hash::FxHashSet<Path>,
+    pub(super) all_classes: &'a rustc_hash::FxHashMap<Path, &'a Class>,
+    pub(super) inherited_members: &'a InheritedMemberPlan,
+    pub(super) annotations: Option<&'a AnnotationFacts>,
+}
 
 impl Class {
     /// Resolve an async fact for an emitted member from its exact path or retained
@@ -43,7 +50,7 @@ impl Class {
     pub(crate) fn member_name_allocator(
         &self,
         cfg: &Config,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
     ) -> crate::syntax::naming::NameAllocator {
         // Get the names of all methods to avoid name clashes
         let mut scoped_function_names = if cfg.generate_functions {
@@ -74,7 +81,7 @@ impl Class {
         cfg: &Config,
         local_types: &crate::syntax::LocalTypes,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         policy: ClassMemberGenerationPolicy<'_>,
     ) -> Result<GeneratedMembers> {
         let ClassMemberGenerationPolicy {
@@ -117,19 +124,21 @@ impl Class {
                         .is_some()
                     });
                 let def = if let Some(selected) = selected {
-                    selected.function(
-                        method,
-                        Some(&self.name),
+                    selected.function(crate::syntax::selected::SelectedFunctionContext {
+                        function: method,
+                        bound_owner: Some(&self.name),
                         cfg,
-                        &mut scoped_function_names,
+                        name_allocator: &mut scoped_function_names,
                         local_types,
                         diagnostics,
                         import_mode,
-                        call_builders,
-                        explicit_none,
-                        annotations,
-                        async_return_handle,
-                    )?
+                        policy: crate::syntax::selected::SelectedFunctionPolicy {
+                            call_builders,
+                            explicit_none,
+                            annotations,
+                            async_return_handle,
+                        },
+                    })?
                 } else {
                     let observations = annotations.and_then(|facts| {
                         facts.get_selected_callable(&method.name.to_py(), method.annotation_kind())
@@ -181,13 +190,16 @@ impl Class {
                         struct_impl.extend(impl_fn);
                         inherent_signatures.extend(signatures);
                     }
-                    FunctionImplementation::Method(tm) => {
-                        if !tm.forwarders.is_empty() {
-                            forwarders.push((method.name.name().as_py().to_owned(), tm.forwarders));
+                    FunctionImplementation::Method(trait_method) => {
+                        if !trait_method.forwarders.is_empty() {
+                            forwarders.push((
+                                method.name.name().as_py().to_owned(),
+                                trait_method.forwarders,
+                            ));
                         }
-                        method_defs.extend(tm.trait_fn);
-                        method_impls.extend(tm.impl_fn);
-                        trait_signatures.extend(tm.signatures);
+                        method_defs.extend(trait_method.trait_fn);
+                        method_impls.extend(trait_method.impl_fn);
+                        trait_signatures.extend(trait_method.signatures);
                     }
                 }
             }
@@ -261,26 +273,31 @@ impl Class {
                         struct_impl.extend(impl_fn);
                         inherent_signatures.extend(signatures);
                     }
-                    FunctionImplementation::Method(tm) => {
-                        if !tm.forwarders.is_empty() {
-                            forwarders
-                                .push((property.name.name().as_py().to_owned(), tm.forwarders));
+                    FunctionImplementation::Method(trait_method) => {
+                        if !trait_method.forwarders.is_empty() {
+                            forwarders.push((
+                                property.name.name().as_py().to_owned(),
+                                trait_method.forwarders,
+                            ));
                         }
-                        method_defs.extend(tm.trait_fn);
-                        method_impls.extend(tm.impl_fn);
-                        trait_signatures.extend(tm.signatures);
+                        method_defs.extend(trait_method.trait_fn);
+                        method_impls.extend(trait_method.impl_fn);
+                        trait_signatures.extend(trait_method.signatures);
                     }
                 }
             }
         }
         if cfg.generate_functions {
             if let Some(facts) = annotations {
-                for group in facts.overload_emission_groups().iter().filter(|group| {
+                let class_path = self.name.to_py();
+                let overload_groups = facts.overload_emission_groups();
+                let class_overload_groups = overload_groups.iter().filter(|group| {
                     matches!(
                         &group.owner,
-                        crate::overload::CallableOwner::Class(owner) if owner == &self.name.to_py()
+                        crate::overload::CallableOwner::Class(owner) if owner == &class_path
                     )
-                }) {
+                });
+                for group in class_overload_groups {
                     if selected
                         .is_some_and(|selected| !selected.retains(&Path::from_py(&group.path)))
                     {
@@ -351,7 +368,7 @@ impl Class {
     pub(super) fn validate_member_names_only(
         &self,
         cfg: &Config,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         diagnostics: &mut Vec<DomainDiagnostic>,
         annotations: Option<&AnnotationFacts>,
     ) -> Result<()> {
@@ -370,17 +387,18 @@ impl Class {
         }
         if cfg.generate_functions {
             if let Some(annotations) = annotations {
-                for group in annotations
-                    .overload_emission_groups()
-                    .iter()
-                    .filter(|group| {
-                        matches!(
-                            &group.owner,
-                            crate::overload::CallableOwner::Class(owner)
-                                if owner == &self.name.to_py()
-                        )
-                    })
-                {
+                let overload_groups =
+                    annotations
+                        .overload_emission_groups()
+                        .iter()
+                        .filter(|group| {
+                            matches!(
+                                &group.owner,
+                                crate::overload::CallableOwner::Class(owner)
+                                    if owner == &self.name.to_py()
+                            )
+                        });
+                for group in overload_groups {
                     for overload in &group.signatures {
                         crate::overload::allocate_overload_name(
                             &overload.function,
@@ -396,19 +414,21 @@ impl Class {
 
     /// Reserve helper types from the complete member namespace in the ordinary
     /// inherent-then-trait order, including omitted members and classes.
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn reserve_selected_builder_types(
         &self,
-        cfg: &Config,
-        import_mode: &ImportMode,
+        context: BuilderReservationContext<'_, '_>,
         builder_types: &mut crate::syntax::naming::NameAllocator,
-        struct_ident: &syn::Ident,
-        local_types: &crate::syntax::LocalTypes,
-        enum_types: &rustc_hash::FxHashSet<Path>,
-        all_classes: &rustc_hash::FxHashMap<Path, &Self>,
-        inherited_members: &InheritedMemberPlan,
-        annotations: Option<&AnnotationFacts>,
     ) -> rustc_hash::FxHashMap<(Path, Option<usize>), syn::Ident> {
+        let BuilderReservationContext {
+            cfg,
+            import_mode,
+            struct_ident,
+            local_types,
+            enum_types,
+            all_classes,
+            inherited_members,
+            annotations,
+        } = context;
         let mut reserved = rustc_hash::FxHashMap::default();
         if !cfg.generate_functions {
             return reserved;
@@ -444,7 +464,8 @@ impl Class {
             target.push((&method.name, method_ident));
         }
         let class_stem = crate::syntax::call_builder::name_stem(struct_ident);
-        for (member, method_ident) in inherent.into_iter().chain(trait_methods) {
+        let builder_methods = inherent.into_iter().chain(trait_methods);
+        for (member, method_ident) in builder_methods {
             let stem = crate::syntax::call_builder::name_stem(&method_ident);
             reserved.insert(
                 (
@@ -460,7 +481,7 @@ impl Class {
             }
         }
         if let Some(annotations) = annotations {
-            for group in annotations
+            let overload_groups = annotations
                 .overload_emission_groups()
                 .iter()
                 .filter(|group| {
@@ -469,8 +490,8 @@ impl Class {
                         crate::overload::CallableOwner::Class(owner)
                             if owner == &self.name.to_py()
                     )
-                })
-            {
+                });
+            for group in overload_groups {
                 for overload in &group.signatures {
                     let method_ident = crate::overload::allocate_overload_name(
                         &overload.function,
@@ -509,7 +530,7 @@ impl Class {
             let Some(ancestor) = all_classes.get(winner) else {
                 continue;
             };
-            if methods_trait_path(winner, local_types, enum_types).is_none() {
+            if super::methods_trait_path(winner, local_types, enum_types).is_none() {
                 continue;
             }
             let mut names = ancestor.member_name_allocator(cfg, import_mode);

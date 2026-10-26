@@ -2,7 +2,8 @@
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -84,7 +85,10 @@ fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
         "{rust}"
     );
     let wire: Value = serde_json::from_slice(enabled.sidecar().bytes()).unwrap();
-    assert_eq!(wire["options"]["type_families"]["literal_unions"], 1);
+    assert_eq!(
+        wire["options"]["type_families"]["literal_unions"], 1,
+        "literal-union option version: {wire}"
+    );
     let encoded = wire.to_string();
     assert!(encoded.contains("literal_union_ambiguous"), "{encoded}");
     assert!(encoded.contains("literal_union_unsupported"), "{encoded}");
@@ -630,21 +634,34 @@ fn assert_literal_unsupported_at(
         .unwrap_or_else(|| {
             panic!("missing {position_kind} position for {symbol} in analysis: {wire}")
         });
-    let has_reason = position["mappings"].as_array().is_some_and(|mappings| {
-        mappings.iter().any(|mapping| {
-            mapping["components"].as_array().is_some_and(|components| {
-                components.iter().any(|component| {
-                    ["owned_reasons", "parameter_reasons"].iter().any(|field| {
-                        component[field].as_array().is_some_and(|reasons| {
-                            reasons
-                                .iter()
-                                .any(|reason| reason == "literal_union_unsupported")
-                        })
-                    })
-                })
-            })
-        })
-    });
+    let mut has_reason = false;
+    if let Some(mappings) = position["mappings"].as_array() {
+        for mapping in mappings {
+            let Some(components) = mapping["components"].as_array() else {
+                continue;
+            };
+            for component in components {
+                for field in ["owned_reasons", "parameter_reasons"] {
+                    let Some(reasons) = component[field].as_array() else {
+                        continue;
+                    };
+                    if reasons
+                        .iter()
+                        .any(|reason| reason == "literal_union_unsupported")
+                    {
+                        has_reason = true;
+                        break;
+                    }
+                }
+                if has_reason {
+                    break;
+                }
+            }
+            if has_reason {
+                break;
+            }
+        }
+    }
     assert!(
         has_reason,
         "missing literal_union_unsupported at {position_kind} position for {symbol}: {position}"
@@ -721,7 +738,10 @@ mod literal_runtime {{
                 pyo3::ffi::c_str!("literal_probe"),
             )?;
             let _ = module;
-            use crate::literal_probe::*;
+            use crate::literal_probe::{{
+                Pyo3BindgenLiteralUnion1, Pyo3BindgenLiteralUnion2,
+                Pyo3BindgenLiteralUnion3,
+            }};
             for variant in [
                 Pyo3BindgenLiteralUnion1::Literal0,
                 Pyo3BindgenLiteralUnion1::Literal1,

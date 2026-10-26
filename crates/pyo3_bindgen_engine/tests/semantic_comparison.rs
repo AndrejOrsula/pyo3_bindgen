@@ -1,17 +1,14 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::{Python, types::PyAnyMethods};
-use pyo3_bindgen_engine::{
-    Codegen, Config, GenerationOptions,
-    comparison::{self, ComparisonOptions, FailurePolicy, Impact, Manifest},
-    selection::{SelectionOptions, SelectionOutputOptions},
-};
+use pyo3::Python;
+use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::comparison::{self, ComparisonOptions, FailurePolicy, Impact, Manifest};
+use pyo3_bindgen_engine::selection::{SelectionOptions, SelectionOutputOptions};
+use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use serde_json::{Value, json};
-use std::{
-    process::{Command, Stdio},
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
-};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const OLD: &str = include_str!("fixtures/semantic_comparison_old.json");
 const NEW: &str = include_str!("fixtures/semantic_comparison_new.json");
@@ -124,7 +121,12 @@ fn comparison_reader_does_not_initialize_python() {
         let result =
             comparison::compare(&manifest, &manifest, &ComparisonOptions::default()).unwrap();
         assert_eq!(result.changes(), []);
-        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
+        assert_eq!(
+            unsafe { pyo3::ffi::Py_IsInitialized() },
+            0,
+            "manifest comparison must not initialize Python"
+        );
     }
 }
 
@@ -548,6 +550,29 @@ fn ordering_and_inclusive_resource_boundaries_are_deterministic() {
         .code(),
         "comparison_change_limit"
     );
+}
+
+#[test]
+fn comparison_reader_accepts_exact_integral_numeric_spellings_only() {
+    for token in ["2.0", "2e0", "20e-1"] {
+        let input = OLD.replacen("\"bytes\": 200", &format!("\"bytes\": {token}"), 1);
+        assert!(
+            Manifest::from_slice(input.as_bytes(), &ComparisonOptions::default()).is_ok(),
+            "{token}"
+        );
+    }
+    for token in [
+        "2.5",
+        "2.0000000000000001",
+        "-2.0",
+        "18446744073709551616.0",
+    ] {
+        let input = OLD.replacen("\"bytes\": 200", &format!("\"bytes\": {token}"), 1);
+        assert!(
+            Manifest::from_slice(input.as_bytes(), &ComparisonOptions::default()).is_err(),
+            "{token}"
+        );
+    }
 }
 
 #[test]

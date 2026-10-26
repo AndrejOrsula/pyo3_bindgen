@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use std::{fs, path::Path, process::Command};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -97,10 +99,22 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     let regenerated = formatted_gymnasium_registration_bindings();
     let regenerated_bindings = formatted_tokens(regenerated.tokens);
 
-    assert_eq!(bindings, regenerated_bindings);
-    assert!(bindings.contains("pub enum VectorizeMode"));
-    assert!(bindings.contains("pub fn make"));
-    assert!(bindings.contains("pub fn make_vec"));
+    assert_eq!(
+        bindings, regenerated_bindings,
+        "Gymnasium binding generation must be deterministic"
+    );
+    assert!(
+        bindings.contains("pub enum VectorizeMode"),
+        "generated bindings must expose VectorizeMode"
+    );
+    assert!(
+        bindings.contains("pub fn make"),
+        "generated bindings must expose make"
+    );
+    assert!(
+        bindings.contains("pub fn make_vec"),
+        "generated bindings must expose make_vec"
+    );
 
     let registration_report = generated
         .report
@@ -112,11 +126,24 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
         registration_report
             .enums
             .iter()
-            .any(|py_enum| py_enum.name == "gymnasium.envs.registration.VectorizeMode")
+            .any(|py_enum| py_enum.name == "gymnasium.envs.registration.VectorizeMode"),
+        "generation report must include gymnasium.envs.registration.VectorizeMode"
     );
-    assert!(registration_report.counts.classes >= 2);
-    assert!(registration_report.counts.functions >= 2);
-    assert!(generated.report.outputs[0].hash.starts_with("fnv1a64:"));
+    assert!(
+        registration_report.counts.classes >= 2,
+        "generation report must include at least two registration classes: {:?}",
+        registration_report.counts
+    );
+    assert!(
+        registration_report.counts.functions >= 2,
+        "generation report must include at least two registration functions: {:?}",
+        registration_report.counts
+    );
+    assert!(
+        generated.report.outputs[0].hash.starts_with("fnv1a64:"),
+        "generated output hash must use the fnv1a64 format: {:?}",
+        generated.report.outputs[0].hash
+    );
 
     let mut crate_guard =
         bounded_consumer::OwnedTempDir::allocate("pyo3_bindgen_gymnasium_registration_dogfood")

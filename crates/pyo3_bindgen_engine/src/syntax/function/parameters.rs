@@ -2,11 +2,9 @@
 //! allocation.
 
 use super::{Function, FunctionType, MethodType, Parameter, ParameterKind, param_binding_suffix};
-use crate::{
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::{Ident, ImportMode, Path},
-};
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{Ident, ImportModeView, Path};
 
 impl Function {
     /// Shared post-extraction parameter finalize/validate logic used by both
@@ -14,6 +12,7 @@ impl Function {
     ///
     /// This is pure string/struct logic with zero `pyo3` usage; the live-only
     /// method-type *inference* (which probes Python) stays in [`Self::parse`].
+    #[must_use]
     pub(super) fn finalize_parameters(
         parameters: &mut Vec<Parameter>,
         typ: &mut FunctionType,
@@ -288,16 +287,17 @@ impl Function {
         &self,
         name_allocator: &mut crate::syntax::naming::NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
     ) -> Option<(syn::Ident, syn::Ident)> {
         self.allocate_names_with_override(name_allocator, diagnostics, import_mode, None)
     }
 
+    #[must_use]
     pub(crate) fn allocate_names_with_override(
         &self,
         name_allocator: &mut crate::syntax::naming::NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         rust_name_override: Option<&syn::Ident>,
     ) -> Option<(syn::Ident, syn::Ident)> {
         if let Some(ident) = rust_name_override {

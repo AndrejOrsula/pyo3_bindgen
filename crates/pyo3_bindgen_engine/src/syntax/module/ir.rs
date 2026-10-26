@@ -2,14 +2,11 @@
 //! tables, annotation origin resolution, and `Module::from_ir_in_schema`.
 
 use super::Module;
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    syntax::{
-        Class, Function, FunctionType, Ident, Import, Path, Property, PropertyOwner, PyEnum,
-        TypeVar,
-    },
+use crate::annotation::AnnotationFacts;
+use crate::syntax::{
+    Class, Function, FunctionType, Ident, Import, Path, Property, PropertyOwner, PyEnum, TypeVar,
 };
+use crate::{Config, Result};
 
 enum IrAnnotationOrigin {
     AuthoredType,
@@ -23,14 +20,14 @@ fn register_qualified_annotation_paths(
     annotation_types: &mut rustc_hash::FxHashMap<String, String>,
 ) {
     for module in modules {
-        for path in module
+        let standard_annotation_paths = module
             .classes
             .iter()
             .map(|class| class.name.as_str())
             .chain(module.enums.iter().map(|py_enum| py_enum.name.as_str()))
             .chain(module.type_vars.iter().map(String::as_str))
-            .filter(|path| Module::is_standard_ir_annotation_path(path))
-        {
+            .filter(|path| Module::is_standard_ir_annotation_path(path));
+        for path in standard_annotation_paths {
             annotation_types.insert(path.to_owned(), Function::forced_custom_ir_annotation(path));
         }
         for import in &module.imports {
@@ -138,6 +135,7 @@ pub(crate) struct IrSchemaIndex<'a> {
 }
 
 impl<'a> IrSchemaIndex<'a> {
+    #[must_use]
     pub(crate) fn new(all_modules: &'a [crate::schema::ModuleIr]) -> Self {
         let mut index = Self::default();
         index.register(all_modules);
@@ -164,12 +162,14 @@ impl<'a> IrSchemaIndex<'a> {
         }
     }
 
+    #[must_use]
     fn declares_direct_type(&self, path: &str) -> bool {
         self.direct_types.contains(path)
     }
 
     /// Imports whose target equals `path` or is a dotted prefix of it, schema order first
     /// by target length descending is *not* applied here: the caller owns that choice.
+    #[must_use]
     fn imports_covering(&self, path: &str) -> Vec<&'a crate::schema::ImportIr> {
         let mut covering = Vec::new();
         if let Some(imports) = self.imports_by_target.get(path) {
@@ -201,6 +201,7 @@ pub(crate) struct IrSchemaAnnotations<'a> {
 }
 
 impl<'a> IrSchemaAnnotations<'a> {
+    #[must_use]
     pub(crate) fn new(all_modules: &'a [crate::schema::ModuleIr]) -> Self {
         let index = IrSchemaIndex::new(all_modules);
         let mut qualified = rustc_hash::FxHashMap::default();
@@ -216,6 +217,7 @@ impl<'a> IrSchemaAnnotations<'a> {
         Self { qualified, index }
     }
 
+    #[must_use]
     pub(crate) fn index(&self) -> &IrSchemaIndex<'a> {
         &self.index
     }
@@ -239,6 +241,7 @@ pub(crate) struct IrAnnotationTypes {
 }
 
 impl IrAnnotationTypes {
+    #[must_use]
     pub(crate) fn new(by_path: rustc_hash::FxHashMap<String, String>) -> Self {
         let mut candidates_by_first_byte: rustc_hash::FxHashMap<u8, Vec<(String, String)>> =
             rustc_hash::FxHashMap::default();
@@ -272,11 +275,13 @@ impl IrAnnotationTypes {
     }
 
     /// Exact-path lookup for a whole annotation token.
+    #[must_use]
     pub(crate) fn get(&self, path: &str) -> Option<&String> {
         self.by_path.get(path)
     }
 
     /// Rewrite candidates that can start at a byte equal to `first_byte`, longest first.
+    #[must_use]
     pub(crate) fn candidates_starting_with(&self, first_byte: u8) -> &[(String, String)] {
         self.candidates_by_first_byte
             .get(&first_byte)
@@ -285,6 +290,37 @@ impl IrAnnotationTypes {
 }
 
 impl Module {
+    /// `pyo3`-free empty-parent constructor used while canonicalizing the IR tree.
+    ///
+    /// Unlike [`Self::empty`], this never imports anything: it produces a bare
+    /// package node with no docstring. Its deterministic synthetic hash marks the
+    /// node as external-IR-derived in reports and generated provenance metadata.
+    #[must_use]
+    pub(crate) fn empty_local(name: Path) -> Self {
+        let synthetic_identity = format!(
+            "pyo3_bindgen.synthetic_external_ir_parent\0{}",
+            name.to_py()
+        );
+        Self {
+            name,
+            prelude: Vec::default(),
+            imports: Vec::default(),
+            submodules: Vec::default(),
+            enums: Vec::default(),
+            classes: Vec::default(),
+            nested_reserved_names: Vec::default(),
+            type_vars: Vec::default(),
+            functions: Vec::default(),
+            properties: Vec::default(),
+            docstring: None,
+            is_package: true,
+            source_code: None,
+            diagnostics: Vec::default(),
+            ir_input_hash: Some(crate::report::stable_hash(synthetic_identity.as_bytes())),
+            is_synthetic_external_ir_parent: true,
+        }
+    }
+
     /// Resolve an annotation import origin through the complete external schema.
     ///
     /// Authored type detection intentionally ignores generation toggles. A declaration
@@ -292,7 +328,9 @@ impl Module {
     /// standard alias's parser semantics merely because it is disabled. Conversely,
     /// chained imports of a real standard alias must retain its canonical terminal
     /// spelling instead of degrading to an unresolved generated type.
+    #[must_use]
     fn resolve_ir_annotation_origin(index: &IrSchemaIndex<'_>, path: &str) -> IrAnnotationOrigin {
+        #[must_use]
         fn resolve(
             index: &IrSchemaIndex<'_>,
             path: &str,
@@ -345,10 +383,12 @@ impl Module {
         resolve(index, path, &mut rustc_hash::FxHashSet::default(), 0)
     }
 
+    #[must_use]
     fn is_standard_ir_annotation_root(path: &str) -> bool {
         matches!(path, "typing" | "typing_extensions" | "builtins")
     }
 
+    #[must_use]
     fn is_standard_ir_annotation_path(path: &str) -> bool {
         Self::is_standard_ir_annotation_root(path)
             || ["typing.", "typing_extensions.", "builtins."]
@@ -364,6 +404,7 @@ impl Module {
     /// different: their target is not an emitted generated type, so preserve the
     /// canonical origin spelling that [`crate::syntax::Function::parse_ir_annotation`] knows
     /// how to lower.
+    #[must_use]
     pub(crate) fn ir_annotation_types(
         ir: &crate::schema::ModuleIr,
         schema_annotations: &IrSchemaAnnotations<'_>,
@@ -377,13 +418,13 @@ impl Module {
                 local_annotation_types.insert(local_path.to_owned(), replacement.to_owned());
             }
         };
-        for path in ir
+        let declared_annotation_paths = ir
             .classes
             .iter()
             .map(|class| class.name.as_str())
             .chain(ir.enums.iter().map(|py_enum| py_enum.name.as_str()))
-            .chain(ir.type_vars.iter().map(String::as_str))
-        {
+            .chain(ir.type_vars.iter().map(String::as_str));
+        for path in declared_annotation_paths {
             let replacement = if Self::is_standard_ir_annotation_path(path) {
                 Function::forced_custom_ir_annotation(path)
             } else {
@@ -537,12 +578,12 @@ impl Module {
             }
         }
 
-        for name in ir
+        let declared_type_names = ir
             .classes
             .iter()
             .map(|class| &class.name)
-            .chain(ir.enums.iter().map(|py_enum| &py_enum.name))
-        {
+            .chain(ir.enums.iter().map(|py_enum| &py_enum.name));
+        for name in declared_type_names {
             facts.declare_type(
                 name.clone(),
                 crate::annotation::TypeDeclarationKind::Nominal,

@@ -1,9 +1,7 @@
 #![warn(clippy::panic, clippy::unreachable)]
-use clap::{Parser, error::ErrorKind};
-use pyo3_bindgen_cli::{
-    CliArgs, ExitClass, OperationCode, init_observability, run_cli_outcome, run_name_plan_detailed,
-};
-use std::io::Write;
+use clap::Parser;
+use clap::error::ErrorKind;
+use pyo3_bindgen_cli::{CliArgs, ExitClass, OperationCode};
 use std::process::ExitCode;
 
 const NAME_PLAN_HELP: &str = concat!(
@@ -17,7 +15,7 @@ const NAME_PLAN_HELP: &str = concat!(
 );
 
 fn main() -> ExitCode {
-    init_observability();
+    pyo3_bindgen_cli::init_observability();
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
     let command = raw_args.next();
@@ -57,6 +55,8 @@ fn main() -> ExitCode {
             && (args[0].as_os_str() == std::ffi::OsStr::new("--help")
                 || args[0].as_os_str() == std::ffi::OsStr::new("-h"))
         {
+            use std::io::Write;
+
             let mut stdout = std::io::stdout().lock();
             return match stdout
                 .write_all(NAME_PLAN_HELP.as_bytes())
@@ -65,8 +65,9 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::from(ExitClass::Success.code()),
                 Err(error) => {
                     eprintln!(
-                        "ERROR[{}]: failed to deliver name-plan help: {error}",
-                        OperationCode::OutputPublicationUncertain.as_str()
+                        "ERROR[{}]: failed to deliver name-plan help: {}",
+                        OperationCode::OutputPublicationUncertain.as_str(),
+                        pyo3_bindgen_cli::escape_diagnostic(&error.to_string())
                     );
                     ExitCode::from(ExitClass::PartialPublication.code())
                 }
@@ -76,10 +77,14 @@ fn main() -> ExitCode {
             eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
             return ExitCode::from(ExitClass::Usage.code());
         }
-        return match run_name_plan_detailed() {
+        return match pyo3_bindgen_cli::run_name_plan_detailed() {
             Ok(()) => ExitCode::from(ExitClass::Success.code()),
             Err(error) => {
-                eprintln!("ERROR[{}]: {}", error.code.as_str(), error.message);
+                eprintln!(
+                    "ERROR[{}]: {}",
+                    error.code.as_str(),
+                    pyo3_bindgen_cli::escape_diagnostic(&error.message)
+                );
                 let class = match error.code {
                     OperationCode::InvalidArguments => ExitClass::Usage,
                     OperationCode::OutputPublicationUncertain => ExitClass::PartialPublication,
@@ -105,19 +110,23 @@ fn main() -> ExitCode {
                 "ERROR[{}]: command-line arguments were rejected",
                 OperationCode::InvalidArguments.as_str()
             );
-            let _ = error.print();
+            eprint!("{}", pyo3_bindgen_cli::render_argument_error(&error));
             return ExitCode::from(ExitClass::Usage.code());
         }
     };
-    let outcome = run_cli_outcome(args);
+    let outcome = pyo3_bindgen_cli::run_cli_outcome(args);
     if let Some(failure) = outcome.failure() {
         eprintln!(
             "ERROR[{}]: {}",
             failure.primary().code().as_str(),
-            failure.primary().message()
+            pyo3_bindgen_cli::escape_diagnostic(failure.primary().message())
         );
         for related in failure.related() {
-            eprintln!("ERROR[{}]: {}", related.code().as_str(), related.message());
+            eprintln!(
+                "ERROR[{}]: {}",
+                related.code().as_str(),
+                pyo3_bindgen_cli::escape_diagnostic(related.message())
+            );
         }
     }
     ExitCode::from(outcome.exit_class().code())

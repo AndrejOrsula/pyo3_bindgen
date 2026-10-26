@@ -1,5 +1,6 @@
 use super::*;
-use crate::syntax::capture::{Loss, LossReason, Position, project};
+use crate::Result;
+use crate::syntax::capture::{self, Loss, LossReason, Position};
 
 const FUNCTIONS: &str = include_str!("../../tests/fixtures/capture/functions.py");
 const FUNCTIONS_IR: &str = include_str!("../../tests/fixtures/capture/functions.json");
@@ -75,7 +76,7 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
         max_model_nodes: 5,
         ..GenerationBudget::default()
     });
-    let failure = crate::syntax::capture::project_metered(
+    let failure = capture::project_metered(
         &[module],
         &crate::annotation::AnnotationFacts::default(),
         &cfg,
@@ -107,7 +108,7 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
         max_recursion_depth: usize::MAX,
         ..GenerationBudget::default()
     });
-    let failure = crate::syntax::capture::project_metered(
+    let failure = capture::project_metered(
         &[module],
         &crate::annotation::AnnotationFacts::default(),
         &cfg,
@@ -284,7 +285,7 @@ fn capture_acquisition_records_omitted_nested_members() {
             .iter()
             .any(|diagnostic| { diagnostic.code.as_str() == "class_subclass_skipped" })
     );
-    let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let projected = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert!(
         projected
             .losses
@@ -599,7 +600,7 @@ fn capture_discovery_diagnostics_are_stable_counted_and_private() {
             "private-message-four",
         ),
     ]);
-    let first = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let first = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert!(!first.discovery.complete);
     let omission = first
         .discovery
@@ -628,7 +629,7 @@ fn capture_discovery_diagnostics_are_stable_counted_and_private() {
     );
     assert!(!format!("{first:?}").contains("private-"));
     codegen.modules[0].diagnostics.reverse();
-    let repeated = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let repeated = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(first.schema, repeated.schema);
     assert_eq!(first.losses, repeated.losses);
     assert_eq!(first.discovery, repeated.discovery);
@@ -643,7 +644,7 @@ fn capture_discovery_retains_unreadable_class_declarations() {
             "capture_declarations",
         )
         .unwrap();
-    let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let projected = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert!(!projected.discovery.complete);
     assert!(projected.discovery.observations.iter().any(|event| {
         event.code.starts_with("capture_class_")
@@ -668,7 +669,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
         .unwrap()
         .module_from_str(GRAPH_EXPORTS, "capture_graph_exports")
         .unwrap();
-    let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let projected = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     let definitions = &projected.schema.modules[0];
     let exports = &projected.schema.modules[1];
     assert_eq!((definitions.enums).len(), 0);
@@ -715,7 +716,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
             reason: LossReason::MissingPrelude,
         }));
     }
-    let repeat = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let repeat = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(projected.schema, repeat.schema);
     assert_eq!(projected.losses, repeat.losses);
     let replay = Codegen::new(cfg)
@@ -761,7 +762,7 @@ fn capture_graph_validates_retained_definitions_when_emission_is_disabled() {
         )
         .unwrap();
     assert_ne!((codegen.modules[0].classes).len(), 0);
-    let error = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap_err();
+    let error = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap_err();
     assert!(error.to_string().contains("PyObjectBase"), "{error}");
 }
 
@@ -804,7 +805,7 @@ fn capture_graph_keeps_alias_chains_and_synthetic_parents() {
         .map(|module| Module::from_ir_in_schema(&cfg, module, &shared, &mut facts))
         .collect::<Result<Vec<_>>>()
         .unwrap();
-    let captured = project(&modules, &facts, &cfg).unwrap();
+    let captured = capture::project(&modules, &facts, &cfg).unwrap();
     let links = &captured.schema.modules[1];
     assert_eq!(links.imports.len(), 3);
     assert_eq!(links.prelude, ["Package", "Alias", "Again"]);
@@ -835,7 +836,7 @@ fn capture_graph_keeps_alias_chains_and_synthetic_parents() {
         generate_type_vars: false,
         ..cfg
     };
-    let other = project(&modules, &facts, &disabled).unwrap();
+    let other = capture::project(&modules, &facts, &disabled).unwrap();
     assert_eq!(captured.schema, other.schema);
     assert_eq!(captured.losses, other.losses);
     Codegen::new(Config::default())
@@ -877,7 +878,7 @@ fn capture_graph_refuses_cyclic_and_ambiguous_aliases() {
             .into_iter()
             .map(|(origin, target)| Import::new(Path::from_py(origin), Path::from_py(target)))
             .collect();
-        let error = project(
+        let error = capture::project(
             &[module],
             &crate::annotation::AnnotationFacts::default(),
             &cfg,
@@ -921,7 +922,7 @@ fn capture_graph_refuses_malformed_missing_edges_before_repair() {
             .imports
             .push(Import::new(Path::from_py(origin), Path::from_py(target)));
         module.prelude = prelude.into_iter().map(Ident::from_py).collect();
-        let error = project(
+        let error = capture::project(
             &[module],
             &crate::annotation::AnnotationFacts::default(),
             &cfg,
@@ -1011,7 +1012,7 @@ fn capture_metadata_observes_overloads_accessors_and_nested_aliases() {
         observation("nested", CaptureMember::Callable).ownership,
         QualifiedOwnership::Nested
     );
-    let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let projected = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     for symbol in ["capture_metadata.Nested", "capture_metadata.nested"] {
         assert!(projected.losses.contains(&Loss {
             symbol: symbol.into(),
@@ -1129,7 +1130,8 @@ fn capture_metadata_follows_recovered_exports_and_discards_failed_children() {
                                 == "discovery_submodule_failed")
                     );
                     let projected =
-                        project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+                        capture::project(&codegen.modules, &codegen.annotation_facts, &cfg)
+                            .unwrap();
                     assert!(!projected.discovery.complete);
                     for (code, path) in [
                         ("discovery_submodule_failed", "capture_recovery.broken"),
@@ -1215,13 +1217,13 @@ fn capture_functions_match_independently_authored_ir_and_live_bytes() {
     let codegen = Codegen::new(cfg.clone())
         .module_from_str(FUNCTIONS, "capture_functions")
         .unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(captured.losses, []);
     assert_eq!(
         captured.schema,
         serde_json::from_str::<SchemaIr>(FUNCTIONS_IR).unwrap()
     );
-    let repeated = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let repeated = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(
         serde_json::to_vec(&captured.schema).unwrap(),
         serde_json::to_vec(&repeated.schema).unwrap()
@@ -1260,7 +1262,7 @@ fn capture_hierarchy_keeps_owners_receivers_properties_enums_and_reexports() {
             .unwrap()
             .module_from_str(HIERARCHY, "capture_hierarchy")
             .unwrap();
-        let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+        let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
         assert_eq!(captured.losses, []);
         let module = &captured.schema.modules[0];
         let base = module
@@ -1397,7 +1399,7 @@ fn capture_representation_losses_remain_explicit_and_replayable() {
         .unwrap()
         .module_from_str(source, "capture_losses")
         .unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     for (symbol, position, reason) in [
         (
             "capture_losses.Flags",
@@ -1498,7 +1500,8 @@ fn capture_replay_runs_in_both_consumer_editions() {
             .unwrap()
             .module_from_str(source, &module)
             .unwrap();
-        let projected = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+        let projected =
+            capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
         let captured = codegen.capture().unwrap();
         assert_eq!(captured.schema(), &projected.schema);
         assert_eq!(captured.manifest().assessment().losses(), projected.losses);
@@ -1539,7 +1542,8 @@ fn capture_replay_runs_in_both_consumer_editions() {
 }
 
 fn run_capture_consumer(consumer: &mut bounded_consumer::OwnedTempDir, marker: &str) {
-    use std::{fs, process::Command};
+    use std::fs;
+    use std::process::Command;
     for edition in ["2021", "2024"] {
         fs::write(
             consumer.path().join("Cargo.toml"),
@@ -1573,7 +1577,11 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
             output.stdout,
             output.stderr
         );
-        assert!(output.stdout.contains(marker));
+        assert!(
+            output.stdout.contains(marker),
+            "capture consumer omitted marker {marker:?}: {}",
+            output.stdout
+        );
     }
 }
 
@@ -1583,7 +1591,7 @@ fn capture_cross_module_imports_and_nominal_annotations_remain_linked() {
     let codegen = Codegen::new(cfg.clone()).with_analysis().unwrap()
         .module_from_str("class Item:\n    def __init__(self): pass\ndef echo(value: Item) -> Item: return value\n", "capture_imports_origin").unwrap()
         .module_from_str("from capture_imports_origin import Item as Alias, echo as repeat\n__all__ = ['Alias', 'repeat', 'local']\ndef local(value: Alias) -> Alias: return value\n", "capture_imports_target").unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     // Python 3.14 retains the alias spelling as a STRING annotation; the module globals
     // resolve it to the origin class, so neither interpreter loses the annotation.
     assert_eq!(captured.losses, []);
@@ -1645,7 +1653,7 @@ fn capture_omits_docs_when_disabled() {
         .unwrap()
         .module_from_str(HIERARCHY, "capture_without_docs")
         .unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(captured.losses, []);
     let value = serde_json::to_value(captured.schema).unwrap();
     let mut pending = vec![&value];
@@ -1685,7 +1693,7 @@ fn capture_native_handle_types_cannot_be_shadowed_by_local_classes() {
             "capture_handles",
         )
         .unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     if cfg!(Py_3_14) {
         assert_eq!(
             captured.losses,
@@ -1745,7 +1753,7 @@ fn capture_keeps_an_inherited_member_missing_from_the_captured_owner() {
         class Child(Base):
             pass
     "}, "capture_hidden_owner").unwrap();
-    let captured = project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+    let captured = capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
     assert_eq!(captured.losses, []);
     let module = &captured.schema.modules[0];
     let base = module
@@ -1789,4 +1797,76 @@ fn capture_keeps_an_inherited_member_missing_from_the_captured_owner() {
         .unwrap();
     assert!(replay.artifact.contents().contains("pub fn visible("));
     assert!(replay.artifact.contents().contains("pub fn visible_value("));
+}
+
+#[cfg(test)]
+impl Codegen {
+    /// Test-only capture preparation without public policy, metering or wire output.
+    fn prepare_capture(mut self) -> Result<capture::Projection> {
+        if self.source_mode != SourceMode::Live {
+            return Err(PyBindgenError::CodegenError(
+                "capture requires live source input".to_owned(),
+            ));
+        }
+        if self.annotation_facts.capture().is_none() {
+            return Err(PyBindgenError::CodegenError(
+                "capture observations must be enabled before registration".to_owned(),
+            ));
+        }
+        let budget = BudgetTracker::new(self.budget);
+        capture::check_input(
+            &self.modules,
+            &self.annotation_facts,
+            &self.dependency_diagnostics,
+            &budget,
+        )?;
+        if self.cfg.generate_dependencies {
+            let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
+            let mut observations = Vec::new();
+            let mut remaining_members =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let acquired = crate::live_operation::with_session(policy, |session| {
+                session.discover_dependencies_with_enum_values(
+                    &self.cfg,
+                    &self.modules,
+                    &mut self.annotation_facts,
+                    &self.generation_options,
+                    &mut observations,
+                    &mut remaining_members,
+                )
+            })?;
+            self.enum_value_members_acquired =
+                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            self.retain_live_enum_observations(observations)?;
+            self.modules.extend(acquired.modules);
+            self.dependency_diagnostics.extend(acquired.diagnostics);
+        }
+        let nested_owners = self
+            .nested_classes_active()
+            .then(|| {
+                crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
+                    PyBindgenError::CodegenError(format!(
+                        "live nested class ownership is invalid: {error}"
+                    ))
+                })
+            })
+            .transpose()?;
+        capture::project_metered_with_nested(
+            &self.modules,
+            &self.annotation_facts,
+            &self.cfg,
+            &self.dependency_diagnostics,
+            &budget,
+            capture::ProjectionSettings {
+                typed_numpy: cfg!(feature = "numpy") && self.generation_options.typed_numpy(),
+                include_overloads: self.generation_options.overloads(),
+                enum_value_entries: &self.enum_value_entries,
+                enum_value_observations: &self.enum_value_observations,
+                flag_enum_values: self.generation_options.flag_enum_values(),
+                open_enum_values: self.generation_options.open_enum_values(),
+                enum_alias_identity: self.generation_options.enum_alias_identity(),
+                nested_owners: nested_owners.as_ref(),
+            },
+        )
+    }
 }

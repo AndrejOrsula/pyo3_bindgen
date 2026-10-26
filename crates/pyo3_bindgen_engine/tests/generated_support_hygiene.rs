@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
-use std::{fs, path::Path, process::Command};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -136,7 +138,8 @@ mod nested { include!("bindings.rs"); }
 
 #[cfg(test)]
 mod tests {
-    use pyo3::{IntoPyObject, types::PyAnyMethods};
+    use pyo3::IntoPyObject;
+    use pyo3::types::PyAnyMethods;
 
     #[test]
     fn closed_flags_survive_local_bool_and_u64_collisions() -> pyo3::PyResult<()> {
@@ -256,7 +259,9 @@ fn typed_numpy_scalar_survives_local_primitive_collision() {
     .expect("register typed NumPy fixture")
     .generate()
     .expect("generate typed NumPy fixture");
-    let bindings = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+    let bindings = prettyplease::unparse(
+        &syn::parse2(tokens).expect("typed NumPy generated tokens should parse as Rust"),
+    );
     for edition in ["2021", "2024"] {
         let mut consumer = bounded_consumer::OwnedTempDir::allocate(&format!(
             "generated_numpy_support_hygiene_{edition}"

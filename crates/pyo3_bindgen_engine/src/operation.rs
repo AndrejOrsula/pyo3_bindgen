@@ -1,6 +1,7 @@
 //! Deterministic operation correlation identity.
 
-use crate::{Config, Result, normalized::NormalizedGraph};
+use crate::normalized::NormalizedGraph;
+use crate::{Config, Result};
 use std::hash::Hasher;
 
 // Reuse the complete graph seed in analysis identities rather than treating the
@@ -270,7 +271,8 @@ fn selection_identity(
     request: &crate::selection::Request,
     budget: &crate::resource::BudgetTracker,
 ) -> Result<SelectionIdentity> {
-    use crate::{planning::Path, resource::ResourcePhase};
+    use crate::planning::Path;
+    use crate::resource::ResourcePhase;
 
     let root_count = request.roots.len();
     if root_count == 0 {

@@ -2,16 +2,12 @@
 //! prelude re-export generation.
 
 use super::{EmittedImport, Module, PreludeExtraction, live_attribute_module_path};
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::DomainDiagnostic,
-    syntax::{
-        Ident, Path,
-        naming::{NameAllocator, SymbolKind, rust_ident},
-    },
-};
-use itertools::Itertools;
+use crate::annotation::AnnotationFacts;
+use crate::report::DomainDiagnostic;
+use crate::selection::acquisition::DescendantScope;
+use crate::syntax::naming::{NameAllocator, SymbolKind, rust_ident};
+use crate::syntax::{Ident, Path};
+use crate::{Config, Result};
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -49,56 +45,44 @@ impl Module {
             crate::runtime_sentinels::StdlibModule::Pkgutil,
             "iter_modules",
         )?;
-        iter_modules
-            .call1((module_paths,))?
-            .try_iter()?
-            .map(|submodule| {
-                let submodule_name = submodule?.getattr(pyo3::intern!(py, "name"))?.to_string();
-                Ident::try_from_py(&submodule_name, || {
-                    format!("pkgutil returned an empty submodule name for module '{module_name}'")
-                })
-            })
-            // Filter based on various configurable conditions
-            .filter_map(|submodule_name| match submodule_name {
-                Ok(submodule_name)
-                    if cfg.is_attr_allowed(
-                        &submodule_name,
-                        module_name,
-                        &py.get_type::<PyModule>(),
-                    ) =>
-                {
-                    Some(Ok(submodule_name))
+        let discovered_modules = iter_modules.call1((module_paths,))?.try_iter()?;
+        let mut submodules = HashSet::default();
+        for discovered_module in discovered_modules {
+            let submodule_name = discovered_module?
+                .getattr(pyo3::intern!(py, "name"))?
+                .to_string();
+            let submodule_name = Ident::try_from_py(&submodule_name, || {
+                format!("pkgutil returned an empty submodule name for module '{module_name}'")
+            })?;
+            if cfg.is_attr_allowed(&submodule_name, module_name) {
+                submodules.insert(submodule_name);
+                continue;
+            }
+
+            let full_submodule_name = module_name.join(&submodule_name.into());
+            if let Some(facts) = facts.as_deref_mut() {
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        full_submodule_name.clone(),
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        DescendantScope::Subtree,
+                    );
                 }
-                Ok(submodule_name) => {
-                    let full_submodule_name = module_name.join(&submodule_name.into());
-                    if let Some(facts) = facts.as_deref_mut() {
-                        if let Some(selection) = facts.selection_mut() {
-                            selection.record_blocked(
-                                full_submodule_name.clone(),
-                                crate::selection::acquisition::BlockedKind::Disabled,
-                                true,
-                            );
-                        }
-                    }
-                    diagnostics.push(DomainDiagnostic::info(
-                        "discovery_submodule_attempted",
-                        full_submodule_name.to_py(),
-                        format!(
-                            "Attempting to discover submodule '{full_submodule_name}'."
-                        ),
-                    ));
-                    diagnostics.push(DomainDiagnostic::warning(
-                        "discovery_submodule_skipped",
-                        full_submodule_name.to_py(),
-                        format!(
-                            "Discovered submodule '{full_submodule_name}' was excluded by configuration policy."
-                        ),
-                    ));
-                    None
-                }
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+            }
+            diagnostics.push(DomainDiagnostic::info(
+                "discovery_submodule_attempted",
+                full_submodule_name.to_py(),
+                format!("Attempting to discover submodule '{full_submodule_name}'."),
+            ));
+            diagnostics.push(DomainDiagnostic::warning(
+                "discovery_submodule_skipped",
+                full_submodule_name.to_py(),
+                format!(
+                    "Discovered submodule '{full_submodule_name}' was excluded by configuration policy."
+                ),
+            ));
+        }
+        Ok(submodules)
     }
 
     pub(super) fn extract_prelude<'py>(
@@ -108,6 +92,8 @@ impl Module {
         attr_names: &[Ident],
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Result<PreludeExtraction<'py>> {
+        use itertools::Itertools;
+
         // Read `__all__` without invoking a custom module accessor when the exact value is
         // present in the module dictionary. A genuinely absent `__all__` is ordinary and
         // remains absent; unlike `PyModuleMethods::index`, this never creates an empty list.
@@ -245,11 +231,10 @@ impl Module {
 
         // Retain only allowed attributes
         resolved_names.retain(|attr_name| {
-            let attr = resolved_attrs
+            let _attr = resolved_attrs
                 .get(attr_name)
                 .expect("resolved names and attributes are populated together");
-            let attr_type = attr.get_type();
-            cfg.is_attr_allowed(attr_name, module_name, &attr_type)
+            cfg.is_attr_allowed(attr_name, module_name)
         });
 
         // The prelude re-exports carry no inherent order -- they lower to a single

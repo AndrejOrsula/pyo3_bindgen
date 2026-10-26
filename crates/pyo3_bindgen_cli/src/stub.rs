@@ -1,14 +1,16 @@
 //! Process controls and exact text delivery for static-stub IR production.
 
 use crate::outcome::ProducerRun;
-use clap::{Parser, error::ErrorKind};
+use clap::Parser;
+use clap::error::ErrorKind;
+use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, Request};
 use pyo3_bindgen::{
     ArtifactStatus, StubFailure, StubLimits, StubOptions, StubTargetProfile, TextArtifact,
     produce_stubs,
-    publication::{ExitClass, OperationCode, OperationFailure, Request},
 };
 use std::collections::BTreeSet;
-use std::{ffi::OsString, io::Write, path::PathBuf};
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -19,7 +21,7 @@ use std::{ffi::OsString, io::Write, path::PathBuf};
 )]
 struct StubArgs {
     /// Explicit source roots; repeat to search more roots in order
-    #[arg(long = "source-root", required = true, action = clap::ArgAction::Append)]
+    #[arg(long = "source-root", required = true, action = clap::ArgAction::Append, value_parser = crate::args::FilePath)]
     source_roots: Vec<PathBuf>,
     /// Requested dotted Python module names; repeat as needed
     #[arg(long = "module-name", required = true, action = clap::ArgAction::Append, value_parser = module_name)]
@@ -49,7 +51,7 @@ struct StubArgs {
     #[arg(long, default_value_t = 64)]
     max_nesting: usize,
     /// Write the IR envelope to this file [default: STDOUT]
-    #[arg(short, long)]
+    #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
     /// Require existing output to contain exactly this envelope
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
@@ -145,7 +147,7 @@ impl StubArgs {
     }
 }
 
-fn run_inner<W: Write>(
+fn run_inner<W: std::io::Write>(
     args: &StubArgs,
     options: StubOptions,
     writer: &mut W,
@@ -215,10 +217,12 @@ where
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             );
-            if !display {
+            if display {
+                let _ = error.print();
+            } else {
                 eprintln!("ERROR[invalid_arguments]: static-stub arguments were rejected");
+                eprint!("{}", crate::render_argument_error(&error));
             }
-            let _ = error.print();
             return if display {
                 ExitClass::Success
             } else {
@@ -229,7 +233,10 @@ where
     let options = match args.options() {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("ERROR[invalid_arguments]: {message}");
+            eprintln!(
+                "ERROR[invalid_arguments]: {}",
+                crate::escape_diagnostic(&message)
+            );
             return ExitClass::Usage;
         }
     };
@@ -251,9 +258,17 @@ where
     let result = run_inner(&args, options, &mut std::io::stdout(), &span);
     let exit = result.exit_class();
     if let Some(message) = result.message() {
-        eprintln!("ERROR[{}]: {}", result.code(), message);
+        eprintln!(
+            "ERROR[{}]: {}",
+            result.code(),
+            crate::escape_diagnostic(message)
+        );
         for related in result.related() {
-            eprintln!("ERROR[{}]: {}", related.code.as_str(), related.message);
+            eprintln!(
+                "ERROR[{}]: {}",
+                related.code.as_str(),
+                crate::escape_diagnostic(&related.message)
+            );
         }
         tracing::error!(
             exit_class = exit.code(),

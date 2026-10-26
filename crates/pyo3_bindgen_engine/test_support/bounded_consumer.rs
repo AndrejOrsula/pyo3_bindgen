@@ -1,16 +1,13 @@
 #![allow(dead_code)]
 
-use std::{
-    ffi::OsStr,
-    fmt::Write as FmtWrite,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
 /// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`].
@@ -338,12 +335,15 @@ fn write_termination_results(
 }
 
 fn read_report(path: &Path) -> String {
-    let mut file = match File::open(path) {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) => return format!("<could not read {}: {error}>", path.display()),
     };
     let mut bytes = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES + 1);
-    if let Err(error) = Read::by_ref(&mut file)
+    if let Err(error) = file
         .take((MAX_DIAGNOSTIC_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
     {
@@ -594,6 +594,8 @@ pub fn assert_consumer_compiles(
 }
 
 fn run_timeout_child() -> ! {
+    use std::io::Write as _;
+
     let role = std::env::var_os(TIMEOUT_CHILD_ROLE_ENV)
         .expect("timeout child role is required for the exact child invocation");
     assert_eq!(
@@ -684,9 +686,18 @@ pub fn assert_timeout_regression(test_name: &str) {
         TIMEOUT_CHILD_START_MARKER,
         "the marker proves the exact child branch executed"
     );
-    assert!(working_directory.path().is_dir());
-    assert!(error.stdout_path().is_file());
-    assert!(error.stderr_path().is_file());
+    assert!(
+        working_directory.path().is_dir(),
+        "timed-out child workdir must remain available for diagnostics"
+    );
+    assert!(
+        error.stdout_path().is_file(),
+        "timed-out child stdout log must be retained"
+    );
+    assert!(
+        error.stderr_path().is_file(),
+        "timed-out child stderr log must be retained"
+    );
 
     // This exact child has no descendants. Cleanup is safe after the direct child was reaped;
     // the runner itself never claims process-tree isolation.

@@ -89,7 +89,10 @@ inherited constructors, static methods, and class methods on each child. Instanc
 methods continue to use ancestor traits. A nearer declaration of any kind blocks
 the same name, including an unsupported declaration retained as a shadow fact;
 an unknown class suite cannot justify guessing inherited dispatch. Copied
-annotations retain their declaring module's resolution, while classmethod calls
+annotations retain their declaring module's resolution, including builtin type
+identities such as `builtins.range`; a local declaration of the same name takes
+precedence. Builtin classes introduced in later Python versions and the
+Windows-only `WindowsError` use the declared target profile. Classmethod calls
 bind the accessed child class. Correlated overload groups are copied to the same
 child sites and revalidated under their existing aggregate limits. Serialized
 bases remain direct and authored external IR is unchanged. Graph traversal and

@@ -2,7 +2,9 @@
 //! generation does. These tests never round-trip through captured external IR.
 
 use super::*;
-use crate::{Codegen, Config, GenerationOptions, emission::EmittedBindings};
+use crate::emission::EmittedBindings;
+use crate::{Codegen, Config, GenerationOptions};
+use std::collections::BTreeMap;
 
 fn config(deduplicate: bool) -> Config {
     Config {
@@ -42,7 +44,7 @@ fn live_selection_retains_only_requested_function_and_original_type_dependency()
             false,
             false,
         )
-        .unwrap();
+        .expect("live selection fixture generates");
         let output = emitted.artifact.contents();
         assert!(output.contains("pub fn keep"));
         assert!(!output.contains("pub fn omit"));
@@ -50,7 +52,9 @@ fn live_selection_retains_only_requested_function_and_original_type_dependency()
             output.contains("pub struct Item"),
             policy == ReferencedTypes::Include
         );
-        let selection = emitted.selection.unwrap();
+        let selection = emitted
+            .selection
+            .expect("selected emission includes selection details");
         let expected = if policy == ReferencedTypes::Include {
             vec!["fx_live_first", "fx_live_first.Item", "fx_live_first.keep"]
         } else {
@@ -85,8 +89,10 @@ fn live_flat_selection_retains_complete_local_ancestor_chain() {
                 deduplicate,
                 false,
             )
-            .unwrap();
-            let selection = emitted.selection.unwrap();
+            .expect("live ancestor selection fixture generates");
+            let selection = emitted
+                .selection
+                .expect("selected emission includes ancestor details");
             assert_eq!(
                 selection
                     .selection
@@ -123,15 +129,15 @@ fn live_flat_selection_retains_complete_local_ancestor_chain() {
     disabled_config.generate_classes = false;
     let emitted = Codegen::new(disabled_config)
         .with_live_selection(&["fx_live_ancestor_closure.keep"], ReferencedTypes::Include)
-        .unwrap()
+        .expect("live selection options activate before registration")
         .module_from_str(source, "fx_live_ancestor_closure")
-        .unwrap()
+        .expect("live ancestor fixture source registers")
         .generate_selected_fixture()
-        .unwrap();
+        .expect("live ancestor fixture generates");
     assert_eq!(
         emitted
             .selection
-            .unwrap()
+            .expect("selected emission includes retained declarations")
             .selection
             .retained
             .keys()
@@ -148,8 +154,12 @@ fn live_flat_selection_retains_complete_local_ancestor_chain() {
         false,
         false,
     )
-    .unwrap();
-    let retained = emitted.selection.unwrap().selection.retained;
+    .expect("live disabled-ancestor fixture generates");
+    let retained = emitted
+        .selection
+        .expect("selected emission includes retained declarations")
+        .selection
+        .retained;
     assert!(retained.contains_key("fx_live_disabled_ancestor.Public"));
     assert!(!retained.contains_key("fx_live_disabled_ancestor._HiddenBase"));
 }
@@ -162,9 +172,9 @@ fn live_selection_full_roots_preserve_same_scope_bytes_and_report() {
             let ordinary = Codegen::new(config(deduplicate))
                 .with_generation_options(GenerationOptions::new().with_call_builders(builders))
                 .module_from_str(source, "fx_live_full")
-                .unwrap()
+                .expect("ordinary live fixture source registers")
                 .generate_artifact_with_report()
-                .unwrap();
+                .expect("ordinary live fixture generates with a report");
             let selected = selected(
                 "fx_live_full",
                 source,
@@ -173,7 +183,7 @@ fn live_selection_full_roots_preserve_same_scope_bytes_and_report() {
                 deduplicate,
                 builders,
             )
-            .unwrap();
+            .expect("full-root live selection fixture generates");
             assert_eq!(selected.artifact.contents(), ordinary.artifact.contents());
             // Builders opt into observation identity; ownership activation is intentional
             // here.
@@ -182,8 +192,8 @@ fn live_selection_full_roots_preserve_same_scope_bytes_and_report() {
                 .operation_id
                 .clone_from(&ordinary.report.operation_id);
             assert_eq!(
-                serde_json::to_value(report).unwrap(),
-                serde_json::to_value(ordinary.report).unwrap()
+                serde_json::to_value(report).expect("selected report serializes"),
+                serde_json::to_value(ordinary.report).expect("ordinary report serializes")
             );
         }
     }
@@ -214,9 +224,9 @@ fn live_selection_reports_missing_disabled_and_empty_roots() {
     cfg.generate_enums = false;
     let error = Codegen::new(cfg)
         .with_live_selection(&["fx_live_disabled_enum.Mode"], ReferencedTypes::Include)
-        .unwrap()
+        .expect("disabled-enum selection activates before registration")
         .module_from_str(source, "fx_live_disabled_enum")
-        .unwrap()
+        .expect("disabled-enum fixture source registers")
         .generate_selected_fixture()
         .err()
         .expect("disabled enum root must fail");
@@ -227,7 +237,7 @@ fn live_selection_reports_missing_disabled_and_empty_roots() {
 fn live_selection_rejects_late_activation() {
     let codegen = Codegen::new(config(false))
         .module_from_str("def keep(): return 1\n", "fx_live_late")
-        .unwrap();
+        .expect("live source fixture registers before activation check");
     assert!(
         codegen
             .with_live_selection(&["fx_live_late.keep"], ReferencedTypes::Include)
@@ -311,7 +321,7 @@ class A:
             assert!(
                 !emitted
                     .selection
-                    .unwrap()
+                    .expect("selected emission includes property-scope details")
                     .selection
                     .retained
                     .contains_key("fx_live_untrusted_property_scope.Item"),
@@ -329,9 +339,9 @@ class A:
             &["fx_live_property_scope_disabled.A.value"],
             ReferencedTypes::Include,
         )
-        .unwrap()
+        .expect("property selection activates before source registration")
         .module_from_str(source, "fx_live_property_scope_disabled")
-        .unwrap()
+        .expect("property-scope fixture source registers")
         .generate_selected_fixture()
         .err()
         .expect("property generation is disabled");
@@ -343,9 +353,9 @@ fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
     let source = "def keep() -> int: return 1\ndef __dir__(): return ['keep', 'broken']\ndef __getattr__(name):\n    if name == 'broken': raise RuntimeError('unreadable fixture attribute')\n    raise AttributeError(name)\n";
     let ordinary = Codegen::new(config(false))
         .module_from_str(source, "fx_live_diagnostics")
-        .unwrap()
+        .expect("ordinary diagnostics fixture source registers")
         .generate_artifact_with_report()
-        .unwrap();
+        .expect("ordinary diagnostics fixture generates with a report");
     let emitted = selected(
         "fx_live_diagnostics",
         source,
@@ -354,7 +364,7 @@ fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
         false,
         false,
     )
-    .unwrap();
+    .expect("selected diagnostics fixture generates");
     assert_ne!((ordinary.report.diagnostics).len(), 0);
     assert_eq!(
         emitted.generated.report.diagnostics,
@@ -381,7 +391,8 @@ fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
     crate::live_operation::with_attached(
         crate::live_operation::LivePolicy::from_config(&Config::default()),
         |py| {
-            let source = std::ffi::CString::new(source).unwrap();
+            let source =
+                std::ffi::CString::new(source).expect("test module source contains no NUL bytes");
             pyo3::types::PyModule::from_code(
                 py,
                 source.as_c_str(),
@@ -391,7 +402,7 @@ fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
             Ok(())
         },
     )
-    .unwrap();
+    .expect("live fixture setup module imports successfully");
     for deduplicate in [false, true] {
         let mut cfg = config(deduplicate);
         cfg.traverse_submodules = true;
@@ -400,9 +411,9 @@ fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
                 &["fx_live_mixed_property.b.B.value"],
                 ReferencedTypes::Include,
             )
-            .unwrap()
+            .expect("mixed-property selection activates")
             .module_names(["fx_live_mixed_property.a", "fx_live_mixed_property.b"])
-            .unwrap()
+            .expect("mixed-property source modules register")
             .generate_selected_fixture()
             .expect("both mixed-owner accessor scopes were captured");
         let output = emitted.artifact.contents();
@@ -414,7 +425,11 @@ fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
             output.contains("p_value: &Item") && !output.contains("p_value: &super::a::Item"),
             "setter must retain B's declaring module scope:\n{output}"
         );
-        let retained = emitted.selection.unwrap().selection.retained;
+        let retained = emitted
+            .selection
+            .expect("selected mixed-property emission includes selection details")
+            .selection
+            .retained;
         assert!(retained.contains_key("fx_live_mixed_property.a.Item"));
         assert!(retained.contains_key("fx_live_mixed_property.b.Item"));
     }
@@ -457,19 +472,24 @@ class A(metaclass=_Meta):
                     .extract::<BTreeMap<String, usize>>()?)
             },
         )
-        .unwrap()
+        .expect("Python metadata read completes")
     };
     for deduplicate in [false, true] {
         let registered = Codegen::new(config(deduplicate))
             .with_live_selection(&["fx_live_no_reinspection.A"], ReferencedTypes::Include)
-            .unwrap()
+            .expect("metadata query selection activates")
             .module_from_str(source, "fx_live_no_reinspection")
-            .unwrap();
+            .expect("metadata query fixture source registers");
         let acquired = reads();
         assert!(acquired["class_metadata"] > 0);
         assert!(acquired["accessors"] > 0);
-        let first = registered.clone().generate_selected_fixture().unwrap();
-        let second = registered.generate_selected_fixture().unwrap();
+        let first = registered
+            .clone()
+            .generate_selected_fixture()
+            .expect("first selected emission succeeds");
+        let second = registered
+            .generate_selected_fixture()
+            .expect("repeated selected emission succeeds");
         assert_eq!(first.artifact.contents(), second.artifact.contents());
         assert_eq!(
             reads(),
@@ -489,9 +509,9 @@ fn live_selection_cannot_hide_full_source_definition_budget_failures() {
                 ..Default::default()
             })
             .with_live_selection(&["fx_live_source_budget.keep"], ReferencedTypes::Include)
-            .unwrap()
+            .expect("source-budget selection activates")
             .module_from_str(source, "fx_live_source_budget")
-            .unwrap()
+            .expect("source-budget fixture source registers")
             .generate_selected_fixture()
     });
     let crate::PyBindgenError::ResourceLimitExceeded(limit) =

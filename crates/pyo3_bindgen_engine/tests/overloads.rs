@@ -1,4 +1,6 @@
-use pyo3::{Python, exceptions::PyAttributeError, types::PyAnyMethods};
+use pyo3::Python;
+use pyo3::exceptions::PyAttributeError;
+use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, SchemaIr,
 };

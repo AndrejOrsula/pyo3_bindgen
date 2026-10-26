@@ -1,12 +1,10 @@
 //! Source enum semantics which ordinary IR lowering may deliberately discard.
 
-use crate::{
-    Result,
-    resource::{BudgetTracker, ResourcePhase},
-    schema::{EnumAliasIr, EnumKindIr, EnumVariantIr},
-    schema_validation::ValidatedSchema,
-    selection::meter::SelectionMeter,
-};
+use crate::Result;
+use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::schema::{EnumAliasIr, EnumKindIr, EnumVariantIr};
+use crate::schema_validation::ValidatedSchema;
+use crate::selection::meter::SelectionMeter;
 
 /// Authored source facts, separate from the actual emitted enum or class wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -23,10 +21,10 @@ pub(crate) struct EnumSourceFacts {
 
 impl EnumSourceFacts {
     pub(crate) fn from_validated(
-        validated: ValidatedSchema<'_>,
+        validated: &ValidatedSchema<'_>,
         budget: &BudgetTracker,
     ) -> Result<Vec<Self>> {
-        let schema = validated.into_schema();
+        let schema = validated.schema();
         let mut meter = SelectionMeter::new(budget, ResourcePhase::Validation);
         meter.entry()?;
         let mut pending = Vec::new();
@@ -84,12 +82,13 @@ mod tests {
                 "aliases":[{"py_name":"ALIAS", "target_py_name":"FIRST", "value_repr":"1"}]
             }]
         }]}))
-        .unwrap();
+        .expect("enum source fixture deserializes");
         let config = crate::Config::default();
-        let validated = crate::schema_validation::validate_schema(&schema, &config).unwrap();
+        let validated = crate::schema_validation::validate_schema(&schema, &config)
+            .expect("enum source fixture validates");
         for maximum in [0, 3, 4] {
             let result = EnumSourceFacts::from_validated(
-                validated.clone(),
+                &validated,
                 &BudgetTracker::new(crate::GenerationBudget {
                     max_model_nodes: maximum,
                     ..crate::GenerationBudget::default()
@@ -104,7 +103,7 @@ mod tests {
                         && error.limit == maximum as u128
                 ));
             } else {
-                let facts = result.unwrap();
+                let facts = result.expect("fixture fits the four-node budget");
                 assert!(facts[0].is_open && facts[0].is_flag && facts[0].plain_mirror);
                 assert_eq!(facts[0].variants[0].value_repr, "1");
                 assert_eq!(facts[0].aliases[0].target_py_name, "FIRST");

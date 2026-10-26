@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
+use pyo3_bindgen_engine::capture::{CaptureFailureKind, CaptureOptions};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
-    capture::{CaptureFailureKind, CaptureOptions},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -358,5 +358,8 @@ fn unsupported_flag_boundaries_keep_the_existing_flag_loss_and_omit_rich_facts()
         .losses()
         .iter()
         .any(|loss| loss.symbol() == "enum_value_boundary.Values");
-    assert_ne!(represented, lost);
+    assert_ne!(
+        represented, lost,
+        "unsupported flag boundary must be represented or recorded as a loss; paths={record_paths:?}, lost={lost}"
+    );
 }

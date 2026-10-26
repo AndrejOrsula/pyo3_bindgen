@@ -3,15 +3,20 @@
 
 use super::{
     BuilderNames, Class, ClassMemberGenerationPolicy, GeneratedMembers, InheritedMemberPlan,
-    PY_TYPE_MARKER_NAME, ROOT_TRAIT_NAME, ValidatedAncestorForwarders, methods_trait_path,
-    newtype_path,
+    PY_TYPE_MARKER_NAME, ROOT_TRAIT_NAME, ValidatedAncestorForwarders,
 };
-use crate::{
-    Config, Result,
-    annotation::AnnotationFacts,
-    report::DomainDiagnostic,
-    syntax::{Ident, ImportMode, Path, SelectedMembers},
+use crate::annotation::AnnotationFacts;
+use crate::planning::PathQualification;
+use crate::report::{self, DomainDiagnostic};
+use crate::syntax::call_builder::{self, BuilderObservation, BuilderParts};
+use crate::syntax::common::function_definition::{
+    BuilderDecision, EmittedSignature, MemberLocation,
 };
+use crate::syntax::naming::{self, NameAllocator, SymbolKind};
+use crate::syntax::{Ident, ImportModeView, LocalTypes, Path, SelectedMembers, module};
+use crate::utils::text;
+use crate::{Config, PyBindgenError, Result};
+use std::cell::RefCell;
 
 impl Class {
     /// Generate the bindings for this class.
@@ -27,26 +32,21 @@ impl Class {
     pub(crate) fn generate(
         &self,
         cfg: &Config,
-        local_types: &crate::syntax::LocalTypes,
+        local_types: &LocalTypes,
         enum_types: &rustc_hash::FxHashSet<Path>,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         all_classes: &rustc_hash::FxHashMap<Path, &Self>,
         inherited_members: &InheritedMemberPlan,
-        signatures: &mut Vec<crate::syntax::common::function_definition::EmittedSignature>,
-        builder_types: Option<
-            std::rc::Rc<std::cell::RefCell<crate::syntax::naming::NameAllocator>>,
-        >,
+        signatures: &mut Vec<EmittedSignature>,
+        builder_types: Option<&RefCell<NameAllocator>>,
         builder_names: Option<&BuilderNames>,
         selected: Option<&SelectedMembers>,
-        mut builder_decisions: Option<
-            &mut Vec<crate::syntax::common::function_definition::BuilderDecision>,
-        >,
+        mut builder_decisions: Option<&mut Vec<BuilderDecision>>,
         explicit_none: bool,
         annotations: Option<&AnnotationFacts>,
         async_adapters: bool,
     ) -> Result<proc_macro2::TokenStream> {
-        use crate::syntax::common::function_definition::MemberLocation;
         let signature_start = signatures.len();
         let nested_types = self.nested_rust_segments.as_ref().map_or_else(
             || local_types.clone(),
@@ -71,7 +71,7 @@ impl Class {
         // Documentation
         if cfg.generate_docs {
             if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
+                text::format_docstring(&mut docstring);
                 output.extend(quote::quote! {
                     #[doc = #docstring]
                 });
@@ -86,11 +86,9 @@ impl Class {
         // class whose Python name requires sanitization (`Self` -> `s_Self`).
         let name = self.name.name();
         let nested_class = self.nested_rust_segments.is_some();
-        let struct_ident: syn::Ident = if let Some(ident) =
-            crate::syntax::module::class_rust_ident(self)
-        {
+        let struct_ident: syn::Ident = if let Some(ident) = module::class_rust_ident(self) {
             if !nested_class && TryInto::<syn::Ident>::try_into(name).is_err() {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_invalid_ident_renamed",
                     self.name.to_py(),
@@ -102,7 +100,7 @@ impl Class {
             }
             ident
         } else {
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "class_invalid_ident_skipped",
                 self.name.to_py(),
@@ -118,18 +116,20 @@ impl Class {
             if !selected.retains(&self.name) {
                 self.validate_member_names_only(cfg, import_mode, diagnostics, annotations)?;
                 if builder_names.is_some() {
-                    if let Some(builder_types) = builder_types.as_ref() {
+                    if let Some(builder_types) = builder_types {
                         let mut builder_types = builder_types.borrow_mut();
                         self.reserve_selected_builder_types(
-                            cfg,
-                            import_mode,
+                            super::members::BuilderReservationContext {
+                                cfg,
+                                import_mode,
+                                struct_ident: &struct_ident,
+                                local_types,
+                                enum_types,
+                                all_classes,
+                                inherited_members,
+                                annotations,
+                            },
                             &mut builder_types,
-                            &struct_ident,
-                            local_types,
-                            enum_types,
-                            all_classes,
-                            inherited_members,
-                            annotations,
                         );
                     }
                 }
@@ -310,10 +310,13 @@ impl Class {
                 cfg,
                 import_mode,
                 inherited_members,
-                builder_types.is_some(),
-                selected,
-                explicit_none,
-                annotations,
+                ClassMemberGenerationPolicy {
+                    call_builders: builder_types.is_some(),
+                    selected,
+                    explicit_none,
+                    annotations,
+                    async_adapters: false,
+                },
             )?
         } else {
             ValidatedAncestorForwarders::default()
@@ -322,22 +325,24 @@ impl Class {
             let selected_builder_types = selected.is_some().then(|| {
                 let mut names = builder_types.borrow_mut();
                 self.reserve_selected_builder_types(
-                    cfg,
-                    import_mode,
+                    super::members::BuilderReservationContext {
+                        cfg,
+                        import_mode,
+                        struct_ident: &struct_ident,
+                        local_types,
+                        enum_types,
+                        all_classes,
+                        inherited_members,
+                        annotations,
+                    },
                     &mut names,
-                    &struct_ident,
-                    local_types,
-                    enum_types,
-                    all_classes,
-                    inherited_members,
-                    annotations,
                 )
             });
-            for (is_trait, signature) in inherent_signatures
+            let ordered_signatures = inherent_signatures
                 .iter()
                 .map(|signature| (false, signature))
-                .chain(trait_signatures.iter().map(|signature| (true, signature)))
-            {
+                .chain(trait_signatures.iter().map(|signature| (true, signature)));
+            for (is_trait, signature) in ordered_signatures {
                 let Some(shape) = &signature.call_builder else {
                     continue;
                 };
@@ -353,7 +358,7 @@ impl Class {
                         selected.charge(shape.builder_observation_nodes(builder_location_count))?;
                     }
                 }
-                let stem = crate::syntax::call_builder::name_stem(&signature.ident);
+                let stem = call_builder::name_stem(&signature.ident);
                 let entry = builder_names.entry(signature)?;
                 let builder = if let Some(reserved) = &selected_builder_types {
                     reserved
@@ -361,7 +366,7 @@ impl Class {
                         .cloned()
                         .or_else(|| reserved.get(&(signature.member.clone(), None)).cloned())
                         .ok_or_else(|| {
-                            crate::PyBindgenError::CodegenError(format!(
+                            PyBindgenError::CodegenError(format!(
                                 "selected class builder has no full name reservation for '{}'",
                                 signature.member
                             ))
@@ -369,10 +374,10 @@ impl Class {
                 } else {
                     builder_types.borrow_mut().allocate(&format!(
                         "{}_{stem}Call",
-                        crate::syntax::call_builder::name_stem(&struct_ident)
+                        call_builder::name_stem(&struct_ident)
                     ))
                 };
-                let crate::syntax::call_builder::BuilderParts {
+                let BuilderParts {
                     definition,
                     declaration,
                     body,
@@ -385,7 +390,11 @@ impl Class {
                     &builder,
                     entry,
                     Some(&struct_ident),
-                    builder_decisions.is_some(),
+                    if builder_decisions.is_some() {
+                        BuilderObservation::RecordManifestObservations
+                    } else {
+                        BuilderObservation::CodeOnly
+                    },
                 )?;
                 if builder_decisions.is_some() {
                     let builder_locations = if !is_trait {
@@ -479,7 +488,7 @@ impl Class {
                             }
                         }
                         let entry = builder_names.entry(signature)?;
-                        let stem = crate::syntax::call_builder::name_stem(&signature.ident);
+                        let stem = call_builder::name_stem(&signature.ident);
                         let builder = if let Some(reserved) = &selected_builder_types {
                             reserved
                                 .get(&(signature.member.clone(), signature.signature_ordinal))
@@ -488,7 +497,7 @@ impl Class {
                                     reserved.get(&(signature.member.clone(), None)).cloned()
                                 })
                                 .ok_or_else(|| {
-                                crate::PyBindgenError::CodegenError(format!(
+                                PyBindgenError::CodegenError(format!(
                                     "selected inherited class builder has no full name reservation for '{}'",
                                     signature.member
                                 ))
@@ -496,13 +505,13 @@ impl Class {
                         } else {
                             builder_types.borrow_mut().allocate(&format!(
                                 "{}_{stem}Call",
-                                crate::syntax::call_builder::name_stem(&struct_ident)
+                                call_builder::name_stem(&struct_ident)
                             ))
                         };
                         let mut shape = shape.clone();
                         // This entry is concrete, unlike the ancestor's trait default.
                         shape.dispatcher = quote::quote!(self.obj.bind(py));
-                        let crate::syntax::call_builder::BuilderParts {
+                        let BuilderParts {
                             definition,
                             declaration,
                             body,
@@ -513,7 +522,11 @@ impl Class {
                             &builder,
                             entry,
                             Some(&struct_ident),
-                            builder_decisions.is_some(),
+                            if builder_decisions.is_some() {
+                                BuilderObservation::RecordManifestObservations
+                            } else {
+                                BuilderObservation::CodeOnly
+                            },
                         )?;
                         if builder_decisions.is_some() {
                             Self::record_builder(
@@ -607,10 +620,8 @@ impl Class {
                 .as_ref()
                 .and_then(|segments| {
                     let module_name = self.nested_python_module.as_deref()?;
-                    let mut module_path = crate::syntax::naming::rust_path(
-                        &Path::from_py(module_name),
-                        crate::syntax::naming::SymbolKind::Module,
-                    )?;
+                    let mut module_path =
+                        naming::rust_path(&Path::from_py(module_name), SymbolKind::Module)?;
                     let rust_modules = segments[..segments.len().saturating_sub(1)]
                         .iter()
                         .map(|segment| Ident::from_rs(segment))
@@ -621,14 +632,16 @@ impl Class {
                 .or_else(|| self.name.parent());
             let emitted_module_path = emitted_module_path.unwrap_or_default();
             let root_trait_path: syn::Path = {
-                let relative =
-                    emitted_module_path.relative_to(&Path::from_rs(ROOT_TRAIT_NAME), false);
+                let relative = emitted_module_path
+                    .relative_to(&Path::from_rs(ROOT_TRAIT_NAME), PathQualification::Minimal);
                 (&relative).try_into()?
             };
             // Module-relative path to the generic type-marker trait.
             let marker_trait_path: syn::Path = {
-                let relative =
-                    emitted_module_path.relative_to(&Path::from_rs(PY_TYPE_MARKER_NAME), false);
+                let relative = emitted_module_path.relative_to(
+                    &Path::from_rs(PY_TYPE_MARKER_NAME),
+                    PathQualification::Minimal,
+                );
                 (&relative).try_into()?
             };
             let nested_marker_consts = nested_class.then(|| {
@@ -671,7 +684,7 @@ impl Class {
             if import_mode.is_static() {
                 for authored_base in &self.direct_base_classes {
                     if !all_classes.contains_key(authored_base) {
-                        crate::report::warn(
+                        report::warn(
                             diagnostics,
                             "base_class_out_of_scope",
                             self.name.to_py(),
@@ -687,9 +700,9 @@ impl Class {
             let direct_supertraits = direct_supertrait_bases
                 .iter()
                 .filter_map(|direct_base| {
-                    let resolved = methods_trait_path(direct_base, local_types, enum_types);
+                    let resolved = super::methods_trait_path(direct_base, local_types, enum_types);
                     if resolved.is_none() {
-                        crate::report::warn(
+                        report::warn(
                             diagnostics,
                             "base_class_out_of_scope",
                             self.name.to_py(),
@@ -715,7 +728,7 @@ impl Class {
             let ancestor_impls: proc_macro2::TokenStream = self
                 .base_classes
                 .iter()
-                .filter_map(|base| methods_trait_path(base, local_types, enum_types))
+                .filter_map(|base| super::methods_trait_path(base, local_types, enum_types))
                 .map(|trait_path| {
                     quote::quote! {
                         #[automatically_derived]
@@ -805,16 +818,19 @@ impl Class {
             // closure (resolved via `local_types`, the same source of truth as the
             // supertrait chain). `AsRef` borrows across the cast; `From`
             // consumes and re-wraps via the marker trait.
+            // SAFETY: this borrowed `AsRef` cannot be formed from the shared
+            // `Py<PyAny>` field without an ancestor-wrapper reference; cloning and
+            // rewrapping would change it into an owning conversion. This branch only
+            // emits for the deduplicated model, whose generated class wrappers are
+            // `#[repr(transparent)]` over that same field. `newtype_path` excludes
+            // enums, and `base_classes` contains actual in-scope ancestors, so both
+            // wrapper types have the same layout and represent this same Python object.
             let upcast_impls: proc_macro2::TokenStream = self
                 .base_classes
                 .iter()
-                .filter_map(|base| newtype_path(base, local_types, enum_types))
+                .filter_map(|base| super::newtype_path(base, local_types, enum_types))
                 .map(|ancestor_path| {
                     quote::quote! {
-                        // SAFETY: both `#struct_ident` and the ancestor newtype are
-                        // `#[repr(transparent)]` wrappers around the same
-                        // `Py<PyAny>`, hence identical in layout; reinterpreting a
-                        // reference to one as a reference to the other is sound.
                         #[automatically_derived]
                         impl ::core::convert::AsRef<#ancestor_path> for #struct_ident {
                             #[inline]
@@ -855,12 +871,7 @@ impl Class {
             let root_module = self
                 .nested_python_module
                 .as_deref()
-                .and_then(|name| {
-                    crate::syntax::naming::rust_path(
-                        &Path::from_py(name),
-                        crate::syntax::naming::SymbolKind::Module,
-                    )
-                })
+                .and_then(|name| naming::rust_path(&Path::from_py(name), SymbolKind::Module))
                 .map(|path| path.to_rs());
             if let Some(root_module) = root_module {
                 let rust_module = format!("{root_module}::{nested_module}");

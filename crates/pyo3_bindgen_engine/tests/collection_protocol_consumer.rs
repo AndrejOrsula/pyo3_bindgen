@@ -1,7 +1,8 @@
 //! Runtime consumer regression for typed `PyCollection` protocol helpers.
 
 use pyo3_bindgen_engine::{Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, SchemaIr};
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;

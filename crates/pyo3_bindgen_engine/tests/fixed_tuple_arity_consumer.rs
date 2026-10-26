@@ -3,7 +3,8 @@
 use pyo3_bindgen_engine::{
     Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
 };
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -177,22 +178,47 @@ fn exercise(py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
     use arbitrary_outer::fixed_tuple_arity_runtime as bindings;
     use pyo3::types::{PyAnyMethods as _, PyTuple};
     let twelve = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
-    assert_eq!(bindings::echo12(py, twelve)?, twelve);
-    assert!(bindings::bad12_length(py).unwrap_err().is_instance_of::<pyo3::exceptions::PyValueError>(py));
-    assert!(bindings::bad12_item(py).unwrap_err().is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+    assert_eq!(
+        bindings::echo12(py, twelve)?,
+        twelve,
+        "fixed tuples of arity 12 must round-trip through native conversion"
+    );
+    assert!(
+        bindings::bad12_length(py)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyValueError>(py),
+        "wrong tuple length must return PyValueError"
+    );
+    assert!(
+        bindings::bad12_item(py)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyTypeError>(py),
+        "wrong tuple item type must return PyTypeError"
+    );
 
     let thirteen = PyTuple::new(py, 0..13)?;
-    assert_eq!(bindings::count13(py, &thirteen)?, 13);
+    assert_eq!(
+        bindings::count13(py, &thirteen)?,
+        13,
+        "arity 13 tuple parameters must remain available as opaque handles"
+    );
     let opaque = bindings::short13(py)?;
-    assert_eq!(opaque.len()?, 1);
-    assert_eq!(opaque.get_item(0)?.extract::<String>()?, "opaque");
+    assert_eq!(opaque.len()?, 1, "short arity 13 result must remain intact");
+    assert_eq!(
+        opaque.get_item(0)?.extract::<String>()?,
+        "opaque",
+        "opaque tuple result must preserve its Python value"
+    );
 
     let nested = PyTuple::new(py, ["opaque"])?;
     let option = Some(vec![nested]);
     let roundtrip = bindings::nested(py, option)?.expect("optional list result");
-    assert_eq!(roundtrip.len(), 1);
-    assert_eq!(roundtrip[0].len()?, 1);
-    assert!(bindings::nested(py, None)?.is_none());
+    assert_eq!(roundtrip.len(), 1, "nested optional list must keep its item");
+    assert_eq!(roundtrip[0].len()?, 1, "nested tuple must stay opaque");
+    assert!(
+        bindings::nested(py, None)?.is_none(),
+        "None must survive nested optional tuple conversion"
+    );
 
     println!("PASS: native tuple arity 12 checked; arity 13 opaque handle");
     Ok(())

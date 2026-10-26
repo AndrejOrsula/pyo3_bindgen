@@ -1,11 +1,9 @@
 use crate::Result;
 use pyo3::prelude::*;
-use std::{
-    marker::PhantomData,
-    rc::Rc,
-    sync::{Condvar, Mutex},
-    time::{Duration, Instant},
-};
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Upper bound on how long `acquire` waits for a lock held by a *different*
 /// thread before giving up. This is a last-resort safety net against a
@@ -303,19 +301,22 @@ impl StreamRestoreGuard<'_> {
             }
         }
 
-        match errors.len() {
-            0 => Ok(()),
-            1 => Err(errors.pop().expect("one restoration error exists").1),
-            _ => {
-                let details = errors
-                    .into_iter()
-                    .map(|(stream, error)| format!("{stream}: {error}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "failed to restore Python streams: {details}"
-                )))
-            }
+        let mut errors = errors.into_iter();
+        match errors.next() {
+            None => Ok(()),
+            Some((stream, error)) => match errors.next() {
+                None => Err(error),
+                Some((second_stream, second_error)) => {
+                    let details = std::iter::once(format!("{stream}: {error}"))
+                        .chain(std::iter::once(format!("{second_stream}: {second_error}")))
+                        .chain(errors.map(|(stream, error)| format!("{stream}: {error}")))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "failed to restore Python streams: {details}"
+                    )))
+                }
+            },
         }
     }
 }
@@ -360,17 +361,20 @@ impl Drop for StreamRestoreGuard<'_> {
 mod tests {
     use super::*;
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule};
-    use std::{
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-        time::Duration,
-    };
-    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use std::{env, io, process};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::Context;
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::registry::LookupSpan;
 
     static PYTHON_OUTPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    const CONCURRENT_CALL_CHILD_ENV: &str = "PYO3_BINDGEN_IO_CONCURRENT_CALL_CHILD";
+    const CONCURRENT_CALL_CHILD_ROLE: &str = "concurrent-call-on-different-thread-v1";
+    const CONCURRENT_CALL_TEST_NAME: &str =
+        "utils::io::tests::concurrent_call_on_different_thread_waits_instead_of_failing";
 
     struct CoordinationMutexCheck(Arc<AtomicBool>, Arc<PythonOutputLock>);
 
@@ -793,6 +797,120 @@ class OneShotHostileSys(type(sys)):
 
     #[test]
     fn concurrent_call_on_different_thread_waits_instead_of_failing() {
+        if env::var(CONCURRENT_CALL_CHILD_ENV).as_deref() == Ok(CONCURRENT_CALL_CHILD_ROLE) {
+            run_concurrent_call_contention_body();
+            return;
+        }
+
+        let _test_guard = PYTHON_OUTPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Keep an unrelated process-wide permit held while the child starts.
+        // The child has its own lock, so readiness for this test cannot be
+        // consumed by contention from another test in the parent process.
+        let owner = PYTHON_OUTPUT_LOCK
+            .acquire()
+            .expect("parent process should acquire the output permit");
+        let _parent_permit = PythonOutputPermit::new(owner);
+
+        let mut child =
+            process::Command::new(env::current_exe().expect("current test executable must exist"))
+                .args(["--exact", CONCURRENT_CALL_TEST_NAME, "--nocapture"])
+                .env(CONCURRENT_CALL_CHILD_ENV, CONCURRENT_CALL_CHILD_ROLE)
+                .stdout(process::Stdio::piped())
+                .stderr(process::Stdio::piped())
+                .spawn()
+                .expect("isolated concurrent-call test child must spawn");
+        let stdout = child
+            .stdout
+            .take()
+            .expect("child stdout must be piped for execution evidence");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("child stderr must be piped for failure evidence");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut output = String::new();
+            io::Read::read_to_string(&mut io::BufReader::new(stdout), &mut output).map(|_| output)
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut output = String::new();
+            io::Read::read_to_string(&mut io::BufReader::new(stderr), &mut output).map(|_| output)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => break None,
+                Err(error) => panic!("failed to check isolated child status: {error}"),
+            }
+        };
+        if status.is_none() {
+            if let Err(error) = child.kill() {
+                status = child
+                    .try_wait()
+                    .expect("child status must be readable after kill failed");
+                assert!(
+                    status.is_some(),
+                    "timed-out isolated child could not be killed: {error}"
+                );
+            }
+        }
+        if status.is_none() {
+            let reap_deadline = Instant::now() + Duration::from_secs(3);
+            while status.is_none() && Instant::now() < reap_deadline {
+                status = child
+                    .try_wait()
+                    .expect("killed isolated child status must be readable");
+                if status.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if status.is_none() {
+                let (status_tx, status_rx) = mpsc::sync_channel(1);
+                let reaper = std::thread::spawn(move || {
+                    let result = child.wait().map_err(|error| error.to_string());
+                    let _ = status_tx.send(result);
+                });
+                status = Some(
+                    status_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("killed isolated child must be reaped within three seconds")
+                        .expect("killed isolated child wait must succeed"),
+                );
+                reaper.join().expect("child reaper thread must not panic");
+            }
+        }
+
+        let stdout = stdout_reader
+            .join()
+            .expect("child stdout reader must not panic")
+            .expect("child stdout must be readable");
+        let stderr = stderr_reader
+            .join()
+            .expect("child stderr reader must not panic")
+            .expect("child stderr must be readable");
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "isolated contention test child did not pass; status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("PYO3_BINDGEN_IO_CONTENTION_CHILD=executed"),
+            "isolated child exited successfully without executing the contention body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("test {CONCURRENT_CALL_TEST_NAME} ... ok")),
+            "isolated child did not report the exact test as passed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    fn run_concurrent_call_contention_body() {
+        println!("PYO3_BINDGEN_IO_CONTENTION_CHILD=executed");
         // Cross-thread contention on the lock is ordinary concurrent usage
         // (e.g. two independent modules being introspected in parallel), not
         // a reentrant cycle, so a contending call from a different thread

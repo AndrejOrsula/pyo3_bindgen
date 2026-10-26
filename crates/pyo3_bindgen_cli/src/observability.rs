@@ -1,5 +1,5 @@
-use std::io::IsTerminal;
-use tracing_subscriber::{EnvFilter, fmt::format::FmtSpan};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::format::FmtSpan;
 
 /// The filter used when `RUST_LOG` is unset.
 const DEFAULT_FILTER: &str = "pyo3_bindgen_cli=off,pyo3_bindgen_cli::capture_replay=warn,\
@@ -16,6 +16,8 @@ fn ansi_enabled(stderr_is_terminal: bool, no_color: bool) -> bool {
 /// embedding application already installed a global subscriber, this function leaves it
 /// unchanged.
 pub fn init_observability() {
+    use std::io::IsTerminal as _;
+
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     let _ = tracing_subscriber::fmt()

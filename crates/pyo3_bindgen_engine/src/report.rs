@@ -1,8 +1,13 @@
-use pyo3::types::PyAnyMethods;
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, hash::Hasher, path::Path};
+use std::collections::BTreeMap;
+use std::hash::Hasher;
+use std::path::Path;
 
+/// Generation report and provenance data.
+///
+/// The wire shape is defined by the [generation report schema](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/schemas/generation_report.json)
+/// and the [report producer contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/docs/PRODUCER_SUPPORT.md#reportprovenance-consumers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
     /// Deterministic correlation fingerprint for this source/config operation.
@@ -11,10 +16,15 @@ pub struct GenerationReport {
     /// Whether source discovery produced a complete graph.
     #[serde(default = "report_complete_default")]
     pub complete: bool,
+    /// Generator and compatible `PyO3` version that produced this report.
     pub generator: GeneratorMetadata,
+    /// Interpreter observed during live discovery, or `None` when no metadata was captured.
     pub python: Option<PythonMetadata>,
+    /// Per-module inputs, provenance, emitted items, and counts.
     pub modules: Vec<ModuleReport>,
+    /// Informational, warning, and error diagnostics from generation.
     pub diagnostics: Vec<GenerationDiagnostic>,
+    /// Metadata for artifacts delivered by generation.
     pub outputs: Vec<OutputMetadata>,
 }
 
@@ -23,10 +33,17 @@ const fn report_complete_default() -> bool {
 }
 
 /// A generation report together with forward-compatible root-level extensions.
+///
+/// Extensions are flattened into the report object. Serialization rejects keys reserved by
+/// [`GenerationReport`], including `operation_id` when that optional field is omitted; see the
+/// [report producer contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/docs/PRODUCER_SUPPORT.md#reportprovenance-consumers).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GenerationReportDocument {
+    /// Typed report fields flattened into the document's root object.
     #[serde(flatten)]
     pub report: GenerationReport,
+    /// Consumer-owned root fields, flattened alongside the report; serialization rejects
+    /// collisions with any report key, including an omitted optional `operation_id`.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
 }
@@ -41,20 +58,9 @@ impl Serialize for GenerationReportDocument {
             .as_object_mut()
             .ok_or_else(|| S::Error::custom("generation report must serialize as a JSON object"))?;
 
-        // `operation_id` is part of the report schema even when serde omits it from this
-        // instance's output. Populate it only in the probe so collision checks follow serde's
-        // field names without maintaining a duplicate list.
-        let mut reserved_report = self.report.clone();
-        if reserved_report.operation_id.is_none() {
-            reserved_report.operation_id = Some(String::new());
-        }
-        let reserved_report = serde_json::to_value(reserved_report).map_err(S::Error::custom)?;
-        let reserved_fields = reserved_report
-            .as_object()
-            .ok_or_else(|| S::Error::custom("generation report must serialize as a JSON object"))?;
-
         for (key, value) in &self.extensions {
-            if reserved_fields.contains_key(key) {
+            // `operation_id` remains reserved when serde omits it from this report instance.
+            if key == "operation_id" || fields.contains_key(key) {
                 return Err(S::Error::custom(format!(
                     "report extension key '{key}' is reserved by GenerationReport"
                 )));
@@ -76,25 +82,39 @@ impl GenerationReportDocument {
     }
 }
 
+/// Metadata about the generator build recorded in a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratorMetadata {
+    /// Generator package name.
     pub name: String,
+    /// Generator package version.
     pub version: String,
+    /// Resolved `PyO3` version, when recorded by the build.
     pub pyo3_version: Option<String>,
 }
 
+/// Runtime interpreter metadata captured during live generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PythonMetadata {
+    /// Interpreter implementation, such as `CPython`.
     pub implementation: String,
+    /// Interpreter version reported by Python.
     pub version: String,
+    /// Interpreter executable reported by Python, when available.
     pub executable: Option<String>,
 }
 
+/// Provenance and emitted-item summary for one discovered module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleReport {
+    /// Dotted module name.
     pub name: String,
+    /// Source mode used to obtain this module's input.
     pub input_kind: String,
+    /// Fingerprint of the input representation used for this module.
     pub input_hash: String,
+    /// Source digest: `fnv1a64:<16 lowercase hex>` for embedded source, or
+    /// `sha256:<64 lowercase hex>` for raw external-IR bytes; absent for imported modules.
     pub source_hash: Option<String>,
     /// Enum details for mirrors actually emitted into the Rust artifact.
     pub enums: Vec<EnumReport>,
@@ -102,54 +122,86 @@ pub struct ModuleReport {
     pub counts: GeneratedCounts,
 }
 
+/// Details about an enum mirror emitted into a generated Rust artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumReport {
+    /// Python enum name.
     pub name: String,
+    /// Enum kind, such as `Enum`, `IntEnum`, or `Flag`.
     pub kind: String,
+    /// Canonical variants emitted for this enum.
     pub variants: Vec<EnumVariantReport>,
+    /// Python aliases and their canonical Rust targets.
     pub aliases: Vec<EnumAliasReport>,
 }
 
+/// One canonical Python enum value and its generated Rust identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumVariantReport {
+    /// Python member name.
     pub python_name: String,
+    /// Generated Rust variant name.
     pub rust_name: String,
+    /// Display representation of the Python member value.
     pub value_repr: String,
 }
 
+/// One Python enum alias and the canonical member it targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumAliasReport {
+    /// Python alias name.
     pub python_name: String,
+    /// Generated Rust alias name.
     pub rust_name: String,
+    /// Python name of the canonical target.
     pub target_python_name: String,
+    /// Rust name of the canonical target.
     pub target_rust_name: String,
+    /// Display representation of the aliased Python value.
     pub value_repr: String,
 }
 
+/// Counts of emitted items in one module after configuration and filtering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedCounts {
+    /// Imports emitted in the module.
     pub imports: usize,
+    /// Submodule declarations emitted in the module.
     pub submodules: usize,
+    /// Enum mirrors emitted in the module.
     pub enums: usize,
+    /// Classes emitted in the module.
     pub classes: usize,
+    /// Type variables emitted in the module.
     pub type_vars: usize,
+    /// Functions emitted in the module.
     pub functions: usize,
+    /// Properties emitted in the module.
     pub properties: usize,
 }
 
+/// A diagnostic associated with generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GenerationDiagnostic {
+    /// Diagnostic classification.
     pub severity: DiagnosticSeverity,
+    /// Stable machine-readable diagnostic code.
     pub code: String,
+    /// Optional module or item path associated with the diagnostic.
     pub path: Option<String>,
+    /// Human-readable explanation.
     pub message: String,
 }
 
+/// Classification of a generation diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
+    /// Non-failing information.
     Info,
+    /// A condition generation handled by skipping or falling back.
     Warning,
+    /// A generation error.
     Error,
 }
 
@@ -453,13 +505,17 @@ impl From<DomainDiagnostic> for GenerationDiagnostic {
     }
 }
 
+/// Metadata for an artifact delivered by generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputMetadata {
+    /// Artifact category, for example generated Rust source.
     pub kind: String,
     /// Human-readable OS path. This is display-only and may be lossy when the
     /// underlying path is not valid Unicode.
     pub path: Option<String>,
+    /// Stable hash of the exact delivered bytes.
     pub hash: String,
+    /// Number of delivered bytes.
     pub bytes: usize,
 }
 
@@ -505,7 +561,7 @@ impl OutputMetadata {
 }
 
 impl GenerationReport {
-    /// An report describing no generation at all, used to carry a standalone failure.
+    /// A report describing no generation at all, used to carry a standalone failure.
     ///
     /// Its `python` field is always `None`: nothing was introspected, so there is no
     /// interpreter to describe. This also keeps the constructor callable before (or
@@ -633,6 +689,7 @@ pub(crate) fn emit_warnings(report: &GenerationReport) {
     }
 }
 
+/// Hash bytes as `fnv1a64:` followed by 16 lowercase hexadecimal digits.
 #[must_use]
 pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
     let mut hasher = StableFnv1a64::default();
@@ -753,6 +810,8 @@ impl Hasher for StableFnv1a64 {
 }
 
 pub(crate) fn python_metadata(py: pyo3::Python<'_>) -> Option<PythonMetadata> {
+    use pyo3::types::PyAnyMethods;
+
     let sys = py.import(pyo3::intern!(py, "sys")).ok()?;
     let platform = py.import(pyo3::intern!(py, "platform")).ok()?;
     Some(PythonMetadata {
@@ -842,20 +901,26 @@ mod tests {
 
     #[test]
     fn report_document_rejects_reserved_extension_keys() {
-        let mut report = GenerationReport::empty();
-        report.operation_id = None;
-        let mut document = GenerationReportDocument::new(report);
-        document.extensions.insert(
-            "operation_id".to_owned(),
-            json!("op:fnv1a64:0000000000000000"),
-        );
+        for (operation_id, key) in [
+            (None, "operation_id"),
+            (Some("op:test"), "operation_id"),
+            (None, "modules"),
+            (Some("op:test"), "modules"),
+        ] {
+            let mut report = GenerationReport::empty();
+            report.operation_id = operation_id.map(str::to_owned);
+            let mut document = GenerationReportDocument::new(report);
+            document
+                .extensions
+                .insert(key.to_owned(), json!("collision"));
 
-        let error = serde_json::to_value(document)
-            .expect_err("extensions must not overwrite base report fields");
-        assert!(
-            error.to_string().contains("operation_id"),
-            "collision error must identify the reserved field: {error}"
-        );
+            let error = serde_json::to_value(document)
+                .expect_err("extensions must not overwrite base report fields");
+            assert_eq!(
+                error.to_string(),
+                format!("report extension key '{key}' is reserved by GenerationReport")
+            );
+        }
     }
 
     /// A token stream exercising the rendering features that could plausibly make the

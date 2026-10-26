@@ -1,8 +1,11 @@
-use std::{fs, io, io::Write, path::PathBuf};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
 
+use pyo3_bindgen::publication::Request;
 use pyo3_bindgen::{
     ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass,
-    OperationCode, OperationFailure, RunOutcome, RustArtifact, TextArtifact, publication::Request,
+    OperationCode, OperationFailure, RunOutcome, RustArtifact, TextArtifact,
 };
 
 #[path = "test_support/bounded_consumer.rs"]
@@ -176,7 +179,7 @@ fn text_file_publication_preserves_bytes_and_conditional_identity() {
             fs::remove_file(&path).unwrap();
         } else {
             let mut changed = text.bytes().to_vec();
-            *changed.last_mut().unwrap() = b'x';
+            *changed.last_mut().expect("text fixture must be non-empty") = b'x';
             fs::write(&path, changed).unwrap();
         }
         let mut session = request(Some(path.clone()), false)

@@ -1,9 +1,9 @@
 //! Advisory provenance for static-stub IR. It never supplies replay configuration.
 
 use super::UniqueRawMap;
+use pyo3_bindgen::selection::ProducerAssessment;
 use pyo3_bindgen::{
     DiagnosticSeverity, GenerationDiagnostic, GenerationReport, SchemaIr, StubManifestError,
-    read_stub_manifest,
 };
 use serde_json::value::RawValue;
 
@@ -29,10 +29,7 @@ pub(crate) enum StubMetadata {
 }
 
 impl StubMetadata {
-    pub(crate) fn producer_assessment(
-        &self,
-    ) -> Result<pyo3_bindgen::selection::ProducerAssessment, String> {
-        use pyo3_bindgen::selection::ProducerAssessment;
+    pub(crate) fn producer_assessment(&self) -> Result<ProducerAssessment, String> {
         Ok(match self {
             Self::Absent => ProducerAssessment::absent(),
             Self::Invalid => ProducerAssessment::invalid(),
@@ -60,7 +57,7 @@ impl StubMetadata {
             return Self::Absent;
         };
 
-        match read_stub_manifest(raw.get().as_bytes(), schema) {
+        match pyo3_bindgen::read_stub_manifest(raw.get().as_bytes(), schema) {
             Ok(facts) => Self::Recognized {
                 python_major: facts.python_major(),
                 python_minor: facts.python_minor(),

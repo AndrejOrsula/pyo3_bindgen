@@ -125,7 +125,8 @@ fn module_from_factory<'py>(
     factory_name: &std::ffi::CStr,
     attr_name: &str,
 ) -> pyo3::PyResult<pyo3::Bound<'py, PyModule>> {
-    let source = std::ffi::CString::new(source).unwrap();
+    let source =
+        std::ffi::CString::new(source).expect("Python source fixture must not contain NUL");
     let factory = PyModule::from_code(py, source.as_c_str(), file_name, factory_name)?;
     factory
         .getattr(attr_name)?
@@ -146,7 +147,7 @@ fn hostile_module(py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Bound<'_, PyModu
 fn assert_hostile_access_filtering(config: Config) {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = hostile_module(py)?;
         assert!(
             module.dict().contains("dict_backed")?,
@@ -225,7 +226,7 @@ fn assert_hostile_access_filtering(config: Config) {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -245,9 +246,12 @@ fn missing_all_remains_absent_from_an_ordinary_module() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = PyModule::new(py, "pyo3_bindgen_missing_all")?;
-        assert!(!module.dict().contains("__all__")?);
+        assert!(
+            !module.dict().contains("__all__")?,
+            "fixture module must begin without __all__"
+        );
 
         Codegen::default()
             .module(&module)
@@ -259,7 +263,7 @@ fn missing_all_remains_absent_from_an_ordinary_module() {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -267,7 +271,7 @@ fn non_attribute_all_access_failure_is_reported_once() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             BROKEN_ALL_ACCESS_SOURCE,
@@ -296,7 +300,7 @@ fn non_attribute_all_access_failure_is_reported_once() {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -304,7 +308,7 @@ fn non_iterable_all_type_failure_is_reported_once() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = PyModule::new(py, "pyo3_bindgen_broken_all_type")?;
         module.setattr("__all__", 42)?;
         let generated = Codegen::default()
@@ -328,7 +332,7 @@ fn non_iterable_all_type_failure_is_reported_once() {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -336,7 +340,7 @@ fn all_iteration_failure_is_reported_once() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             BROKEN_ALL_ITERATION_SOURCE,
@@ -365,7 +369,7 @@ fn all_iteration_failure_is_reported_once() {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -373,7 +377,7 @@ fn hostile_module_dir_exception_remains_a_public_python_error() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             BROKEN_DIR_SOURCE,
@@ -396,7 +400,7 @@ fn hostile_module_dir_exception_remains_a_public_python_error() {
         }
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -404,8 +408,9 @@ fn unreadable_defining_module_metadata_remains_a_public_python_error() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
-        let source = std::ffi::CString::new(UNREADABLE_MODULE_METADATA_SOURCE).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
+        let source = std::ffi::CString::new(UNREADABLE_MODULE_METADATA_SOURCE)
+            .expect("Python module metadata fixture must not contain NUL");
         let module = PyModule::from_code(
             py,
             source.as_c_str(),
@@ -429,7 +434,7 @@ fn unreadable_defining_module_metadata_remains_a_public_python_error() {
         }
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -437,7 +442,7 @@ fn unreadable_prelude_module_metadata_remains_a_public_python_error() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             UNREADABLE_PRELUDE_MODULE_METADATA_SOURCE,
@@ -460,7 +465,7 @@ fn unreadable_prelude_module_metadata_remains_a_public_python_error() {
         }
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -468,11 +473,11 @@ fn attribute_error_from_class_defining_module_metadata_is_not_treated_as_absent(
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let source = std::ffi::CString::new(
             UNREADABLE_MODULE_METADATA_SOURCE.replace("RuntimeError", "AttributeError"),
         )
-        .unwrap();
+        .expect("rewritten Python metadata fixture must not contain NUL");
         let module = PyModule::from_code(
             py,
             source.as_c_str(),
@@ -494,7 +499,7 @@ fn attribute_error_from_class_defining_module_metadata_is_not_treated_as_absent(
         }
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -502,7 +507,7 @@ fn duplicate_module_dir_names_are_emitted_once() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             DUPLICATE_DIR_SOURCE,
@@ -528,7 +533,7 @@ fn duplicate_module_dir_names_are_emitted_once() {
         );
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }
 
 #[test]
@@ -536,7 +541,7 @@ fn empty_module_dir_name_keeps_the_public_codegen_error() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
         let module = module_from_factory(
             py,
             MALFORMED_DIR_SOURCE,
@@ -557,5 +562,5 @@ fn empty_module_dir_name_keeps_the_public_codegen_error() {
         }
         Ok::<_, pyo3::PyErr>(())
     })
-    .unwrap();
+    .expect("Python attachment closure should complete successfully");
 }

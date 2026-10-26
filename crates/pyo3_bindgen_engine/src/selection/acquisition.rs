@@ -6,6 +6,7 @@
 //! selection cannot trigger another acquisition.
 
 use crate::planning::Path;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason a known lookup address is unavailable to a selected candidate.
@@ -17,6 +18,15 @@ pub(crate) enum BlockedKind {
     Unacquired,
     /// The existing parser classified the address but has no supported model for it.
     Unsupported,
+}
+
+/// Whether a blocked lookup covers only its address or its descendants too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescendantScope {
+    /// The unavailable lookup applies only to the recorded address.
+    Exact,
+    /// The unavailable lookup also covers every descendant address.
+    Subtree,
 }
 
 /// A known unavailable lookup address and whether its descendants are covered too.
@@ -47,7 +57,8 @@ pub(crate) struct LiveSelectionFacts {
 
 impl LiveSelectionFacts {
     /// Record a known policy or acquisition boundary without inventing a declaration kind.
-    pub(crate) fn record_blocked(&mut self, path: Path, kind: BlockedKind, descendants: bool) {
+    pub(crate) fn record_blocked(&mut self, path: Path, kind: BlockedKind, scope: DescendantScope) {
+        let descendants = matches!(scope, DescendantScope::Subtree);
         self.blocked
             .entry(path)
             .and_modify(|existing| {
@@ -109,15 +120,23 @@ impl LiveSelectionFacts {
     /// erase a previously observed incomplete hierarchy.
     pub(crate) fn extend(&mut self, other: Self) {
         for (path, blocked) in other.blocked {
-            self.record_blocked(path, blocked.kind, blocked.descendants);
+            self.record_blocked(
+                path,
+                blocked.kind,
+                if blocked.descendants {
+                    DescendantScope::Subtree
+                } else {
+                    DescendantScope::Exact
+                },
+            );
         }
         self.enum_headers.extend(other.enum_headers);
         for (path, hierarchy) in other.hierarchies {
             match self.hierarchies.entry(path) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                Entry::Vacant(entry) => {
                     entry.insert(hierarchy);
                 }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                Entry::Occupied(mut entry) => {
                     merge_hierarchy(entry.get_mut(), hierarchy);
                 }
             }
@@ -145,7 +164,11 @@ impl LiveSelectionFacts {
                 self.record_blocked(
                     rebind(&path, original, target),
                     value.kind,
-                    value.descendants,
+                    if value.descendants {
+                        DescendantScope::Subtree
+                    } else {
+                        DescendantScope::Exact
+                    },
                 );
             }
         }
@@ -171,10 +194,10 @@ impl LiveSelectionFacts {
             if let Some(value) = source.hierarchies.remove(&path) {
                 let target_path = rebind(&path, original, target);
                 match self.hierarchies.entry(target_path) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
+                    Entry::Vacant(entry) => {
                         entry.insert(value);
                     }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    Entry::Occupied(mut entry) => {
                         merge_hierarchy(entry.get_mut(), value);
                     }
                 }
@@ -215,8 +238,16 @@ mod tests {
     fn blocked_evidence_prefers_disabled_and_preserves_descendant_coverage() {
         let path = Path::from_py("pkg.child");
         let mut facts = LiveSelectionFacts::default();
-        facts.record_blocked(path.clone(), BlockedKind::Unacquired, false);
-        facts.record_blocked(path.clone(), BlockedKind::Disabled, true);
+        facts.record_blocked(
+            path.clone(),
+            BlockedKind::Unacquired,
+            DescendantScope::Exact,
+        );
+        facts.record_blocked(
+            path.clone(),
+            BlockedKind::Disabled,
+            DescendantScope::Subtree,
+        );
         assert_eq!(
             facts.blocked[&path],
             BlockedLookup {
@@ -230,12 +261,24 @@ mod tests {
     fn blocked_evidence_orders_unsupported_above_unacquired() {
         let path = Path::from_py("pkg.value");
         let mut facts = LiveSelectionFacts::default();
-        facts.record_blocked(path.clone(), BlockedKind::Unacquired, false);
-        facts.record_blocked(path.clone(), BlockedKind::Unsupported, false);
+        facts.record_blocked(
+            path.clone(),
+            BlockedKind::Unacquired,
+            DescendantScope::Exact,
+        );
+        facts.record_blocked(
+            path.clone(),
+            BlockedKind::Unsupported,
+            DescendantScope::Exact,
+        );
         assert_eq!(facts.blocked[&path].kind, BlockedKind::Unsupported);
-        facts.record_blocked(path.clone(), BlockedKind::Disabled, false);
+        facts.record_blocked(path.clone(), BlockedKind::Disabled, DescendantScope::Exact);
         assert_eq!(facts.blocked[&path].kind, BlockedKind::Disabled);
-        facts.record_blocked(path.clone(), BlockedKind::Unacquired, false);
+        facts.record_blocked(
+            path.clone(),
+            BlockedKind::Unacquired,
+            DescendantScope::Exact,
+        );
         assert_eq!(facts.blocked[&path].kind, BlockedKind::Disabled);
     }
 

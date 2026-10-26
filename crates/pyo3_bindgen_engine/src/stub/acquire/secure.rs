@@ -1,8 +1,12 @@
+#[cfg(unix)]
+#[path = "secure/unix.rs"]
+mod platform;
+
 #[cfg(windows)]
 #[path = "secure/windows.rs"]
 mod platform;
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 pub(super) use platform::{is_nofollow_symlink, open_directory_nofollow, open_regular_at};
 
 #[cfg(not(any(unix, windows)))]
@@ -25,6 +29,7 @@ pub(super) fn open_regular_at(
 }
 
 #[cfg(not(any(unix, windows)))]
+#[must_use]
 pub(super) fn is_nofollow_symlink(_error: &std::io::Error) -> bool {
     false
 }

@@ -111,7 +111,8 @@ The boundaries are:
   probe as selection work; it does not scan every blocked fact per declaration. Inherited-scope
   lookup paths are indexed once while inherited declarations are built. Charge each index insertion
   and each resulting scope-member edge to selection accounting instead of rescanning all
-  declarations for every class. The selected projection shares
+  declarations for every class. Root alias scans charge each inspected alias, including
+  nonmatching entries, before continuing the scan. The selected projection shares
   the terminal wall/RSS tracker; structural, output, wall/RSS, and measurement-unavailable failures
   fail the operation. Counters measure cumulative work, not peak live allocation. The semantic result's
   compact JSON has an independent inclusive 64 MiB ceiling, checked before buffer growth, with

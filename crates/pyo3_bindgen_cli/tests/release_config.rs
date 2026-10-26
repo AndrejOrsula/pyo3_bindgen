@@ -2,13 +2,49 @@ use std::path::{Path, PathBuf};
 use yaml_rust2::{Yaml, YamlLoader};
 
 fn workspace_root() -> Option<PathBuf> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|directory| {
-            std::fs::read_to_string(directory.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.contains("[workspace]"))
-        })
-        .map(Path::to_path_buf)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source_tree_shape = manifest_dir
+        .file_name()
+        .is_some_and(|name| name == "pyo3_bindgen_cli")
+        && manifest_dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "crates");
+    if source_tree_shape {
+        let root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("CLI source-tree manifest must have a workspace parent");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
+            panic!(
+                "release configuration tests require the source workspace manifest {}: {error}",
+                root.join("Cargo.toml").display()
+            )
+        });
+        assert!(
+            manifest.contains("[workspace]"),
+            "release configuration tests require a [workspace] manifest at {}",
+            root.join("Cargo.toml").display()
+        );
+        return Some(root.to_path_buf());
+    }
+
+    let root = manifest_dir.ancestors().find(|directory| {
+        std::fs::read_to_string(directory.join("Cargo.toml"))
+            .is_ok_and(|manifest| manifest.contains("[workspace]"))
+    });
+    if let Some(root) = root {
+        return Some(root.to_path_buf());
+    }
+
+    assert!(
+        std::env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
+        "release configuration tests require the source workspace; packaged-archive runs may omit it only when PYO3_BINDGEN_REQUIRE_WORKSPACE is unset"
+    );
+    eprintln!(
+        "SKIP release_config: source workspace unavailable (expected for an installed package archive)"
+    );
+    None
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -781,8 +817,10 @@ fn compile_sweep_fixture_lock_matches_the_workspace_lock() {
     let Some(root) = workspace_root() else {
         return;
     };
-    let workspace_lock =
-        locked_registry_packages(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap());
+    let workspace_lock = locked_registry_packages(
+        &std::fs::read_to_string(root.join("Cargo.lock"))
+            .expect("workspace Cargo.lock should be readable"),
+    );
     let fixture_lock = locked_registry_packages(
         &std::fs::read_to_string(root.join(
             "crates/pyo3_bindgen_engine/tests/fixtures/compile_sweep_consumer/Cargo.lock.fixture",

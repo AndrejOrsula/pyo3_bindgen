@@ -1,5 +1,6 @@
 use super::Path;
 use crate::Result;
+use crate::planning::PathQualification;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct Import {
@@ -18,14 +19,17 @@ impl Import {
         }
     }
 
+    #[must_use]
     pub(crate) fn is_external(&self) -> bool {
         self.import_type == ImportType::ExternalImport
     }
 
+    #[must_use]
     pub(crate) fn is_generated_reexport(&self) -> bool {
         self.import_type != ImportType::ExternalImport && self.origin != self.target
     }
 
+    #[must_use]
     pub(crate) fn is_nonidentity(&self) -> bool {
         self.origin != self.target
     }
@@ -42,8 +46,9 @@ impl Import {
         }
 
         // Generate the path to the target module
-        let relative_path: std::result::Result<syn::Path, _> =
-            owner_rust_path.relative_to(emitted_origin, true).try_into();
+        let relative_path: std::result::Result<syn::Path, _> = owner_rust_path
+            .relative_to(emitted_origin, PathQualification::FullyUnambiguous)
+            .try_into();
         if let Ok(relative_path) = relative_path {
             // Use alias for the target module if it has a different name than the last segment of its path
             let emitted_name: syn::Ident = emitted_origin.name().try_into()?;

@@ -6,7 +6,9 @@ use pyo3_bindgen_engine::{
 use quote::ToTokens;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -530,9 +532,12 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
         "overload signatures keep their correlated Rust return types:\n{generated}"
     );
 
-    let mut consumer = bounded_consumer::OwnedTempDir::allocate("external_overloads").unwrap();
-    fs::create_dir(consumer.path().join("src")).unwrap();
-    fs::write(consumer.path().join("src/bindings.rs"), artifact.bytes()).unwrap();
+    let mut consumer = bounded_consumer::OwnedTempDir::allocate("external_overloads")
+        .expect("allocate the external-overloads consumer directory");
+    fs::create_dir(consumer.path().join("src"))
+        .expect("create the external-overloads consumer source directory");
+    fs::write(consumer.path().join("src/bindings.rs"), artifact.bytes())
+        .expect("write generated bindings to the external-overloads consumer");
     fs::write(
         consumer.path().join("src/main.rs"),
         consumer_main(
@@ -552,7 +557,7 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
             &inherited[1],
         ),
     )
-    .unwrap();
+    .expect("write the external-overloads consumer runtime");
 
     for edition in ["2021", "2024"] {
         fs::write(
@@ -562,7 +567,7 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
                 env!("PYO3_BINDGEN_PYO3_VERSION")
             ),
         )
-        .unwrap();
+        .expect("write the external-overloads consumer manifest");
         let mut command =
             Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command

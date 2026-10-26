@@ -1,12 +1,10 @@
 #![allow(clippy::unwrap_used)]
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{io, thread};
 
 const PACKAGES: &[&str] = &[
     "pyo3_bindgen",
@@ -259,13 +257,23 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
                 "{label}: {}",
                 diagnostics(&output)
             );
-            assert_eq!((output.stdout).len(), 0);
+            assert!(
+                output.stdout.is_empty(),
+                "{label} should not write to stdout: {}",
+                diagnostics(&output)
+            );
         }
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.path().join("replay-report.json")).unwrap())
                 .unwrap();
-        assert_eq!(report["complete"], true);
-        assert!(report["python"].is_null());
+        assert_eq!(
+            report["complete"], true,
+            "documented replay should report complete output"
+        );
+        assert!(
+            report["python"].is_null(),
+            "documented replay should not require a Python runtime: {report}"
+        );
         assert!(
             report["diagnostics"]
                 .as_array()
@@ -675,26 +683,38 @@ mod libtest_execution_tests {
     #[test]
     fn accepts_one_named_passing_test() {
         let output = format!("running 1 test\ntest {PASSING_TEST} ... ok");
-        assert!(validate_libtest_execution(&output, PASSING_TEST).is_ok());
+        assert!(
+            validate_libtest_execution(&output, PASSING_TEST).is_ok(),
+            "the expected passing test line should be accepted"
+        );
     }
 
     #[test]
     fn rejects_successful_zero_test_child() {
         let output = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed";
         let error = validate_libtest_execution(output, PASSING_TEST).unwrap_err();
-        assert!(error.contains("found 0"));
+        assert!(
+            error.contains("found 0"),
+            "unexpected zero-test error: {error}"
+        );
     }
 
     #[test]
     fn rejects_missing_or_duplicate_expected_test_line() {
         let missing = "running 1 test\ntest other_test ... ok";
         let missing_error = validate_libtest_execution(missing, PASSING_TEST).unwrap_err();
-        assert!(missing_error.contains("found 0"));
+        assert!(
+            missing_error.contains("found 0"),
+            "unexpected missing-test error: {missing_error}"
+        );
 
         let duplicate =
             format!("running 2 tests\ntest {PASSING_TEST} ... ok\ntest {PASSING_TEST} ... ok");
         let duplicate_error = validate_libtest_execution(&duplicate, PASSING_TEST).unwrap_err();
-        assert!(duplicate_error.contains("found 2"));
+        assert!(
+            duplicate_error.contains("found 2"),
+            "unexpected duplicate-test error: {duplicate_error}"
+        );
     }
 }
 
@@ -905,6 +925,8 @@ fn package_interfaces(root: &Path, manifest: &str, temp: &mut TempDir) -> Vec<Pa
 }
 
 fn cargo_patch_section(archives: &[PackagedArchive]) -> String {
+    use std::fmt::Write as _;
+
     let mut section = String::from("[patch.crates-io]\n");
     for archive in archives {
         writeln!(

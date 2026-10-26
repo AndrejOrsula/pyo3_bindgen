@@ -1,12 +1,10 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
-use std::{
-    cell::Cell,
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::cell::Cell;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,9 +102,10 @@ impl TempPackage {
             }
         };
         let package = fixture.root.join(&fixture.name);
-        fs::create_dir(&package).unwrap();
+        fs::create_dir(&package).expect("create temporary Python package directory");
         for (file_name, contents) in files {
-            fs::write(package.join(file_name), contents).unwrap();
+            fs::write(package.join(file_name), contents)
+                .expect("write temporary Python package fixture");
         }
 
         fixture
@@ -120,7 +119,7 @@ impl TempPackage {
                 .call_method1("insert", (0, self.root.to_string_lossy().into_owned()))?;
             Ok(())
         })
-        .unwrap();
+        .expect("register temporary package search path");
         self.path_registered.set(true);
     }
 }
@@ -173,26 +172,34 @@ fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
     package.add_to_sys_path();
     let policy = PrecisionPolicy::new(0)
         .with_symbols(["no_such_symbol"])
-        .unwrap();
+        .expect("construct precision policy for the intentionally missing symbol");
     let strict_generator = Codegen::new(Config {
         strict_completeness: true,
         ..Config::default()
     })
     .module_name(&package.name)
-    .unwrap();
+    .expect("construct strict-completeness generator for the fixture package");
     let strict = strict_generator
         .clone()
         .generate_artifact_with_precision(policy.clone())
         .unwrap_err();
-    assert_eq!(strict.kind(), PrecisionFailureKind::Generation);
+    assert_eq!(
+        strict.kind(),
+        PrecisionFailureKind::Generation,
+        "strict completeness must fail during generation before precision"
+    );
     assert!(
         strict
             .generation_error()
-            .unwrap()
+            .expect("strict generation failure must retain its generation error")
             .to_string()
-            .contains("strict completeness failed")
+            .contains("strict completeness failed"),
+        "strict generation error must take precedence over precision failure"
     );
-    assert!(strict.analysis().is_none());
+    assert!(
+        strict.analysis().is_none(),
+        "strict generation failure must not publish analysis"
+    );
     let strict_output = strict_generator
         .generate_artifact_with_analysis_output(
             AnalysisOutputOptions::default()
@@ -203,16 +210,34 @@ fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
     assert!(
         strict_output
             .generation_error()
-            .unwrap()
+            .expect("strict analysis-output failure must retain its generation error")
             .to_string()
-            .contains("strict completeness failed")
+            .contains("strict completeness failed"),
+        "analysis-output generation must preserve the strict completeness error"
     );
-    assert!(strict_output.precision_failure().is_none());
-    assert!(strict_output.byte_limit_exceeded().is_none());
+    assert!(
+        strict_output.precision_failure().is_none(),
+        "strict failure must precede precision failure"
+    );
+    assert!(
+        strict_output.byte_limit_exceeded().is_none(),
+        "strict failure must precede the byte limit"
+    );
     for report in [strict.report(), strict_output.report()] {
-        assert!(!report.complete);
-        assert_eq!((report.outputs).len(), 0);
-        assert!(report.operation_id.as_deref().unwrap().starts_with("op:"));
+        assert!(!report.complete, "strict failure report must be incomplete");
+        assert_eq!(
+            (report.outputs).len(),
+            0,
+            "strict failure must not publish outputs"
+        );
+        assert!(
+            report
+                .operation_id
+                .as_deref()
+                .expect("strict failure report must include its operation identity")
+                .starts_with("op:"),
+            "strict failure report must retain its operation identity"
+        );
         for code in [
             "strict_completeness_failed",
             "discovery_submodule_summary",
@@ -230,12 +255,22 @@ fn strict_discovery_precedes_precision_and_best_effort_keeps_completeness() {
     }
     let best_effort = Codegen::default()
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct best-effort generator for the fixture package")
         .generate_artifact_with_precision(policy)
         .unwrap_err();
-    assert_eq!(best_effort.kind(), PrecisionFailureKind::EmptySelection);
-    assert!(!best_effort.report().complete);
-    assert!(best_effort.analysis().is_some());
+    assert_eq!(
+        best_effort.kind(),
+        PrecisionFailureKind::EmptySelection,
+        "best-effort discovery must proceed to precision selection"
+    );
+    assert!(
+        !best_effort.report().complete,
+        "best-effort report must retain incomplete discovery"
+    );
+    assert!(
+        best_effort.analysis().is_some(),
+        "best-effort precision failure must retain analysis"
+    );
 }
 
 #[test]
@@ -247,12 +282,18 @@ fn root_enumeration_failure_keeps_direct_members_and_respects_discovery_policy()
 
     let generated = Codegen::default()
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct best-effort generator after package path failure")
         .generate_with_report()
         .expect("best-effort generation should retain direct package members");
     let generated_tokens = generated.tokens.to_string();
-    assert!(generated_tokens.contains("fn direct"), "{generated_tokens}");
-    assert!(!generated.report.complete);
+    assert!(
+        generated_tokens.contains("fn direct"),
+        "direct root members must survive path enumeration failure:\n{generated_tokens}"
+    );
+    assert!(
+        !generated.report.complete,
+        "path enumeration failure must mark discovery incomplete"
+    );
     let failure = generated
         .report
         .diagnostics
@@ -263,35 +304,43 @@ fn root_enumeration_failure_keeps_direct_members_and_respects_discovery_policy()
     assert!(
         failure
             .message
-            .contains("intentional __path__ iteration failure")
+            .contains("intentional __path__ iteration failure"),
+        "path enumeration diagnostic must retain the Python exception: {failure:?}"
     );
 
     let strict_failure = Codegen::new(Config::builder().strict_completeness(true).build())
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct strict generator after package path failure")
         .generate_artifact_with_report()
         .expect_err("strict completeness must reject a failed package enumeration");
     assert!(
         strict_failure
             .to_string()
-            .contains("strict completeness failed")
+            .contains("strict completeness failed"),
+        "strict discovery must surface the enumeration failure"
     );
 
     let no_traverse = Codegen::new(Config::builder().traverse_submodules(false).build())
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct non-traversing generator after package path failure")
         .generate_with_report()
         .expect("disabled traversal must not enumerate the package path");
     let no_traverse_tokens = no_traverse.tokens.to_string();
     assert!(
         no_traverse_tokens.contains("fn direct"),
-        "{no_traverse_tokens}"
+        "disabling traversal must retain direct root members:\n{no_traverse_tokens}"
     );
-    assert!(no_traverse.report.complete);
-    assert!(!no_traverse.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "discovery_submodule_failed"
-            && diagnostic.path.as_deref() == Some(root_path.as_str())
-    }));
+    assert!(
+        no_traverse.report.complete,
+        "disabled traversal must not mark discovery incomplete"
+    );
+    assert!(
+        !no_traverse.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_submodule_failed"
+                && diagnostic.path.as_deref() == Some(root_path.as_str())
+        }),
+        "disabled traversal must not report a root path enumeration failure"
+    );
 }
 
 #[test]
@@ -302,9 +351,9 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
 
     let generated = Codegen::default()
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct generator for good and broken child modules")
         .generate_with_report()
-        .unwrap();
+        .expect("generate report for good and broken child modules");
 
     let good_path = format!("{}.good", package.name);
     let broken_path = format!("{}.broken", package.name);
@@ -323,7 +372,8 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
             .report
             .modules
             .iter()
-            .any(|module| module.name == broken_path)
+            .any(|module| module.name == broken_path),
+        "a failed child must not appear as an emitted module"
     );
 
     let attempted_paths = generated
@@ -334,7 +384,13 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
             diagnostic.code == "discovery_submodule_attempted"
                 && diagnostic.severity == DiagnosticSeverity::Info
         })
-        .map(|diagnostic| diagnostic.path.as_deref().unwrap().to_owned())
+        .map(|diagnostic| {
+            diagnostic
+                .path
+                .as_deref()
+                .expect("attempted submodule diagnostic must identify its path")
+                .to_owned()
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         attempted_paths,
@@ -357,7 +413,11 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
         })
         .map(|diagnostic| {
             (
-                diagnostic.path.as_deref().unwrap().to_owned(),
+                diagnostic
+                    .path
+                    .as_deref()
+                    .expect("submodule outcome diagnostic must identify its path")
+                    .to_owned(),
                 diagnostic.code.as_str(),
                 diagnostic.severity,
             )
@@ -393,7 +453,7 @@ fn discovered_good_and_broken_submodules_are_not_silent() {
             diagnostic.code == "discovery_submodule_failed"
                 && diagnostic.path.as_deref() == Some(broken_path.as_str())
         })
-        .unwrap();
+        .expect("broken submodule must have a failure diagnostic");
     assert!(
         broken_diagnostic
             .message
@@ -489,16 +549,23 @@ fn explicitly_included_discovered_submodule_code_is_imported() {
             .report
             .modules
             .iter()
-            .any(|module| module.name == child_path)
+            .any(|module| module.name == child_path),
+        "explicitly included child must appear in the generated module report"
     );
-    assert!(generated.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "discovery_submodule_emitted"
-            && diagnostic.path.as_deref() == Some(child_path.as_str())
-    }));
-    assert!(!generated.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "discovery_submodule_skipped"
-            && diagnostic.path.as_deref() == Some(child_path.as_str())
-    }));
+    assert!(
+        generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_submodule_emitted"
+                && diagnostic.path.as_deref() == Some(child_path.as_str())
+        }),
+        "explicitly included child must have an emitted discovery outcome"
+    );
+    assert!(
+        !generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_submodule_skipped"
+                && diagnostic.path.as_deref() == Some(child_path.as_str())
+        }),
+        "explicitly included child must not have a skipped discovery outcome"
+    );
 }
 
 #[test]
@@ -509,9 +576,9 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
 
     let generated = Codegen::default()
         .module_name(&package.name)
-        .unwrap()
+        .expect("construct generator for shadowed submodule recovery")
         .generate_with_report()
-        .unwrap();
+        .expect("generate report for shadowed submodule recovery");
 
     let partial_path = format!("{}.shadowed", package.name);
     let failed_path = format!("{}.failed", package.name);
@@ -530,14 +597,20 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
             "shadowed origin must have one attempt: {path}"
         );
     }
-    assert!(diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "submodule_shadowed_by_import"
-            && diagnostic.path.as_deref() == Some(partial_path.as_str())
-    }));
-    assert!(diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "submodule_shadowed_by_import"
-            && diagnostic.path.as_deref() == Some(failed_path.as_str())
-    }));
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "submodule_shadowed_by_import"
+                && diagnostic.path.as_deref() == Some(partial_path.as_str())
+        }),
+        "shadowed partial origin must report its import shadow"
+    );
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "submodule_shadowed_by_import"
+                && diagnostic.path.as_deref() == Some(failed_path.as_str())
+        }),
+        "shadowed failed origin must report its import shadow"
+    );
 
     let partial_outcomes = diagnostics
         .iter()
@@ -547,9 +620,20 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
                 && diagnostic.code != "discovery_submodule_attempted"
         })
         .collect::<Vec<_>>();
-    assert_eq!(partial_outcomes.len(), 1);
-    assert_eq!(partial_outcomes[0].code, "discovery_submodule_truncated");
-    assert_eq!(partial_outcomes[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(
+        partial_outcomes.len(),
+        1,
+        "partial shadowed origin {partial_path} must have one outcome: {partial_outcomes:?}"
+    );
+    assert_eq!(
+        partial_outcomes[0].code, "discovery_submodule_truncated",
+        "partial shadowed origin {partial_path} must report truncation: {partial_outcomes:?}"
+    );
+    assert_eq!(
+        partial_outcomes[0].severity,
+        DiagnosticSeverity::Warning,
+        "partial shadowed origin {partial_path} truncation must be a warning"
+    );
 
     let failed_outcomes = diagnostics
         .iter()
@@ -559,12 +643,24 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
                 && diagnostic.code != "discovery_submodule_attempted"
         })
         .collect::<Vec<_>>();
-    assert_eq!(failed_outcomes.len(), 1);
-    assert_eq!(failed_outcomes[0].code, "discovery_submodule_failed");
-    assert_eq!(failed_outcomes[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(
+        failed_outcomes.len(),
+        1,
+        "failed shadowed origin {failed_path} must have one outcome: {failed_outcomes:?}"
+    );
+    assert_eq!(
+        failed_outcomes[0].code, "discovery_submodule_failed",
+        "failed shadowed origin {failed_path} must report failure: {failed_outcomes:?}"
+    );
+    assert_eq!(
+        failed_outcomes[0].severity,
+        DiagnosticSeverity::Warning,
+        "failed shadowed origin {failed_path} failure must be a warning"
+    );
     assert!(
         failed_outcomes[0]
             .message
-            .contains("intentional shadowed recovery failure")
+            .contains("intentional shadowed recovery failure"),
+        "failed shadowed origin must retain the import exception: {failed_outcomes:?}"
     );
 }

@@ -3,7 +3,8 @@
     reason = "identity assertions spell both the facade and engine paths"
 )]
 
-use std::{any::TypeId, path::Path};
+use std::any::TypeId;
+use std::path::Path;
 
 use pyo3_bindgen::{Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, SchemaIr};
 
@@ -224,8 +225,11 @@ fn facade_artifact_values_keep_construction_and_access_without_delivery() {
     assert_eq!(AsRef::<str>::as_ref(&text), text.contents());
     assert_eq!(text.hash(), pyo3_bindgen::stable_hash(text.bytes()));
 
-    let rust = pyo3_bindgen::RustArtifact::from_tokens("pub fn answer()->i32{42}".parse().unwrap())
-        .unwrap();
+    let answer_tokens = "pub fn answer()->i32{42}"
+        .parse()
+        .expect("known-valid answer function should parse as Rust tokens");
+    let rust = pyo3_bindgen::RustArtifact::from_tokens(answer_tokens)
+        .expect("answer function tokens should form a Rust artifact");
     assert_eq!(rust.contents(), "pub fn answer() -> i32 {\n    42\n}\n");
     assert_eq!(rust.bytes(), rust.contents().as_bytes());
     assert_eq!(rust.len(), rust.contents().len());
@@ -234,9 +238,12 @@ fn facade_artifact_values_keep_construction_and_access_without_delivery() {
     assert_eq!(rust.hash(), pyo3_bindgen::stable_hash(rust.bytes()));
     assert!(pyo3_bindgen::TextArtifact::new("").is_empty());
     assert!(
-        pyo3_bindgen::RustArtifact::from_tokens("".parse().unwrap())
-            .unwrap()
-            .is_empty()
+        pyo3_bindgen::RustArtifact::from_tokens(
+            "".parse()
+                .expect("empty source should parse as Rust tokens"),
+        )
+        .expect("empty Rust tokens should form an empty artifact")
+        .is_empty()
     );
 }
 
@@ -283,8 +290,8 @@ fn check_external_ir_consumer(edition: &str) {
         .expect("facade should generate external IR bindings")
         .to_string();
 
-    assert!(generated.contains("facade_smoke"));
-    assert!(generated.contains("pub fn r#gen"));
+    assert!(generated.contains("facade_smoke"), "{generated}");
+    assert!(generated.contains("pub fn r#gen"), "{generated}");
     let compact: String = generated.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         compact.contains("p_gen:::core::primitive::i64"),

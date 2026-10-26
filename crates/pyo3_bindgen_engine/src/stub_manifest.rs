@@ -1,8 +1,6 @@
 //! Strict, bounded reader for static-stub producer manifests.
 //!
-//! This module is intentionally not registered from `lib.rs` yet. CLI diagnostics,
-//! events, and producer assessment remain owned by the CLI; this reader exposes
-//! only validated, Python-free facts for later engine registration.
+//! The reader exposes only validated, Python-free facts for the engine API.
 
 use crate::SchemaIr;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};

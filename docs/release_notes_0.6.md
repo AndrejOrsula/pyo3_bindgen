@@ -329,9 +329,10 @@ after a publication error, the cleanup failure is appended to the primary I/O
 error, which keeps its `ErrorKind`; an already-absent staging file counts as clean.
 
 Hashed lock files persist so concurrent callers keep referring to the same lock
-inode. Do not remove lock files while cooperating writers may be active. Abrupt
-process termination can leave `.pyo3-bindgen.*.tmp` staging files; no automatic
-recovery sweep deletes potentially active or recoverable data. Directory-sync
+inode; a replaced target's lock file is retired once that inode has no links left.
+Do not remove lock files while cooperating writers may be active. Abrupt process
+termination can leave staging files; the next locked publication of the same
+output removes its own stale staging files and leaves other files alone. Directory-sync
 receipts describe synchronization of the immediate destination parent only, not
 newly created ancestor directory entries or a crash/reboot guarantee. Callers
 requiring that stronger guarantee must provision durable parent directories first.
@@ -344,6 +345,29 @@ behavior. Opt-in `--write-if-changed` (`Codegen::build_if_changed`) keeps equal
 output's identity, modification time, and permissions. `--check` compares every
 requested artifact without replacing any. Atomicity is per file; there is no
 rollback across the artifact set.
+
+Command-line contract changes: an argument error found after parsing (for example
+`--check` without an output) now exits with the usage class 2, as clap errors do.
+A literal `-` is rejected for every file-path argument instead of naming a file
+called `-`. `--typed-numpy` exists only in CLI builds with the `numpy` feature;
+other builds reject it instead of silently generating untyped arrays. `compare`
+writes human-format and argument errors to stderr. `ERROR[...]` lines escape
+control characters, and the parser report after a rejected command line cannot
+forge one. INFO and WARN telemetry carries path hashes instead of raw
+paths, and the completion event reports `operation_code="ok"` on success and is
+emitted once per run, including early argument failures.
+The library facade shares this classification: `Outcome::exit_class()` now
+returns `ExitClass::Usage` for an `InvalidArguments` failure, including a session
+finished before its requested delivery completed without caller failures.
+
+Wire readers: integer fields of enum, overload, async, and comparison metadata
+accept exact integral spellings such as `1.0` and `1e0` and reject fractions and
+near-integers. Every JSON schema under `schemas/` has a canonical `$id`, and
+`$ref`s resolve through those ids. The stub, overload, and async schemas now
+carry the per-array count and length limits their readers enforce;
+aggregate limits such as the 4,096-signature total remain reader-only. External IR must use
+object-shaped structs and the documented enum encodings. Ordinary selected
+generation no longer builds a semantic manifest it does not return.
 
 ## Warning policy and known fallbacks
 

@@ -1,12 +1,15 @@
 include!("bindings.rs");
 
 use pyo3::prelude::*;
+use pyo3::types::PyModule;
+use std::ffi::CString;
 
 fn main() -> PyResult<()> {
     Python::attach(|py| {
-        pyo3::types::PyModule::from_code(
+        PyModule::from_code(
             py,
-            &std::ffi::CString::new(include_str!("setup.py")).unwrap(),
+            &CString::new(include_str!("setup.py"))
+                .expect("embedded setup.py fixture must contain no NUL bytes"),
             pyo3::ffi::c_str!("setup.py"),
             pyo3::ffi::c_str!("setup"),
         )?;

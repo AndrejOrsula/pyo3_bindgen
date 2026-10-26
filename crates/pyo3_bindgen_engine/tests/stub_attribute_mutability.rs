@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
-use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile, produce_stubs};
-use std::{fs, process::Command};
+use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -39,8 +40,8 @@ fn annotated_attribute_views_are_writable_or_qualifier_readonly() {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_attribute_views").unwrap();
     fixture(&root);
 
-    let first = produce_stubs(options(&root).allow_partial(true)).unwrap();
-    let second = produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let first = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let second = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
     assert_eq!(first.diagnostics(), second.diagnostics());
     let class = first
         .schema()
@@ -185,7 +186,7 @@ fn unimported_final_spelling_remains_an_ordinary_annotation() {
         "class Values:\n    value: Final\n",
     )
     .unwrap();
-    let output = produce_stubs(
+    let output = pyo3_bindgen_engine::produce_stubs(
         StubOptions::new(StubTargetProfile::new(3, 8, "linux").unwrap())
             .with_source_root(root.path())
             .with_module_name("unimported_final"),
@@ -202,11 +203,11 @@ fn malformed_qualifier_arguments_are_diagnosed_and_omitted_deterministically() {
     malformed_fixture(&root);
 
     assert!(matches!(
-        produce_stubs(options(&root)),
+        pyo3_bindgen_engine::produce_stubs(options(&root)),
         Err(StubFailure::Incomplete(_))
     ));
-    let first = produce_stubs(options(&root).allow_partial(true)).unwrap();
-    let second = produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let first = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let second = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
     assert_eq!(first.diagnostics(), second.diagnostics());
     let properties = &first.schema().modules[0].classes[0].properties;
     assert_eq!(properties.len(), 0);
@@ -239,11 +240,11 @@ fn quoted_named_escapes_keep_qualifier_views_and_unresolved_names_are_diagnosed(
     .unwrap();
 
     assert!(matches!(
-        produce_stubs(options(&root)),
+        pyo3_bindgen_engine::produce_stubs(options(&root)),
         Err(StubFailure::Incomplete(_))
     ));
-    let first = produce_stubs(options(&root).allow_partial(true)).unwrap();
-    let second = produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let first = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
+    let second = pyo3_bindgen_engine::produce_stubs(options(&root).allow_partial(true)).unwrap();
     assert_eq!(first.diagnostics(), second.diagnostics());
     let properties = &first.schema().modules[0].classes[0].properties;
     for name in ["escaped_type", "escaped_qualifier", "escaped_classvar"] {

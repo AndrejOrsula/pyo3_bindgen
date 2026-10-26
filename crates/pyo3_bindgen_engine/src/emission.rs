@@ -6,23 +6,9 @@
 //! construction, type indexing, model selection, and report assembly stay on this side of the
 //! boundary.
 
-use crate::{
-    Result,
-    codegen::GeneratedBindings,
-    normalized::{Normalized, NormalizedPlan},
-    planning::ImportPrefixes,
-    report::{
-        DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, GenerationDiagnostic,
-        GenerationReport, ModuleReport, OutputMetadata, PythonMetadata,
-    },
-    resource::{BudgetTracker, ResourceKind, ResourcePhase},
-    syntax::{
-        GenerationState, GenerationStats,
-        common::function_definition::{EmittedSignature, ModuleSignatures},
-    },
-};
-use std::collections::BTreeMap;
-
+mod generation;
+mod model;
+mod report;
 pub(crate) mod selected;
 
 #[cfg(test)]
@@ -33,780 +19,36 @@ mod reference_tests;
 #[path = "emission/candidate_observation.rs"]
 pub(crate) mod candidate_observation;
 
-pub(crate) struct EmittedBindings {
-    pub(crate) generated: GeneratedBindings,
-    pub(crate) artifact: crate::RustArtifact,
-    pub(crate) selected_model: &'static str,
-    pub(crate) canonical_renders: usize,
-    pub(crate) module_tree_clones: usize,
-    pub(crate) validation_lowering_passes: usize,
-    pub(crate) normalization_passes: usize,
-    pub(crate) decisions: EmissionDecisions,
-    pub(crate) analysis: Option<crate::analysis::GenerationAnalysis>,
-    pub(crate) precision: Option<crate::analysis::PrecisionAssessment>,
-    pub(crate) analysis_output: Option<crate::TextArtifact>,
-    pub(crate) selection: Option<crate::selection::source::SourceSelection>,
-    pub(crate) semantic: Option<crate::selection::manifest::SemanticManifest>,
-    pub(crate) semantic_bytes: Option<Vec<u8>>,
-}
-
-/// Observations from exactly one successfully emitted candidate.
-pub(crate) struct EmissionDecisions {
-    pub(crate) annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
-    pub(crate) modules: Vec<ModuleSignatures>,
-    /// Source-derived overload declarations with locations from this emitted candidate.
-    pub(crate) overloads: Option<Vec<OverloadAnalysisGroup>>,
-    /// Async adapter decisions: `None` means disabled, `Some([])` means enabled.
-    pub(crate) async_tasks: Option<Vec<AsyncTaskAnalysisDecision>>,
-    /// Enum family decisions from exactly this selected emission candidate.
-    pub(crate) enum_mappings: Option<Vec<EnumMappingDecision>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct AsyncTaskAnalysisDecision {
-    /// Canonical acquired callable identity, unaffected by binding aliases.
-    pub(crate) source: String,
-    pub(crate) symbol_kind: crate::analysis::SymbolKind,
-    pub(crate) bound_symbol: String,
-    pub(crate) declaring_member: Option<String>,
-    pub(crate) rust_module: String,
-    pub(crate) awaited_type: crate::planning::Type,
-    pub(crate) annotation: crate::annotation::AnnotationObservation,
-    /// Final result conversion selected by the ordinary per-position planner.
-    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
-    pub(crate) helper_locations: Vec<AsyncTaskAnalysisLocation>,
-}
-
-#[derive(Clone)]
-pub(crate) struct AsyncTaskAnalysisLocation {
-    pub(crate) bound_symbol: String,
-    pub(crate) rust_module: String,
-    /// Allocated `<source>_task` spelling at this emitted location.
-    pub(crate) helper_member: String,
-    pub(crate) location: crate::syntax::common::function_definition::MemberLocation,
-    /// Parameter names and finalized types, independent from raw return locations.
-    pub(crate) parameters: Vec<AsyncTaskAnalysisParameter>,
-}
-
-#[derive(Clone)]
-pub(crate) struct AsyncTaskAnalysisParameter {
-    /// Original signature ordinal; synthetic wildcard replacements have no slot.
-    pub(crate) source_ordinal: Option<usize>,
-    /// Finalized helper argument ordinal, including synthetic wildcard replacements.
-    pub(crate) parameter_ordinal: usize,
-    /// Allocated identifier actually used by this helper, after collision handling.
-    pub(crate) helper_ident: String,
-    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EnumMappingDecision {
-    pub(crate) symbol: String,
-    pub(crate) family: &'static str,
-    pub(crate) outcome: &'static str,
-    pub(crate) reason: &'static str,
-    pub(crate) rust_locations: Vec<OverloadAnalysisLocation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OverloadAnalysisGroup {
-    pub(crate) symbol: String,
-    pub(crate) symbol_kind: crate::analysis::SymbolKind,
-    pub(crate) signatures: Vec<OverloadAnalysisSignature>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OverloadAnalysisSignature {
-    pub(crate) ordinal: usize,
-    pub(crate) parameters: Vec<OverloadAnalysisParameter>,
-    pub(crate) return_annotation: Option<String>,
-    pub(crate) rust_locations: Vec<OverloadAnalysisLocation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OverloadAnalysisParameter {
-    pub(crate) name: String,
-    pub(crate) kind: &'static str,
-    pub(crate) annotation: Option<String>,
-    pub(crate) has_default: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct OverloadAnalysisLocation {
-    pub(crate) bound_symbol: String,
-    pub(crate) rust_module: String,
-    pub(crate) scope: crate::analysis::RustScope,
-    pub(crate) member: String,
-}
-
-pub(crate) struct PlanEmission {
-    pub(crate) generated: GeneratedBindings,
-    pub(crate) decisions: EmissionDecisions,
-}
-
-impl EmittedBindings {
-    pub(crate) const fn work(&self) -> crate::GenerationWork {
-        crate::GenerationWork {
-            validation_lowering_passes: self.validation_lowering_passes,
-            normalization_passes: self.normalization_passes,
-            module_tree_clones: self.module_tree_clones,
-            canonical_renders: self.canonical_renders,
-        }
-    }
-}
-
-/// Immutable choices that affect canonical emission or report metadata.
-///
-/// The policy contains no source adapter state, Python objects, wire DTOs, token streams, or
-/// filesystem paths.  `Config` is copied at the phase boundary so a candidate cannot observe
-/// later `Codegen` mutation.
-#[derive(Debug, Clone)]
-pub(crate) struct EmissionPolicy {
-    generation_options: crate::GenerationOptions,
-    overload_groups: Option<std::sync::Arc<crate::overload::OverloadEmissionMap>>,
-    enum_values: Option<std::sync::Arc<BTreeMap<String, crate::enum_metadata::EnumValueEntry>>>,
-    enum_value_observations:
-        Option<std::sync::Arc<BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>>,
-    token_stream_metadata: bool,
-    python_metadata: Option<PythonMetadata>,
-    operation_id: Option<String>,
-    analysis: bool,
-    precision: Option<std::sync::Arc<crate::analysis::PrecisionPolicy>>,
-    analysis_max_bytes: Option<usize>,
-    selection: Option<std::sync::Arc<crate::selection::Request>>,
-    semantic_producer: Option<std::sync::Arc<crate::selection::ProducerAssessment>>,
-}
-
-impl EmissionPolicy {
-    pub(crate) const fn new(token_stream_metadata: bool) -> Self {
-        Self {
-            generation_options: crate::GenerationOptions::new(),
-            overload_groups: None,
-            enum_values: None,
-            enum_value_observations: None,
-            token_stream_metadata,
-            python_metadata: None,
-            operation_id: None,
-            analysis: false,
-            precision: None,
-            analysis_max_bytes: None,
-            selection: None,
-            semantic_producer: None,
-        }
-    }
-
-    pub(crate) fn token_stream_metadata(&self) -> bool {
-        self.token_stream_metadata
-    }
-
-    pub(crate) fn with_semantic_producer(
-        mut self,
-        producer: crate::selection::ProducerAssessment,
-    ) -> Self {
-        self.semantic_producer = Some(std::sync::Arc::new(producer));
-        self
-    }
-
-    pub(crate) fn semantic_producer(&self) -> Option<&crate::selection::ProducerAssessment> {
-        self.semantic_producer.as_deref()
-    }
-
-    pub(crate) fn with_generation_options(mut self, options: crate::GenerationOptions) -> Self {
-        self.generation_options = options;
-        self
-    }
-
-    pub(crate) fn resolve_precision_for_options(
-        mut self,
-    ) -> std::result::Result<Self, crate::analysis::PrecisionConfigError> {
-        if let Some(precision) = self.precision.as_deref() {
-            self.precision = Some(std::sync::Arc::new(
-                precision
-                    .clone()
-                    .resolve_for_options(&self.generation_options)?,
-            ));
-        }
-        Ok(self)
-    }
-
-    pub(crate) fn generation_options(&self) -> &crate::GenerationOptions {
-        &self.generation_options
-    }
-
-    pub(crate) fn with_overload_groups(
-        mut self,
-        groups: crate::overload::OverloadEmissionMap,
-    ) -> Self {
-        self.overload_groups = Some(std::sync::Arc::new(groups));
-        self
-    }
-
-    pub(crate) fn overload_groups(&self) -> Option<&crate::overload::OverloadEmissionMap> {
-        self.overload_groups.as_deref()
-    }
-
-    pub(crate) fn with_enum_values(
-        mut self,
-        entries: BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        observations: BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
-    ) -> Self {
-        self.enum_values = Some(std::sync::Arc::new(entries));
-        self.enum_value_observations = Some(std::sync::Arc::new(observations));
-        self
-    }
-
-    pub(crate) fn enum_values(
-        &self,
-    ) -> Option<&BTreeMap<String, crate::enum_metadata::EnumValueEntry>> {
-        self.enum_values.as_deref()
-    }
-
-    pub(crate) fn enum_value_observations(
-        &self,
-    ) -> Option<&BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>> {
-        self.enum_value_observations.as_deref()
-    }
-
-    pub(crate) const fn with_analysis(mut self) -> Self {
-        self.analysis = true;
-        self
-    }
-
-    pub(crate) const fn analysis(&self) -> bool {
-        self.analysis
-    }
-
-    pub(crate) fn with_precision(mut self, precision: crate::analysis::PrecisionPolicy) -> Self {
-        self.analysis = true;
-        self.precision = Some(std::sync::Arc::new(precision));
-        self
-    }
-
-    pub(crate) fn precision(&self) -> Option<&std::sync::Arc<crate::analysis::PrecisionPolicy>> {
-        self.precision.as_ref()
-    }
-
-    pub(crate) fn with_analysis_output(
-        mut self,
-        options: crate::analysis::AnalysisOutputOptions,
-    ) -> Self {
-        let (maximum, precision) = options.into_parts();
-        self.analysis = true;
-        self.analysis_max_bytes = Some(maximum);
-        self.precision = precision.map(std::sync::Arc::new);
-        self
-    }
-
-    pub(crate) const fn analysis_max_bytes(&self) -> Option<usize> {
-        self.analysis_max_bytes
-    }
-
-    pub(crate) fn with_selection(
-        mut self,
-        selection: std::sync::Arc<crate::selection::Request>,
-    ) -> Self {
-        self.selection = Some(selection);
-        self
-    }
-
-    pub(crate) fn with_python_metadata(mut self, metadata: Option<PythonMetadata>) -> Self {
-        self.python_metadata = metadata;
-        self
-    }
-
-    pub(crate) fn python_metadata(&self) -> Option<PythonMetadata> {
-        self.python_metadata.clone()
-    }
-
-    pub(crate) fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
-        self.operation_id = Some(operation_id.into());
-        self
-    }
-
-    pub(crate) fn operation_id(&self) -> &str {
-        self.operation_id
-            .as_deref()
-            .expect("operation identity is attached before emission")
-    }
-}
-
-/// Plan and emit the single immutable normalized graph.
-pub(crate) fn emit(
-    normalized: &Normalized,
-    live_import_prefixes: Option<ImportPrefixes>,
-    policy: &EmissionPolicy,
-    budget: &BudgetTracker,
-) -> Result<EmittedBindings> {
-    let selection_span = tracing::debug_span!(
-        "pyo3_bindgen.generate.selection",
-        operation_id = policy.operation_id(),
-    );
-    let _selection = selection_span.enter();
-    let emitted = NormalizedPlan::build(
-        normalized.graph(),
-        normalized.config(),
-        live_import_prefixes,
-    )
-    .and_then(|plan| {
-        if let Some(request) = &policy.selection {
-            return crate::selection::emission::emit_candidate(&plan, request, policy, budget)
-                .map(|(emitted, selection)| (emitted, Some(selection)));
-        }
-        emit_plan(&plan, policy).map(|emitted| (emitted, None))
-    })
-    .and_then(|emission| {
-        let (emission, selection) = emission;
-        let PlanEmission {
-            generated,
-            decisions,
-        } = emission;
-        let artifact = crate::RustArtifact::from_tokens(generated.tokens.clone())?;
-        budget.check_whole_resource(
-            ResourceKind::OutputBytes,
-            ResourcePhase::Emission,
-            artifact.len() as u128,
-        )?;
-        Ok(EmittedBindings {
-            generated,
-            artifact,
-            selected_model: normalized.model(),
-            canonical_renders: 1,
-            module_tree_clones: 0,
-            validation_lowering_passes: 0,
-            normalization_passes: 0,
-            decisions,
-            analysis: None,
-            precision: None,
-            analysis_output: None,
-            selection,
-            semantic: None,
-            semantic_bytes: None,
-        })
-    });
-    #[cfg(test)]
-    candidate_observation::record(normalized.model(), &emitted);
-    let emitted = emitted?;
-    tracing::debug!(
-        operation_id = policy.operation_id(),
-        selected_candidate = emitted.selected_model,
-        candidate_bytes = emitted.artifact.len(),
-        "generation candidate selected"
-    );
-    Ok(emitted)
-}
-
-/// Emit deterministic tokens and a report from a fully validated immutable plan.
-pub(crate) fn emit_plan(
-    plan: &NormalizedPlan<'_>,
-    policy: &EmissionPolicy,
-) -> Result<PlanEmission> {
-    emit_plan_with_selection(plan, policy, None)
-}
-
-pub(crate) fn emit_selected_plan(
-    plan: &NormalizedPlan<'_>,
-    policy: &EmissionPolicy,
-    selected: &selected::SelectedEmission,
-) -> Result<PlanEmission> {
-    emit_plan_with_selection(plan, policy, Some(selected))
-}
-
-fn emit_plan_with_selection(
-    plan: &NormalizedPlan<'_>,
-    policy: &EmissionPolicy,
-    selected: Option<&selected::SelectedEmission>,
-) -> Result<PlanEmission> {
-    let graph = plan.graph();
-    let cfg = plan.config();
-    graph.source().trace(policy.operation_id());
-    let source_kind = graph.source().kind().as_str();
-    let candidate_span = tracing::debug_span!(
-        "pyo3_bindgen.generate.candidate",
-        operation_id = policy.operation_id(),
-        source = source_kind,
-        import_mode = plan.import_mode_name(),
-        acquired_callable_count = graph.annotations().callable_count(),
-    );
-    let _candidate = candidate_span.enter();
-
-    let mut generation_diagnostics = Vec::new();
-    let mut generation_stats = GenerationStats::with_input_hashes(graph.input_hashes().clone());
-    let module_tokens: proc_macro2::TokenStream = {
-        let mut generation_state = GenerationState::new(
-            &mut generation_diagnostics,
-            &mut generation_stats,
-            plan.inherited_members(),
-        )
-        .with_selection(selected)
-        .with_annotation_policy(
-            policy.generation_options().explicit_none(),
-            cfg!(feature = "numpy") && policy.generation_options().typed_numpy(),
-            policy.generation_options().literal_unions(),
-            graph.annotations(),
-        )
-        .with_async_adapters(policy.generation_options().async_adapters())
-        .with_enum_values(
-            policy.enum_values(),
-            policy.enum_value_observations(),
-            policy.generation_options(),
-        )
-        .with_overload_groups(policy.overload_groups())
-        .with_builder_names(policy.generation_options().call_builders().then(|| {
-            crate::syntax::class::BuilderNames::build(
-                cfg,
-                plan.all_classes(),
-                plan.import_mode(),
-                Some(graph.annotations()),
-            )
-        }));
-        graph
-            .modules()
-            .iter()
-            .map(|module| {
-                module.generate(
-                    cfg,
-                    graph.modules(),
-                    plan.all_types(),
-                    plan.all_classes(),
-                    plan.non_newtype_paths(),
-                    plan.emit_collection_wrapper(),
-                    plan.import_mode(),
-                    &mut generation_state,
-                )
-            })
-            .collect::<Result<_>>()?
-    };
-
-    // Deduplicated object-model support is generation-global and remains in exactly the same
-    // position as before: before the top-level module tokens.
-    let tokens = if plan.emit_root_support() {
-        let mut tokens =
-            crate::syntax::class::generate_root_trait(policy.generation_options().nested_classes());
-        if plan.emit_collection_wrapper() {
-            tokens.extend(crate::syntax::class::generate_collection_wrapper());
-        }
-        tokens.extend(module_tokens);
-        tokens
-    } else {
-        module_tokens
-    };
-
-    let report = report_for_tokens(
-        plan,
-        policy,
-        &tokens,
-        generation_diagnostics,
-        &generation_stats,
-    )?;
-    let overload_decisions = policy
-        .generation_options()
-        .overloads()
-        .then(|| overload_analysis_decisions(&generation_stats.signatures, graph.annotations()));
-    let enum_mappings = (policy.generation_options().flag_enum_values()
-        || policy.generation_options().open_enum_values())
-    .then(|| generation_stats.enum_mappings.clone());
-    Ok(PlanEmission {
-        generated: GeneratedBindings { tokens, report },
-        decisions: EmissionDecisions {
-            annotations: graph.shared_annotations(),
-            modules: generation_stats.signatures,
-            overloads: overload_decisions,
-            async_tasks: policy
-                .generation_options()
-                .async_adapters()
-                .then_some(generation_stats.async_tasks),
-            enum_mappings,
-        },
-    })
-}
-
-/// One emitted overload signature and the Rust module that contains it.
-type EmittedOverload<'a> = (&'a ModuleSignatures, &'a EmittedSignature);
-
-/// Emitted overload signatures by source path and ordinal, each in module traversal order.
-struct OverloadSignatures<'a>(BTreeMap<String, BTreeMap<usize, Vec<EmittedOverload<'a>>>>);
-
-impl<'a> OverloadSignatures<'a> {
-    fn new(modules: &'a [ModuleSignatures]) -> Self {
-        let mut index = BTreeMap::<String, BTreeMap<_, Vec<_>>>::new();
-        for module in modules {
-            for emitted in &module.signatures {
-                #[cfg(test)]
-                tests::count_overload_probe();
-                if let Some(ordinal) = emitted.signature.signature_ordinal {
-                    index
-                        .entry(emitted.signature.member.to_py())
-                        .or_default()
-                        .entry(ordinal)
-                        .or_default()
-                        .push((module, emitted));
-                }
-            }
-        }
-        Self(index)
-    }
-
-    fn get(&self, path: &str, ordinal: usize) -> &[EmittedOverload<'a>] {
-        #[cfg(test)]
-        tests::count_overload_probe();
-        self.0
-            .get(path)
-            .and_then(|ordinals| ordinals.get(&ordinal))
-            .map_or(&[], Vec::as_slice)
-    }
-}
-
-fn overload_analysis_decisions(
-    modules: &[ModuleSignatures],
-    facts: &crate::annotation::AnnotationFacts,
-) -> Vec<OverloadAnalysisGroup> {
-    use crate::analysis::RustScope;
-
-    let emitted_overloads = OverloadSignatures::new(modules);
-    let mut groups = Vec::new();
-    for group in facts.overload_emission_groups() {
-        let symbol_kind = match &group.kind {
-            crate::schema::FunctionKindIr::Function => crate::analysis::SymbolKind::Function,
-            crate::schema::FunctionKindIr::Closure => crate::analysis::SymbolKind::Closure,
-            crate::schema::FunctionKindIr::Method { .. } => crate::analysis::SymbolKind::Method,
-        };
-        let mut signatures = Vec::new();
-        for overload in &group.signatures {
-            let mut locations = Vec::new();
-            for &(module, emitted) in emitted_overloads.get(&group.path, overload.ordinal) {
-                for location in &emitted.locations {
-                    let scope = match location {
-                        crate::syntax::common::function_definition::MemberLocation::Module => {
-                            RustScope::Module
-                        }
-                        crate::syntax::common::function_definition::MemberLocation::Inherent {
-                            class,
-                            delegate,
-                        } => RustScope::Inherent {
-                            class: class.to_string(),
-                            delegate: delegate.as_ref().map(ToString::to_string),
-                        },
-                        crate::syntax::common::function_definition::MemberLocation::Trait(
-                            name,
-                        ) => RustScope::Trait {
-                            name: name.to_string(),
-                        },
-                        crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
-                            class,
-                            trait_ident,
-                        } => RustScope::TraitImplementation {
-                            class: class.to_string(),
-                            trait_name: trait_ident.to_string(),
-                        },
-                    };
-                    locations.push(OverloadAnalysisLocation {
-                        bound_symbol: emitted.bound_member.to_py(),
-                        rust_module: module.module.to_py(),
-                        scope,
-                        member: emitted.signature.ident.to_string(),
-                    });
-                }
-            }
-            locations.sort();
-            locations.dedup();
-            if locations.is_empty() {
-                continue;
-            }
-            let parameters = overload
-                .observations
-                .parameters
-                .iter()
-                .map(|parameter| OverloadAnalysisParameter {
-                    name: parameter.python_name.clone(),
-                    kind: match parameter.kind {
-                        crate::syntax::function::ParameterKind::PositionalOnly => "positional_only",
-                        crate::syntax::function::ParameterKind::PositionalOrKeyword => {
-                            "positional_or_keyword"
-                        }
-                        crate::syntax::function::ParameterKind::VarPositional => "var_positional",
-                        crate::syntax::function::ParameterKind::KeywordOnly => "keyword_only",
-                        crate::syntax::function::ParameterKind::VarKeyword => "var_keyword",
-                    },
-                    annotation: crate::annotation::AnnotationFacts::declared_spelling(
-                        &parameter.annotation,
-                    )
-                    .map(str::to_owned),
-                    has_default: parameter.has_default,
-                })
-                .collect();
-            signatures.push(OverloadAnalysisSignature {
-                ordinal: overload.ordinal,
-                parameters,
-                return_annotation: crate::annotation::AnnotationFacts::declared_spelling(
-                    &overload.observations.return_annotation,
-                )
-                .map(str::to_owned),
-                rust_locations: locations,
-            });
-        }
-        if signatures.is_empty() {
-            continue;
-        }
-        groups.push(OverloadAnalysisGroup {
-            symbol: group.path.clone(),
-            symbol_kind,
-            signatures,
-        });
-    }
-    groups.sort_by(|left, right| {
-        (&left.symbol, &left.symbol_kind).cmp(&(&right.symbol, &right.symbol_kind))
-    });
-    groups
-}
-
-pub(crate) fn discovery_counts(
-    diagnostics: &[GenerationDiagnostic],
-    subject: DiscoverySubject,
-) -> [usize; 5] {
-    let mut counts = [0; 5];
-    for diagnostic in diagnostics {
-        let DiagnosticCode::Discovery {
-            subject: diagnostic_subject,
-            outcome,
-        } = diagnostic.typed_code()
-        else {
-            continue;
-        };
-        if diagnostic_subject != subject {
-            continue;
-        }
-        match outcome {
-            DiscoveryOutcome::Attempted => counts[0] += 1,
-            DiscoveryOutcome::Emitted => counts[1] += 1,
-            DiscoveryOutcome::Skipped => counts[2] += 1,
-            DiscoveryOutcome::Failed => {
-                counts[2] += 1;
-                counts[3] += 1;
-            }
-            DiscoveryOutcome::Truncated => {
-                counts[2] += 1;
-                counts[4] += 1;
-            }
-            DiscoveryOutcome::Summary => {}
-        }
-    }
-    counts
-}
-
-pub(crate) fn discovery_summary_message(counts: [usize; 5]) -> String {
-    format!(
-        "attempted={};emitted={};skipped={};failed={};truncated={}",
-        counts[0], counts[1], counts[2], counts[3], counts[4]
-    )
-}
-
-fn report_for_tokens(
-    plan: &NormalizedPlan<'_>,
-    policy: &EmissionPolicy,
-    tokens: &proc_macro2::TokenStream,
-    mut generation_diagnostics: Vec<DomainDiagnostic>,
-    generation_stats: &GenerationStats,
-) -> Result<GenerationReport> {
-    let graph = plan.graph();
-    let cfg = plan.config();
-    let mut modules = Vec::<ModuleReport>::new();
-    let mut diagnostics = Vec::<DomainDiagnostic>::new();
-    for module in graph.modules() {
-        module.collect_report_entries(
-            cfg,
-            generation_stats,
-            true,
-            &mut modules,
-            &mut diagnostics,
-        )?;
-    }
-    if let Some(sha256) = graph.source().transport_sha256() {
-        for module in &mut modules {
-            if module.input_kind == "external_ir" {
-                module.source_hash = Some(sha256.to_owned());
-            }
-        }
-    }
-    diagnostics.append(&mut generation_diagnostics);
-    diagnostics.extend(graph.diagnostics().iter().cloned());
-    let diagnostics = diagnostics.into_iter().map(GenerationDiagnostic::from);
-    // Recursive submodule parsing stores facts on each owning module, while dependency facts
-    // are generation-global. Normalize only these additive facts by full origin so report order
-    // is independent of tree depth; preserve every pre-existing diagnostic's relative order.
-    let (mut discovery_facts, mut ordinary_diagnostics): (Vec<_>, Vec<_>) =
-        diagnostics.into_iter().partition(|diagnostic| {
-            matches!(diagnostic.typed_code(), DiagnosticCode::Discovery { .. })
-        });
-    discovery_facts.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| {
-                let order = |diagnostic: &GenerationDiagnostic| {
-                    u8::from(!matches!(
-                        diagnostic.typed_code(),
-                        DiagnosticCode::Discovery {
-                            outcome: DiscoveryOutcome::Attempted,
-                            ..
-                        }
-                    ))
-                };
-                order(left).cmp(&order(right))
-            })
-            .then_with(|| left.code.cmp(&right.code))
-    });
-    ordinary_diagnostics.append(&mut discovery_facts);
-    let mut diagnostics = ordinary_diagnostics;
-    let submodule_counts = discovery_counts(&diagnostics, DiscoverySubject::Submodule);
-    let dependency_counts = discovery_counts(&diagnostics, DiscoverySubject::Dependency);
-    if submodule_counts[0] > 0 {
-        diagnostics.push(GenerationDiagnostic::info(
-            DiagnosticCode::discovery(DiscoverySubject::Submodule, DiscoveryOutcome::Summary),
-            "generation",
-            discovery_summary_message(submodule_counts),
-        ));
-    }
-    if dependency_counts[0] > 0 {
-        diagnostics.push(GenerationDiagnostic::info(
-            DiagnosticCode::discovery(DiscoverySubject::Dependency, DiscoveryOutcome::Summary),
-            "generation",
-            discovery_summary_message(dependency_counts),
-        ));
-    }
-
-    // Streamed, not materialized: the hash and byte count are identical to those of
-    // `tokens.to_string()`, without allocating that (multi-megabyte) rendering.
-    let outputs = if policy.token_stream_metadata() {
-        vec![OutputMetadata::from_display("token_stream", None, tokens)]
-    } else {
-        Vec::new()
-    };
-    let mut report =
-        GenerationReport::new_with_python(modules, diagnostics, outputs, policy.python_metadata());
-    report.operation_id = Some(policy.operation_id().to_owned());
-    report.complete = graph.completeness().is_complete();
-    Ok(report)
-}
+#[cfg(test)]
+pub(crate) use generation::emit_plan;
+pub(crate) use generation::{emit, emit_selected_plan};
+pub(crate) use model::{
+    AsyncTaskAnalysisDecision, AsyncTaskAnalysisLocation, AsyncTaskAnalysisParameter,
+    EmissionDecisions, EmissionPolicy, EmittedBindings, EnumMappingDecision, OverloadAnalysisGroup,
+    OverloadAnalysisLocation, OverloadAnalysisParameter, OverloadAnalysisSignature, PlanEmission,
+    TokenStreamMetadata,
+};
+pub(crate) use report::{discovery_counts, discovery_summary_message};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EmissionPolicy, TokenStreamMetadata, generation};
 
-    use crate::{
-        Config,
-        normalized::NormalizedGraph,
-        planning::ImportPrefixes,
-        syntax::{Module, Path},
-    };
+    use super::report::OverloadSignatures;
+    use crate::Config;
+    use crate::normalized::{NormalizedGraph, NormalizedPlan};
+    use crate::planning::ImportPrefixes;
+    use crate::syntax::common::function_definition::{EmittedSignature, ModuleSignatures};
+    use crate::syntax::{Module, Path};
     use pyo3::types::{PyAnyMethods, PyModule};
     use rustc_hash::FxHashMap as HashMap;
-    use std::{
-        fs::{self, OpenOptions},
-        io::{self, Write},
-        path::{Path as FsPath, PathBuf},
-        process::{Child, Command, ExitStatus, Stdio},
-        thread,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    };
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Path as FsPath, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::rc::Rc;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const LIVE_EMISSION_CHILD_ENV: &str = "PYO3_BINDGEN_LIVE_EMISSION_NO_HOST_IMPORTS_CHILD";
     const LIVE_EMISSION_CHILD_ROLE: &str = "pyo3-bindgen-live-emission-no-host-imports-child-v1";
@@ -1026,22 +268,28 @@ mod tests {
         )
         .expect("live fixture parses");
         let mut hashes = HashMap::default();
-        hashes.insert(module.name.clone(), module.input_hash().unwrap());
+        hashes.insert(
+            module.name.clone(),
+            module
+                .input_hash()
+                .expect("live emission fixture must retain its input hash"),
+        );
         let graph = NormalizedGraph::from_live(
             vec![module],
             hashes,
             Vec::new(),
             vec!["test:live_emission".to_owned()],
         )
-        .unwrap();
+        .expect("live emission fixture graph must be valid");
         let prefixes = ImportPrefixes::new(
             graph
                 .required_import_paths(&config)
                 .into_iter()
                 .map(|path| (path, Path::from_py("emission_probe"))),
         )
-        .unwrap();
-        let plan = NormalizedPlan::build(&graph, &config, Some(prefixes)).unwrap();
+        .expect("live emission import prefixes must be valid");
+        let plan = NormalizedPlan::build(&graph, &config, Some(prefixes))
+            .expect("live emission fixture plan must build");
 
         pyo3::Python::attach(|py| {
             let tracker_module = PyModule::from_code(
@@ -1052,35 +300,50 @@ mod tests {
                 pyo3::ffi::c_str!("emission_import_tracker.py"),
                 pyo3::ffi::c_str!("emission_import_tracker"),
             )
-            .unwrap();
-            let builtins = py.import(pyo3::intern!(py, "builtins")).unwrap();
-            let tracker = tracker_module.getattr("tracker").unwrap();
-            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            .expect("live emission import tracker module must be created");
+            let builtins = py
+                .import(pyo3::intern!(py, "builtins"))
+                .expect("live emission fixture must import builtins");
+            let tracker = tracker_module
+                .getattr("tracker")
+                .expect("live emission tracker instance must be present");
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("live emission fixture must acquire the Python runtime permit");
             let _restore =
                 crate::runtime_sentinels::TestAttributeRestore::new(py, &builtins, "__import__")
-                    .unwrap();
-            builtins.setattr("__import__", &tracker).unwrap();
-            py.import(pyo3::intern!(py, "typing")).unwrap();
-            let positive_control_calls: Vec<String> =
-                tracker.getattr("calls").unwrap().extract().unwrap();
+                    .expect("live emission import observer must be restorable");
+            builtins
+                .setattr("__import__", &tracker)
+                .expect("live emission import observer must be installed");
+            py.import(pyo3::intern!(py, "typing"))
+                .expect("positive control must import typing");
+            let positive_control_calls: Vec<String> = tracker
+                .getattr("calls")
+                .expect("live emission tracker must expose observed calls")
+                .extract()
+                .expect("positive-control import calls must be strings");
             assert!(
                 !positive_control_calls.is_empty(),
                 "the import observer must see the deliberate positive-control import"
             );
             tracker
                 .getattr("calls")
-                .unwrap()
+                .expect("live emission tracker must expose its call list")
                 .call_method0(pyo3::intern!(py, "clear"))
-                .unwrap();
-            let result = emit_plan(
+                .expect("positive-control import observations must be cleared");
+            let result = generation::emit_plan(
                 &plan,
-                &EmissionPolicy::new(true).with_operation_id("op:test"),
+                &EmissionPolicy::new(TokenStreamMetadata::Included).with_operation_id("op:test"),
             );
             result.expect("pure emission succeeds");
             // Report the offending module names, not just a count: this invariant has held on
             // GIL builds while failing on free-threaded ones, and a bare count says nothing
             // about which import to chase.
-            let calls: Vec<String> = tracker.getattr("calls").unwrap().extract().unwrap();
+            let calls: Vec<String> = tracker
+                .getattr("calls")
+                .expect("live emission tracker must expose observed calls")
+                .extract()
+                .expect("emission import calls must be strings");
             assert!(
                 calls.is_empty(),
                 "emission must not import host modules, but imported {calls:?}"
@@ -1097,12 +360,10 @@ mod tests {
     }
 
     fn overload_signature(member: &str, ordinal: Option<usize>) -> EmittedSignature {
-        use crate::{
-            annotation::CallableKind,
-            syntax::common::function_definition::{MemberKind, Signature, SignatureResult},
-        };
+        use crate::annotation::CallableKind;
+        use crate::syntax::common::function_definition::{MemberKind, Signature, SignatureResult};
 
-        EmittedSignature::module(std::rc::Rc::new(Signature {
+        EmittedSignature::module(Rc::new(Signature {
             member: Path::from_py(member),
             kind: MemberKind::Callable(CallableKind::Function),
             ident: quote::format_ident!("value"),
@@ -1134,23 +395,21 @@ mod tests {
                 .flat_map(|index| [1, 2].map(|ordinal| (format!("pkg.f{index}"), ordinal)))
                 .collect();
             let mut comparisons = 0_u64;
-            let scanned: Vec<Vec<String>> = lookups
-                .iter()
-                .map(|(path, ordinal)| {
-                    let mut found = Vec::new();
-                    for module in &modules {
-                        for emitted in &module.signatures {
-                            comparisons += 1;
-                            if emitted.signature.member.to_py() == *path
-                                && emitted.signature.signature_ordinal == Some(*ordinal)
-                            {
-                                found.push(module.module.to_py());
-                            }
+            let mut scanned = Vec::with_capacity(lookups.len());
+            for (path, ordinal) in &lookups {
+                let mut found = Vec::new();
+                for module in &modules {
+                    for emitted in &module.signatures {
+                        comparisons += 1;
+                        if emitted.signature.member.to_py() == *path
+                            && emitted.signature.signature_ordinal == Some(*ordinal)
+                        {
+                            found.push(module.module.to_py());
                         }
                     }
-                    found
-                })
-                .collect();
+                }
+                scanned.push(found);
+            }
             OVERLOAD_PROBES.with(|probes| probes.set(0));
             let index = OverloadSignatures::new(&modules);
             let indexed: Vec<Vec<String>> = lookups

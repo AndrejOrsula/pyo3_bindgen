@@ -35,7 +35,12 @@ pub(crate) fn observe<T>(body: impl FnOnce() -> T) -> (T, Vec<CandidateObservati
     });
     let _reset = Reset;
     let result = body();
-    let observations = OBSERVATIONS.with(|observations| observations.borrow_mut().take().unwrap());
+    let observations = OBSERVATIONS.with(|observations| {
+        observations
+            .borrow_mut()
+            .take()
+            .expect("candidate observations remain active until the body returns")
+    });
     (result, observations)
 }
 

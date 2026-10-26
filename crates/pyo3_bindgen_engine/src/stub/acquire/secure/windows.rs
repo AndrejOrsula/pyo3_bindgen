@@ -1,43 +1,46 @@
-use std::{
-    ffi::OsStr,
-    fs::File,
-    io,
-    os::windows::{
-        ffi::OsStrExt,
-        fs::MetadataExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
-    path::{Component, Path, Prefix},
-    ptr,
-};
+//! Windows handle-relative, no-reparse filesystem primitives for static-stub acquisition.
+//!
+//! Safe `std::fs` APIs cannot open each child relative to a retained directory handle while
+//! atomically refusing reparse points. A path check followed by an ordinary open permits a
+//! concurrent rename or reparse-point swap. `NtCreateFile` accepts a live parent handle in
+//! `OBJECT_ATTRIBUTES::RootDirectory` and applies `OBJ_DONT_REPARSE` at the open boundary;
+//! the resulting handle is then checked for a disk file and rejected if it is itself a
+//! reparse point. The safe parent retains ownership and policy.
 
-use windows_sys::{
-    Wdk::{
-        Foundation::OBJECT_ATTRIBUTES,
-        Storage::FileSystem::{
-            FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-        },
-    },
-    Win32::{
-        Foundation::{
-            OBJ_DONT_REPARSE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-            STATUS_REPARSE_POINT_ENCOUNTERED,
-        },
-        Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_EXISTING,
-        },
-        System::IO::IO_STATUS_BLOCK,
-    },
+use std::ffi::OsStr;
+use std::fs::File;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Component, Path, Prefix};
+use std::{io, ptr};
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
+use windows_sys::Win32::Foundation::{
+    OBJ_DONT_REPARSE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_REPARSE_POINT_ENCOUNTERED,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_READ_DATA: u32 = 0x0001;
 const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
 const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+
+#[derive(Clone, Copy)]
+enum ChildKind {
+    Directory,
+    RegularFile,
+}
 
 pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> io::Result<File> {
     let absolute = if path.is_absolute() {
@@ -58,14 +61,15 @@ pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> io::Resu
     }
     let mut directory = open_prefix_directory(&prefix)?;
 
-    for component in components.into_iter().skip(1) {
+    let path_components_after_prefix = components.into_iter().skip(1);
+    for component in path_components_after_prefix {
         match component {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
-                directory = open_child(&directory, name, true)?;
+                directory = open_child(&directory, name, ChildKind::Directory)?;
             }
             Component::ParentDir => {
-                directory = open_child(&directory, OsStr::new(".."), true)?;
+                directory = open_child(&directory, OsStr::new(".."), ChildKind::Directory)?;
             }
             Component::Prefix(_) => return Err(invalid_path()),
         }
@@ -123,9 +127,9 @@ pub(in crate::stub::acquire) fn open_regular_at(
     let (last, parents) = components.split_last().ok_or_else(invalid_path)?;
     let mut current = directory.try_clone()?;
     for parent in parents {
-        current = open_child(&current, parent, true)?;
+        current = open_child(&current, parent, ChildKind::Directory)?;
     }
-    open_child(&current, last, false)
+    open_child(&current, last, ChildKind::RegularFile)
 }
 
 fn strict_components(relative: &Path) -> io::Result<Vec<&OsStr>> {
@@ -138,7 +142,7 @@ fn strict_components(relative: &Path) -> io::Result<Vec<&OsStr>> {
         .collect()
 }
 
-fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Result<File> {
+fn open_child(directory: &File, name: &OsStr, kind: ChildKind) -> io::Result<File> {
     let name = name.encode_wide().collect::<Vec<_>>();
     let byte_len = name
         .len()
@@ -165,16 +169,14 @@ fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Resul
     };
     let mut status = IO_STATUS_BLOCK::default();
     let mut handle = ptr::null_mut();
-    let options = if want_directory {
-        FILE_DIRECTORY_FILE
-    } else {
-        FILE_NON_DIRECTORY_FILE
+    let options = match kind {
+        ChildKind::Directory => FILE_DIRECTORY_FILE,
+        ChildKind::RegularFile => FILE_NON_DIRECTORY_FILE,
     } | FILE_OPEN_REPARSE_POINT
         | FILE_SYNCHRONOUS_IO_NONALERT;
-    let access = if want_directory {
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-    } else {
-        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    let access = match kind {
+        ChildKind::Directory => FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ChildKind::RegularFile => FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
     };
 
     // SAFETY: both structures and the name buffer remain alive for the call; the root
@@ -207,10 +209,9 @@ fn open_child(directory: &File, name: &OsStr, want_directory: bool) -> io::Resul
             STATUS_REPARSE_POINT_ENCOUNTERED,
         ));
     }
-    if want_directory {
-        ensure_directory(&file)?;
-    } else {
-        ensure_regular_file(&file)?;
+    match kind {
+        ChildKind::Directory => ensure_directory(&file)?,
+        ChildKind::RegularFile => ensure_regular_file(&file)?,
     }
     Ok(file)
 }
@@ -231,6 +232,7 @@ fn ensure_regular_file(file: &File) -> io::Result<()> {
     }
 }
 
+#[must_use]
 fn file_type_is_disk(file: &File) -> bool {
     // SAFETY: `file` owns a live handle for the duration of the query.
     (unsafe { windows_sys::Win32::Storage::FileSystem::GetFileType(file.as_raw_handle().cast()) })
@@ -253,6 +255,7 @@ fn invalid_path() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }
 
+#[must_use]
 pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &io::Error) -> bool {
     error.raw_os_error() == Some(STATUS_REPARSE_POINT_ENCOUNTERED)
 }
@@ -260,8 +263,10 @@ pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Read;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{fs, io::Read, path::PathBuf};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 

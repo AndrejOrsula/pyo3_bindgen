@@ -1,6 +1,6 @@
 use crate::syntax::{Ident, Path};
 
-/// Array of forbidden type names
+/// Array of forbidden type names.
 pub const FORBIDDEN_TYPE_NAMES: [&str; 7] = [
     "_collections._tuplegetter",
     "AsyncState",
@@ -11,7 +11,7 @@ pub const FORBIDDEN_TYPE_NAMES: [&str; 7] = [
     "py",
 ];
 
-/// Default array of blocklisted attribute names
+/// Default array of blocklisted attribute names.
 const DEFAULT_BLOCKLIST_ATTRIBUTE_NAMES: [&str; 4] = ["builtins", "testing", "tests", "test"];
 
 /// Configuration for `Codegen` engine.
@@ -188,12 +188,7 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(crate) fn is_attr_allowed(
-        &self,
-        attr_name: &Ident,
-        attr_module: &Path,
-        _attr_type: &pyo3::Bound<'_, pyo3::types::PyType>,
-    ) -> bool {
+    pub(crate) fn is_attr_allowed(&self, attr_name: &Ident, attr_module: &Path) -> bool {
         self.is_name_allowed(attr_name) && self.is_module_allowed(attr_module)
     }
 

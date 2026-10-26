@@ -2,11 +2,9 @@
 //! ambiguous canonical paths, and deduplicated-model participation.
 
 use super::{CapturedHierarchy, Class};
-use crate::{
-    Result,
-    annotation::{AnnotationFacts, ClassAnnotationIssue},
-    syntax::{Function, FunctionType, ImportMode, MethodType, Path, Property},
-};
+use crate::Result;
+use crate::annotation::{AnnotationFacts, ClassAnnotationIssue};
+use crate::syntax::{Function, FunctionType, ImportModeView, MethodType, Path, Property};
 use pyo3::prelude::*;
 
 impl Class {
@@ -274,7 +272,10 @@ impl Class {
             }
         }
 
-        Ok((base_classes, member_owners))
+        Ok(CapturedHierarchy {
+            base_classes,
+            member_owners,
+        })
     }
 
     /// Keep only generated classes in the captured base hierarchy.
@@ -285,6 +286,7 @@ impl Class {
     /// Remove globally ambiguous canonical paths from generation-only hierarchy facts.
     /// Keep `direct_base_classes` intact so the source fingerprint still records the
     /// exact live input; the effective list is what live generation emits.
+    #[must_use]
     pub(crate) fn sanitize_ambiguous_live_paths(
         &mut self,
         ambiguous: &rustc_hash::FxHashSet<Path>,
@@ -340,6 +342,7 @@ impl Class {
     /// subclass -- exactly as the flat model does -- or it would be silently uncallable
     /// (e.g. a subclass with no own `__init__` would lose its constructor). Restricting
     /// the drop to trait-carried members is what keeps the partition lossless.
+    #[must_use]
     fn inherited_member_names(&self) -> rustc_hash::FxHashSet<String> {
         let ancestors: rustc_hash::FxHashSet<Path> = self.base_classes.iter().cloned().collect();
         let mut trait_carried: rustc_hash::FxHashSet<&str> = self
@@ -370,6 +373,7 @@ impl Class {
 
     /// Direct + transitive in-scope bases, used to union a class with its ancestors into
     /// one inheritance component.
+    #[must_use]
     pub(crate) fn base_class_paths(&self) -> &[Path] {
         &self.base_classes
     }
@@ -395,7 +399,8 @@ impl Class {
     }
 
     /// Whether this candidate emits the deduplicated model for this class.
-    pub(crate) fn uses_dedup_model(&self, import_mode: &ImportMode) -> bool {
+    #[must_use]
+    pub(crate) fn uses_dedup_model(&self, import_mode: &ImportModeView<'_>) -> bool {
         import_mode.uses_dedup_model()
             && (!import_mode.is_live_deduplicated() || self.is_dedup_participant)
     }

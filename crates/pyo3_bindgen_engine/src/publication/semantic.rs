@@ -1,10 +1,13 @@
 //! Semantic-manifest delivery without extending legacy exhaustive outcome types.
 
-use super::{
-    ArtifactDurability, ArtifactPaths, ArtifactStatus, ArtifactWriteFailure, DeliveryDurability,
-    OperationCode, OperationFailure, Path, PathBuf, PublicationPlan, PublicationPolicy,
-    PublicationSession, TextArtifact, write_semantic_artifact,
+use super::identity::ArtifactPaths;
+use super::implementation;
+use super::implementation::{
+    DeliveryDurability, OperationCode, OperationFailure, PublicationPlan, PublicationPolicy,
+    PublicationSession,
 };
+use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
+use std::path::{Path, PathBuf};
 
 /// Extensible failure categories for coordinated semantic delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +154,7 @@ pub enum SemanticDeliveryState {
 
 /// One semantic attempt, including any visible receipt on a durability failure.
 #[derive(Debug)]
+#[must_use = "semantic publication attempts carry delivery state and failures"]
 pub struct SemanticPublicationAttempt {
     delivery: SemanticDeliveryState,
     failure: Option<SemanticOperationFailure>,
@@ -250,7 +254,7 @@ impl PublicationSession {
         let attempt = semantic_attempt(
             path.resolved(),
             artifact,
-            write_semantic_artifact(artifact, path.resolved()),
+            implementation::write_semantic_artifact(artifact, path.resolved()),
         );
         if let SemanticDeliveryState::Published(receipt) = &attempt.delivery {
             tracing::info!(
@@ -376,7 +380,7 @@ mod tests {
         };
         assert_eq!(path, target);
         assert_eq!(staged_path, staged);
-        let failure = failure.unwrap();
+        let failure = failure.expect("uncertain replacement must retain a failure");
         assert_eq!(
             failure.code().as_str(),
             "semantic_manifest_publication_uncertain"

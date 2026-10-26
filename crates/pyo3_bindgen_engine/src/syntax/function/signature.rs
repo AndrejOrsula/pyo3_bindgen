@@ -1,17 +1,14 @@
 //! Live signature inspection and callable projection: `inspect.signature`, partial and
 //! bound-method sources, annotation scopes, and async-handle detection.
 
-use super::{Function, FunctionType, MethodType, Parameter, ParameterKind};
-use crate::{
-    planning::Type,
-    syntax::{AttributeVariant, Ident, Path},
+use super::{
+    CallableObjectProjection, Function, FunctionType, MethodType, Parameter, ParameterKind,
 };
-use pyo3::{
-    PyTypeInfo,
-    exceptions::PyAttributeError,
-    prelude::*,
-    types::{PyDict, PyFunction, PyModule, PyTuple, PyType},
-};
+use crate::planning::Type;
+use crate::syntax::{AttributeVariant, Ident, Path};
+use pyo3::exceptions::PyAttributeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyFunction, PyModule, PyTuple, PyType};
 
 impl Function {
     /// Inspect a callable with Python 3.14+ deferred annotations in public STRING format.
@@ -22,7 +19,7 @@ impl Function {
     /// annotation metadata while producing those strings, so STRING is not a no-evaluation
     /// guarantee.
     pub(crate) fn inspect_signature<'py>(
-        _inspect: &Bound<'py, pyo3::types::PyModule>,
+        _inspect: &Bound<'py, PyModule>,
         callable: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = callable.py();
@@ -52,14 +49,16 @@ impl Function {
     /// This deliberately runs before `inspect.signature`: many portable C descriptors
     /// (`dict.update`, `str.maketrans`, ...) have no inspectable signature, but their
     /// descriptor kind remains authoritative.
+    #[must_use]
     pub(super) fn infer_live_method_type(
         py: Python<'_>,
-        _inspect: &Bound<'_, pyo3::types::PyModule>,
+        _inspect: &Bound<'_, PyModule>,
+        owner: &Bound<'_, PyType>,
         function: &Bound<'_, PyAny>,
         name: &Path,
-        typ: &mut FunctionType,
+        function_type: &mut FunctionType,
     ) -> bool {
-        let class_path = match &*typ {
+        let class_path = match &*function_type {
             FunctionType::Method {
                 class_path,
                 typ: MethodType::Unknown,
@@ -67,48 +66,37 @@ impl Function {
             _ => return false,
         };
 
-        // Resolve the owning class, then inspect its raw descriptor without invoking
-        // `__get__`. Importing only the path root gives the module, not the class, and
-        // loses static/class method evidence.
-        let owner_and_raw = class_path
-            .parent()
-            .and_then(|module_path| py.import(module_path.to_py().as_str()).ok())
-            .and_then(|module| module.getattr(class_path.name().as_py()).ok())
-            .and_then(|class| {
-                crate::runtime_sentinels::inspect_getattr_static(py)
-                    .ok()?
-                    .call1((&class, name.name().as_py()))
-                    .ok()
-                    .map(|raw| (class, raw))
-            });
+        // The class acquisition path already holds the exact Python class object. Inspect
+        // its raw descriptor without resolving any class-path prefix as a module; this
+        // works for nested classes, inherited descriptors, and C-level descriptors.
+        let Some(raw) = crate::runtime_sentinels::inspect_getattr_static(py)
+            .ok()
+            .and_then(|getattr_static| getattr_static.call1((owner, name.name().as_py())).ok())
+        else {
+            return false;
+        };
 
-        let mut inferred_instance_method = false;
-        if let Some((owner, raw)) = owner_and_raw {
-            // Infer from actual class-access binding rather than mutable
-            // `builtins.classmethod`/`staticmethod` spellings or subclass checks.
-            // Ordinary instance descriptors are returned unchanged. Class-bound
-            // descriptors expose the exact owner as `__self__`; remaining changed
-            // values are static results.
-            let method_type = if raw.is(function) {
-                MethodType::InstanceMethod
-            } else if function
-                .getattr(pyo3::intern!(py, "__self__"))
-                .is_ok_and(|bound_self| bound_self.is(&owner))
-            {
-                MethodType::ClassMethod
-            } else {
-                MethodType::StaticMethod
-            };
-            inferred_instance_method = method_type == MethodType::InstanceMethod;
-            *typ = FunctionType::Method {
-                class_path,
-                typ: method_type,
-            };
-        }
-
+        // Infer from actual class-access binding rather than mutable descriptor spellings
+        // or subclass checks. Ordinary instance descriptors are returned unchanged.
+        let method_type = if raw.is(function) {
+            MethodType::InstanceMethod
+        } else if function
+            .getattr(pyo3::intern!(py, "__self__"))
+            .is_ok_and(|bound_self| bound_self.is(owner.as_any()))
+        {
+            MethodType::ClassMethod
+        } else {
+            MethodType::StaticMethod
+        };
+        let inferred_instance_method = method_type == MethodType::InstanceMethod;
+        *function_type = FunctionType::Method {
+            class_path,
+            typ: method_type,
+        };
         inferred_instance_method
     }
 
+    #[must_use]
     pub(super) fn variadic_fallback_parameters() -> Vec<Parameter> {
         vec![
             Parameter {
@@ -129,6 +117,7 @@ impl Function {
         ]
     }
 
+    #[must_use]
     pub(crate) fn exact_bound_method_function<'py>(
         callable: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyFunction>> {
@@ -159,6 +148,7 @@ impl Function {
     /// objects. Only an exact Python function, or the exact Python function owned by
     /// a genuine bound method, may authorize a globals dictionary for postponed
     /// annotation resolution.
+    #[must_use]
     pub(crate) fn callable_globals<'py>(
         function: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyDict>> {
@@ -179,6 +169,7 @@ impl Function {
     /// Python 3.14 exposes the descriptor as `__partialmethod__`; older supported
     /// versions use the private `_partialmethod` spelling. Both objects expose the
     /// annotation and async source through their `func` attribute.
+    #[must_use]
     pub(super) fn partialmethod_source<'py>(
         callable: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyAny>> {
@@ -200,6 +191,7 @@ impl Function {
     /// function but not a partial of a bound coroutine classmethod; following `.func`
     /// supplies the portable classification without treating arbitrary callable objects
     /// with a user-defined `func` attribute as transparent wrappers.
+    #[must_use]
     pub(super) fn functools_partial_source<'py>(
         callable: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyAny>> {
@@ -210,7 +202,10 @@ impl Function {
             .flatten()
     }
 
+    #[must_use]
     fn is_exact_python_function(callable: &Bound<'_, PyAny>) -> bool {
+        use pyo3::PyTypeInfo;
+
         callable
             .get_type()
             .as_any()
@@ -258,6 +253,7 @@ impl Function {
     /// A custom `__getattribute__` or `__getattr__` can return a different
     /// `__wrapped__`/`__signature__` object on each access, producing a signature
     /// and globals source from different callables.
+    #[must_use]
     fn has_default_instance_attribute_lookup(callable: &Bound<'_, PyAny>) -> bool {
         let py = callable.py();
         let owner = callable.get_type();
@@ -277,6 +273,7 @@ impl Function {
 
     /// Callable-object target whose signature provenance is stable enough to
     /// authorize postponed-annotation globals.
+    #[must_use]
     fn trusted_signature_call_target<'py>(
         callable: &Bound<'py, PyAny>,
     ) -> Option<Bound<'py, PyAny>> {
@@ -335,16 +332,17 @@ impl Function {
     /// different module from the wrapped function. `inspect.signature` reports the
     /// wrapped signature, so postponed annotations must use that same function's
     /// globals rather than the outer wrapper's globals.
+    #[must_use]
     pub(crate) fn signature_annotation_chain<'py>(
         _inspect: &Bound<'py, PyModule>,
         function: &Bound<'py, PyAny>,
-        project_callable_object: bool,
+        callable_object_projection: CallableObjectProjection,
     ) -> Option<Vec<Bound<'py, PyAny>>> {
         const MAX_WRAPPER_DEPTH: usize = 256;
         let py = function.py();
         let mut current = Self::exact_bound_method_function(function)
             .map_or_else(|| function.clone(), Bound::into_any);
-        let mut may_project_call = project_callable_object;
+        let mut may_project_call = callable_object_projection == CallableObjectProjection::Enabled;
         let mut seen = std::collections::HashSet::new();
         let mut chain = Vec::new();
         for _ in 0..MAX_WRAPPER_DEPTH {
@@ -431,12 +429,14 @@ impl Function {
     }
 
     /// Globals used by the terminal callable whose signature `inspect.signature` exposes.
+    #[must_use]
     pub(crate) fn signature_annotation_globals<'py>(
         signature_chain: &[Bound<'py, PyAny>],
     ) -> Option<Bound<'py, PyDict>> {
         signature_chain.last().and_then(Self::callable_globals)
     }
 
+    #[must_use]
     pub(crate) fn signature_annotation_scope(signature_chain: &[Bound<'_, PyAny>]) -> Option<Path> {
         let globals = Self::signature_annotation_globals(signature_chain)?;
         let module_name = globals
@@ -449,6 +449,7 @@ impl Function {
 
     /// Class whose trusted terminal callable declares the annotation namespace.
     /// Module callables and local functions do not produce a class owner.
+    #[must_use]
     pub(crate) fn signature_annotation_owner(signature_chain: &[Bound<'_, PyAny>]) -> Option<Path> {
         let callable = signature_chain.last()?;
         let qualname = callable
@@ -484,7 +485,11 @@ impl Function {
         inspect: &Bound<'_, PyModule>,
         function: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        Self::callable_graph_returns_async_handle(inspect, function, false)
+        Self::callable_graph_returns_async_handle(
+            inspect,
+            function,
+            CallableObjectProjection::Disabled,
+        )
     }
 
     pub(crate) fn signature_is_coroutine(
@@ -511,13 +516,17 @@ impl Function {
         inspect: &Bound<'_, PyModule>,
         accessor: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        Self::callable_graph_returns_async_handle(inspect, accessor, true)
+        Self::callable_graph_returns_async_handle(
+            inspect,
+            accessor,
+            CallableObjectProjection::Enabled,
+        )
     }
 
     fn callable_graph_returns_async_handle(
         _inspect: &Bound<'_, PyModule>,
         function: &Bound<'_, PyAny>,
-        project_callable_object: bool,
+        callable_object_projection: CallableObjectProjection,
     ) -> PyResult<bool> {
         const MAX_WRAPPER_DEPTH: usize = 256;
         let py = function.py();
@@ -537,7 +546,10 @@ impl Function {
         // Dynamic wrapper properties may otherwise free a node and let CPython
         // recycle its address for a distinct later node.
         let mut retained = Vec::new();
-        let mut pending = vec![(current, project_callable_object)];
+        let mut pending = vec![(
+            current,
+            callable_object_projection == CallableObjectProjection::Enabled,
+        )];
         for _ in 0..MAX_WRAPPER_DEPTH {
             let Some((current, may_project_call)) = pending.pop() else {
                 return Ok(false);

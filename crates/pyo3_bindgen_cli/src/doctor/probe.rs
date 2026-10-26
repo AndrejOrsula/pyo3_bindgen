@@ -1,17 +1,16 @@
 //! Private, bounded same-executable protocol for explicitly requested trusted Python work.
 
-use super::{Diagnostic, DoctorArgs, EncodedString, Inspection};
+use super::dispatch::DoctorArgs;
+use super::document::{Diagnostic, EncodedString, Inspection};
 use crate::ExitClass;
-use pyo3_bindgen::pyo3::{prelude::*, types::PyString};
+use pyo3_bindgen::pyo3::prelude::*;
+use pyo3_bindgen::pyo3::types::PyString;
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, Read, Write},
-    mem,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    thread,
-    time::{Duration, Instant},
-};
+use std::io::{self, Read, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use std::{mem, thread};
 
 const MAX_CAPTURE: usize = 1024 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
@@ -513,12 +512,10 @@ pub(super) fn inspect(args: &DoctorArgs, diagnostics: &mut Vec<Diagnostic>) -> I
 mod tests {
     use super::{Capture, FRAME, MAX_CAPTURE, READ_CHUNK, decode};
     use serde_json::{Value, json};
-    use std::{
-        io::{self, Read},
-        sync::mpsc::{Receiver, SyncSender, sync_channel},
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::io::{self, Read};
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     /// A pipe stand-in whose reads block until the test sends the next result.
     struct Scripted(Receiver<io::Result<Vec<u8>>>);
@@ -541,7 +538,8 @@ mod tests {
         let (sender, receiver) = sync_channel(0);
         (
             sender,
-            Capture::spawn("stdout", Scripted(receiver)).unwrap(),
+            Capture::spawn("stdout", Scripted(receiver))
+                .expect("scripted stdout capture reader should start"),
         )
     }
 
@@ -553,7 +551,9 @@ mod tests {
     fn captures_keep_the_exact_limit_and_close_the_stream_at_the_sentinel() {
         let (sender, capture) = scripted();
         for _ in 0..MAX_CAPTURE / READ_CHUNK {
-            sender.send(Ok(vec![b'x'; READ_CHUNK])).unwrap();
+            sender
+                .send(Ok(vec![b'x'; READ_CHUNK]))
+                .expect("scripted capture receiver remains connected");
         }
         drop(sender);
         let (bytes, failure) = capture.collect(soon());
@@ -570,7 +570,10 @@ mod tests {
         assert_eq!(capture.lock().bytes.len(), MAX_CAPTURE + 1);
         let (bytes, failure) = capture.collect(soon());
         assert!(bytes.is_none());
-        assert_eq!(failure.unwrap().code, "probe_output_limit");
+        assert_eq!(
+            failure.expect("capture reports its output limit").code,
+            "probe_output_limit"
+        );
     }
 
     #[test]
@@ -582,11 +585,13 @@ mod tests {
             Ok(b"b".to_vec()),
             Err(io::Error::other("broken stream")),
         ] {
-            sender.send(result).unwrap();
+            sender
+                .send(result)
+                .expect("scripted capture receiver remains connected");
         }
         let (bytes, failure) = capture.collect(soon());
         assert_eq!(bytes.as_deref(), Some(&b"ab"[..]));
-        let failure = failure.unwrap();
+        let failure = failure.expect("capture reports the scripted I/O failure");
         assert_eq!(failure.code, "probe_io_failed");
         assert!(
             failure.message.contains("broken stream"),
@@ -598,7 +603,9 @@ mod tests {
     #[test]
     fn streams_left_open_report_partial_bytes_once_the_drain_deadline_passes() {
         let (sender, capture) = scripted();
-        sender.send(Ok(b"partial".to_vec())).unwrap();
+        sender
+            .send(Ok(b"partial".to_vec()))
+            .expect("scripted capture receiver remains connected");
         while capture.lock().bytes.is_empty() {
             thread::yield_now();
         }
@@ -606,7 +613,7 @@ mod tests {
         let (bytes, failure) = capture.collect(started + Duration::from_millis(50));
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert_eq!(bytes.as_deref(), Some(&b"partial"[..]));
-        let failure = failure.unwrap();
+        let failure = failure.expect("open descendant keeps the capture incomplete");
         assert_eq!(failure.code, "probe_io_failed");
         assert!(
             failure.message.contains("descendant"),
@@ -619,7 +626,7 @@ mod tests {
     fn frame(response: &Value) -> Vec<u8> {
         let mut bytes = b"captured output".to_vec();
         bytes.extend(FRAME);
-        bytes.extend(serde_json::to_vec(response).unwrap());
+        bytes.extend(serde_json::to_vec(response).expect("scripted probe response serializes"));
         bytes.push(b'\n');
         bytes
     }
@@ -631,7 +638,8 @@ mod tests {
             "modules": [{"name": "sys", "status": "ok", "error": null}], "output_error": null,
         });
         let modules = ["sys".to_owned()];
-        let (decoded, position) = decode(&frame(&response), &modules).unwrap();
+        let (decoded, position) =
+            decode(&frame(&response), &modules).expect("scripted probe response decodes");
         assert_eq!(position, b"captured output".len());
         assert_eq!(decoded.runtime_error.as_deref(), Some("metadata failed"));
         for (pointer, value) in [
@@ -642,7 +650,9 @@ mod tests {
             ("/modules", json!([])),
         ] {
             let mut invalid = response.clone();
-            *invalid.pointer_mut(pointer).unwrap() = value;
+            *invalid
+                .pointer_mut(pointer)
+                .expect("invalid response fixture contains the targeted field") = value;
             assert_eq!(
                 decode(&frame(&invalid), &modules).unwrap_err().code,
                 "probe_protocol_failed"

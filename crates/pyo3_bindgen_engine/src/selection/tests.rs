@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 use EdgeKind::{Alias, Ancestor, InheritedMember, Owner, ScopeMember, TypeReference};
 use Extent::{Structure, Surface};

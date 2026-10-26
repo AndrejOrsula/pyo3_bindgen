@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::{Python, types::PyAnyMethods};
-use pyo3_bindgen_engine::{
-    Codegen, Config, GenerationOptions, SchemaIr,
-    analysis::{AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason},
+use pyo3::Python;
+use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::analysis::{
+    AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason,
 };
+use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, SchemaIr};
 use std::fmt::Write as _;
 
 fn codegen() -> Codegen {
@@ -503,10 +504,11 @@ fn aliases_and_inherited_forwarders_do_not_inflate_policy_counts() {
 #[test]
 fn live_policy_uses_only_the_selected_candidate_and_preserves_overrides() {
     for count in [1, 40] {
-        let methods = (0..count).fold(String::new(), |mut methods, index| {
-            writeln!(methods, "    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1").unwrap();
-            methods
-        });
+        let mut methods = String::new();
+        for index in 0..count {
+            writeln!(methods, "    def method_{index}(self, value, text: str) -> int:\n        \"\"\"Substantial inherited method for exact adaptive selection.\"\"\"\n        return 1")
+                .expect("writing generated Python methods to a String cannot fail");
+        }
         let source = format!(
             "class Base:\n{methods}\nclass Child(Base): pass\nclass Override(Base):\n    def method_0(self, value: int, text: str) -> int: return value\n"
         );

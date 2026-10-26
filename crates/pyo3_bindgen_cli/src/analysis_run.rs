@@ -1,24 +1,25 @@
 //! Opt-in command policy over the existing ordinary and paired facade sessions.
 
+use crate::args::AnalysisArgs;
+use crate::input::{self, ExternalIrSnapshot, IrInputSession};
+use crate::reports;
 use crate::{
     Args, CliOperationCode, CliOperationFailure, CliOutcome, OperationCode, OperationFailure,
-    args::AnalysisArgs,
-    input::{self, ExternalIrSnapshot, IrInputSession},
-    reports::{
-        apply_warning_policy, attach_external_ir_provenance, attach_external_ir_warning_summary,
-    },
+};
+use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
+use pyo3_bindgen::publication::{
+    AnalysisOperationCode, AnalysisSession, IrTarget, Request, SemanticOperationCode,
+    SemanticSession, Session,
+};
+use pyo3_bindgen::selection::{
+    ProducerAssessment, SelectionOptions, SelectionOutput, SelectionOutputOptions,
 };
 use pyo3_bindgen::{
-    ArtifactStatus, Codegen, GeneratedArtifact, GenerationReport, IrArtifactOpenError,
-    OutputMetadata,
-    analysis::{AnalysisOutput, AnalysisOutputOptions},
-    publication::{
-        AnalysisOperationCode, AnalysisSession, IrTarget, Request, SemanticOperationCode,
-        SemanticSession, Session,
-    },
-    selection::{SelectionOutput, SelectionOutputOptions},
+    ArtifactStatus, Codegen, DiagnosticSeverity, ExternalIrSourceContext, GeneratedArtifact,
+    GenerationOptions, GenerationReport, IrArtifactOpenError, OutputMetadata,
 };
-use std::{fs::File, path::PathBuf};
+use std::fs::File;
+use std::path::PathBuf;
 
 enum Publication {
     Ordinary(Session),
@@ -123,9 +124,11 @@ impl Publication {
         diagnostic: &'static str,
         path: Option<String>,
     ) -> CliOutcome {
-        if !report.diagnostics.iter().any(|item| {
-            item.code == diagnostic && item.severity == pyo3_bindgen::DiagnosticSeverity::Error
-        }) {
+        if !report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == diagnostic && item.severity == DiagnosticSeverity::Error)
+        {
             report.push_error(diagnostic, path, primary.message().to_owned());
         }
         self.finish_failure(primary, report)
@@ -274,9 +277,7 @@ struct InputContext {
 }
 
 impl InputContext {
-    fn producer_assessment(&self) -> Result<pyo3_bindgen::selection::ProducerAssessment, String> {
-        use pyo3_bindgen::selection::ProducerAssessment;
-
+    fn producer_assessment(&self) -> Result<ProducerAssessment, String> {
         let capture = self.capture_metadata.producer_assessment()?;
         let stub = self.stub_metadata.producer_assessment()?;
         match (capture.status(), stub.status()) {
@@ -307,8 +308,13 @@ impl InputContext {
 
 fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>) {
     if let Some(input) = input {
-        attach_external_ir_provenance(report, input.bytes, &input.sha256, input.byte_limit);
-        attach_external_ir_warning_summary(report, &input.warnings);
+        reports::attach_external_ir_provenance(
+            report,
+            input.bytes,
+            &input.sha256,
+            input.byte_limit,
+        );
+        reports::attach_external_ir_warning_summary(report, &input.warnings);
         input.capture_metadata.attach(report);
         input.stub_metadata.attach(report);
     }
@@ -342,8 +348,8 @@ pub(crate) fn run(
     strict: bool,
     write_if_changed: bool,
     analysis: AnalysisArgs,
-    options: pyo3_bindgen::GenerationOptions,
-    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
 ) -> CliOutcome {
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
@@ -411,8 +417,8 @@ fn run_inner(
     strict: bool,
     write_if_changed: bool,
     analysis: AnalysisArgs,
-    options: pyo3_bindgen::GenerationOptions,
-    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
 ) -> CliOutcome {
     let output = match args.output_target() {
         Ok(output) => output,
@@ -503,7 +509,7 @@ fn run_inner(
             &snapshot.raw_bytes,
             snapshot.accepted_envelope,
         );
-        let context = pyo3_bindgen::ExternalIrSourceContext::bounded(
+        let context = ExternalIrSourceContext::bounded(
             snapshot.sha256.clone(),
             snapshot.raw_bytes.len(),
             snapshot.byte_limit,
@@ -678,7 +684,7 @@ fn run_inner(
     report.outputs.clear();
     add_input_context(&mut report, input.as_ref());
     let mut warning_failed = false;
-    apply_warning_policy(&args, &mut report, &mut warning_failed);
+    reports::apply_warning_policy(&args, &mut report, &mut warning_failed);
     if warning_failed {
         let message = report
             .diagnostics

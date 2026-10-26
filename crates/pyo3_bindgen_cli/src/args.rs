@@ -1,4 +1,6 @@
 use clap::Parser;
+use pyo3_bindgen::GenerationOptions;
+use pyo3_bindgen::selection::{ReferencedTypes, SelectionOptions};
 
 pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
 
@@ -29,6 +31,7 @@ pub struct CliArgs {
     #[arg(long)]
     /// Map explicitly declared Python None to checked Rust unit
     explicit_none: bool,
+    #[cfg(feature = "numpy")]
     #[arg(long)]
     /// Lower supported `NumPy` dtype and fixed-rank annotations when the numpy feature is enabled
     typed_numpy: bool,
@@ -66,27 +69,26 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Args,
-        usize,
-        bool,
-        bool,
-        AnalysisArgs,
-        pyo3_bindgen::GenerationOptions,
-        Option<pyo3_bindgen::selection::SelectionOptions>,
-    ) {
-        (
-            self.args,
-            self.max_ir_bytes,
-            self.strict_completeness,
-            self.write_if_changed,
-            self.analysis,
-            pyo3_bindgen::GenerationOptions::new()
+    pub(crate) fn into_parts(self) -> CliParts {
+        CliParts {
+            args: self.args,
+            max_ir_bytes: self.max_ir_bytes,
+            strict_completeness: self.strict_completeness,
+            write_if_changed: self.write_if_changed,
+            analysis: self.analysis,
+            generation_options: GenerationOptions::new()
                 .with_call_builders(self.call_builders)
                 .with_explicit_none(self.explicit_none)
-                .with_typed_numpy(self.typed_numpy)
+                .with_typed_numpy({
+                    #[cfg(feature = "numpy")]
+                    {
+                        self.typed_numpy
+                    }
+                    #[cfg(not(feature = "numpy"))]
+                    {
+                        false
+                    }
+                })
                 .with_literal_unions(self.literal_unions)
                 .with_overloads(self.overloads)
                 .with_async_adapters(self.async_adapters)
@@ -94,20 +96,26 @@ impl CliArgs {
                 .with_open_enum_values(self.open_enum_values)
                 .with_enum_alias_identity(self.enum_alias_identity)
                 .with_nested_classes(self.nested_classes),
-            (!self.root.is_empty()).then(|| {
-                pyo3_bindgen::selection::SelectionOptions::new(self.root).with_referenced_types(
+            selection: (!self.root.is_empty()).then(|| {
+                SelectionOptions::new(self.root).with_referenced_types(
                     match self.referenced_types.unwrap_or(ReferencedTypeArg::Include) {
-                        ReferencedTypeArg::Include => {
-                            pyo3_bindgen::selection::ReferencedTypes::Include
-                        }
-                        ReferencedTypeArg::Dynamic => {
-                            pyo3_bindgen::selection::ReferencedTypes::Dynamic
-                        }
+                        ReferencedTypeArg::Include => ReferencedTypes::Include,
+                        ReferencedTypeArg::Dynamic => ReferencedTypes::Dynamic,
                     },
                 )
             }),
-        )
+        }
     }
+}
+
+pub(crate) struct CliParts {
+    pub(crate) args: Args,
+    pub(crate) max_ir_bytes: usize,
+    pub(crate) strict_completeness: bool,
+    pub(crate) write_if_changed: bool,
+    pub(crate) analysis: AnalysisArgs,
+    pub(crate) generation_options: GenerationOptions,
+    pub(crate) selection: Option<SelectionOptions>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -119,10 +127,10 @@ enum ReferencedTypeArg {
 /// Process-only controls; reusable `Args` struct literals remain compatible.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct AnalysisArgs {
-    #[arg(long, requires = "root")]
+    #[arg(long, requires = "root", value_parser = crate::args::FilePath)]
     /// Write the semantic manifest to this file; may accompany analysis output
     pub(crate) semantic_manifest: Option<std::path::PathBuf>,
-    #[arg(long)]
+    #[arg(long, value_parser = crate::args::FilePath)]
     /// Write the version-1 analysis sidecar to this file; stdout remains Rust only
     pub(crate) analysis: Option<std::path::PathBuf>,
     #[arg(long, requires = "analysis")]
@@ -204,16 +212,16 @@ pub struct Args {
     #[arg(short='m', long="module-name", required_unless_present="ir", num_args=1..)]
     /// Name of the Python module for which to generate the bindings
     pub module_names: Vec<String>,
-    #[arg(long, conflicts_with = "module_names")]
+    #[arg(long, conflicts_with = "module_names", value_parser = crate::args::FilePath)]
     /// Path to a JSON `SchemaIr` file to drive generation instead of live introspection
     pub ir: Option<std::path::PathBuf>,
-    #[arg(short, long, conflicts_with = "output_dir")]
+    #[arg(short, long, conflicts_with = "output_dir", value_parser = crate::args::FilePath)]
     /// Name of the output file to which to write the bindings [default: STDOUT]
     pub output: Option<std::path::PathBuf>,
-    #[arg(long, conflicts_with = "output")]
+    #[arg(long, conflicts_with = "output", value_parser = crate::args::FilePath)]
     /// Directory in which to write bindings.rs
     pub output_dir: Option<std::path::PathBuf>,
-    #[arg(long)]
+    #[arg(long, value_parser = crate::args::FilePath)]
     /// Name of the JSON report file to write
     pub report: Option<std::path::PathBuf>,
     #[arg(long)]
@@ -267,6 +275,32 @@ pub struct Args {
     pub enum_string_backed: bool,
 }
 
+/// Parses a file-path argument. The CLI has no stdin or stdout alias, so a literal `-` is
+/// rejected instead of naming a file called `-`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilePath;
+
+impl clap::builder::TypedValueParser for FilePath {
+    type Value = std::path::PathBuf;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        if value == std::ffi::OsStr::new("-") {
+            let name = arg.map_or_else(|| "a path argument".to_owned(), ToString::to_string);
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                format!("the path '-' is not supported for {name}; name a file instead\n"),
+            )
+            .with_cmd(cmd));
+        }
+        Ok(std::path::PathBuf::from(value))
+    }
+}
+
 impl Args {
     pub(crate) fn output_target(&self) -> Result<Option<std::path::PathBuf>, String> {
         match (&self.output, &self.output_dir) {
@@ -314,7 +348,8 @@ mod tests {
 
     #[test]
     fn external_ir_byte_limit_has_conservative_default_and_override() {
-        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"]).unwrap();
+        let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
+            .expect("default external IR arguments parse");
         assert_eq!(default.max_ir_bytes, DEFAULT_MAX_IR_BYTES);
 
         let explicit = CliArgs::try_parse_from([
@@ -324,7 +359,7 @@ mod tests {
             "--max-ir-bytes",
             "4096",
         ])
-        .unwrap();
+        .expect("external IR byte limit arguments parse");
         assert_eq!(explicit.max_ir_bytes, 4096);
     }
 
@@ -370,18 +405,32 @@ mod tests {
     fn typed_numpy_is_a_private_process_opt_in() {
         let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
             .expect("default external IR arguments parse");
-        assert!(!default.typed_numpy);
-
-        let explicit =
-            CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--typed-numpy"])
-                .expect("typed NumPy policy parses for external IR");
-        assert!(explicit.typed_numpy);
+        #[cfg(feature = "numpy")]
+        {
+            assert!(!default.typed_numpy);
+            let explicit =
+                CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--typed-numpy"])
+                    .expect("typed NumPy policy parses for external IR");
+            assert!(explicit.typed_numpy);
+        }
+        #[cfg(not(feature = "numpy"))]
+        {
+            let _ = default;
+            assert!(
+                CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--typed-numpy",])
+                    .is_err()
+            );
+        }
     }
 
     #[test]
     fn typed_numpy_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
-        assert!(help.to_string().contains("--typed-numpy"));
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
+        assert_eq!(
+            help.to_string().contains("--typed-numpy"),
+            cfg!(feature = "numpy")
+        );
     }
 
     #[test]
@@ -398,7 +447,8 @@ mod tests {
 
     #[test]
     fn literal_unions_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
         assert!(help.to_string().contains("--literal-unions"));
     }
 
@@ -416,7 +466,8 @@ mod tests {
 
     #[test]
     fn overloads_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
         assert!(help.to_string().contains("--overloads"));
     }
 
@@ -430,13 +481,14 @@ mod tests {
             CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--async-adapters"])
                 .expect("async adapter policy parses for external IR");
         assert!(explicit.async_adapters);
-        let (_, _, _, _, _, options, _) = explicit.into_parts();
-        assert!(options.async_adapters());
+        let parts = explicit.into_parts();
+        assert!(parts.generation_options.async_adapters());
     }
 
     #[test]
     fn async_adapters_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
         assert!(help.to_string().contains("--async-adapters"));
     }
 
@@ -444,10 +496,10 @@ mod tests {
     fn enum_value_families_are_private_process_opt_ins() {
         let defaults = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
             .expect("default external IR arguments parse");
-        let (_, _, _, _, _, options, _) = defaults.into_parts();
-        assert!(!options.flag_enum_values());
-        assert!(!options.open_enum_values());
-        assert!(!options.enum_alias_identity());
+        let defaults = defaults.into_parts();
+        assert!(!defaults.generation_options.flag_enum_values());
+        assert!(!defaults.generation_options.open_enum_values());
+        assert!(!defaults.generation_options.enum_alias_identity());
 
         let explicit = CliArgs::try_parse_from([
             "pyo3_bindgen",
@@ -458,10 +510,10 @@ mod tests {
             "--enum-alias-identity",
         ])
         .expect("enum value policies parse for external IR");
-        let (_, _, _, _, _, options, _) = explicit.into_parts();
-        assert!(options.flag_enum_values());
-        assert!(options.open_enum_values());
-        assert!(options.enum_alias_identity());
+        let explicit = explicit.into_parts();
+        assert!(explicit.generation_options.flag_enum_values());
+        assert!(explicit.generation_options.open_enum_values());
+        assert!(explicit.generation_options.enum_alias_identity());
 
         for (flag, expected) in [
             ("--flag-enum-values", (true, false, false)),
@@ -470,7 +522,7 @@ mod tests {
         ] {
             let parsed = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", flag])
                 .expect("enum policy can be enabled independently");
-            let (_, _, _, _, _, options, _) = parsed.into_parts();
+            let options = parsed.into_parts().generation_options;
             assert_eq!(
                 (
                     options.flag_enum_values(),
@@ -485,7 +537,8 @@ mod tests {
 
     #[test]
     fn enum_value_family_flags_appear_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
         let help = help.to_string();
         assert!(help.contains("--flag-enum-values"));
         assert!(help.contains("--open-enum-values"));
@@ -515,7 +568,8 @@ mod tests {
 
     #[test]
     fn nested_classes_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"]).unwrap_err();
+        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
+            .expect_err("help request returns a rendered Clap error");
         assert!(help.to_string().contains("--nested-classes"));
     }
 

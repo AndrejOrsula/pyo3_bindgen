@@ -1,11 +1,9 @@
 use assert_cmd::cargo::cargo_bin_cmd;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
-    process::Output,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MATRIX: &str = include_str!("../../../docs/CONFIG_CLI_POLICY_MATRIX.md");
 const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
@@ -14,6 +12,7 @@ const FACADE_MANIFEST: &str = include_str!("../../pyo3_bindgen/Cargo.toml");
 const ENGINE_MANIFEST: &str = include_str!("../../pyo3_bindgen_engine/Cargo.toml");
 const CLI_MANIFEST: &str = include_str!("../Cargo.toml");
 const MACRO_SOURCE: &str = include_str!("../../pyo3_bindgen_macros/src/lib.rs");
+const MACRO_EXPANSION_SOURCE: &str = include_str!("../../pyo3_bindgen_macros/src/expansion.rs");
 const SYNTAX_CLASS_SOURCE: &str =
     include_str!("../../pyo3_bindgen_engine/src/syntax/class/generate.rs");
 const TYPE_EMISSION_SOURCE: &str = include_str!("../../pyo3_bindgen_engine/src/typing/into_rs.rs");
@@ -122,7 +121,11 @@ fn parse_matrix() -> Vec<PolicyRow> {
         .next()
         .expect("matrix header must have a separator row");
     let separator_cells = split_table_row(separator);
-    assert_eq!(separator_cells.len(), REQUIRED_COLUMNS.len());
+    assert_eq!(
+        separator_cells.len(),
+        REQUIRED_COLUMNS.len(),
+        "matrix separator must have one cell per required column"
+    );
     assert!(
         separator_cells
             .iter()
@@ -694,7 +697,14 @@ fn policy_matrix_covers_public_config_and_cli_help() {
 
     let cli_rows = rows_by_kind(&rows, "cli-flag");
     let (help_flags, help) = help_long_flags();
-    let matrix_flags = cli_rows.keys().cloned().collect::<BTreeSet<_>>();
+    let mut matrix_flags = cli_rows.keys().cloned().collect::<BTreeSet<_>>();
+    if !cfg!(feature = "numpy") {
+        assert!(
+            cli_rows.contains_key("--typed-numpy"),
+            "the policy matrix must retain the feature-gated --typed-numpy row"
+        );
+        matrix_flags.remove("--typed-numpy");
+    }
     assert_eq!(
         matrix_flags, help_flags,
         "CLI long flags in help and the policy matrix must match"
@@ -751,11 +761,14 @@ fn policy_matrix_covers_public_config_and_cli_help() {
         "the macro feature must remain disabled by default"
     );
     assert!(
-        MACRO_SOURCE.contains("syn::parse_macro_input!(input as parser::Args)"),
+        MACRO_SOURCE.contains("syn::parse_macro_input!(input as parser::Args)")
+            && MACRO_SOURCE.contains("expansion::expand(&args)"),
         "import_python! must keep its one-parser entry point"
     );
     assert!(
-        MACRO_SOURCE.contains("pyo3_bindgen_engine::Codegen::default()")
+        MACRO_EXPANSION_SOURCE.contains("pyo3_bindgen_engine::Codegen::default()")
+            && MACRO_EXPANSION_SOURCE.contains(".module_name(module_name)")
+            && MACRO_EXPANSION_SOURCE.contains(".generate()")
             && MACRO_SOURCE.contains("syn::Error::into_compile_error"),
         "import_python! must use the documented default live policy and call-site errors"
     );
@@ -934,6 +947,21 @@ fn indexed_cli_source_applicability_is_exercised_at_the_public_interface() {
 
         for mode in modes {
             let output = run_applicability_case(control, mode, &temp);
+            if control == "--typed-numpy" && !cfg!(feature = "numpy") {
+                let diagnostics = output_text(&output);
+                assert_eq!(
+                    output.status.code(),
+                    Some(2),
+                    "{control} should be rejected without the numpy feature in {} mode:\n{diagnostics}",
+                    mode.label()
+                );
+                assert!(
+                    diagnostics.contains("unexpected argument '--typed-numpy' found"),
+                    "{control} should be rejected as an unknown argument without the numpy feature in {} mode:\n{diagnostics}",
+                    mode.label()
+                );
+                continue;
+            }
             assert_eq!(
                 output.status.code(),
                 Some(expected_applicability_exit_code(control)),

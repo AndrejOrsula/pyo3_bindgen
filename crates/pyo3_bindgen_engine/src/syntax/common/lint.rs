@@ -8,6 +8,7 @@ use proc_macro2::TokenStream;
 /// preserved, many Python items lack docstrings, docstring text is not Markdown, and
 /// generated paths are fully qualified. Each top-level module carries this allowance,
 /// as does each generation-global support item emitted beside those modules.
+#[must_use]
 pub(crate) fn lint_allowance() -> TokenStream {
     quote::quote! {
         #[allow(

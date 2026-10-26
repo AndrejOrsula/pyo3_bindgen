@@ -1,17 +1,16 @@
 include!("bindings.rs");
 
+use pyo3::prelude::*;
+use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 #[cfg(not(feature = "typed"))]
 use pyo3::types::{PySet, PySetMethods};
-use pyo3::{
-    prelude::*,
-    types::{PyAnyMethods, PyDict, PyDictMethods},
-};
 use std::ffi::CString;
 
 fn install_modules(py: Python<'_>) -> PyResult<()> {
     PyModule::from_code(
         py,
-        &CString::new(include_str!("setup.py")).unwrap(),
+        &CString::new(include_str!("setup.py"))
+            .expect("checked-in setup.py fixture contains no interior NUL"),
         c"retention_setup.py",
         c"retention_setup",
     )?;
@@ -82,11 +81,13 @@ fn check_typed(py: Python<'_>) -> PyResult<()> {
         retention::ItemA::from_py_any(item_a_object.clone())?,
     )]);
     let echoed_optional_dict = retention::echo_optional_dict(py, Some(optional_values))?.unwrap();
-    assert!(echoed_optional_dict
-        .get(&retention::Key::Second)
-        .unwrap()
-        .bind(py)
-        .is(item_a_object.as_any()));
+    assert!(
+        echoed_optional_dict
+            .get(&retention::Key::Second)
+            .unwrap()
+            .bind(py)
+            .is(item_a_object.as_any())
+    );
 
     let keys = HashSet::from([retention::Key::First, retention::Key::Second]);
     let echoed_set = retention::echo_set(py, &keys)?;
@@ -108,12 +109,14 @@ fn check_typed(py: Python<'_>) -> PyResult<()> {
         )]);
         let built_optional =
             retention::echo_optional_dict_builder(py, Some(builder_values))?.call()?;
-        assert!(built_optional
-            .unwrap()
-            .get(&retention::Key::First)
-            .unwrap()
-            .bind(py)
-            .is(item_a_object.as_any()));
+        assert!(
+            built_optional
+                .unwrap()
+                .get(&retention::Key::First)
+                .unwrap()
+                .bind(py)
+                .is(item_a_object.as_any())
+        );
     }
 
     check_kwargs(py)

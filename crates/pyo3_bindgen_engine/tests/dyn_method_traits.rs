@@ -1,7 +1,8 @@
 use pyo3_bindgen_engine::{Codegen, Config, ExternalIrMetadata, GenerationOptions, SchemaIr};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -46,7 +47,8 @@ class Child(Base):
 "#;
 
 const CONSUMER: &str = r##"
-use pyo3::{prelude::*, types::PyDict, types::PyModule};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyModule};
 mod live_dedup { include!("live_dedup.rs"); }
 mod live_flat { include!("live_flat.rs"); }
 mod ir_dedup { include!("ir_dedup.rs"); }
@@ -72,37 +74,56 @@ macro_rules! check_live_dedup {
         let converted_base = $bindings::$module::Base::from_py_any(
             dynamic_base.bind($py).clone(),
         )?;
-        assert!(converted_base.downcast::<$bindings::$module::Child>($py).is_ok());
-        assert_eq!(dynamic_base.typed($py, 2)?, 12);
-        assert_eq!(generic_typed(dynamic_base, $py)?, 11);
-        assert_eq!(dynamic_base.observed($py)?, 50);
+        assert!(
+            converted_base.downcast::<$bindings::$module::Child>($py).is_ok(),
+            "base conversion should preserve the wrapped child type"
+        );
+        assert_eq!(dynamic_base.typed($py, 2)?, 12, "dyn base should dispatch to Child::typed");
+        assert_eq!(generic_typed(dynamic_base, $py)?, 11, "generic base trait call should dispatch");
+        assert_eq!(dynamic_base.observed($py)?, 50, "inherited method should call the child override");
         assert_eq!(
             dynamic_base.optional_builder($py)?.with_value(8)?.call()?,
-            8
+            8,
+            "optional argument builder should pass the supplied value"
         );
-        assert_eq!(generic_opaque(&child, $py)?, 9);
-        assert_eq!(child.opaque_builder($py, 11)?.call()?, 11);
+        assert_eq!(generic_opaque(&child, $py)?, 9, "opaque argument should remain callable through a generic bound");
+        assert_eq!(child.opaque_builder($py, 11)?.call()?, 11, "opaque argument builder should pass its value");
         let dict = PyDict::new($py);
         dict.set_item("key", "value")?;
-        assert_eq!(child.opaque_dict($py, dict)?, 1);
-        assert!(dynamic_base.dynamic_return($py)?.get_item("ok")?.extract::<bool>()?);
+        assert_eq!(child.opaque_dict($py, dict)?, 1, "opaque dictionary argument should reach Python");
+        assert!(
+            dynamic_base.dynamic_return($py)?.get_item("ok")?.extract::<bool>()?,
+            "dynamic return should preserve the returned mapping"
+        );
         child.set_value($py, 17)?;
-        assert_eq!(dynamic_base.value($py)?, 17);
-        assert!(child.downcast::<$bindings::$module::Base>($py).is_ok());
+        assert_eq!(dynamic_base.value($py)?, 17, "setter should update the inherited property");
+        assert!(
+            child.downcast::<$bindings::$module::Base>($py).is_ok(),
+            "child wrapper should downcast to its base type"
+        );
 
         // Rust 1.85 does not allow dyn ChildMethods to upcast to dyn BaseMethods.
         let dynamic_child: &dyn $bindings::$module::ChildMethods = &child;
-        assert_eq!(dynamic_child.observed($py)?, 50);
+        assert_eq!(dynamic_child.observed($py)?, 50, "child trait should expose inherited behavior");
 
         let callable = $bindings::$module::Base::from_py_any(
             $py.import("dyn_method_traits")?.getattr("Base")?.call0()?,
         )?;
-        assert!(callable.try_downcast::<$bindings::$module::Child>($py)?.is_none());
-        assert!(callable.downcast::<$bindings::$module::Child>($py).is_err());
+        assert!(
+            callable.try_downcast::<$bindings::$module::Child>($py)?.is_none(),
+            "base instance should not downcast to the more specific child type"
+        );
+        assert!(
+            callable.downcast::<$bindings::$module::Child>($py).is_err(),
+            "checked child downcast should reject a base instance"
+        );
         let callable_trait: &dyn $bindings::$module::BaseMethods = &callable;
-        assert!($bindings::$module::Child::from_py_any(callable_trait.bind($py).clone()).is_err());
-        assert_eq!(callable_trait.call($py, 5)?, 7);
-        assert_eq!(callable_trait.value($py)?, 3);
+        assert!(
+            $bindings::$module::Child::from_py_any(callable_trait.bind($py).clone()).is_err(),
+            "child wrapper construction should reject a base instance"
+        );
+        assert_eq!(callable_trait.call($py, 5)?, 7, "callable trait should invoke __call__");
+        assert_eq!(callable_trait.value($py)?, 3, "base property should return its default value");
         Ok::<(), pyo3::PyErr>(())
     }};
 }
@@ -119,27 +140,30 @@ macro_rules! check_live_flat {
             $py.import("dyn_method_traits")?.getattr("Base")?.call0()?,
         )?;
         let dynamic_base: &dyn $bindings::$module::BaseMethods = &base;
-        assert_eq!(dynamic_base.typed($py, 2)?, 3);
-        assert_eq!(generic_typed(dynamic_base, $py)?, 2);
-        assert_eq!(dynamic_base.optional_builder($py)?.with_value(8)?.call()?, 8);
-        assert!(dynamic_base.dynamic_return($py)?.get_item("ok")?.extract::<bool>()?);
-        assert_eq!(dynamic_base.value($py)?, 3);
+        assert_eq!(dynamic_base.typed($py, 2)?, 3, "dyn base should call the base implementation");
+        assert_eq!(generic_typed(dynamic_base, $py)?, 2, "generic base trait call should dispatch");
+        assert_eq!(dynamic_base.optional_builder($py)?.with_value(8)?.call()?, 8, "optional builder should pass the supplied value");
+        assert!(
+            dynamic_base.dynamic_return($py)?.get_item("ok")?.extract::<bool>()?,
+            "dynamic return should preserve the returned mapping"
+        );
+        assert_eq!(dynamic_base.value($py)?, 3, "base property should return its default value");
 
         let child = $bindings::$module::Child::from_py_any(
             $py.import("dyn_method_traits")?.getattr("Child")?.call0()?,
         )?;
         let dynamic_child: &dyn $bindings::$module::ChildMethods = &child;
-        assert_eq!(dynamic_child.typed($py, 2)?, 12);
-        assert_eq!(dynamic_child.observed($py)?, 50);
-        assert_eq!(child.opaque_builder($py, 11)?.call()?, 11);
+        assert_eq!(dynamic_child.typed($py, 2)?, 12, "dyn child should call the child override");
+        assert_eq!(dynamic_child.observed($py)?, 50, "inherited method should call the child override");
+        assert_eq!(child.opaque_builder($py, 11)?.call()?, 11, "opaque argument builder should pass its value");
         let dict = PyDict::new($py);
         dict.set_item("key", "value")?;
-        assert_eq!(child.opaque_dict($py, dict)?, 1);
+        assert_eq!(child.opaque_dict($py, dict)?, 1, "opaque dictionary argument should reach Python");
         child.set_value($py, 17)?;
-        assert_eq!(dynamic_child.value($py)?, 17);
+        assert_eq!(dynamic_child.value($py)?, 17, "setter should update the inherited property");
 
         let callable_trait: &dyn $bindings::$module::BaseMethods = &base;
-        assert_eq!(callable_trait.call($py, 5)?, 7);
+        assert_eq!(callable_trait.call($py, 5)?, 7, "callable trait should invoke __call__");
         Ok::<(), pyo3::PyErr>(())
     }};
 }
@@ -153,10 +177,10 @@ macro_rules! check_external_overload_dedup {
             $py.import("dyn_overload_ir")?.getattr("Child")?.call0()?,
         )?;
         let dynamic: &dyn $bindings::dyn_overload_ir::BaseMethods = &child;
-        assert_eq!(dynamic.choose_overload_1($py, 2)?, 32);
-        assert_eq!(base.choose_overload_2($py, "2")?, 32);
+        assert_eq!(dynamic.choose_overload_1($py, 2)?, 32, "dynamic base trait should select the integer overload");
+        assert_eq!(base.choose_overload_2($py, "2")?, 32, "base wrapper should select the string overload");
         let dynamic_child: &dyn $bindings::dyn_overload_ir::ChildMethods = &child;
-        assert_eq!(dynamic_child.choose_overload_1($py, 3)?, 33);
+        assert_eq!(dynamic_child.choose_overload_1($py, 3)?, 33, "child trait should inherit the integer overload");
         Ok::<(), pyo3::PyErr>(())
     }};
 }
@@ -170,10 +194,10 @@ macro_rules! check_external_overload_flat {
             $py.import("dyn_overload_ir")?.getattr("Child")?.call0()?,
         )?;
         let dynamic_base: &dyn $bindings::dyn_overload_ir::BaseMethods = &base;
-        assert_eq!(dynamic_base.choose_overload_1($py, 2)?, 32);
-        assert_eq!(base.choose_overload_2($py, "2")?, 32);
+        assert_eq!(dynamic_base.choose_overload_1($py, 2)?, 32, "dynamic base trait should select the integer overload");
+        assert_eq!(base.choose_overload_2($py, "2")?, 32, "base wrapper should select the string overload");
         let dynamic_child: &dyn $bindings::dyn_overload_ir::ChildMethods = &child;
-        assert_eq!(dynamic_child.choose_overload_1($py, 3)?, 33);
+        assert_eq!(dynamic_child.choose_overload_1($py, 3)?, 33, "child trait should inherit the integer overload");
         Ok::<(), pyo3::PyErr>(())
     }};
 }
@@ -359,6 +383,10 @@ fn dyn_method_traits_compile_and_run_for_editions_2021_and_2024() {
             output.stdout,
             output.stderr
         );
-        assert!(output.stdout.contains("1 passed"), "{}", output.stdout);
+        assert!(
+            output.stdout.contains("1 passed"),
+            "edition-{edition} consumer should run its dynamic trait test:\n{}",
+            output.stdout
+        );
     }
 }

@@ -4,13 +4,12 @@ mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
-use pyo3_bindgen::{
-    Codegen, GenerationOptions, SchemaIr,
-    selection::{ReferencedTypes, SelectionOptions},
-};
+use pyo3_bindgen::selection::{ReferencedTypes, SelectionOptions};
+use pyo3_bindgen::{Codegen, GenerationOptions, SchemaIr};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const INPUT: &str = r#"{"modules":[{"name":"selected","is_package":false,"classes":[{"name":"selected.Item"}],"functions":[
 {"name":"selected.keep","kind":"Function","params":[{"name":"value","kind":"PositionalOrKeyword","annotation":"selected.Item"}],"return_type":"selected.Item"},
@@ -77,7 +76,8 @@ fn selected_ir_process_matches_the_facade_for_both_policies_and_builders() {
                 .unwrap();
             assert_eq!(
                 process.get_output().stdout,
-                expected.generated().artifact.bytes()
+                expected.generated().artifact.bytes(),
+                "CLI output differed for builders={builders}, referenced types={policy:?}"
             );
             let report: Value =
                 serde_json::from_slice(&fs::read(directory.join("report.json")).unwrap()).unwrap();
@@ -114,8 +114,14 @@ fn live_roots_activate_ownership_before_flat_acquisition_and_preserve_analysis()
         .assert()
         .code(if cfg!(unix) { 0 } else { 3 });
     let rust = String::from_utf8_lossy(&output.get_output().stdout);
-    assert!(rust.contains("pub fn keep") && rust.contains("keep_builder"));
-    assert!(!rust.contains("pub fn omit") && !rust.contains("struct Item"));
+    assert!(
+        rust.contains("pub fn keep") && rust.contains("keep_builder"),
+        "generated Rust omitted the selected function or its builder:\n{rust}"
+    );
+    assert!(
+        !rust.contains("pub fn omit") && !rust.contains("struct Item"),
+        "generated Rust included unselected members:\n{rust}"
+    );
     let analysis: Value =
         serde_json::from_slice(&fs::read(directory.join("analysis.json")).unwrap()).unwrap();
     let schema: Value =
@@ -165,7 +171,8 @@ fn root_parser_and_generation_failures_preserve_existing_output() {
             process.assert().code(1);
             assert_eq!(
                 fs::read_to_string(directory.join("bindings.rs")).unwrap(),
-                "sentinel"
+                "sentinel",
+                "invalid root {root:?} with analysis={analysis} replaced existing output"
             );
             assert!(!directory.join("analysis.json").exists());
         }

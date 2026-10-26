@@ -1,14 +1,15 @@
 //! Exclusive ownership of test scratch directories; existing paths are never reclaimed.
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-pub struct TempDir(PathBuf, std::cell::Cell<bool>);
+pub struct TempDir {
+    path: PathBuf,
+    retain_directory: std::cell::Cell<bool>,
+}
 
 impl TempDir {
     // Some test crates call this only on Unix or with optional features enabled.
@@ -31,7 +32,12 @@ impl TempDir {
                 std::process::id()
             ));
             match fs::create_dir(&path) {
-                Ok(()) => return Self(path, std::cell::Cell::new(true)),
+                Ok(()) => {
+                    return Self {
+                        path,
+                        retain_directory: std::cell::Cell::new(true),
+                    };
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot allocate {}: {error}", path.display()),
             }
@@ -40,7 +46,7 @@ impl TempDir {
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
@@ -62,10 +68,13 @@ impl AsRef<std::ffi::OsStr> for TempDir {
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if self.1.get() {
-            let _ = fs::remove_dir_all(&self.0);
+        if self.retain_directory.get() {
+            let _ = fs::remove_dir_all(&self.path);
         } else {
-            eprintln!("retaining uncertain child workspace: {}", self.0.display());
+            eprintln!(
+                "retaining uncertain child workspace: {}",
+                self.path.display()
+            );
         }
     }
 }
@@ -159,7 +168,7 @@ impl Drop for OwnedChild<'_> {
     fn drop(&mut self) {
         if !self.reaped {
             // A failure/timeout may leave descendants: retain their working directory.
-            self.directory.1.set(false);
+            self.directory.retain_directory.set(false);
             let _ = self.child.kill();
             if let Err(error) = self.wait_until(std::time::Duration::from_secs(5)) {
                 eprintln!("could not reap test child {}: {error}", self.child.id());
@@ -174,9 +183,12 @@ fn identical_clock_samples_have_independent_directory_ownership() {
     let second = TempDir::create_at("same_clock", 0);
     assert_ne!(first.path(), second.path());
     let marker = second.join("marker");
-    fs::write(&marker, b"owned by second").unwrap();
+    fs::write(&marker, b"owned by second").expect("second directory marker should be writable");
     drop(first);
-    assert_eq!(fs::read(marker).unwrap(), b"owned by second");
+    assert_eq!(
+        fs::read(marker).expect("second directory marker should be readable"),
+        b"owned by second"
+    );
 }
 
 #[cfg(unix)]
@@ -185,14 +197,20 @@ fn bounded_child_cleanup_reaps_on_timeout_and_panic() {
     const ROLE: &str = "PYO3_BINDGEN_OWNED_CHILD_ROLE";
     const MARKER: &str = "PYO3_BINDGEN_OWNED_CHILD_MARKER";
     if std::env::var(ROLE).as_deref() == Ok("cleanup-child") {
-        fs::write(std::env::var_os(MARKER).unwrap(), b"started").unwrap();
+        fs::write(
+            std::env::var_os(MARKER).expect("child marker path should be supplied"),
+            b"started",
+        )
+        .expect("child marker file should be writable");
         std::thread::sleep(std::time::Duration::from_secs(60));
         panic!("child outlived cleanup deadline");
     }
     for panic_parent in [false, true] {
         let directory = TempDir::create("child_cleanup");
         let marker = directory.join("started");
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut command = std::process::Command::new(
+            std::env::current_exe().expect("test executable path should be available"),
+        );
         command
             .args([
                 "--exact",
@@ -201,7 +219,9 @@ fn bounded_child_cleanup_reaps_on_timeout_and_panic() {
             ])
             .env(ROLE, "cleanup-child")
             .env(MARKER, &marker);
-        let mut child = command.spawn_owned(&directory).unwrap();
+        let mut child = command
+            .spawn_owned(&directory)
+            .expect("child cleanup subprocess should start");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -210,7 +230,7 @@ fn bounded_child_cleanup_reaps_on_timeout_and_panic() {
             marker.exists(),
             "exact child must start before cleanup is tested"
         );
-        let pid = i32::try_from(child.child.id()).unwrap();
+        let pid = i32::try_from(child.child.id()).expect("child process ID should fit in i32");
         if panic_parent {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _child = child;
@@ -229,6 +249,8 @@ fn bounded_child_cleanup_reaps_on_timeout_and_panic() {
         }
         let mut status = 0;
         // The direct child must already be reaped, not merely signalled.
+        // SAFETY: `pid` is the direct child's ID from the still-owned `Child`; `status` is a
+        // valid writable integer. The child was reaped by `OwnedChild::drop` before this check.
         assert_eq!(
             unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) },
             -1
@@ -237,9 +259,12 @@ fn bounded_child_cleanup_reaps_on_timeout_and_panic() {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
-        assert!(!directory.1.get(), "uncertain workspace must be retained");
+        assert!(
+            !directory.retain_directory.get(),
+            "uncertain workspace must be retained"
+        );
         assert!(marker.exists());
         // This exact fixture never spawns descendants and its child was proved reaped.
-        directory.1.set(true);
+        directory.retain_directory.set(true);
     }
 }

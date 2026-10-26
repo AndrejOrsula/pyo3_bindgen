@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::{exceptions::PyModuleNotFoundError, types::PyAnyMethods};
+use pyo3::exceptions::PyModuleNotFoundError;
+use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationBudget, GenerationOptions, PyBindgenError,
-    capture::{CaptureLossReason, CaptureOptions},
 };
 use serde_json::{Value, json};
-use std::fmt::Write as _;
 
 fn runtime_overload_provider_available() -> pyo3::PyResult<bool> {
     pyo3::Python::initialize();
@@ -79,71 +79,87 @@ class Box:
 "
 }
 
-fn capture(
-    overloads: bool,
-    disable_after_registration: bool,
-) -> pyo3_bindgen_engine::capture::CaptureOutput {
+#[derive(Clone, Copy)]
+enum CaptureScenario {
+    OverloadsDisabled,
+    DisableAfterRegistration,
+}
+
+fn capture(scenario: CaptureScenario) -> pyo3_bindgen_engine::capture::CaptureOutput {
+    let overloads = matches!(scenario, CaptureScenario::DisableAfterRegistration);
     let codegen = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(overloads))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
-        .unwrap()
+        .expect("enable partial overload capture")
         .module_from_str(source(), "capture_overloads")
-        .unwrap();
-    let codegen = if disable_after_registration {
+        .expect("register the overload capture fixture");
+    let codegen = if matches!(scenario, CaptureScenario::DisableAfterRegistration) {
         codegen.with_generation_options(GenerationOptions::new().with_overloads(false))
     } else {
         codegen
     };
-    codegen.capture().unwrap()
+    codegen.capture().expect("capture the overload fixture")
 }
 
 fn overload_validator() -> jsonschema::Validator {
     jsonschema::options()
-        .build(&serde_json::from_str(include_str!("../../../schemas/overloads.json")).unwrap())
-        .unwrap()
+        .build(
+            &serde_json::from_str(include_str!("../../../schemas/overloads.json"))
+                .expect("parse the overload schema fixture"),
+        )
+        .expect("build the overload schema validator")
 }
 
 #[test]
 fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
-    let captured =
-        match Codegen::new(config())
-            .with_generation_options(GenerationOptions::new().with_overloads(true))
-            .with_capture(CaptureOptions::default())
-            .unwrap()
-            .module_from_str(source(), "capture_overloads")
-            .unwrap()
-            .capture()
-        {
-            Ok(captured) => captured,
-            Err(failure) => {
-                #[cfg(Py_3_14)]
-                panic!("CPython 3.14 has typing.get_overloads: {failure}");
-                #[cfg(not(Py_3_14))]
-                {
-                    assert_eq!(failure.code(), "capture_incomplete");
-                    assert!(
-                        failure.assessment().unwrap().losses().iter().any(|loss| {
-                            loss.reason() == CaptureLossReason::OverloadsUnavailable
-                        })
-                    );
-                    return;
-                }
+    let captured = match Codegen::new(config())
+        .with_generation_options(GenerationOptions::new().with_overloads(true))
+        .with_capture(CaptureOptions::default())
+        .expect("enable complete overload capture")
+        .module_from_str(source(), "capture_overloads")
+        .expect("register the overload replay fixture")
+        .capture()
+    {
+        Ok(captured) => captured,
+        Err(failure) => {
+            #[cfg(Py_3_14)]
+            panic!("CPython 3.14 has typing.get_overloads: {failure}");
+            #[cfg(not(Py_3_14))]
+            {
+                assert_eq!(failure.code(), "capture_incomplete");
+                assert!(
+                    failure
+                        .assessment()
+                        .expect("capture failure assessment")
+                        .losses()
+                        .iter()
+                        .any(|loss| { loss.reason() == CaptureLossReason::OverloadsUnavailable })
+                );
+                return;
             }
-        };
+        }
+    };
     assert!(captured.manifest().assessment().complete());
-    let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
+    let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
+        .expect("parse the captured overload envelope");
     let extension = &envelope["extensions"]["pyo3_bindgen.overloads"];
-    overload_validator().validate(extension).unwrap();
+    overload_validator()
+        .validate(extension)
+        .expect("validate the captured overload extension");
     assert_eq!(
         extension["schema_identity"],
         envelope["extensions"]["pyo3_bindgen.capture"]["schema"]
     );
-    let groups = extension["groups"].as_array().unwrap();
+    let groups = extension["groups"]
+        .as_array()
+        .expect("captured overload extension must contain groups");
     assert_eq!(groups.len(), 3);
     assert_eq!(
         groups
             .iter()
-            .map(|group| group["path"].as_str().unwrap())
+            .map(|group| group["path"]
+                .as_str()
+                .expect("overload group path must be a string"))
             .collect::<Vec<_>>(),
         [
             "capture_overloads.Box.build",
@@ -154,9 +170,15 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     let choose = groups
         .iter()
         .find(|group| group["path"] == "capture_overloads.choose")
-        .unwrap();
+        .expect("captured overload extension must contain choose");
     assert_eq!(choose["kind"], "Function");
-    assert_eq!(choose["signatures"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        choose["signatures"]
+            .as_array()
+            .expect("choose overload group must contain signatures")
+            .len(),
+        2
+    );
     assert_eq!(
         choose["signatures"][0]["parameters"][0]["annotation"],
         "int"
@@ -172,7 +194,7 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     let widget = groups
         .iter()
         .find(|group| group["path"] == "capture_overloads.Box.convert")
-        .unwrap();
+        .expect("captured overload extension must contain convert");
     assert_eq!(
         widget["kind"],
         json!({"Method": {"method_type": "Instance"}})
@@ -181,7 +203,7 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     let classmethod = groups
         .iter()
         .find(|group| group["path"] == "capture_overloads.Box.build")
-        .unwrap();
+        .expect("captured overload extension must contain build");
     assert_eq!(
         classmethod["kind"],
         json!({"Method": {"method_type": "Class"}})
@@ -191,17 +213,18 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
         "value"
     );
 
-    let extensions = serde_json::to_vec(&envelope["extensions"]).unwrap();
+    let extensions = serde_json::to_vec(&envelope["extensions"])
+        .expect("serialize captured overload extensions for replay");
     let metadata = ExternalIrMetadata::from_extensions_json(captured.schema(), &extensions)
         .expect("captured extension is associated with its schema");
     let replay = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_external_ir_metadata(metadata)
-        .unwrap()
+        .expect("attach captured overload metadata for replay")
         .modules_from_ir(captured.schema().clone())
-        .unwrap()
+        .expect("register captured schema for overload replay")
         .generate()
-        .unwrap()
+        .expect("generate overload replay bindings")
         .to_string();
     assert!(replay.contains("choose_overload_1"));
     assert!(replay.contains("choose_overload_2"));
@@ -209,8 +232,12 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     assert!(replay.contains("convert_overload_2"));
     assert!(replay.contains("build_overload_1"));
     assert!(replay.contains("build_overload_2"));
-    let first = replay.find("choose_overload_1").unwrap();
-    let second = replay.find("choose_overload_2").unwrap();
+    let first = replay
+        .find("choose_overload_1")
+        .expect("replay must contain the first choose overload");
+    let second = replay
+        .find("choose_overload_2")
+        .expect("replay must contain the second choose overload");
     assert!(first < second);
     assert!(replay[first..second].contains("PyResult < :: core :: primitive :: i64 >"));
     assert!(replay[second..].contains("PyResult < :: std :: string :: String >"));
@@ -218,8 +245,8 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
 
 #[test]
 fn disabling_overloads_before_capture_discards_extension_and_matches_baseline() {
-    let baseline = capture(false, false);
-    let disabled_after_registration = capture(true, true);
+    let baseline = capture(CaptureScenario::OverloadsDisabled);
+    let disabled_after_registration = capture(CaptureScenario::DisableAfterRegistration);
     assert_eq!(
         disabled_after_registration.artifact().bytes(),
         baseline.artifact().bytes()
@@ -232,12 +259,12 @@ fn disabling_overloads_before_capture_discards_extension_and_matches_baseline() 
 
 #[test]
 fn enabling_overloads_after_registration_fails_until_reset_off() {
-    let baseline = capture(false, false);
+    let baseline = capture(CaptureScenario::OverloadsDisabled);
     let late_enabled = Codegen::new(config())
         .with_capture(CaptureOptions::default().with_allow_partial(true))
-        .unwrap()
+        .expect("enable partial overload capture")
         .module_from_str(source(), "capture_overloads")
-        .unwrap()
+        .expect("register the overload fixture before enabling inspection")
         .with_generation_options(GenerationOptions::new().with_overloads(true));
 
     let failure = late_enabled.clone().capture().unwrap_err();
@@ -250,29 +277,31 @@ fn enabling_overloads_after_registration_fails_until_reset_off() {
     let reset = late_enabled
         .with_generation_options(GenerationOptions::new().with_overloads(false))
         .capture()
-        .unwrap();
+        .expect("capture after resetting overload inspection off");
     assert_eq!(reset.artifact().bytes(), baseline.artifact().bytes());
 }
 
 #[test]
 fn unrepresentable_live_overload_group_keeps_a_capture_loss() {
+    use std::fmt::Write as _;
+
     let mut source = String::from("from typing import overload\n");
     for index in 0..65 {
         writeln!(
             source,
             "@overload\ndef many(value: int, marker_{index}: int = 0) -> int: ..."
         )
-        .unwrap();
+        .expect("append an overload declaration to the Python fixture");
     }
     source.push_str("def many(value, marker=0): return value\n");
     let partial = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
-        .unwrap()
+        .expect("enable partial overload capture")
         .module_from_str(&source, "capture_overloads_loss")
-        .unwrap()
+        .expect("register the oversized overload fixture")
         .capture()
-        .unwrap();
+        .expect("capture the oversized overload fixture");
     assert!(partial.manifest().assessment().losses().iter().any(|loss| {
         matches!(
             loss.reason(),
@@ -314,11 +343,11 @@ if hasattr(_typing, "get_overloads"):
     let captured = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
-        .unwrap()
+        .expect("enable partial overload capture")
         .module_from_str(source, "capture_overload_annotation_forms")
-        .unwrap()
+        .expect("register the annotation-form overload fixture")
         .capture()
-        .unwrap();
+        .expect("capture the annotation-form overload fixture");
 
     #[cfg(not(Py_3_14))]
     {
@@ -334,15 +363,26 @@ if hasattr(_typing, "get_overloads"):
 
     #[cfg(Py_3_14)]
     {
-        let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
+        let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
+            .expect("parse the annotation-form overload envelope");
         let extension = &envelope["extensions"]["pyo3_bindgen.overloads"];
-        overload_validator().validate(extension).unwrap();
-        let groups = extension["groups"].as_array().unwrap();
+        overload_validator()
+            .validate(extension)
+            .expect("validate the annotation-form overload extension");
+        let groups = extension["groups"]
+            .as_array()
+            .expect("annotation-form overload extension must contain groups");
         let nullable = groups
             .iter()
             .find(|group| group["path"] == "capture_overload_annotation_forms.nullable")
-            .unwrap();
-        assert_eq!(nullable["signatures"].as_array().unwrap().len(), 2);
+            .expect("captured overload extension must contain nullable");
+        assert_eq!(
+            nullable["signatures"]
+                .as_array()
+                .expect("nullable overload group must contain signatures")
+                .len(),
+            2
+        );
         assert_eq!(
             nullable["signatures"][0]["parameters"][0]["annotation"],
             "None"
@@ -405,7 +445,8 @@ if _get_overloads is not None:
         )
     }
 
-    let provider_available = runtime_overload_provider_available().unwrap();
+    let provider_available = runtime_overload_provider_available()
+        .expect("check whether the runtime exposes overload inspection");
 
     let capture_source = |annotation: &str| {
         pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
@@ -414,20 +455,22 @@ if _get_overloads is not None:
                 .call_method1("pop", ("capture_overload_shadow", py.None()))?;
             Ok(())
         })
-        .unwrap();
+        .expect("remove the previous overload-shadow module from Python");
         Codegen::new(config())
             .with_generation_options(GenerationOptions::new().with_overloads(true))
             .with_capture(CaptureOptions::default().with_allow_partial(true))
-            .unwrap()
+            .expect("enable partial overload capture")
             .module_from_str(&source(annotation), "capture_overload_shadow")
-            .unwrap()
+            .expect("register the overload-shadow fixture")
             .capture()
-            .unwrap()
+            .expect("capture the overload-shadow fixture")
     };
     let builtin = capture_source("_builtins.int");
     let ambiguous = capture_source("\"int\"");
-    let builtin_envelope: Value = serde_json::from_slice(builtin.artifact().bytes()).unwrap();
-    let ambiguous_envelope: Value = serde_json::from_slice(ambiguous.artifact().bytes()).unwrap();
+    let builtin_envelope: Value = serde_json::from_slice(builtin.artifact().bytes())
+        .expect("parse the builtin-annotation overload envelope");
+    let ambiguous_envelope: Value = serde_json::from_slice(ambiguous.artifact().bytes())
+        .expect("parse the ambiguous-annotation overload envelope");
     let builtin_extension = &builtin_envelope["extensions"]["pyo3_bindgen.overloads"];
     if !provider_available {
         assert!(
@@ -453,8 +496,12 @@ if _get_overloads is not None:
         builtin_extension.is_object(),
         "overload inspection provider exists but no overload extension was captured: {builtin_extension}"
     );
-    overload_validator().validate(builtin_extension).unwrap();
-    let groups = builtin_extension["groups"].as_array().unwrap();
+    overload_validator()
+        .validate(builtin_extension)
+        .expect("validate the builtin-annotation overload extension");
+    let groups = builtin_extension["groups"]
+        .as_array()
+        .expect("builtin-annotation overload extension must contain groups");
     let builtin_choose = groups
         .iter()
         .find(|group| group["path"] == "capture_overload_shadow.choose")
@@ -465,10 +512,10 @@ if _get_overloads is not None:
     );
     let ambiguous_choose = ambiguous_envelope["extensions"]["pyo3_bindgen.overloads"]["groups"]
         .as_array()
-        .unwrap()
+        .expect("ambiguous-annotation overload extension must contain groups")
         .iter()
         .find(|group| group["path"] == "capture_overload_shadow.choose")
-        .unwrap();
+        .expect("ambiguous-annotation capture must contain choose");
     assert_eq!(
         ambiguous_choose["signatures"][0]["parameters"][0]["annotation"],
         "int"
@@ -480,37 +527,51 @@ if _get_overloads is not None:
     );
 
     let replay = |captured: &pyo3_bindgen_engine::capture::CaptureOutput| {
-        let extension_json = serde_json::to_vec(
-            &serde_json::from_slice::<Value>(captured.artifact().bytes()).unwrap()["extensions"],
-        )
-        .unwrap();
-        let metadata =
-            ExternalIrMetadata::from_extensions_json(captured.schema(), &extension_json).unwrap();
+        let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
+            .expect("parse the captured overload envelope for replay");
+        let extension_json = serde_json::to_vec(&envelope["extensions"])
+            .expect("serialize captured overload extensions for replay");
+        let metadata = ExternalIrMetadata::from_extensions_json(captured.schema(), &extension_json)
+            .expect("associate captured overload metadata with the schema");
         Codegen::new(config())
             .with_generation_options(GenerationOptions::new().with_overloads(true))
             .with_external_ir_metadata(metadata)
-            .unwrap()
+            .expect("attach captured overload metadata for replay")
             .modules_from_ir(captured.schema().clone())
-            .unwrap()
+            .expect("register the captured schema for overload replay")
             .generate()
-            .unwrap()
+            .expect("generate overload replay bindings")
             .to_string()
     };
     let builtin_replay = replay(&builtin);
     let ambiguous_replay = replay(&ambiguous);
-    let overload = builtin_replay.find("choose_overload_1").unwrap();
-    let next = builtin_replay.find("choose_overload_2").unwrap();
+    let overload = builtin_replay
+        .find("choose_overload_1")
+        .expect("builtin replay must contain the first choose overload");
+    let next = builtin_replay
+        .find("choose_overload_2")
+        .expect("builtin replay must contain the second choose overload");
     let builtin_signature = &builtin_replay[overload..next];
-    let builtin_signature = builtin_signature.split_once(" {").unwrap().0;
+    let builtin_signature = builtin_signature
+        .split_once(" {")
+        .expect("builtin overload signature must have a body")
+        .0;
     assert!(builtin_signature.contains("i64"), "{builtin_signature}");
     assert!(
         !builtin_signature.contains("capture_overload_shadow"),
         "{builtin_signature}"
     );
     assert_ne!(builtin_replay, ambiguous_replay);
-    let overload = ambiguous_replay.find("choose_overload_1").unwrap();
-    let next = ambiguous_replay.find("choose_overload_2").unwrap();
-    let ambiguous_signature = ambiguous_replay[overload..next].split_once(" {").unwrap().0;
+    let overload = ambiguous_replay
+        .find("choose_overload_1")
+        .expect("ambiguous replay must contain the first choose overload");
+    let next = ambiguous_replay
+        .find("choose_overload_2")
+        .expect("ambiguous replay must contain the second choose overload");
+    let ambiguous_signature = ambiguous_replay[overload..next]
+        .split_once(" {")
+        .expect("ambiguous overload signature must have a body")
+        .0;
     assert!(
         ambiguous_signature.contains("p_value : & int"),
         "{ambiguous_signature}"
@@ -526,11 +587,11 @@ fn overload_capture_respects_envelope_byte_limit() {
                 .with_allow_partial(true)
                 .with_max_bytes(256),
         )
-        .unwrap()
+        .expect("enable byte-limited overload capture")
         .module_from_str(source(), "capture_overloads_limit")
-        .unwrap()
+        .expect("register the byte-limited overload fixture")
         .capture()
-        .unwrap_err();
+        .expect_err("capture must exceed the configured envelope byte limit");
     assert_eq!(failure.code(), "capture_byte_limit_exceeded");
 }
 
@@ -543,11 +604,11 @@ fn overload_metadata_counts_against_capture_model_budget() {
         })
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
-        .unwrap()
+        .expect("enable partial overload capture")
         .module_from_str(source(), "capture_overloads_model_limit")
-        .unwrap()
+        .expect("register the model-limited overload fixture")
         .capture()
-        .unwrap_err();
+        .expect_err("overload capture must exceed the configured model-node budget");
     assert!(matches!(
         failure.error(),
         Some(PyBindgenError::ResourceLimitExceeded(_))

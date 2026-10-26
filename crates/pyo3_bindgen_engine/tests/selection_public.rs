@@ -5,7 +5,31 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 fn schema() -> SchemaIr {
-    serde_json::from_str(r#"{"modules":[{"name":"selected","is_package":false,"classes":[{"name":"selected.Item"}],"functions":[{"name":"selected.keep","kind":"Function","params":[{"name":"value","annotation":"selected.Item","kind":"PositionalOrKeyword"}],"return_type":"selected.Item"},{"name":"selected.omit","kind":"Function","return_type":"int"}]}]}"#).unwrap()
+    serde_json::from_value(serde_json::json!({
+        "modules": [{
+            "name": "selected",
+            "is_package": false,
+            "classes": [{ "name": "selected.Item" }],
+            "functions": [
+                {
+                    "name": "selected.keep",
+                    "kind": "Function",
+                    "params": [{
+                        "name": "value",
+                        "annotation": "selected.Item",
+                        "kind": "PositionalOrKeyword"
+                    }],
+                    "return_type": "selected.Item"
+                },
+                {
+                    "name": "selected.omit",
+                    "kind": "Function",
+                    "return_type": "int"
+                }
+            ]
+        }]
+    }))
+    .unwrap()
 }
 
 fn generator() -> Codegen {
@@ -19,7 +43,12 @@ fn generator() -> Codegen {
 
 #[test]
 fn public_selection_returns_bound_manifest_without_initializing_python() {
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
+    assert_eq!(
+        unsafe { pyo3::ffi::Py_IsInitialized() },
+        0,
+        "external-IR selection must not initialize Python"
+    );
     let output = generator()
         .with_selection(SelectionOptions::new(["selected.keep"]))
         .unwrap()
@@ -27,7 +56,12 @@ fn public_selection_returns_bound_manifest_without_initializing_python() {
         .unwrap()
         .generate_artifact_with_selection()
         .unwrap();
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
+    assert_eq!(
+        unsafe { pyo3::ffi::Py_IsInitialized() },
+        0,
+        "external-IR selection must not initialize Python"
+    );
     let rust = output.generated().artifact.contents();
     assert!(rust.contains("pub fn keep"));
     assert!(!rust.contains("pub fn omit"));
@@ -373,6 +407,30 @@ fn existing_terminals_share_selected_surface_and_keep_generation_without_selecti
             .bytes(),
         plain.artifact.bytes()
     );
+}
+
+#[test]
+fn ordinary_selected_terminal_keeps_rust_bytes_within_a_tight_output_budget() {
+    let baseline = generator()
+        .with_selection(SelectionOptions::new(["selected.keep"]))
+        .unwrap()
+        .modules_from_ir(schema())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    let budget = pyo3_bindgen_engine::GenerationBudget {
+        max_output_bytes: baseline.artifact.len() + 32,
+        ..pyo3_bindgen_engine::GenerationBudget::default()
+    };
+    let selected = generator()
+        .with_budget(budget)
+        .with_selection(SelectionOptions::new(["selected.keep"]))
+        .unwrap()
+        .modules_from_ir(schema())
+        .unwrap()
+        .generate_artifact_with_report()
+        .unwrap();
+    assert_eq!(selected.artifact.bytes(), baseline.artifact.bytes());
 }
 
 #[test]

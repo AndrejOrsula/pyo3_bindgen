@@ -1,7 +1,7 @@
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-use pyo3::types::{PyAnyMethods, PyListMethods};
+use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{Codegen, Config};
 
 fn generate(source: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -29,6 +29,8 @@ Invalid.__module__ = BadOrigin()
 
     pyo3::Python::initialize();
     let (result, str_was_called) = pyo3::Python::attach(|py| {
+        use pyo3::types::PyListMethods;
+
         let builtins = py.import(pyo3::intern!(py, "builtins"))?;
         let calls = pyo3::types::PyList::empty(py);
         builtins.setattr("_pyo3_bindgen_metadata_str_calls", &calls)?;

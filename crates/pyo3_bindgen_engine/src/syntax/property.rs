@@ -1,13 +1,12 @@
-use super::{FunctionImplementation, ImportMode, Path, TraitMethod};
-use crate::{
-    Config, Result,
-    annotation::{
-        AnnotationFacts, AnnotationObservation, PropertyObservations, PropertyTypeOrigin,
-        UninspectedReason,
-    },
-    planning::Type,
-    report::DomainDiagnostic,
+use super::{FunctionImplementation, ImportModeView, Path, TraitMethod};
+use crate::annotation::{
+    AnnotationFacts, AnnotationObservation, PropertyObservations, PropertyTypeOrigin,
+    UninspectedReason,
 };
+use crate::live_operation::DefinitionOwner;
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::{Config, Result};
 use pyo3::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -66,11 +65,13 @@ pub(crate) struct PropertyLoweringObservation<'a> {
 }
 
 impl PropertyAnnotationPolicy {
+    #[must_use]
     pub(crate) fn with_async_getter_handle(mut self, enabled: bool) -> Self {
         self.async_getter_handle = enabled;
         self
     }
 
+    #[must_use]
     pub(crate) fn from_facts(
         facts: Option<&AnnotationFacts>,
         path: &str,
@@ -81,22 +82,32 @@ impl PropertyAnnotationPolicy {
         };
         Self {
             async_getter_handle: false,
-            getter_declared: explicit_none && facts.property_annotation_is_declared(path, false),
-            setter_declared: explicit_none && facts.property_annotation_is_declared(path, true),
+            getter_declared: explicit_none
+                && facts.property_annotation_is_declared(
+                    path,
+                    crate::annotation::PropertyAccessor::Getter,
+                ),
+            setter_declared: explicit_none
+                && facts.property_annotation_is_declared(
+                    path,
+                    crate::annotation::PropertyAccessor::Setter,
+                ),
             getter_typed_numpy_spelling: facts
-                .typed_numpy_property_spelling(path, false)
+                .typed_numpy_property_spelling(path, crate::annotation::PropertyAccessor::Getter)
                 .map(str::to_owned),
             setter_typed_numpy_spelling: facts
-                .typed_numpy_property_spelling(path, true)
+                .typed_numpy_property_spelling(path, crate::annotation::PropertyAccessor::Setter)
                 .map(str::to_owned),
             getter_literal_union_spelling: facts
-                .literal_union_property_spelling(path, false)
+                .literal_union_property_spelling(path, crate::annotation::PropertyAccessor::Getter)
                 .map(str::to_owned),
             setter_literal_union_spelling: facts
-                .literal_union_property_spelling(path, true)
+                .literal_union_property_spelling(path, crate::annotation::PropertyAccessor::Setter)
                 .map(str::to_owned),
-            getter_literal_union_fallback: facts.literal_union_property_fallback(path, false),
-            setter_literal_union_fallback: facts.literal_union_property_fallback(path, true),
+            getter_literal_union_fallback: facts
+                .literal_union_property_fallback(path, crate::annotation::PropertyAccessor::Getter),
+            setter_literal_union_fallback: facts
+                .literal_union_property_fallback(path, crate::annotation::PropertyAccessor::Setter),
             getter_scope: None,
             setter_scope: None,
             getter_owner: None,
@@ -104,6 +115,7 @@ impl PropertyAnnotationPolicy {
         }
     }
 
+    #[must_use]
     pub(crate) fn with_accessor_scopes(
         mut self,
         facts: Option<&AnnotationFacts>,
@@ -144,6 +156,7 @@ impl PropertyAnnotationPolicy {
     }
 }
 
+#[must_use]
 fn lower_property_literal_union(
     annotation: Type,
     spelling: &str,
@@ -185,6 +198,7 @@ fn lower_property_literal_union(
 }
 
 impl Property {
+    #[must_use]
     pub(crate) fn owner(&self) -> PropertyOwner {
         self.owner.clone()
     }
@@ -269,18 +283,21 @@ impl Property {
     }
 
     /// Python object path resolved when this property is emitted.
+    #[must_use]
     pub(crate) fn import_path(&self) -> Path {
         self.name
             .parent()
             .expect("a module-level property path includes its module")
     }
 
+    #[must_use]
     pub(crate) fn is_python_property_object(property: &Bound<'_, PyAny>) -> bool {
         // `builtins.property` is writable. Use CPython's canonical type object and
         // the C-level subtype check so real property subclasses remain accepted
         // without consulting a replacement object's `__instancecheck__`.
         // SAFETY: `property` is a live PyO3 `Bound` object, and CPython exposes
-        // `PyProperty_Type` as a valid canonical type object for this check.
+        // `PyProperty_Type` as a valid canonical type object for this check. The
+        // C-level check also avoids Python-level instance checks on this input.
         unsafe {
             pyo3::ffi::PyObject_TypeCheck(
                 property.as_ptr(),
@@ -405,7 +422,7 @@ impl Property {
         let mut observations = PropertyObservations::new(name.to_py());
 
         // Extract the type of the property
-        let typ = property.get_type();
+        let property_type = property.get_type();
 
         // Do not extract the docstring of the property, because it would point to the docstring of the type/class itself, not this property
         let mut docstring = None;
@@ -417,7 +434,7 @@ impl Property {
             PropertyOwner::Module => {
                 has_getter = true;
                 is_mutable = true;
-                annotation = Type::try_from(typ)?;
+                annotation = Type::try_from(property_type)?;
                 observations.getter = AnnotationObservation::Inferred;
                 observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
                 observations.setter_origin = PropertyTypeOrigin::Getter;
@@ -433,8 +450,11 @@ impl Property {
                     has_getter = !getter.is_none();
                     // Extract the annotation from the return of the function (if available)
                     if has_getter {
-                        let signature_chain =
-                            super::Function::signature_annotation_chain(&inspect, &getter, true);
+                        let signature_chain = super::Function::signature_annotation_chain(
+                            &inspect,
+                            &getter,
+                            super::CallableObjectProjection::Enabled,
+                        );
                         facts.record_property_annotation_scope(
                             name.to_py(),
                             crate::annotation::PropertyAccessor::Getter,
@@ -570,7 +590,7 @@ impl Property {
                                     annotation.clone()
                                 } else {
                                     observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
-                                    Type::try_from(typ.clone())?
+                                    Type::try_from(property_type.clone())?
                                 };
                             }
                         }
@@ -590,7 +610,7 @@ impl Property {
                         crate::live_operation::observe_capture_callable(
                             &getter,
                             &name,
-                            true,
+                            DefinitionOwner::ClassMember,
                             crate::annotation::CaptureMember::Getter,
                             facts,
                         )?;
@@ -611,7 +631,7 @@ impl Property {
                     } else {
                         observations.getter = AnnotationObservation::Inferred;
                         observations.getter_origin = PropertyTypeOrigin::RuntimeValue;
-                        Type::try_from(typ.clone())?
+                        Type::try_from(property_type.clone())?
                     };
                 }
 
@@ -656,7 +676,9 @@ impl Property {
                                     observations.setter = AnnotationObservation::Absent;
                                     let signature_chain =
                                         super::Function::signature_annotation_chain(
-                                            &inspect, &setter, true,
+                                            &inspect,
+                                            &setter,
+                                            super::CallableObjectProjection::Enabled,
                                         );
                                     facts.record_property_annotation_scope(
                                         name.to_py(),
@@ -746,7 +768,7 @@ impl Property {
                         crate::live_operation::observe_capture_callable(
                             &setter,
                             &name,
-                            true,
+                            DefinitionOwner::ClassMember,
                             crate::annotation::CaptureMember::Setter,
                             facts,
                         )?;
@@ -904,6 +926,7 @@ impl Property {
 
     /// Whether the getter or setter type references a collection-protocol type that
     /// lowers to the generic `PyCollection<T>` wrapper.
+    #[must_use]
     pub(crate) fn mentions_collection(&self) -> bool {
         self.annotation.mentions_collection() || self.setter_annotation.mentions_collection()
     }
@@ -913,7 +936,7 @@ impl Property {
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         annotations: PropertyAnnotationPolicy,
     ) -> Result<FunctionImplementation> {
         let PropertyAnnotationPolicy {
@@ -1087,7 +1110,7 @@ impl Property {
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
@@ -1291,7 +1314,7 @@ impl Property {
                         ident: function_ident.clone(),
                         params: proc_macro2::TokenStream::new(),
                         args: proc_macro2::TokenStream::new(),
-                        ret: param_type.tokens.clone(),
+                        return_type: param_type.tokens.clone(),
                         signature: signature.clone(),
                     });
                 } else {
@@ -1319,7 +1342,7 @@ impl Property {
         cfg: &Config,
         name_allocator: &mut super::naming::NameAllocator,
         local_types: &super::LocalTypes,
-        import_mode: &ImportMode,
+        import_mode: &ImportModeView<'_>,
         policy: PropertyLoweringObservation<'_>,
     ) -> Result<TraitMethod> {
         use super::common::function_definition::{MemberKind, Signature, SignatureResult};
@@ -1480,7 +1503,7 @@ impl Property {
                         ident: function_ident,
                         params: quote::quote! { p_value: #param_type },
                         args: quote::quote! { p_value },
-                        ret: quote::quote! { () },
+                        return_type: quote::quote! { () },
                         signature: signature.clone(),
                     });
                 } else {
@@ -1514,6 +1537,7 @@ enum Accessor {
     Setter,
 }
 
+#[must_use]
 fn class_declaration_scope(
     bound_member: &Path,
     property_name: &Path,
@@ -1539,6 +1563,7 @@ fn class_declaration_scope(
         })
 }
 
+#[must_use]
 fn type_requires_annotation_scope(ty: &Type) -> bool {
     match ty {
         Type::PyAny
@@ -1613,10 +1638,12 @@ fn type_requires_annotation_scope(ty: &Type) -> bool {
     }
 }
 
+#[must_use]
 fn dictionary_lowering_erases_children(key_type: &Type, value_type: &Type) -> bool {
     guaranteed_dynamic_mapping(value_type) || !possibly_hashable_key(key_type)
 }
 
+#[must_use]
 fn possibly_hashable_key(ty: &Type) -> bool {
     matches!(
         ty,
@@ -1631,6 +1658,7 @@ fn possibly_hashable_key(ty: &Type) -> bool {
     )
 }
 
+#[must_use]
 fn definitely_hashable_key(ty: &Type) -> bool {
     matches!(
         ty,
@@ -1644,6 +1672,7 @@ fn definitely_hashable_key(ty: &Type) -> bool {
     )
 }
 
+#[must_use]
 fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
     match ty {
         Type::PyAny | Type::Unknown | Type::PyNone | Type::Union(_) | Type::PyDelta => true,
@@ -1696,9 +1725,11 @@ fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
     }
 }
 
+#[must_use]
 fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool {
-    // `types.MemberDescriptorType` is writable; use the canonical C type while
-    // retaining subclasses through `PyObject_TypeCheck`.
+    // `types.MemberDescriptorType` is writable; its Python export can be replaced,
+    // so use the canonical C type while retaining subclasses through
+    // `PyObject_TypeCheck`.
     // SAFETY: `value` is a live PyO3 `Bound` object, and CPython exposes
     // `PyMemberDescr_Type` as a valid canonical type object for this check.
     if unsafe {
@@ -1758,6 +1789,7 @@ fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool
     false
 }
 
+#[must_use]
 fn mangle_slot_name(slot_name: &str, owner_name: &str) -> String {
     if slot_name.starts_with("__") && !slot_name.ends_with("__") {
         let owner_name = owner_name.trim_start_matches('_');

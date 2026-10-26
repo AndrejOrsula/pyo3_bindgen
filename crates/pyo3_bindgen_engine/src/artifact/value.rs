@@ -2,15 +2,17 @@
 //!
 //! This module performs no filesystem or publication operations. The public artifact
 //! types remain defined in the parent module so their existing identities and compatibility
-//! re-exports do not change. Filesystem checks, replacement, and durability adapters stay in the
-//! parent module.
+//! re-exports do not change. Filesystem checks, replacement, and durability adapters live in the
+//! private `write` implementation leaf.
 
 use super::{RustArtifact, TextArtifact};
-use crate::{PyBindgenResult, stable_hash};
+use crate::PyBindgenResult;
+use crate::report;
 use proc_macro2::TokenStream;
 
 impl TextArtifact {
     /// Construct an artifact from UTF-8 text.
+    #[must_use = "the artifact must be retained or published"]
     pub fn new(contents: impl Into<String>) -> Self {
         Self {
             contents: contents.into(),
@@ -39,7 +41,7 @@ impl TextArtifact {
 
     /// Return the stable content hash used by generation reports.
     pub fn hash(&self) -> String {
-        stable_hash(self.bytes())
+        report::stable_hash(self.bytes())
     }
 }
 
@@ -122,7 +124,7 @@ mod tests {
         assert_eq!(artifact.bytes(), "héllo".as_bytes());
         assert_eq!(artifact.len(), "héllo".len());
         assert!(!artifact.is_empty());
-        assert_eq!(artifact.hash(), stable_hash(artifact.bytes()));
+        assert_eq!(artifact.hash(), report::stable_hash(artifact.bytes()));
         assert_eq!(AsRef::<str>::as_ref(&artifact), "héllo");
     }
 
@@ -137,7 +139,7 @@ mod tests {
         assert_eq!(artifact.bytes(), artifact.contents().as_bytes());
         assert_eq!(artifact.len(), artifact.contents().len());
         assert!(!artifact.is_empty());
-        assert_eq!(artifact.hash(), stable_hash(artifact.bytes()));
+        assert_eq!(artifact.hash(), report::stable_hash(artifact.bytes()));
         assert_eq!(AsRef::<str>::as_ref(&artifact), artifact.contents());
     }
 
@@ -152,7 +154,8 @@ mod tests {
     #[test]
     fn empty_values_keep_empty_bytes_and_the_stable_empty_hash() {
         let text = TextArtifact::new("");
-        let rust = RustArtifact::from_tokens(TokenStream::new()).unwrap();
+        let rust = RustArtifact::from_tokens(TokenStream::new())
+            .expect("an empty token stream parses as an empty Rust file");
         for (contents, bytes, length, empty, hash) in [
             (
                 text.contents(),
@@ -173,7 +176,7 @@ mod tests {
             assert_eq!((bytes).len(), 0);
             assert_eq!(length, 0);
             assert!(empty);
-            assert_eq!(hash, stable_hash(b""));
+            assert_eq!(hash, report::stable_hash(b""));
         }
     }
 }

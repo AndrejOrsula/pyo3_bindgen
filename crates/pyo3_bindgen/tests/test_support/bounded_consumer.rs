@@ -1,14 +1,10 @@
-use std::{
-    ffi::OsStr,
-    fmt::Write as FmtWrite,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fmt, io, thread};
 
 /// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
 /// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`]; the engine's consumer tests read the same variable.
@@ -287,8 +283,8 @@ impl BoundedCommandError {
     }
 }
 
-impl std::fmt::Display for BoundedCommandError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BoundedCommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: ", self.label)?;
         match &self.kind {
             BoundedCommandErrorKind::OutputFile {
@@ -335,10 +331,10 @@ impl std::fmt::Display for BoundedCommandError {
 }
 
 fn write_termination_results(
-    formatter: &mut std::fmt::Formatter<'_>,
+    formatter: &mut fmt::Formatter<'_>,
     kill: &io::Result<()>,
     reap: &io::Result<ExitStatus>,
-) -> std::fmt::Result {
+) -> fmt::Result {
     match kill {
         Ok(()) => write!(formatter, "direct child kill succeeded; ")?,
         Err(error) => write!(formatter, "direct child kill failed: {error}; ")?,
@@ -353,12 +349,15 @@ fn write_termination_results(
 }
 
 fn read_report(path: &Path) -> String {
-    let mut file = match File::open(path) {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) => return format!("<could not read {}: {error}>", path.display()),
     };
     let mut bytes = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES + 1);
-    if let Err(error) = Read::by_ref(&mut file)
+    if let Err(error) = file
         .take((MAX_DIAGNOSTIC_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
     {
@@ -580,6 +579,8 @@ fn run_bounded_command(
 }
 
 fn run_timeout_child() -> ! {
+    use std::io::Write as _;
+
     let role = std::env::var_os(TIMEOUT_CHILD_ROLE_ENV)
         .expect("timeout child role is required for the exact child invocation");
     assert_eq!(

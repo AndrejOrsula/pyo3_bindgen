@@ -1,13 +1,14 @@
 //! Process capture and exact text delivery, separate from Rust generation policy.
 
 use crate::outcome::ProducerRun;
-use clap::{Parser, error::ErrorKind};
-use pyo3_bindgen::{
-    ArtifactStatus, Codegen, Config, GenerationOptions,
-    capture::{CaptureFailure, CaptureOptions},
-    publication::{ExitClass, OperationCode, OperationFailure, Request},
-};
-use std::{collections::BTreeMap, ffi::OsString, io::Write, path::PathBuf};
+use clap::Parser;
+use clap::error::ErrorKind;
+use pyo3_bindgen::capture::{CaptureFailure, CaptureOptions};
+use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, Request};
+use pyo3_bindgen::{ArtifactStatus, Codegen, Config, GenerationOptions};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,7 +22,7 @@ struct CaptureArgs {
     #[arg(short = 'm', long = "module-name", required = true, num_args = 1.., value_parser = module_name)]
     module_names: Vec<String>,
     /// Write the capture envelope to this file [default: STDOUT]
-    #[arg(short, long)]
+    #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
     /// Require the output file to contain exactly the captured bytes, without replacement
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
@@ -57,6 +58,7 @@ struct CaptureArgs {
     #[arg(long)]
     no_docstrings: bool,
     /// Retain supported typed `NumPy` annotation facts during acquisition
+    #[cfg(feature = "numpy")]
     #[arg(long)]
     typed_numpy: bool,
     /// Retain bounded Literal and scalar-union facts during acquisition
@@ -154,7 +156,7 @@ fn failure_message(failure: &CaptureFailure) -> String {
     message
 }
 
-fn run_inner<W: Write>(
+fn run_inner<W: std::io::Write>(
     args: &CaptureArgs,
     options: CaptureOptions,
     writer: &mut W,
@@ -180,7 +182,16 @@ fn run_inner<W: Write>(
     let mut codegen = match Codegen::new(args.config())
         .with_generation_options(
             GenerationOptions::new()
-                .with_typed_numpy(args.typed_numpy)
+                .with_typed_numpy({
+                    #[cfg(feature = "numpy")]
+                    {
+                        args.typed_numpy
+                    }
+                    #[cfg(not(feature = "numpy"))]
+                    {
+                        false
+                    }
+                })
                 .with_literal_unions(args.literal_unions)
                 .with_overloads(args.overloads)
                 .with_async_adapters(args.async_adapters)
@@ -245,10 +256,12 @@ where
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             );
-            if !display {
+            if display {
+                let _ = error.print();
+            } else {
                 eprintln!("ERROR[invalid_arguments]: capture arguments were rejected");
+                eprint!("{}", crate::render_argument_error(&error));
             }
-            let _ = error.print();
             return if display {
                 ExitClass::Success
             } else {
@@ -259,7 +272,10 @@ where
     let options = match args.options() {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("ERROR[invalid_arguments]: {error}");
+            eprintln!(
+                "ERROR[invalid_arguments]: {}",
+                crate::escape_diagnostic(&error)
+            );
             return ExitClass::Usage;
         }
     };
@@ -276,9 +292,17 @@ where
     let result = run_inner(&args, options, &mut std::io::stdout(), &span);
     let exit = result.exit_class();
     if let Some(message) = result.message() {
-        eprintln!("ERROR[{}]: {}", result.code(), message);
+        eprintln!(
+            "ERROR[{}]: {}",
+            result.code(),
+            crate::escape_diagnostic(message)
+        );
         for related in result.related() {
-            eprintln!("ERROR[{}]: {}", related.code.as_str(), related.message);
+            eprintln!(
+                "ERROR[{}]: {}",
+                related.code.as_str(),
+                crate::escape_diagnostic(&related.message)
+            );
         }
         tracing::error!(
             exit_class = exit.code(),

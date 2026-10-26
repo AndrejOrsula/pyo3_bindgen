@@ -1,15 +1,11 @@
 //! Bounded semantic-manifest encoding.
 
 use super::{CHECKPOINT_BYTES, MAX_MANIFEST_BYTES, SemanticManifest};
-use crate::{
-    analysis::{PositionKind, SymbolKind},
-    resource::{BudgetTracker, ResourcePhase},
-    selection::precision::{SelectionFallback, SelectionPrecision},
-};
-use serde::{
-    Serialize, Serializer,
-    ser::{SerializeSeq, SerializeStruct},
-};
+use crate::analysis::{PositionKind, SymbolKind};
+use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::selection::precision::{SelectionFallback, SelectionPrecision};
+use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::{Serialize, Serializer};
 use std::io;
 
 #[derive(Serialize)]
@@ -224,14 +220,13 @@ fn checkpoint(budget: &BudgetTracker) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Config, PyBindgenError,
-        analysis::{PositionKind, SymbolKind},
-        resource::{BudgetTracker, GenerationBudget, ResourceKind, ResourcePhase},
-        selection::precision::{SelectionFallbackReason, SelectionPosition},
-    };
+    use crate::analysis::{PositionKind, SymbolKind};
+    use crate::resource::{BudgetTracker, GenerationBudget, ResourceKind, ResourcePhase};
+    use crate::selection::precision::{SelectionFallbackReason, SelectionPosition};
+    use crate::{Config, PyBindgenError};
     use serde_json::Value;
-    use std::{io::Write, time::Duration};
+    use std::io::Write;
+    use std::time::Duration;
 
     fn budget() -> BudgetTracker {
         BudgetTracker::new(GenerationBudget {

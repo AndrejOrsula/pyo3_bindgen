@@ -27,9 +27,17 @@ fn bench_from_str(crit: &mut criterion::Criterion) {
                             std::hint::black_box(CODE_PY),
                             std::hint::black_box(concat!("bench_mod_", stringify!($bench_name)))
                         )
-                        .unwrap()
+                        .expect(concat!(
+                            "parsing the ",
+                            stringify!($bench_name),
+                            " benchmark fixture must succeed"
+                        ))
                         .generate()
-                        .unwrap()
+                        .expect(concat!(
+                            "generating the ",
+                            stringify!($bench_name),
+                            " benchmark fixture must succeed"
+                        ))
                     });
                 });
             }
@@ -83,43 +91,16 @@ fn bench_mod(crit: &mut criterion::Criterion) {
         .warm_up_time(std::time::Duration::from_secs(2))
         .sample_size(10);
 
-    macro_rules! bench_impl {
-        (
-            |$criterion:ident|               $(,)?
-            $(module:)? $module_name:literal $(,)?
-        ) => {
-            $criterion.bench_function($module_name, |b| {
-                b.iter(|| {
-                    pyo3_bindgen_engine::Codegen::default()
-                    .module_name(
-                        std::hint::black_box($module_name)
-                    )
-                    .unwrap()
+    for module_name in ["io", "math", "os", "re", "sys", "time"] {
+        group_module.bench_function(module_name, |bench| {
+            bench.iter(|| {
+                pyo3_bindgen_engine::Codegen::default()
+                    .module_name(std::hint::black_box(module_name))
+                    .expect("registering the standard-library module benchmark must succeed")
                     .generate()
-                    .unwrap()
-                });
+                    .expect("generating the standard-library module benchmark must succeed")
             });
-        };
-        {
-            |$criterion:ident|                          $(,)?
-            $(modules:)? [ $($module:literal),+ $(,)? ] $(,)?
-        } => {
-            $(
-                bench_impl!(|$criterion| $module);
-            )+
-        };
-    }
-
-    bench_impl! {
-        |group_module|
-        modules: [
-            "io",
-            "math",
-            "os",
-            "re",
-            "sys",
-            "time",
-        ]
+        });
     }
 
     group_module.finish();

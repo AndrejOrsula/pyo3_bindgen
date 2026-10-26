@@ -8,7 +8,8 @@ type Key = (String, String, String, Option<String>);
 // prettyplease can add tuple trailing commas to the final artifact. Compare syntax
 // after formatting the same type context, without weakening names or nested types.
 fn canonical_type(value: &str) -> String {
-    let typ: syn::Type = syn::parse_str(value).unwrap();
+    let typ: syn::Type = syn::parse_str(value)
+        .unwrap_or_else(|error| panic!("failed to parse emitted Rust type `{value}`: {error}"));
     prettyplease::unparse(&syn::parse_quote!(type Binding = #typ;))
 }
 
@@ -33,10 +34,13 @@ fn signature(
         return;
     };
     let syn::PathArguments::AngleBracketed(arguments) = &result.arguments else {
-        panic!("PyResult arguments");
+        panic!(
+            "generated `{}` has non-generic PyResult return type",
+            signature.ident
+        );
     };
     let Some(syn::GenericArgument::Type(result)) = arguments.args.first() else {
-        panic!("PyResult type");
+        panic!("generated `{}` has no PyResult value type", signature.ident);
     };
     let key = |parameter| {
         (
@@ -46,26 +50,33 @@ fn signature(
             parameter,
         )
     };
+    let return_key = key(None);
+    let return_key_description = format!("{return_key:?}");
     assert!(
         slots
-            .insert(key(None), result.to_token_stream().to_string())
-            .is_none()
+            .insert(return_key, result.to_token_stream().to_string())
+            .is_none(),
+        "duplicate generated return slot {return_key_description}"
     );
     for parameter in &signature.inputs {
         let syn::FnArg::Typed(parameter) = parameter else {
             continue;
         };
         let syn::Pat::Ident(name) = parameter.pat.as_ref() else {
-            panic!("parameter pattern");
+            panic!(
+                "generated `{}` has unsupported parameter pattern `{}`",
+                signature.ident,
+                parameter.pat.to_token_stream()
+            );
         };
         if name.ident != "py" {
+            let parameter_key = key(Some(name.ident.to_string()));
+            let parameter_key_description = format!("{parameter_key:?}");
             assert!(
                 slots
-                    .insert(
-                        key(Some(name.ident.to_string())),
-                        parameter.ty.to_token_stream().to_string()
-                    )
-                    .is_none()
+                    .insert(parameter_key, parameter.ty.to_token_stream().to_string())
+                    .is_none(),
+                "duplicate generated parameter slot {parameter_key_description}"
             );
         }
     }
@@ -99,7 +110,9 @@ fn uses(
                 match segment.as_str() {
                     "self" => {}
                     "super" => {
-                        origin.pop().unwrap();
+                        origin
+                            .pop()
+                            .expect("super import must have a parent module");
                     }
                     "crate" => origin.clear(),
                     _ => origin.push(segment),
@@ -150,13 +163,13 @@ fn walk(
                 }
             }
             syn::Item::Type(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                let alias_key = (path.clone(), "alias".into(), item.ident.to_string(), None);
+                let alias_key_description = format!("{alias_key:?}");
                 assert!(
                     slots
-                        .insert(
-                            (path.clone(), "alias".into(), item.ident.to_string(), None),
-                            item.ty.to_token_stream().to_string()
-                        )
-                        .is_none()
+                        .insert(alias_key, item.ty.to_token_stream().to_string())
+                        .is_none(),
+                    "duplicate generated type alias slot {alias_key_description}"
                 );
             }
             syn::Item::Use(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
@@ -169,7 +182,8 @@ fn walk(
 
 /// Independent syntax inventory, including a reverse coverage check for these fixtures.
 pub fn assert_matches(analyzed: &AnalyzedArtifact) {
-    let syntax = syn::parse_file(analyzed.generated().artifact.contents()).unwrap();
+    let syntax = syn::parse_file(analyzed.generated().artifact.contents())
+        .expect("analyzed generated artifact should contain valid Rust syntax");
     let mut slots = BTreeMap::new();
     let mut exports = Vec::new();
     walk(&syntax.items, &[], &mut slots, &mut exports);

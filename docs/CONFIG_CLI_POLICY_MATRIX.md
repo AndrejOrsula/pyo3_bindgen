@@ -269,7 +269,10 @@ Inclusive defaults are 64 MiB per input, one million JSON nodes per input includ
 object keys, 100,000 changes, and 64 MiB output including its newline. Options and
 CLI `--max-input-bytes`, `--max-nodes`, `--max-changes`, `--max-output-bytes` may lower
 these caps. Engine options clamp larger limits; CLI rejects them. JSON nesting stays
-within serde_json's bounded parser. Output is fully bounded before stdout delivery;
+within serde_json's bounded parser. `compare()` preflights only the Breaking-policy
+JSON rendering; each renderer (JSON under either policy, and human) enforces the
+output cap itself, so a successful comparison does not imply that every rendering
+fits. Output is fully bounded before stdout delivery;
 if even an error document exceeds the cap, stderr carries `comparison_output_limit`
 and stdout remains empty.
 
@@ -800,7 +803,8 @@ The private parser accepts `--module-name`/`-m`, `--output`/`-o`, `--check`,
 `--write-if-changed`, `--allow-partial`, `--max-capture-bytes`, repeated
 `--distribution NAME`, repeated `--provenance KEY=VALUE`, `--include-private`,
 `--no-traverse-submodules`, repeated `--blocklist-name NAME`,
-`--generate-dependencies`, `--no-docstrings`, `--typed-numpy`, `--literal-unions`,
+`--generate-dependencies`, `--no-docstrings`, `--typed-numpy` (only in builds with
+the `numpy` feature), `--literal-unions`,
 `--overloads`, `--async-adapters`, `--flag-enum-values`, `--open-enum-values`,
 `--enum-alias-identity`, and `--nested-classes`, plus help/version. Each of the last
 eight retains the matching annotation or ownership fact during acquisition, as the
@@ -887,9 +891,10 @@ must match, including when another pattern already covers it. No comma splitting
 or alternative glob syntax is supported.
 
 Malformed values, missing dependencies and mode conflicts are usage errors (exit 2).
-Policy rejections exit 1 before publication: `invalid_precision_policy`,
-`precision_empty_selection` (unmatched pattern), `precision_limit_exceeded` and
-`analysis_byte_limit_exceeded`; diagnostic reports keep the code and empty outputs.
+Policy rejections happen before publication, and diagnostic reports keep the code and
+empty outputs. `invalid_precision_policy` and `precision_empty_selection` (unmatched
+pattern) are argument errors and exit 2; `precision_limit_exceeded` and
+`analysis_byte_limit_exceeded` exit 1.
 Strict discovery rejection precedes precision and serialization and keeps
 per-origin diagnostics; warning policy
 runs on the accepted report before delivery.

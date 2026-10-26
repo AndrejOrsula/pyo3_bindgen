@@ -1,17 +1,13 @@
 use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
-    task::JoinHandle,
-    time::{Instant, sleep, timeout},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -124,6 +120,9 @@ impl Backend {
     }
 
     fn from_worker(worker_path: &Path) -> Result<Self, BackendError> {
+        // The standard library has no effective-UID query; root cannot use this
+        // user-namespace sandbox.
+        // SAFETY: `geteuid` takes no pointers and has no preconditions.
         if !cfg!(target_os = "linux") || unsafe { libc::geteuid() } == 0 {
             return Err(BackendError::Unavailable);
         }
@@ -151,7 +150,7 @@ impl Backend {
             .first()
             .cloned()
             .ok_or(BackendError::Unavailable)?;
-        for (source, guest) in [
+        let staged_files = [
             (worker_path.clone(), PathBuf::from(WORKER_GUEST_PATH)),
             (launcher_path.clone(), PathBuf::from("/sandbox-worker.sh")),
         ]
@@ -162,7 +161,9 @@ impl Backend {
             std::iter::once(&worker_path)
                 .chain(std::iter::once(&launcher_path))
                 .chain(helper_paths.iter()),
-        )?) {
+        )?);
+
+        for (source, guest) in staged_files {
             insert_runtime_file(&mut files, source, guest)?;
         }
 
@@ -272,7 +273,7 @@ impl Backend {
             biased;
             _ = self.poisoned.cancelled() => Err(BackendError::CleanupFailed),
             _ = cancellation.cancelled() => Err(BackendError::Cancelled),
-            result = timeout(JOB_TIMEOUT, job) => match result {
+            result = tokio::time::timeout(JOB_TIMEOUT, job) => match result {
                 Ok(result) => result,
                 Err(_) => Err(BackendError::TimedOut),
             },
@@ -338,7 +339,7 @@ impl Backend {
         };
         let stderr_reader = tokio::spawn(read_bounded(stderr, MAX_STDERR_BYTES));
 
-        let probe_result = timeout(JOB_TIMEOUT, async {
+        let probe_result = tokio::time::timeout(JOB_TIMEOUT, async {
             let stdout = BufReader::new(stdout);
             let mut evidence_bytes = Vec::with_capacity(PROBE_MAX_BYTES.min(1024));
             let read = stdout
@@ -526,12 +527,12 @@ impl Backend {
             if Instant::now() >= deadline {
                 return Err(BackendError::Unavailable);
             }
-            sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
     async fn show_property(&self, unit: &str, property: &str) -> Result<String, BackendError> {
-        let output = timeout(
+        let output = tokio::time::timeout(
             Duration::from_secs(2),
             Command::new(&self.systemctl)
                 .args(["--user", "show", "--property", property, "--value", unit])
@@ -574,7 +575,7 @@ impl Backend {
         cgroup: Option<&Path>,
         child: &mut Child,
     ) -> Result<(), BackendError> {
-        let stop = timeout(
+        let stop = tokio::time::timeout(
             CLEANUP_TIMEOUT,
             Command::new(&self.systemctl)
                 .args(["--user", "stop", unit])
@@ -583,7 +584,7 @@ impl Backend {
         )
         .await;
         if !matches!(stop, Ok(Ok(ref output)) if output.status.success()) {
-            let _ = timeout(
+            let _ = tokio::time::timeout(
                 CLEANUP_TIMEOUT,
                 Command::new(&self.systemctl)
                     .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", unit])
@@ -591,7 +592,7 @@ impl Backend {
                     .output(),
             )
             .await;
-            let _ = timeout(
+            let _ = tokio::time::timeout(
                 CLEANUP_TIMEOUT,
                 Command::new(&self.systemctl)
                     .args(["--user", "stop", unit])
@@ -601,10 +602,10 @@ impl Backend {
             .await;
         }
 
-        let waited = timeout(CLEANUP_TIMEOUT, child.wait()).await;
+        let waited = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait()).await;
         if matches!(&waited, Err(_) | Ok(Err(_))) {
-            let _ = timeout(CLEANUP_TIMEOUT, child.kill()).await;
-            let _ = timeout(CLEANUP_TIMEOUT, child.wait()).await;
+            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, child.kill()).await;
+            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait()).await;
         }
 
         if self.wait_until_gone(unit, cgroup, CLEANUP_TIMEOUT).await {
@@ -613,7 +614,7 @@ impl Backend {
 
         // Retry with an explicit group kill if stop did not prove that the unit and
         // its descendants have left the cgroup.
-        let _ = timeout(
+        let _ = tokio::time::timeout(
             CLEANUP_TIMEOUT,
             Command::new(&self.systemctl)
                 .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", unit])
@@ -621,7 +622,7 @@ impl Backend {
                 .output(),
         )
         .await;
-        let _ = timeout(
+        let _ = tokio::time::timeout(
             CLEANUP_TIMEOUT,
             Command::new(&self.systemctl)
                 .args(["--user", "stop", unit])
@@ -629,7 +630,7 @@ impl Backend {
                 .output(),
         )
         .await;
-        let _ = timeout(CLEANUP_TIMEOUT, child.wait()).await;
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait()).await;
 
         if self.wait_until_gone(unit, cgroup, CLEANUP_TIMEOUT).await {
             return Ok(());
@@ -642,7 +643,9 @@ impl Backend {
         loop {
             match self.unit_is_gone(unit).await {
                 Ok(true) if matches!(cgroup_is_empty(cgroup), Ok(true)) => return true,
-                _ if Instant::now() < deadline => sleep(Duration::from_millis(25)).await,
+                _ if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await
+                }
                 _ => return false,
             }
         }
@@ -663,7 +666,7 @@ impl Backend {
     }
 
     async fn unit_is_gone(&self, unit: &str) -> Result<bool, BackendError> {
-        let output = timeout(
+        let output = tokio::time::timeout(
             Duration::from_secs(2),
             Command::new(&self.systemctl)
                 .args(["--user", "show", "--property=LoadState", "--value", unit])

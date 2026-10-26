@@ -29,8 +29,15 @@ fn name_plan_output_io_failure_is_not_usage_rejection() {
         "name-plan-help-io",
         env!("CARGO_BIN_EXE_pyo3_bindgen"),
     ]);
-    let output = help.output().unwrap();
-    assert_eq!(output.status.code(), Some(3));
+    let output = help
+        .output()
+        .expect("name-plan help subprocess should produce output");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "help output failure should be classified as publication uncertainty: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("ERROR[output_publication_uncertain]: failed to deliver name-plan help:")
@@ -54,7 +61,10 @@ fn request_with_names(count: usize, name: &str) -> Vec<u8> {
 fn request_with_size(size: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"{\"python_names\":[\"";
     const SUFFIX: &[u8] = b"\"]}";
-    assert!(size >= PREFIX.len() + SUFFIX.len());
+    assert!(
+        size >= PREFIX.len() + SUFFIX.len(),
+        "requested request size must fit the JSON prefix and suffix"
+    );
 
     let mut request = Vec::with_capacity(size);
     request.extend_from_slice(PREFIX);
@@ -107,11 +117,18 @@ fn name_plan_help_does_not_read_stdin_or_start_python() {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .unwrap();
-        let held_stdin = child.stdin.take().unwrap();
+            .expect("name-plan help subprocess should start");
+        let held_stdin = child
+            .stdin
+            .take()
+            .expect("name-plan help subprocess should have piped stdin");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if child.try_wait().unwrap().is_some() {
+            if child
+                .try_wait()
+                .expect("name-plan help subprocess status should be readable")
+                .is_some()
+            {
                 break;
             }
             if std::time::Instant::now() >= deadline {
@@ -124,12 +141,15 @@ fn name_plan_help_does_not_read_stdin_or_start_python() {
         }
         drop(held_stdin);
 
-        let output = child.wait_with_output().unwrap();
+        let output = child
+            .wait_with_output()
+            .expect("name-plan help subprocess output should be collected");
         assert!(
             output.status.success(),
             "name-plan {flag} failed: {output:?}"
         );
-        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stdout =
+            String::from_utf8(output.stdout).expect("name-plan help output should be valid UTF-8");
         for expected in [
             "Usage: pyo3_bindgen name-plan",
             "python_names",

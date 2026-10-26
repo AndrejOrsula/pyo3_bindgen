@@ -1,18 +1,20 @@
 //! Isolate the thread-local tracing subscriber from other integration binaries.
-#![allow(clippy::unwrap_used)]
 
-use pyo3_bindgen_engine::{Codegen, SchemaIr, analysis::PrecisionPolicy};
-use std::{
-    io::Write,
-    sync::{Arc, Mutex},
-};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use pyo3_bindgen_engine::analysis::PrecisionPolicy;
+use pyo3_bindgen_engine::{Codegen, SchemaIr};
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.0
+            .lock()
+            .expect("captured trace buffer lock must not be poisoned")
+            .extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -27,7 +29,7 @@ fn precision_failure_events_are_correlated_and_precede_success_or_warnings() {
         (
             PrecisionPolicy::new(0)
                 .with_symbols(["private_pattern_SENTINEL"])
-                .unwrap(),
+                .expect("select the private trace sentinel"),
             "precision_empty_selection",
         ),
     ] {
@@ -46,15 +48,19 @@ fn precision_failure_events_are_correlated_and_precede_success_or_warnings() {
                 "functions":[{"name":"precision_trace.f","kind":"Function","return_type":""}]
             }]}"#,
             )
-            .unwrap();
+            .expect("parse the precision trace schema");
             Codegen::default()
                 .modules_from_ir(schema)
-                .unwrap()
+                .expect("register the precision trace schema")
                 .generate_artifact_with_precision(policy)
-                .unwrap_err()
+                .expect_err("precision policy must reject this trace fixture")
         });
         assert_eq!(failure.code(), code);
-        let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let log_bytes = bytes
+            .lock()
+            .expect("captured trace buffer lock must not be poisoned")
+            .clone();
+        let log = String::from_utf8(log_bytes).expect("tracing output must be valid UTF-8");
         assert_eq!(
             log.matches("precision policy evaluated").count(),
             1,
@@ -63,7 +69,13 @@ fn precision_failure_events_are_correlated_and_precede_success_or_warnings() {
         assert_eq!(log.matches("generation failed").count(), 1, "{log}");
         assert!(log.contains(&format!("failure_kind=\"{code}\"")), "{log}");
         assert!(
-            log.contains(failure.report().operation_id.as_deref().unwrap()),
+            log.contains(
+                failure
+                    .report()
+                    .operation_id
+                    .as_deref()
+                    .expect("precision failure report must carry an operation identity")
+            ),
             "{log}"
         );
         assert!(!log.contains("generation completed"), "{log}");

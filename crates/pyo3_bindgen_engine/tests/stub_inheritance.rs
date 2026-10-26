@@ -1,10 +1,6 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "stubs")]
 
-use std::fmt::Write as _;
-
-#[cfg(not(any(PyPy, GraalPy)))]
-use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{
     Codegen, FunctionKindIr, MethodKindIr, StubFailure, StubOptions, StubTargetProfile,
     produce_stubs,
@@ -15,7 +11,17 @@ use std::fs;
 mod bounded_consumer;
 
 fn options(root: &std::path::Path, module: &str) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
+    options_for(root, module, 3, 12, "linux")
+}
+
+fn options_for(
+    root: &std::path::Path,
+    module: &str,
+    python_major: u8,
+    python_minor: u8,
+    platform: &str,
+) -> StubOptions {
+    StubOptions::new(StubTargetProfile::new(python_major, python_minor, platform).unwrap())
         .with_source_root(root)
         .with_module_name(module)
 }
@@ -164,6 +170,143 @@ fn declaring_module_names_override_builtin_and_typing_fallbacks() {
 }
 
 #[test]
+fn inherited_builtin_class_annotations_keep_builtin_identity() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_inherited_builtin_types").unwrap();
+    fs::create_dir(temp.path().join("pkg")).unwrap();
+    fs::write(
+        temp.path().join("pkg/base.pyi"),
+        "class Base:\n    @staticmethod\n    def inspect(value: range, view: memoryview, section: slice, error: Exception) -> ValueError: ...\n    @staticmethod\n    def quoted(value: 'range') -> 'ValueError': ...\n    @staticmethod\n    def os_errors(blocking: BlockingIOError, broken_pipe: BrokenPipeError, child: ChildProcessError, aborted: ConnectionAbortedError, connection: ConnectionError, refused: ConnectionRefusedError, reset: ConnectionResetError, exists: FileExistsError, missing: FileNotFoundError, interrupted: InterruptedError, is_dir: IsADirectoryError, not_dir: NotADirectoryError, denied: PermissionError, process: ProcessLookupError, timeout: TimeoutError) -> TimeoutError: ...\n    @staticmethod\n    def versioned(encoding: EncodingWarning, group: ExceptionGroup, base_group: BaseExceptionGroup, finalizing: PythonFinalizationError, windows: WindowsError) -> ExceptionGroup: ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("pkg/child.pyi"),
+        "from pkg.base import Base\nclass Child(Base): ...\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("pkg/shadow.pyi"),
+        "class range: ...\nclass ExceptionGroup: ...\nclass Base:\n    @staticmethod\n    def inspect(value: range) -> range: ...\n    @staticmethod\n    def group(value: ExceptionGroup) -> ExceptionGroup: ...\nclass Child(Base): ...\n",
+    )
+    .unwrap();
+
+    let output = produce_stubs(options(temp.path(), "pkg.child")).unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    let inherited = method(
+        class(output.schema(), "pkg.child.Child"),
+        "pkg.child.Child.inspect",
+    );
+    assert_eq!(inherited.params[0].annotation, "builtins.range");
+    assert_eq!(inherited.params[1].annotation, "builtins.memoryview");
+    assert_eq!(inherited.params[2].annotation, "builtins.slice");
+    assert_eq!(inherited.params[3].annotation, "builtins.Exception");
+    assert_eq!(inherited.return_type, "builtins.ValueError");
+    let quoted = method(
+        class(output.schema(), "pkg.child.Child"),
+        "pkg.child.Child.quoted",
+    );
+    assert_eq!(quoted.params[0].annotation, "builtins.range");
+    assert_eq!(quoted.return_type, "builtins.ValueError");
+    let os_errors = method(
+        class(output.schema(), "pkg.child.Child"),
+        "pkg.child.Child.os_errors",
+    );
+    assert!(
+        os_errors
+            .params
+            .iter()
+            .all(|parameter| parameter.annotation.starts_with("builtins."))
+    );
+    assert_eq!(os_errors.return_type, "builtins.TimeoutError");
+    let versioned = method(
+        class(output.schema(), "pkg.child.Child"),
+        "pkg.child.Child.versioned",
+    );
+    assert_eq!(versioned.params[0].annotation, "builtins.EncodingWarning");
+    assert_eq!(versioned.params[1].annotation, "builtins.ExceptionGroup");
+    assert_eq!(
+        versioned.params[2].annotation,
+        "builtins.BaseExceptionGroup"
+    );
+    assert_eq!(
+        versioned.params[3].annotation,
+        "pkg.base.PythonFinalizationError"
+    );
+    assert_eq!(versioned.params[4].annotation, "pkg.base.WindowsError");
+    assert_eq!(versioned.return_type, "builtins.ExceptionGroup");
+
+    let older = produce_stubs(options_for(temp.path(), "pkg.child", 3, 9, "linux")).unwrap();
+    assert!(older.complete(), "{:?}", older.diagnostics());
+    let older_versioned = method(
+        class(older.schema(), "pkg.child.Child"),
+        "pkg.child.Child.versioned",
+    );
+    assert_eq!(
+        older_versioned.params[0].annotation,
+        "pkg.base.EncodingWarning"
+    );
+    assert_eq!(
+        older_versioned.params[1].annotation,
+        "pkg.base.ExceptionGroup"
+    );
+    assert_eq!(
+        older_versioned.params[2].annotation,
+        "pkg.base.BaseExceptionGroup"
+    );
+    assert_eq!(
+        older_versioned.params[3].annotation,
+        "pkg.base.PythonFinalizationError"
+    );
+    assert_eq!(
+        older_versioned.params[4].annotation,
+        "pkg.base.WindowsError"
+    );
+    assert_eq!(older_versioned.return_type, "pkg.base.ExceptionGroup");
+
+    let newer = produce_stubs(options_for(temp.path(), "pkg.child", 3, 14, "linux")).unwrap();
+    assert!(newer.complete(), "{:?}", newer.diagnostics());
+    let newer_versioned = method(
+        class(newer.schema(), "pkg.child.Child"),
+        "pkg.child.Child.versioned",
+    );
+    assert_eq!(
+        newer_versioned.params[3].annotation,
+        "builtins.PythonFinalizationError"
+    );
+
+    let windows = produce_stubs(options_for(temp.path(), "pkg.child", 3, 12, "win32")).unwrap();
+    assert!(windows.complete(), "{:?}", windows.diagnostics());
+    let windows_versioned = method(
+        class(windows.schema(), "pkg.child.Child"),
+        "pkg.child.Child.versioned",
+    );
+    assert_eq!(
+        windows_versioned.params[4].annotation,
+        "builtins.WindowsError"
+    );
+
+    let shadowed = produce_stubs(options(temp.path(), "pkg.shadow")).unwrap();
+    assert!(shadowed.complete(), "{:?}", shadowed.diagnostics());
+    let inherited = method(
+        class(shadowed.schema(), "pkg.shadow.Child"),
+        "pkg.shadow.Child.inspect",
+    );
+    assert_eq!(inherited.params[0].annotation, "pkg.shadow.range");
+    assert_eq!(inherited.return_type, "pkg.shadow.range");
+    let local_exception_group = method(
+        class(shadowed.schema(), "pkg.shadow.Child"),
+        "pkg.shadow.Child.group",
+    );
+    assert_eq!(
+        local_exception_group.params[0].annotation,
+        "pkg.shadow.ExceptionGroup"
+    );
+    assert_eq!(
+        local_exception_group.return_type,
+        "pkg.shadow.ExceptionGroup"
+    );
+}
+
+#[test]
 fn inherited_overload_groups_replay_at_the_child_path_with_correlated_signatures() {
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_inherited_overloads").unwrap();
     fs::write(
@@ -238,24 +381,28 @@ fn static_method_resolution_uses_c3_order_and_every_child_declaration_blocks_anc
 
     #[cfg(not(any(PyPy, GraalPy)))]
     {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
+        use pyo3::ffi;
+        use pyo3::prelude::*;
+        use pyo3::types::PyModule;
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
             let source = std::ffi::CString::new(
                 "class Root:\n    @staticmethod\n    def choose(value): return 'root'\nclass Left(Root):\n    @staticmethod\n    def choose(value): return 'left'\nclass Right(Root): ...\nclass Reverse(Right, Left): ...\n",
             )
             .unwrap();
-            let runtime = pyo3::types::PyModule::from_code(
+            let runtime = PyModule::from_code(
                 py,
                 &source,
-                pyo3::ffi::c_str!("mro.py"),
-                pyo3::ffi::c_str!("mro"),
+                ffi::c_str!("mro.py"),
+                ffi::c_str!("mro"),
             )?;
             let reverse = runtime.getattr("Reverse")?;
             let mro = reverse.getattr("__mro__")?;
             let names = mro
                 .try_iter()?
                 .map(|item| item?.getattr("__name__")?.extract::<String>())
-                .collect::<pyo3::PyResult<Vec<_>>>()?;
+                .collect::<PyResult<Vec<_>>>()?;
             assert_eq!(names, ["Reverse", "Right", "Left", "Root", "object"]);
             assert_eq!(
                 reverse
@@ -266,7 +413,7 @@ fn static_method_resolution_uses_c3_order_and_every_child_declaration_blocks_anc
             );
             Ok(())
         })
-        .unwrap();
+        .expect("runtime C3 MRO oracle should execute successfully");
     }
 }
 
@@ -298,6 +445,8 @@ fn opaque_class_suites_suppress_unprovable_inherited_winners() {
 
 #[test]
 fn inherited_signature_expansion_obeys_the_total_byte_limit() {
+    use std::fmt::Write as _;
+
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_inherited_limit").unwrap();
     let mut source =
         String::from("class Base:\n    @staticmethod\n    def large(value: str) -> str: ...\n");

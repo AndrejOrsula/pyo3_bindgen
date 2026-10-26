@@ -1,10 +1,8 @@
-use pyo3_bindgen_engine::{
-    Codegen, Config, GenerationOptions,
-    analysis::{
-        AnalysisOutputOptions, AnalyzedEnumFamily, AnalyzedEnumOutcome, AnalyzedEnumReason,
-    },
-    selection::{SelectionOptions, SelectionOutputOptions},
+use pyo3_bindgen_engine::analysis::{
+    AnalysisOutputOptions, AnalyzedEnumFamily, AnalyzedEnumOutcome, AnalyzedEnumReason,
 };
+use pyo3_bindgen_engine::selection::{SelectionOptions, SelectionOutputOptions};
+use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use serde_json::Value;
 
 const OWNER: &str = "import enum as _enum
@@ -102,9 +100,21 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         .iter()
         .find(|mapping| mapping.symbol() == "enum_analysis_owner.Mode")
         .expect("selected flag definition has a mapping row");
-    assert_eq!(flag.family(), AnalyzedEnumFamily::FlagBits);
-    assert_eq!(flag.outcome(), AnalyzedEnumOutcome::Mapped);
-    assert_eq!(flag.reason(), AnalyzedEnumReason::Mapped);
+    assert_eq!(
+        flag.family(),
+        AnalyzedEnumFamily::FlagBits,
+        "flag mapping: {flag:?}"
+    );
+    assert_eq!(
+        flag.outcome(),
+        AnalyzedEnumOutcome::Mapped,
+        "flag mapping: {flag:?}"
+    );
+    assert_eq!(
+        flag.reason(),
+        AnalyzedEnumReason::Mapped,
+        "flag mapping: {flag:?}"
+    );
     assert!(flag.rust_locations().iter().any(|location| {
         location.bound_symbol() == "enum_analysis_owner.Mode" && location.member() == "Mode"
     }));
@@ -120,8 +130,16 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         .iter()
         .find(|mapping| mapping.symbol() == "enum_analysis_owner.Status")
         .expect("selected open integer definition has a mapping row");
-    assert_eq!(status.family(), AnalyzedEnumFamily::OpenInteger);
-    assert_eq!(status.outcome(), AnalyzedEnumOutcome::Mapped);
+    assert_eq!(
+        status.family(),
+        AnalyzedEnumFamily::OpenInteger,
+        "status mapping: {status:?}"
+    );
+    assert_eq!(
+        status.outcome(),
+        AnalyzedEnumOutcome::Mapped,
+        "status mapping: {status:?}"
+    );
 
     let inherited = analysis
         .positions()
@@ -145,7 +163,7 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         reference.bound_symbol(),
         "enum_analysis_runtime.PublicMode" | "enum_analysis_owner.Mode"
     ));
-    assert_eq!(reference.path(), &[0]);
+    assert_eq!(reference.path(), &[0], "enum reference: {reference:?}");
     let location = inherited.mappings()[0]
         .locations()
         .iter()
@@ -168,13 +186,19 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         validator.is_valid(&document),
         "invalid analysis: {document}"
     );
-    assert_eq!(document["options"]["type_families"]["flag_enum_values"], 1);
-    assert_eq!(document["options"]["type_families"]["open_enum_values"], 1);
+    assert_eq!(
+        document["options"]["type_families"]["flag_enum_values"], 1,
+        "analysis: {document}"
+    );
+    assert_eq!(
+        document["options"]["type_families"]["open_enum_values"], 1,
+        "analysis: {document}"
+    );
     assert_eq!(
         document["options"]["type_families"]["enum_alias_identity"],
         1
     );
-    assert!(document["enum_mappings"].is_array());
+    assert!(document["enum_mappings"].is_array(), "analysis: {document}");
 
     let caller_only = Codegen::new(config())
         .with_generation_options(options())

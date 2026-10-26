@@ -1,4 +1,8 @@
-use crate::{PyBindgenError, Result, schema::SchemaIr};
+use crate::schema::SchemaIr;
+use crate::{
+    Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind,
+    ResourceLimitExceeded, ResourcePhase, Result,
+};
 
 struct ValidationMeter<'a> {
     budget: &'a crate::resource::BudgetTracker,
@@ -9,16 +13,16 @@ struct ValidationMeter<'a> {
 impl ValidationMeter<'_> {
     fn charge(&mut self) -> Result<()> {
         self.nodes = self.nodes.checked_add(1).ok_or_else(|| {
-            PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
-                kind: crate::ResourceKind::ModelNodes,
-                phase: crate::ResourcePhase::Validation,
+            PyBindgenError::ResourceLimitExceeded(ResourceLimitExceeded {
+                kind: ResourceKind::ModelNodes,
+                phase: ResourcePhase::Validation,
                 observed: u128::MAX,
-                limit: crate::GenerationBudget::default().max_model_nodes as u128,
+                limit: GenerationBudget::default().max_model_nodes as u128,
             })
         })?;
         self.budget.check_whole_resource(
-            crate::ResourceKind::ModelNodes,
-            crate::ResourcePhase::Validation,
+            ResourceKind::ModelNodes,
+            ResourcePhase::Validation,
             self.nodes as u128,
         )?;
         if self.nodes % VALIDATION_CHECKPOINT_INTERVAL == 0 {
@@ -44,10 +48,9 @@ impl ValidationMeter<'_> {
     }
 
     fn checkpoint(&self) -> Result<()> {
+        self.budget.checkpoint_wall(ResourcePhase::Validation)?;
         self.budget
-            .checkpoint_wall(crate::ResourcePhase::Validation)?;
-        self.budget
-            .checkpoint_peak_rss_delta(crate::ResourcePhase::Validation)
+            .checkpoint_peak_rss_delta(ResourcePhase::Validation)
     }
 }
 
@@ -61,12 +64,12 @@ struct SchemaResolutionIndex<'a> {
 impl<'a> SchemaResolutionIndex<'a> {
     fn build(
         modules: &'a [crate::schema::ModuleIr],
-        cfg: &crate::Config,
+        cfg: &Config,
         meter: &mut ValidationMeter<'_>,
     ) -> Result<Self> {
         fn collect<'a>(
             modules: &'a [crate::schema::ModuleIr],
-            cfg: &crate::Config,
+            cfg: &Config,
             parent_emitted: bool,
             top_level: bool,
             definitions: &mut rustc_hash::FxHashMap<String, DefinitionKind>,
@@ -255,7 +258,7 @@ fn dotted_path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 fn resolve_emitted_definition_kind_in_schema(
     index: &SchemaResolutionIndex<'_>,
     path: &str,
-    cfg: &crate::Config,
+    cfg: &Config,
     resolving: &mut Vec<String>,
     applied_targets: &mut Vec<String>,
     meter: &mut ValidationMeter<'_>,
@@ -336,14 +339,14 @@ fn resolve_emitted_definition_kind_in_schema(
 /// Reusable schema-wide import resolver for validation and capture repair.
 pub(crate) struct SchemaPathResolver<'schema, 'budget> {
     index: SchemaResolutionIndex<'schema>,
-    cfg: &'budget crate::Config,
+    cfg: &'budget Config,
     meter: ValidationMeter<'budget>,
 }
 
 impl<'schema, 'budget> SchemaPathResolver<'schema, 'budget> {
     pub(crate) fn new(
         modules: &'schema [crate::schema::ModuleIr],
-        cfg: &'budget crate::Config,
+        cfg: &'budget Config,
         budget: &'budget crate::resource::BudgetTracker,
     ) -> Result<Self> {
         let mut meter = ValidationMeter {
@@ -383,10 +386,13 @@ pub(crate) fn validate_capture_edges(module: &crate::schema::ModuleIr) -> Result
 ///
 /// Validation is centralized here so every IR entry point observes the same
 /// invariants before `Path::from_py` can normalize malformed input.
+type RetainedC3Linearizations = std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>;
+
 #[derive(Clone)]
 pub(crate) struct ValidatedSchema<'a> {
     schema: &'a SchemaIr,
     nested_owners: crate::nested_metadata::NestedOwners,
+    c3_linearizations: Option<RetainedC3Linearizations>,
 }
 
 impl<'a> ValidatedSchema<'a> {
@@ -394,12 +400,18 @@ impl<'a> ValidatedSchema<'a> {
         self.schema
     }
 
-    pub(crate) fn into_schema(self) -> &'a SchemaIr {
-        self.schema
+    pub(crate) fn into_schema_and_nested_owners(
+        self,
+    ) -> (&'a SchemaIr, crate::nested_metadata::NestedOwners) {
+        (self.schema, self.nested_owners)
     }
 
     pub(crate) fn nested_owners(&self) -> &crate::nested_metadata::NestedOwners {
         &self.nested_owners
+    }
+
+    pub(crate) fn c3_linearizations(&self) -> Option<&RetainedC3Linearizations> {
+        self.c3_linearizations.as_ref()
     }
 }
 
@@ -408,33 +420,52 @@ pub(crate) const MAX_SUBMODULE_DEPTH: usize = 256;
 #[cfg(test)]
 pub(crate) fn validate_schema<'a>(
     schema: &'a SchemaIr,
-    cfg: &crate::Config,
+    cfg: &Config,
 ) -> Result<ValidatedSchema<'a>> {
     validate_schema_with_enum_values(
         schema,
         cfg,
-        &crate::GenerationOptions::new(),
+        &GenerationOptions::new(),
         &std::collections::BTreeMap::new(),
     )
 }
 
 pub(crate) fn validate_schema_with_enum_values<'a>(
     schema: &'a SchemaIr,
-    cfg: &crate::Config,
-    options: &crate::GenerationOptions,
+    cfg: &Config,
+    options: &GenerationOptions,
     enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
 ) -> Result<ValidatedSchema<'a>> {
-    let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+    let budget = crate::resource::BudgetTracker::new(GenerationBudget::default());
     validate_schema_with_enum_values_and_budget(schema, cfg, options, enum_values, &budget)
 }
 
 /// Validate an external schema while charging validation work to the generation budget.
 pub(crate) fn validate_schema_with_enum_values_and_budget<'a>(
     schema: &'a SchemaIr,
-    cfg: &crate::Config,
-    options: &crate::GenerationOptions,
+    cfg: &Config,
+    options: &GenerationOptions,
     enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
     budget: &crate::resource::BudgetTracker,
+) -> Result<ValidatedSchema<'a>> {
+    validate_schema_with_enum_values_and_budget_and_nested_selection(
+        schema,
+        cfg,
+        options,
+        enum_values,
+        budget,
+        false,
+    )
+}
+
+/// Validate an external schema and retain bounded C3 facts for nested selection when requested.
+pub(crate) fn validate_schema_with_enum_values_and_budget_and_nested_selection<'a>(
+    schema: &'a SchemaIr,
+    cfg: &Config,
+    options: &GenerationOptions,
+    enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    budget: &crate::resource::BudgetTracker,
+    retain_nested_selection: bool,
 ) -> Result<ValidatedSchema<'a>> {
     let mut meter = ValidationMeter {
         budget,
@@ -603,10 +634,15 @@ pub(crate) fn validate_schema_with_enum_values_and_budget<'a>(
         register_rust_type_symbol(&mut root_type_symbols, &rust_ident.to_string(), root)?;
     }
     validate_class_bases(&schema.modules, &class_paths, &mut meter)?;
-    validate_inheritance(&schema.modules, &mut meter)?;
+    let c3_linearizations = validate_inheritance(
+        &schema.modules,
+        &mut meter,
+        retain_nested_selection && !nested.owners.is_empty(),
+    )?;
     Ok(ValidatedSchema {
         schema,
         nested_owners: nested.owners,
+        c3_linearizations,
     })
 }
 
@@ -614,7 +650,7 @@ fn validate_canonical_module_import_collisions(
     modules: &[crate::schema::ModuleIr],
     index: &SchemaResolutionIndex<'_>,
     meter: &mut ValidationMeter<'_>,
-    cfg: &crate::Config,
+    cfg: &Config,
     canonical_module_paths: &rustc_hash::FxHashSet<String>,
     parent_emitted: bool,
     top_level: bool,
@@ -628,9 +664,10 @@ fn validate_canonical_module_import_collisions(
         }
         if cfg.generate_imports {
             meter.advance(module.imports.len())?;
-            for import in module.imports.iter().filter(|import| {
+            let relevant_imports = module.imports.iter().filter(|import| {
                 import.origin != import.target && canonical_module_paths.contains(&import.target)
-            }) {
+            });
+            for import in relevant_imports {
                 if resolve_emitted_definition_kind_in_schema(
                     index,
                     &import.origin,
@@ -697,7 +734,7 @@ fn annotation_mentions_collection(
 fn scan_root_support(
     modules: &[crate::schema::ModuleIr],
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
-    cfg: &crate::Config,
+    cfg: &Config,
     parent_emitted: bool,
     top_level: bool,
     count_classes: bool,
@@ -772,7 +809,7 @@ fn scan_root_support(
 fn schema_requires_root_support(
     modules: &[crate::schema::ModuleIr],
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
-    cfg: &crate::Config,
+    cfg: &Config,
     meter: &mut ValidationMeter<'_>,
 ) -> Result<bool> {
     scan_root_support(modules, schema_annotations, cfg, true, true, true, meter)
@@ -783,7 +820,7 @@ fn schema_requires_root_support(
 fn schema_mentions_collection(
     modules: &[crate::schema::ModuleIr],
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
-    cfg: &crate::Config,
+    cfg: &Config,
     meter: &mut ValidationMeter<'_>,
 ) -> Result<bool> {
     scan_root_support(modules, schema_annotations, cfg, true, true, false, meter)
@@ -796,8 +833,8 @@ fn validate_modules(
     meter: &mut ValidationMeter<'_>,
     schema_annotations: &crate::syntax::IrSchemaAnnotations<'_>,
     parent_module: Option<&str>,
-    cfg: &crate::Config,
-    options: &crate::GenerationOptions,
+    cfg: &Config,
+    options: &GenerationOptions,
     enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
     namespace_emitted: bool,
     module_paths: &mut rustc_hash::FxHashSet<String>,
@@ -1235,7 +1272,7 @@ fn validate_prelude_targets(
     modules: &[crate::schema::ModuleIr],
     index: &SchemaResolutionIndex<'_>,
     meter: &mut ValidationMeter<'_>,
-    cfg: &crate::Config,
+    cfg: &Config,
     canonical_module_paths: &rustc_hash::FxHashSet<String>,
     parent_emitted: bool,
     top_level: bool,
@@ -1754,7 +1791,8 @@ enum VisitState {
 fn validate_inheritance(
     modules: &[crate::schema::ModuleIr],
     meter: &mut ValidationMeter<'_>,
-) -> Result<()> {
+    retain_linearizations: bool,
+) -> Result<Option<RetainedC3Linearizations>> {
     fn collect(
         modules: &[crate::schema::ModuleIr],
         graph: &mut rustc_hash::FxHashMap<String, Vec<String>>,
@@ -1774,7 +1812,6 @@ fn validate_inheritance(
     let mut graph = rustc_hash::FxHashMap::default();
     collect(modules, &mut graph, meter)?;
     let mut states = rustc_hash::FxHashMap::default();
-    let mut postorder = Vec::with_capacity(graph.len());
 
     // Explicit DFS avoids overflowing the process stack on valid, deeply chained
     // schemas. Each frame stores the next base edge to inspect.
@@ -1794,14 +1831,19 @@ fn validate_inheritance(
         let mut stack = vec![(class.clone(), 0_usize)];
         while let Some((node, next_base)) = stack.last_mut() {
             meter.step()?;
-            let bases = graph.get(node).map(Vec::as_slice).unwrap_or_default();
+            let bases = graph
+                .get(node)
+                .map(Vec::as_slice)
+                .expect("every DFS node was collected in the validated class graph");
             if let Some(base) = bases.get(*next_base) {
                 *next_base += 1;
                 match states.get(base) {
                     Some(VisitState::Complete) => {}
                     Some(VisitState::Visiting) => {
-                        let cycle_start =
-                            stack.iter().position(|(item, _)| item == base).unwrap_or(0);
+                        let cycle_start = stack
+                            .iter()
+                            .position(|(item, _)| item == base)
+                            .expect("a visiting base remains on the active DFS stack");
                         let mut cycle = stack[cycle_start..]
                             .iter()
                             .map(|(item, _)| item.clone())
@@ -1820,7 +1862,6 @@ fn validate_inheritance(
             } else {
                 let (node, _) = stack.pop().expect("stack is non-empty");
                 states.insert(node.clone(), VisitState::Complete);
-                postorder.push(node);
             }
         }
     }
@@ -1829,24 +1870,24 @@ fn validate_inheritance(
     // ancestor closure here: a deep chain would otherwise turn linear-time validation
     // into quadratic memory before generation has even been requested.
     if graph.values().all(|bases| bases.len() <= 1) {
-        return Ok(());
+        return Ok(None);
     }
 
-    // Validate Python's C3 merge while base linearizations are available in
-    // dependency-first postorder. Acyclic multiple inheritance can still be invalid
-    // (for example A(X,Y), B(Y,X), C(A,B)); CPython rejects such a class definition.
+    // Validate Python's C3 merge after cycle detection. Acyclic multiple inheritance can
+    // still be invalid (for example A(X,Y), B(Y,X), C(A,B)); CPython rejects such a class
+    // definition. The C3 helper computes its own dependency-first linearization order.
     let direct_bases = graph
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     let node_limit = budget
-        .limit_for(crate::ResourceKind::ModelNodes)
+        .limit_for(ResourceKind::ModelNodes)
         .unwrap_or(usize::MAX as u128);
     let limit = usize::try_from(node_limit).unwrap_or(usize::MAX);
     let mut interruption = None;
     let mut checkpoint = || {
         let checked = budget
-            .checkpoint_wall(crate::ResourcePhase::Validation)
-            .and_then(|()| budget.checkpoint_peak_rss_delta(crate::ResourcePhase::Validation));
+            .checkpoint_wall(ResourcePhase::Validation)
+            .and_then(|()| budget.checkpoint_peak_rss_delta(ResourcePhase::Validation));
         match checked {
             Ok(()) => true,
             Err(error) => {
@@ -1871,9 +1912,9 @@ fn validate_inheritance(
         }),
         crate::hierarchy::C3Error::WorkLimitExceeded { .. }
         | crate::hierarchy::C3Error::RetainedBytesLimitExceeded { .. } => {
-            PyBindgenError::ResourceLimitExceeded(crate::ResourceLimitExceeded {
-                kind: crate::ResourceKind::ModelNodes,
-                phase: crate::ResourcePhase::Validation,
+            PyBindgenError::ResourceLimitExceeded(ResourceLimitExceeded {
+                kind: ResourceKind::ModelNodes,
+                phase: ResourcePhase::Validation,
                 observed: node_limit.saturating_add(1),
                 limit: node_limit,
             })
@@ -1900,11 +1941,11 @@ fn validate_inheritance(
             PyBindgenError::CodegenError("external IR C3 model node count overflow".to_owned())
         })?;
     budget.check_whole_resource(
-        crate::ResourceKind::ModelNodes,
-        crate::ResourcePhase::Validation,
+        ResourceKind::ModelNodes,
+        ResourcePhase::Validation,
         model_nodes as u128,
     )?;
-    Ok(())
+    Ok(retain_linearizations.then(|| std::sync::Arc::new(linearizations)))
 }
 
 fn validate_owner(kind: &str, path: &str, owner_kind: &str, expected_owner: &str) -> Result<()> {
@@ -1948,9 +1989,9 @@ mod tests {
     use super::*;
 
     fn zero_wall_tracker() -> crate::resource::BudgetTracker {
-        crate::resource::BudgetTracker::new(crate::GenerationBudget {
+        crate::resource::BudgetTracker::new(GenerationBudget {
             max_wall_time: std::time::Duration::ZERO,
-            ..crate::GenerationBudget::default()
+            ..GenerationBudget::default()
         })
     }
 
@@ -1974,8 +2015,8 @@ mod tests {
         let PyBindgenError::ResourceLimitExceeded(error) = error else {
             panic!("expected a typed wall-time limit, got {error}");
         };
-        assert_eq!(error.kind, crate::ResourceKind::WallTime);
-        assert_eq!(error.phase, crate::ResourcePhase::Validation);
+        assert_eq!(error.kind, ResourceKind::WallTime);
+        assert_eq!(error.phase, ResourcePhase::Validation);
     }
 
     #[test]
@@ -2032,8 +2073,8 @@ mod tests {
         let tracker = zero_wall_tracker();
         let error = validate_schema_with_enum_values_and_budget(
             &schema,
-            &crate::Config::default(),
-            &crate::GenerationOptions::new(),
+            &Config::default(),
+            &GenerationOptions::new(),
             &std::collections::BTreeMap::new(),
             &tracker,
         )
@@ -2063,13 +2104,8 @@ mod tests {
             steps: 0,
         };
         assert_validation_wall_time(
-            schema_mentions_collection(
-                &modules,
-                &annotations,
-                &crate::Config::default(),
-                &mut meter,
-            )
-            .expect_err("scanning 300 functions must reach a checkpoint"),
+            schema_mentions_collection(&modules, &annotations, &Config::default(), &mut meter)
+                .expect_err("scanning 300 functions must reach a checkpoint"),
         );
     }
 
@@ -2095,7 +2131,7 @@ mod tests {
             steps: 0,
         };
         assert_validation_wall_time(
-            validate_inheritance(&modules, &mut meter)
+            validate_inheritance(&modules, &mut meter, false)
                 .expect_err("a long single-inheritance walk must reach a checkpoint"),
         );
     }
@@ -2127,8 +2163,8 @@ mod tests {
         let tracker = zero_wall_tracker();
         let error = validate_schema_with_enum_values_and_budget(
             &schema,
-            &crate::Config::default(),
-            &crate::GenerationOptions::new(),
+            &Config::default(),
+            &GenerationOptions::new(),
             &std::collections::BTreeMap::new(),
             &tracker,
         )

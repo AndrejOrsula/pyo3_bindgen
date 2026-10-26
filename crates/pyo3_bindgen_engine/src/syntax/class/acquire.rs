@@ -1,33 +1,46 @@
 //! Class acquisition from live Python (`Class::parse`) and from external IR
 //! (`Class::from_ir`).
 
-use super::{Class, InstanceAssignmentPermission};
-use crate::{
-    Config, Result,
-    annotation::{AnnotationFacts, PropertyTypeOrigin},
-    report::DomainDiagnostic,
-    syntax::{
-        AttributeVariant, Function, FunctionType, Ident, MethodType, Path, Property, PropertyOwner,
-    },
+use super::{CapturedHierarchy, Class, InstanceAssignmentPermission};
+use crate::annotation::{AnnotationFacts, PropertyTypeOrigin};
+use crate::report::DomainDiagnostic;
+use crate::selection::acquisition::DescendantScope;
+use crate::syntax::{
+    AttributeVariant, Function, FunctionType, Ident, ImportClassification, MethodType, Path,
+    Property, PropertyOwner,
 };
-use itertools::Itertools;
+use crate::{Config, Result};
 use pyo3::prelude::*;
 
+struct ClassHierarchyState {
+    direct_base_classes: Vec<Path>,
+    base_classes: Vec<Path>,
+    member_owners: Vec<(String, Path)>,
+}
+
+struct AcquiredClassMembers {
+    methods: Vec<Function>,
+    properties: Vec<Property>,
+    used_property_annotation_owners: rustc_hash::FxHashMap<String, Path>,
+}
+
 impl Class {
-    pub(crate) fn parse(
+    fn acquire_members(
         cfg: &Config,
         class: &Bound<'_, pyo3::types::PyType>,
-        name: Path,
+        name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
         nested_classes: &mut Vec<Self>,
-    ) -> Result<Self> {
+    ) -> Result<AcquiredClassMembers> {
+        use itertools::Itertools;
+
         let py = class.py();
 
         // Initialize lists for all members of the class
         let mut methods = Vec::new();
         let mut properties = Vec::new();
-        let annotations = Self::parse_live_annotations(cfg, class, &name, diagnostics, facts);
+        let annotations = Self::parse_live_annotations(cfg, class, name, diagnostics, facts);
         let annotation_indices = annotations
             .iter()
             .enumerate()
@@ -65,7 +78,7 @@ impl Class {
                     selection.record_blocked(
                         name.join(&attr_name.clone().into()),
                         crate::selection::acquisition::BlockedKind::Disabled,
-                        false,
+                        DescendantScope::Exact,
                     );
                 }
                 continue;
@@ -95,7 +108,7 @@ impl Class {
                     selection.record_blocked(
                         attr_name_full.clone(),
                         crate::selection::acquisition::BlockedKind::Unacquired,
-                        false,
+                        DescendantScope::Exact,
                     );
                 }
                 crate::report::warn(
@@ -114,9 +127,15 @@ impl Class {
 
             let attr_type = attr.get_type();
             let attr_module =
-                crate::syntax::module::live_attribute_module_path(py, &attr, &attr_type, &name)?;
-            let runtime_variant =
-                AttributeVariant::determine(py, &attr, &attr_type, &attr_module, &name, false)?;
+                crate::syntax::module::live_attribute_module_path(py, &attr, &attr_type, name)?;
+            let runtime_variant = AttributeVariant::determine(
+                py,
+                &attr,
+                &attr_type,
+                &attr_module,
+                name,
+                ImportClassification::IgnoreImports,
+            )?;
             let attr_name_full = name.join(&attr_name.clone().into());
             let partialmethod_type = matches!(
                 runtime_variant,
@@ -149,7 +168,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            false,
+                            DescendantScope::Exact,
                         );
                     }
                     continue;
@@ -180,13 +199,13 @@ impl Class {
                     selection.record_blocked(
                         attr_name_full.clone(),
                         crate::selection::acquisition::BlockedKind::Disabled,
-                        false,
+                        DescendantScope::Exact,
                     );
                     if !attr_module.is_empty() {
                         selection.record_blocked(
                             attr_module.clone(),
                             crate::selection::acquisition::BlockedKind::Disabled,
-                            true,
+                            DescendantScope::Subtree,
                         );
                     }
                 }
@@ -217,7 +236,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            false,
+                            DescendantScope::Exact,
                         );
                     }
                     crate::report::warn(
@@ -234,7 +253,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            true,
+                            DescendantScope::Subtree,
                         );
                     }
                     crate::report::warn(
@@ -255,7 +274,7 @@ impl Class {
                             py,
                             class.as_any(),
                             &class.get_type(),
-                            &name,
+                            name,
                         )?;
                         let child_qualname =
                             attr.getattr(pyo3::intern!(py, "__qualname__"))?.to_string();
@@ -275,7 +294,7 @@ impl Class {
                             crate::live_operation::observe_capture_definition(
                                 &attr,
                                 &nested_name,
-                                false,
+                                crate::live_operation::DefinitionOwner::ClassDefinition,
                                 facts,
                             );
                             facts.declare_type(
@@ -299,7 +318,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            true,
+                            DescendantScope::Subtree,
                         );
                     }
                     crate::report::warn(
@@ -312,7 +331,7 @@ impl Class {
                     );
                 }
                 AttributeVariant::Function | AttributeVariant::Method => {
-                    let method = Function::parse(
+                    let method = Function::parse_with_owner(
                         cfg,
                         &attr,
                         attr_name_full,
@@ -326,6 +345,7 @@ impl Class {
                                 }
                             }),
                         },
+                        class,
                         diagnostics,
                         facts,
                     )?;
@@ -336,7 +356,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            false,
+                            DescendantScope::Exact,
                         );
                     }
                     crate::report::warn(
@@ -353,7 +373,7 @@ impl Class {
                         selection.record_blocked(
                             attr_name_full.clone(),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            false,
+                            DescendantScope::Exact,
                         );
                     }
                     crate::report::warn(
@@ -437,7 +457,7 @@ impl Class {
                         selection.record_blocked(
                             name.join(&annotation.name.clone().into()),
                             crate::selection::acquisition::BlockedKind::Unsupported,
-                            false,
+                            DescendantScope::Exact,
                         );
                     }
                 }
@@ -457,35 +477,46 @@ impl Class {
             ));
         }
 
-        // Extract the docstring of the class
-        let docstring = {
-            let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
-            if docstring.is_empty() || docstring == "None" {
-                None
-            } else {
-                Some(docstring)
-            }
-        };
+        Ok(AcquiredClassMembers {
+            methods,
+            properties,
+            used_property_annotation_owners,
+        })
+    }
 
+    fn capture_class_hierarchy(
+        cfg: &Config,
+        class: &Bound<'_, pyo3::types::PyType>,
+        name: &Path,
+        methods: &[Function],
+        properties: &[Property],
+        used_property_annotation_owners: &rustc_hash::FxHashMap<String, Path>,
+        facts: &mut AnnotationFacts,
+    ) -> Result<ClassHierarchyState> {
         // Direct bases are input identity, not generation scratch: capture them under
         // every config so imported-module fingerprints detect MRO-only changes. The
         // transitive MRO/member-owner data remains deduplication-only.
-        let direct_base_classes = Self::capture_live_direct_bases(class, &name, facts)?;
-        let (observed_mro, observed_member_owners) =
-            if cfg.deduplicate_inherited_members || facts.captures_ownership() {
-                // Selection and analysis share this existing ownership read. Keep the returned
-                // hierarchy in their sidecar while leaving the legacy flat class model unchanged.
-                Self::capture_live_hierarchy(
-                    class,
-                    &methods,
-                    &properties,
-                    &used_property_annotation_owners,
-                    &name,
-                    facts,
-                )?
-            } else {
-                (Vec::new(), Vec::new())
-            };
+        let direct_base_classes = Self::capture_live_direct_bases(class, name, facts)?;
+        let CapturedHierarchy {
+            base_classes: observed_mro,
+            member_owners: observed_member_owners,
+        } = if cfg.deduplicate_inherited_members || facts.captures_ownership() {
+            // Selection and analysis share this existing ownership read. Keep the returned
+            // hierarchy in their sidecar while leaving the legacy flat class model unchanged.
+            Self::capture_live_hierarchy(
+                class,
+                methods,
+                properties,
+                used_property_annotation_owners,
+                name,
+                facts,
+            )?
+        } else {
+            CapturedHierarchy {
+                base_classes: Vec::new(),
+                member_owners: Vec::new(),
+            }
+        };
         let selection_mro = facts.selection().is_some().then(|| observed_mro.clone());
         let selection_owners = facts
             .selection()
@@ -514,6 +545,52 @@ impl Class {
             // above receives the same result without changing serialized/equality fields.
             (Vec::new(), Vec::new())
         };
+
+        Ok(ClassHierarchyState {
+            direct_base_classes,
+            base_classes,
+            member_owners,
+        })
+    }
+
+    pub(crate) fn parse(
+        cfg: &Config,
+        class: &Bound<'_, pyo3::types::PyType>,
+        name: Path,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
+        nested_classes: &mut Vec<Self>,
+    ) -> Result<Self> {
+        let py = class.py();
+        let AcquiredClassMembers {
+            methods,
+            properties,
+            used_property_annotation_owners,
+        } = Self::acquire_members(cfg, class, &name, diagnostics, facts, nested_classes)?;
+
+        // Extract the docstring of the class
+        let docstring = {
+            let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
+            if docstring.is_empty() || docstring == "None" {
+                None
+            } else {
+                Some(docstring)
+            }
+        };
+
+        let ClassHierarchyState {
+            direct_base_classes,
+            base_classes,
+            member_owners,
+        } = Self::capture_class_hierarchy(
+            cfg,
+            class,
+            &name,
+            &methods,
+            &properties,
+            &used_property_annotation_owners,
+            facts,
+        )?;
 
         Ok(Self {
             name,

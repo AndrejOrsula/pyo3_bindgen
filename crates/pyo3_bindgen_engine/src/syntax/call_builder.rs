@@ -1,13 +1,10 @@
 //! Call assembly from the ordinary signature's already-lowered types.
 
-use super::{
-    common::function_definition::{Signature, SignatureResult},
-    function::ParameterKind,
-};
-use crate::{
-    PyBindgenError, Result,
-    typing::{Type, into_rs::Mapping},
-};
+use super::common::function_definition::{Signature, SignatureResult};
+use super::function::ParameterKind;
+use crate::typing::Type;
+use crate::typing::into_rs::Mapping;
+use crate::{PyBindgenError, Result};
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -56,6 +53,12 @@ pub(crate) struct BuilderParts {
     pub(crate) setters: Vec<syn::Ident>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BuilderObservation {
+    CodeOnly,
+    RecordManifestObservations,
+}
+
 pub(crate) fn name_stem(ident: &syn::Ident) -> String {
     let name = ident.to_string();
     if let Some(stripped) = name.strip_prefix("r#") {
@@ -101,7 +104,7 @@ impl CallShape {
         builder: &syn::Ident,
         entry: &syn::Ident,
         class: Option<&syn::Ident>,
-        observe: bool,
+        observation: BuilderObservation,
     ) -> Result<BuilderParts> {
         if self.parameters.len() != signature.parameters.len() {
             return Err(PyBindgenError::CodegenError(
@@ -190,14 +193,15 @@ impl CallShape {
         let mut setter_names = super::naming::NameAllocator::default();
         setter_names.reserve_ident(&syn::parse_quote!(call));
         let mut emitted_setters = Vec::new();
-        for ((ident, typ), parameter) in signature.parameters.iter().zip(&self.parameters) {
+        let setter_parameters = signature.parameters.iter().zip(&self.parameters);
+        for ((ident, typ), parameter) in setter_parameters {
             if parameter.required() {
                 continue;
             }
             let name = name_stem(ident);
             let name = name.strip_prefix("p_").unwrap_or(&name);
             let setter = setter_names.allocate(&format!("with_{name}"));
-            if observe {
+            if matches!(observation, BuilderObservation::RecordManifestObservations) {
                 emitted_setters.push(setter.clone());
             }
             let preprocessing = &parameter.preprocessing;
@@ -249,7 +253,8 @@ impl CallShape {
             }
         });
         let mut packing = TokenStream::new();
-        for ((ident, _), parameter) in signature.parameters.iter().zip(&self.parameters) {
+        let packing_parameters = signature.parameters.iter().zip(&self.parameters);
+        for ((ident, _), parameter) in packing_parameters {
             let name = &parameter.python_name;
             let collision = raw_keywords.map(|_| quote! {
                 if ::pyo3::types::PyDictMethods::contains(&__pyo3_kwargs, #name)? {

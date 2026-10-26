@@ -7,12 +7,12 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-    rc::Rc,
-};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::iter::Peekable;
+use std::rc::Rc;
+use std::str::Chars;
+use syn::Ident;
 
 pub(crate) const MAX_UNION_BRANCHES: usize = 8;
 pub(crate) const MAX_LITERAL_VALUES: usize = 32;
@@ -38,6 +38,7 @@ pub(crate) enum ScalarValue {
 }
 
 impl ScalarValue {
+    #[must_use]
     fn scalar_type(&self) -> ScalarType {
         match self {
             Self::Bool(_) => ScalarType::Bool,
@@ -76,6 +77,7 @@ pub(crate) enum FallbackReason {
 }
 
 impl FallbackReason {
+    #[must_use]
     pub(crate) const fn analysis_code(self) -> &'static str {
         match self {
             Self::Overlapping => "literal_union_ambiguous",
@@ -107,7 +109,7 @@ pub(crate) struct Plan {
 /// with generated call-builder types so neither generated namespace can collide.
 pub(crate) struct HelperRegistry {
     names: Rc<RefCell<crate::syntax::naming::NameAllocator>>,
-    helpers: RefCell<BTreeMap<String, (syn::Ident, Plan)>>,
+    helpers: RefCell<BTreeMap<String, (Ident, Plan)>>,
 }
 
 impl HelperRegistry {
@@ -118,7 +120,7 @@ impl HelperRegistry {
         }
     }
 
-    pub(crate) fn ident_for(&self, plan: Plan) -> syn::Ident {
+    pub(crate) fn ident_for(&self, plan: Plan) -> Ident {
         if let Some((ident, _)) = self.helpers.borrow().get(plan.canonical_key()) {
             return ident.clone();
         }
@@ -128,7 +130,8 @@ impl HelperRegistry {
         ident
     }
 
-    pub(crate) fn helpers(&self) -> Vec<(syn::Ident, Plan)> {
+    #[must_use]
+    pub(crate) fn helpers(&self) -> Vec<(Ident, Plan)> {
         self.helpers.borrow().values().cloned().collect()
     }
 }
@@ -136,18 +139,21 @@ impl HelperRegistry {
 impl Plan {
     /// Stable, unambiguous identity for helper reuse. This is independent of
     /// source spelling, branch order, and hash-map iteration order.
+    #[must_use]
     pub(crate) fn canonical_key(&self) -> &str {
         &self.canonical_key
     }
 
     /// Whether the source annotation includes `None`. The caller wraps the
     /// helper type with its existing `Option` lowering.
+    #[must_use]
     pub(crate) const fn is_optional(&self) -> bool {
         self.optional
     }
 
     /// Whether this annotation needs a new helper type. A lone broad scalar
     /// preserves the existing primitive/`Option<primitive>` surface.
+    #[must_use]
     pub(crate) fn uses_helper(&self) -> bool {
         self.branches
             .iter()
@@ -155,6 +161,7 @@ impl Plan {
             || self.branches.len() > 1
     }
 
+    #[must_use]
     pub(crate) fn variant_count(&self) -> usize {
         self.branches
             .iter()
@@ -169,7 +176,7 @@ impl Plan {
     /// `IntoPyObject` implementations. Variant contract:
     /// `Literal0..LiteralN` follow canonical literal order; broad payloads are
     /// `Bool(bool)`, `Int(i64)`, and `Str(String)`.
-    pub(crate) fn emit(&self, ident: &syn::Ident) -> TokenStream {
+    pub(crate) fn emit(&self, ident: &Ident) -> TokenStream {
         let mut variants = Vec::new();
         let mut extract_arms = Vec::new();
         let mut to_python_arms = Vec::new();
@@ -340,6 +347,7 @@ pub(crate) fn parse_static(annotation: &str) -> Result<Plan, FallbackReason> {
 /// Whether a spelling belongs to the finite scalar annotation family, even when
 /// one literal value or branch is unsupported. Used only to retain an opt-in
 /// fallback explanation; it never makes an unsupported spelling mappable.
+#[must_use]
 pub(crate) fn is_candidate_spelling(annotation: &str) -> bool {
     if validate_structure(annotation).is_err() {
         return false;
@@ -619,7 +627,7 @@ fn parse_python_string(source: &str) -> Result<String, FallbackReason> {
 }
 
 fn parse_hex_escape(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    chars: &mut Peekable<Chars<'_>>,
     digits: usize,
 ) -> Result<char, FallbackReason> {
     let mut value = 0u32;
@@ -716,6 +724,8 @@ fn strip_outer_parens(mut source: &str) -> Result<&str, FallbackReason> {
 }
 
 fn canonical_key(branches: &[PlannedBranch]) -> String {
+    use std::fmt::Write as _;
+
     let mut key = String::from("literal-union;");
     for branch in branches {
         match branch {
@@ -767,7 +777,7 @@ fn literal_parts(value: &ScalarValue) -> (TokenStream, TokenStream, TokenStream)
     }
 }
 
-fn broad_parts(scalar: ScalarType) -> (syn::Ident, TokenStream, TokenStream) {
+fn broad_parts(scalar: ScalarType) -> (Ident, TokenStream, TokenStream) {
     match scalar {
         ScalarType::Bool => (
             format_ident!("Bool"),
@@ -790,6 +800,7 @@ fn broad_parts(scalar: ScalarType) -> (syn::Ident, TokenStream, TokenStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proc_macro2::Span;
 
     #[test]
     fn triple_quoted_values_keep_internal_quotes_and_escapes() {
@@ -999,7 +1010,7 @@ mod tests {
         assert_eq!(plan, FallbackReason::Overlapping);
         let plan = parse_static("Literal[True, 1, 'x']").unwrap();
         let emitted = plan
-            .emit(&syn::Ident::new("Choice", proc_macro2::Span::call_site()))
+            .emit(&Ident::new("Choice", Span::call_site()))
             .to_string();
         assert!(emitted.contains("Literal0"));
         assert!(emitted.contains("Literal1"));

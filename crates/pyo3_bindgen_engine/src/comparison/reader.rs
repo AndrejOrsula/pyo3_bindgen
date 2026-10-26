@@ -1,12 +1,11 @@
 //! Independent closed wire reader; generation's private model is not a reader API.
 
 use super::{ComparisonError, ComparisonOptions};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 macro_rules! object {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
@@ -156,7 +155,8 @@ pub(super) fn read(bytes: &[u8], options: &ComparisonOptions) -> Result<Value, C
         remaining: options.max_nodes,
         exceeded: false,
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let normalized = crate::raw_json_number::normalize_integral_numbers(bytes);
+    let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
     let value = Node(&mut budget)
         .deserialize(&mut deserializer)
         .and_then(|value| {
@@ -177,7 +177,7 @@ pub(super) fn read(bytes: &[u8], options: &ComparisonOptions) -> Result<Value, C
                 ))
             }
         })?;
-    let document: Document = serde_json::from_value(value.clone())
+    let document: Document = Document::deserialize(&value)
         .map_err(|_| invalid("semantic input violates its closed typed shape"))?;
     // Nullable fields are still required. The independent reader's roundtrip catches
     // absent nulls, including nested fields, without giving Option implicit defaults.
@@ -368,7 +368,8 @@ fn validate(d: &Document) -> Result<(), ComparisonError> {
                 "unknown",
             ],
         )?;
-        for (ordinal, parameter) in item.parameters.iter().enumerate() {
+        let parameters_with_ordinals = item.parameters.iter().enumerate();
+        for (ordinal, parameter) in parameters_with_ordinals {
             if parameter.ordinal != ordinal as u64 {
                 return Err(invalid("callable parameter ordinals must be consecutive"));
             }
@@ -551,7 +552,8 @@ fn validate_keys(value: &Value) -> Result<(), ComparisonError> {
         ("aliases", &["path"][..]),
     ] {
         let mut seen = BTreeSet::new();
-        for item in value[collection].as_array().into_iter().flatten() {
+        let items = value[collection].as_array().into_iter().flatten();
+        for item in items {
             let identity = if collection == "interfaces" {
                 interface_key(item)
             } else {
@@ -565,9 +567,11 @@ fn validate_keys(value: &Value) -> Result<(), ComparisonError> {
         }
     }
     for collection in ["callables", "builders"] {
-        for item in value[collection].as_array().into_iter().flatten() {
+        let items = value[collection].as_array().into_iter().flatten();
+        for item in items {
             let mut seen = BTreeSet::new();
-            for parameter in item["parameters"].as_array().into_iter().flatten() {
+            let parameters = item["parameters"].as_array().into_iter().flatten();
+            for parameter in parameters {
                 if !seen.insert(parameter["python_name"].as_str()) {
                     return Err(invalid("duplicate callable/builder parameter name"));
                 }

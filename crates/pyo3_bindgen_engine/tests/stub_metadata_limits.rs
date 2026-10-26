@@ -2,16 +2,12 @@
 #![cfg(feature = "stubs")]
 
 use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pyo3_bindgen_engine::{
-    StubFailure, StubLimits, StubOptions, StubTargetProfile, produce_stubs, read_stub_manifest,
-};
+use pyo3_bindgen_engine::{StubFailure, StubLimits, StubOptions, StubTargetProfile};
 use serde_json::Value;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
 
 static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -62,14 +58,14 @@ fn overload(name: &str, signatures: usize) -> String {
 }
 
 fn produce(root: &OwnedTempDir, module: &str, partial: bool) -> pyo3_bindgen_engine::StubOutput {
-    produce_stubs(options(root, module, partial)).unwrap()
+    pyo3_bindgen_engine::produce_stubs(options(root, module, partial)).unwrap()
 }
 
 fn assert_replayable(output: &pyo3_bindgen_engine::StubOutput) -> Value {
     let json = output.to_json().unwrap();
     let wire: Value = serde_json::from_str(&json).unwrap();
     let extension = serde_json::to_vec(&wire["extensions"]["pyo3_bindgen.stub"]).unwrap();
-    read_stub_manifest(&extension, output.schema())
+    pyo3_bindgen_engine::read_stub_manifest(&extension, output.schema())
         .expect("producer output must satisfy the reader");
     wire
 }
@@ -83,7 +79,10 @@ fn signature_and_group_boundaries_replay_and_overflow_is_diagnosed() {
     );
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "too many overload signatures should make metadata incomplete"
+    );
     assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 
@@ -108,7 +107,10 @@ fn signature_and_group_boundaries_replay_and_overflow_is_diagnosed() {
     fs::write(root.0.join("limits.pyi"), source).unwrap();
 
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "the aggregate overload count should be capped at the configured limit"
+    );
     assert_eq!(output.overloads().len(), 1_024);
     assert!(
         output
@@ -118,7 +120,7 @@ fn signature_and_group_boundaries_replay_and_overflow_is_diagnosed() {
     );
     assert_replayable(&output);
     assert!(matches!(
-        produce_stubs(options(&root, "limits", false)),
+        pyo3_bindgen_engine::produce_stubs(options(&root, "limits", false)),
         Err(StubFailure::Incomplete(_))
     ));
 }
@@ -161,7 +163,10 @@ fn aggregate_signature_limit_is_shared_across_imported_modules() {
     }
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "aggregate signatures beyond the limit should make metadata incomplete"
+    );
     assert_eq!(
         output
             .overloads()
@@ -194,7 +199,10 @@ fn parameter_name_and_annotation_limits_count_utf8_bytes() {
     );
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "an overlong parameter name should make overload metadata incomplete"
+    );
     assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 
@@ -205,7 +213,10 @@ fn parameter_name_and_annotation_limits_count_utf8_bytes() {
     );
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "an overlong annotation should make overload metadata incomplete"
+    );
     assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 }
@@ -222,7 +233,10 @@ fn parameter_count_over_limit_is_omitted_before_metadata_is_complete() {
     );
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = produce(&root, "limits", true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "too many parameters should make overload metadata incomplete"
+    );
     assert_eq!(output.overloads(), []);
     assert_replayable(&output);
 }
@@ -233,7 +247,7 @@ fn raised_programmatic_source_limit_is_accepted_but_wire_serialization_is_bounde
     let source_limit = 8 * 1024 * 1024;
     let source = format!("#{}\ndef value() -> int: ...\n", "x".repeat(source_limit));
     fs::write(root.0.join("limits.pyi"), source).unwrap();
-    let output = produce_stubs(
+    let output = pyo3_bindgen_engine::produce_stubs(
         StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
             .with_source_root(&root.0)
             .with_module_name("limits")
@@ -268,7 +282,10 @@ fn overlong_callable_path_is_omitted_with_replayable_bounded_diagnostic() {
     fs::write(directory.join("__init__.pyi"), source).unwrap();
 
     let output = produce(&root, &module, true);
-    assert!(!output.complete());
+    assert!(
+        !output.complete(),
+        "an overlong callable path should make overload metadata incomplete"
+    );
     assert_eq!(output.overloads(), []);
     let diagnostic = output
         .diagnostics()

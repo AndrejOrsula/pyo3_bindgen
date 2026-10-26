@@ -1,7 +1,5 @@
-#![allow(clippy::unwrap_used)]
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use pyo3_bindgen_engine::Codegen;
-use std::hint::black_box;
 use std::time::Duration;
 
 #[path = "../test_support/combined_scale.rs"]
@@ -29,32 +27,36 @@ fn scale_benchmarks(criterion: &mut Criterion) {
     group.bench_function("wide_1000_definitions", |bench| {
         bench.iter(|| {
             Codegen::default()
-                .modules_from_ir(black_box(wide_schema(1_000)))
-                .unwrap()
+                .modules_from_ir(std::hint::black_box(wide_schema(1_000)))
+                .expect("registering the 1,000-definition scale fixture must succeed")
                 .generate()
-                .unwrap()
+                .expect("generating the 1,000-definition scale fixture must succeed")
         });
     });
     group.bench_function("deep_24_classes", |bench| {
         bench.iter(|| {
             Codegen::default()
-                .modules_from_ir(black_box(deep_inheritance_schema(24)))
-                .unwrap()
+                .modules_from_ir(std::hint::black_box(deep_inheritance_schema(24)))
+                .expect("registering the 24-class scale fixture must succeed")
                 .generate()
-                .unwrap()
+                .expect("generating the 24-class scale fixture must succeed")
         });
     });
     group.bench_function("dense_6x5_imports", |bench| {
         bench.iter(|| {
             Codegen::default()
-                .modules_from_ir(black_box(dense_import_schema(6)))
-                .unwrap()
+                .modules_from_ir(std::hint::black_box(dense_import_schema(6)))
+                .expect("registering the dense-import scale fixture must succeed")
                 .generate()
-                .unwrap()
+                .expect("generating the dense-import scale fixture must succeed")
         });
     });
     group.bench_function("incremental_1000_calls", |bench| {
-        bench.iter(|| incremental_codegen(black_box(1_000)).generate().unwrap());
+        bench.iter(|| {
+            incremental_codegen(std::hint::black_box(1_000))
+                .generate()
+                .expect("generating the incrementally registered scale fixture must succeed")
+        });
     });
     // Both rows prepare the same larger schema outside the measured iteration. The batched row
     // measures one registration plus validation, normalization, and emission. The incremental row
@@ -64,12 +66,12 @@ fn scale_benchmarks(criterion: &mut Criterion) {
         bench.iter_batched(
             || combined_schema.clone(),
             |schema| {
-                black_box(
+                std::hint::black_box(
                     Codegen::default()
                         .modules_from_ir(schema)
-                        .unwrap()
+                        .expect("registering the combined external-IR fixture must succeed")
                         .generate()
-                        .unwrap(),
+                        .expect("generating the combined external-IR fixture must succeed"),
                 )
             },
             BatchSize::SmallInput,
@@ -79,13 +81,18 @@ fn scale_benchmarks(criterion: &mut Criterion) {
         bench.iter_batched(
             || combined_schema.clone(),
             |schema| {
-                let codegen = schema
-                    .modules
-                    .into_iter()
-                    .fold(Codegen::default(), |codegen, module| {
-                        codegen.module_from_ir(module).unwrap()
-                    });
-                black_box(codegen.generate().unwrap())
+                let codegen =
+                    schema
+                        .modules
+                        .into_iter()
+                        .fold(Codegen::default(), |codegen, module| {
+                            codegen
+                                .module_from_ir(module)
+                                .expect("registering each combined external-IR module must succeed")
+                        });
+                std::hint::black_box(codegen.generate().expect(
+                    "generating the incrementally registered combined fixture must succeed",
+                ))
             },
             BatchSize::SmallInput,
         );
@@ -99,10 +106,10 @@ fn scale_benchmarks(criterion: &mut Criterion) {
     live.bench_function("adaptive_40_inherited_methods", |bench| {
         bench.iter(|| {
             Codegen::default()
-                .module_from_str(black_box(&adaptive), "scale_adaptive")
-                .unwrap()
+                .module_from_str(std::hint::black_box(&adaptive), "scale_adaptive")
+                .expect("parsing the adaptive live-generation fixture must succeed")
                 .generate()
-                .unwrap()
+                .expect("generating the adaptive live-generation fixture must succeed")
         });
     });
     // `cargo test --all-targets` runs benches in test mode, so this heavy target must follow the
@@ -113,10 +120,10 @@ fn scale_benchmarks(criterion: &mut Criterion) {
         live.bench_function("numpy_live", |bench| {
             bench.iter(|| {
                 Codegen::default()
-                    .module_name(black_box("numpy"))
-                    .unwrap()
+                    .module_name(std::hint::black_box("numpy"))
+                    .expect("registering the numpy live workload must succeed")
                     .generate()
-                    .unwrap()
+                    .expect("generating the numpy live workload must succeed")
             });
         });
     } else {

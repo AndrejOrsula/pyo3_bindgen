@@ -14,7 +14,7 @@ fn parser_branch_facts_distinguish_any_from_dynamic_protocols() {
     let emitted = Codegen::new(Config::default())
         .modules_from_ir(schema)
         .unwrap()
-        .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+        .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
         .unwrap();
     let observed = |name: &str| {
         let AnnotationObservation::Declared { parse_facts, .. } = &emitted
@@ -163,7 +163,7 @@ fn parser_branch_facts_honor_live_and_ir_local_name_rewriting() {
         Codegen::new(config).modules_from_ir(schema).unwrap(),
     ] {
         let emitted = codegen
-            .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+            .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
             .unwrap();
         let callable = emitted
             .decisions
@@ -339,7 +339,7 @@ fn selected_inventory_matches_type_aliases_and_all_explicit_exports() {
         })
         .modules_from_ir(selected_schema)
         .unwrap()
-        .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+        .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
         .unwrap();
         let syntax = syn::parse2::<syn::File>(emitted.generated.tokens.clone()).unwrap();
         let mut exports = emitted
@@ -394,7 +394,7 @@ fn selected_inventory_matches_type_aliases_and_all_explicit_exports() {
     })
     .modules_from_ir(schema)
     .unwrap()
-    .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+    .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
     .err()
     .expect("disabled explicit IR prelude targets must still fail");
     assert!(
@@ -427,7 +427,7 @@ fn ir_declarations_remain_known_when_type_output_is_disabled() {
     })
     .modules_from_ir(schema)
     .unwrap()
-    .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+    .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
     .unwrap();
     for (name, kind) in [("Widget", Nominal), ("Mode", Nominal), ("T", TypeVariable)] {
         let path = format!("known.{name}");
@@ -485,7 +485,7 @@ fn live_declarations_distinguish_protocol_aliases_and_disabled_types() {
         assert_eq!(declaration.source_member, path);
     }
     let emitted = codegen
-        .generate_with_report_unemitted(EmissionPolicy::new(false), None)
+        .generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None)
         .unwrap();
     assert!(emitted.decisions.modules[0].type_aliases.is_empty());
     assert!(emitted.decisions.modules[0].signatures.is_empty());

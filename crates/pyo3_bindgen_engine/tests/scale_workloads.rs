@@ -4,17 +4,15 @@
 //! `cargo test -p pyo3_bindgen_engine --test scale_workloads -- --ignored --exact isolated_scale_resource_matrix --nocapture`
 #![allow(clippy::unwrap_used)]
 
-use pyo3::{Python, types::PyAnyMethods};
+use pyo3::Python;
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, GeneratedArtifact, GenerationBudget, GenerationReport, GenerationWork,
-    PyBindgenError, ResourceKind, ResourcePhase, SchemaIr, stable_hash,
+    PyBindgenError, ResourceKind, ResourcePhase, SchemaIr,
 };
-use std::{
-    fmt::{self, Debug, Display},
-    process::Command,
-    str::FromStr,
-    time::{Duration, Instant},
-};
+use std::fmt::{self, Debug, Display};
+use std::process::Command;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -23,10 +21,6 @@ mod bounded_consumer;
 mod combined_scale;
 #[path = "../test_support/scale_fixtures.rs"]
 mod scale_fixtures;
-
-use scale_fixtures::{
-    adaptive_source, deep_inheritance_schema, dense_import_schema, incremental_codegen, wide_schema,
-};
 
 const CHILD_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_CASE";
 const CHILD_ROLE_ENV: &str = "PYO3_BINDGEN_SCALE_CHILD_ROLE";
@@ -96,22 +90,24 @@ impl ScaleCase {
     fn codegen(self) -> Codegen {
         match self {
             Self::Wide => Codegen::default()
-                .modules_from_ir(wide_schema(1_000))
-                .unwrap(),
+                .modules_from_ir(scale_fixtures::wide_schema(1_000))
+                .expect("wide scale schema must register"),
             Self::Deep => Codegen::default()
-                .modules_from_ir(deep_inheritance_schema(24))
-                .unwrap(),
+                .modules_from_ir(scale_fixtures::deep_inheritance_schema(24))
+                .expect("deep scale schema must register"),
             Self::Dense => Codegen::default()
-                .modules_from_ir(dense_import_schema(6))
-                .unwrap(),
-            Self::Incremental => incremental_codegen(1_000),
+                .modules_from_ir(scale_fixtures::dense_import_schema(6))
+                .expect("dense import scale schema must register"),
+            Self::Incremental => scale_fixtures::incremental_codegen(1_000),
             Self::Adaptive => Codegen::default()
-                .module_from_str(&adaptive_source(40), "scale_adaptive")
-                .unwrap(),
+                .module_from_str(&scale_fixtures::adaptive_source(40), "scale_adaptive")
+                .expect("adaptive scale fixture must parse"),
             Self::Numpy => {
                 let version = installed_numpy_version();
                 validate_numpy_oracle_version(&version).unwrap_or_else(|error| panic!("{error}"));
-                Codegen::default().module_name("numpy").unwrap()
+                Codegen::default()
+                    .module_name("numpy")
+                    .expect("NumPy scale module name must be valid")
             }
         }
     }
@@ -198,6 +194,8 @@ fn validate_numpy_oracle_version(version: &str) -> Result<(), String> {
 }
 
 fn installed_numpy_version() -> String {
+    use pyo3::types::PyAnyMethods;
+
     Python::initialize();
     Python::attach(|python| {
         python
@@ -365,9 +363,9 @@ fn combined_report_projection(report: &GenerationReport) -> serde_json::Value {
 fn combined_external_batched(schema: SchemaIr) -> GeneratedArtifact {
     Codegen::default()
         .modules_from_ir(schema)
-        .unwrap()
+        .expect("combined scale schema must register")
         .generate_artifact_with_report()
-        .unwrap()
+        .expect("combined scale schema must generate")
 }
 
 fn combined_external_incremental(schema: SchemaIr) -> GeneratedArtifact {
@@ -375,15 +373,25 @@ fn combined_external_incremental(schema: SchemaIr) -> GeneratedArtifact {
         .modules
         .into_iter()
         .fold(Codegen::default(), |codegen, module| {
-            codegen.module_from_ir(module).unwrap()
+            codegen
+                .module_from_ir(module)
+                .expect("incremental scale module must register")
         });
-    codegen.generate_artifact_with_report().unwrap()
+    codegen
+        .generate_artifact_with_report()
+        .expect("incremental scale schema must generate")
 }
 
 fn assert_combined_artifacts_equal(left: &GeneratedArtifact, right: &GeneratedArtifact) {
     assert_eq!(left.artifact.bytes(), right.artifact.bytes());
-    assert_eq!(left.artifact.hash(), stable_hash(left.artifact.bytes()));
-    assert_eq!(right.artifact.hash(), stable_hash(right.artifact.bytes()));
+    assert_eq!(
+        left.artifact.hash(),
+        pyo3_bindgen_engine::stable_hash(left.artifact.bytes())
+    );
+    assert_eq!(
+        right.artifact.hash(),
+        pyo3_bindgen_engine::stable_hash(right.artifact.bytes())
+    );
     assert_eq!(left.artifact.hash(), right.artifact.hash());
     assert_eq!(
         combined_report_projection(&left.report),
@@ -485,7 +493,9 @@ fn isolated_scale_child_rejects_invalid_invocation_without_work() {
             "unknown scale case",
         ),
     ] {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(
+            std::env::current_exe().expect("scale test executable path must be available"),
+        );
         command
             .args([
                 "--ignored",
@@ -549,9 +559,13 @@ fn isolated_scale_child_rejects_invalid_invocation_without_work() {
 fn peak_rss_bytes() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     assert_eq!(
+        // SAFETY: `usage` points to writable storage for the `rusage` result, and
+        // `RUSAGE_SELF` requests information about the current process.
         unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-        0
+        0,
+        "getrusage(RUSAGE_SELF) must succeed while sampling peak RSS"
     );
+    // SAFETY: successful `getrusage` initialized the complete `rusage` value.
     let raw = unsafe { usage.assume_init() }.ru_maxrss as u64;
     if cfg!(target_os = "macos") {
         raw
@@ -562,18 +576,22 @@ fn peak_rss_bytes() -> u64 {
 
 #[cfg(windows)]
 fn peak_rss_bytes() -> u64 {
-    use windows_sys::Win32::System::{
-        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-        Threading::GetCurrentProcess,
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>())
             .expect("Win32 structure sizes fit in u32"),
         ..PROCESS_MEMORY_COUNTERS::default()
     };
+    // SAFETY: `counters` is writable storage for the declared structure, its
+    // `cb` field contains that structure's size, and the pointer remains valid
+    // for the call. `GetCurrentProcess` returns this process's pseudo-handle.
     assert_ne!(
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) },
-        0
+        0,
+        "K32GetProcessMemoryInfo must succeed while sampling peak RSS"
     );
     counters.PeakWorkingSetSize as u64
 }
@@ -598,7 +616,10 @@ fn isolated_scale_child() {
     println!("{CHILD_WORK_MARKER}");
     let baseline_rss = peak_rss_bytes();
     let started = Instant::now();
-    let generated = case.codegen().generate_artifact_with_report().unwrap();
+    let generated = case
+        .codegen()
+        .generate_artifact_with_report()
+        .expect("scale workload must generate its artifact and report");
     let elapsed = started.elapsed();
     let peak_rss_delta = peak_rss_bytes().saturating_sub(baseline_rss);
     let source = generated.artifact.bytes();
@@ -606,7 +627,7 @@ fn isolated_scale_child() {
         "scale case={case} elapsed_ms={} peak_rss_delta_bytes={peak_rss_delta} output_bytes={} hash={} validation_lowering_passes={} normalization_passes={} module_tree_clones={} canonical_renders={}",
         elapsed.as_millis(),
         source.len(),
-        stable_hash(source),
+        pyo3_bindgen_engine::stable_hash(source),
         generated.work.validation_lowering_passes,
         generated.work.normalization_passes,
         generated.work.module_tree_clones,
@@ -620,7 +641,9 @@ fn isolated_scale_child() {
 fn isolated_scale_resource_matrix() {
     const CHILD_TEST: &str = "isolated_scale_child";
     for case in ScaleCase::ALL {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(
+            std::env::current_exe().expect("scale test executable path must be available"),
+        );
         command
             .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
             .env(CHILD_ROLE_ENV, CHILD_ROLE)
@@ -648,7 +671,10 @@ fn isolated_scale_resource_matrix() {
         );
         let evidence = parse_scale_evidence(stdout);
         print!("{stdout}");
-        assert_eq!(evidence.case, case);
+        assert_eq!(
+            evidence.case, case,
+            "scale child returned evidence for a different case"
+        );
         assert_eq!(
             evidence.deterministic,
             case.deterministic_oracle(),

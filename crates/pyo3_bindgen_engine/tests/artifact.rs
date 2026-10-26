@@ -3,14 +3,14 @@
 use pyo3_bindgen_engine::TextArtifact;
 use pyo3_bindgen_engine::{
     ArtifactDurability, ArtifactStatus, ArtifactUpdate, Codegen, Config, ModuleIr, OutputMetadata,
-    RustArtifact, SchemaIr, stable_hash,
+    RustArtifact, SchemaIr,
 };
 use quote::quote;
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
+use std::mem::size_of;
 #[cfg(windows)]
 use std::path::Path;
 
@@ -174,7 +174,10 @@ fn rust_artifact_formats_hashes_and_checks_generated_code() {
     .unwrap();
 
     assert_eq!(artifact.contents(), "pub fn answer() -> i32 {\n    42\n}\n");
-    assert_eq!(artifact.hash(), stable_hash(artifact.bytes()));
+    assert_eq!(
+        artifact.hash(),
+        pyo3_bindgen_engine::stable_hash(artifact.bytes())
+    );
 
     let directory = temp_dir("artifact_check");
     let output = directory.join("nested/bindings.rs");
@@ -373,7 +376,7 @@ fn windows_test_path(path: &Path) -> Vec<u16> {
 
 #[cfg(windows)]
 fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
-    use std::{mem::size_of, ptr};
+    use std::ptr;
     use windows_sys::Win32::Security::GetFileSecurityW;
 
     let encoded = windows_test_path(path);
@@ -419,7 +422,7 @@ fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
 
 #[cfg(windows)]
 fn file_owner_sid(path: &Path) -> Vec<u32> {
-    use std::{mem::size_of, ptr};
+    use std::ptr;
     use windows_sys::Win32::Security::{
         GetLengthSid, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
     };
@@ -471,7 +474,7 @@ struct FileDacl {
 
 #[cfg(windows)]
 fn file_dacl(path: &Path) -> FileDacl {
-    use std::{mem::size_of, ptr, slice};
+    use std::{ptr, slice};
     use windows_sys::Win32::Security::{
         ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
         GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SE_DACL_PROTECTED,
@@ -589,15 +592,12 @@ fn file_dacl(path: &Path) -> FileDacl {
 
 #[cfg(windows)]
 fn set_nondefault_dacl(path: &Path) -> FileDacl {
-    use std::mem::size_of;
-    use windows_sys::Win32::{
-        Security::{
-            ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetLengthSid,
-            InitializeAcl, InitializeSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
-            SECURITY_DESCRIPTOR, SetFileSecurityW, SetSecurityDescriptorDacl,
-        },
-        Storage::FileSystem::FILE_ALL_ACCESS,
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetLengthSid,
+        InitializeAcl, InitializeSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
+        SECURITY_DESCRIPTOR, SetFileSecurityW, SetSecurityDescriptorDacl,
     };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let sid_storage = file_owner_sid(path);
     let sid = sid_storage.as_ptr().cast_mut().cast();
@@ -884,7 +884,8 @@ fn text_check_rejects_a_symlink_without_following_it() {
 #[cfg(unix)]
 #[test]
 fn text_check_rejects_a_unix_socket_without_opening_it() {
-    use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
 
     let directory = temp_dir("artifact_check_socket");
     let output = directory.join("bindings.sock");
@@ -939,7 +940,10 @@ fn codegen_build_report_describes_the_exact_canonical_file_bytes() {
             &bytes,
         )]
     );
-    assert_eq!(report.outputs[0].hash, stable_hash(&bytes));
+    assert_eq!(
+        report.outputs[0].hash,
+        pyo3_bindgen_engine::stable_hash(&bytes)
+    );
     assert_eq!(report.outputs[0].bytes, bytes.len());
     let _ = std::fs::remove_dir_all(directory);
 }
@@ -956,7 +960,7 @@ fn output_metadata_documents_non_utf8_paths_as_display_only() {
     let display_path = path.display().to_string();
 
     assert_eq!(output.path.as_deref(), Some(display_path.as_str()));
-    assert_eq!(output.hash, stable_hash(bytes));
+    assert_eq!(output.hash, pyo3_bindgen_engine::stable_hash(bytes));
     assert_eq!(output.bytes, bytes.len());
 }
 
@@ -1075,7 +1079,8 @@ fn rust_artifact_refuses_a_directory_destination() {
 #[cfg(unix)]
 #[test]
 fn rust_artifact_refuses_a_unix_socket_destination() {
-    use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
 
     let directory = temp_dir("artifact_socket_destination");
     let output = directory.join("bindings.sock");

@@ -60,6 +60,8 @@ serde_json = "1"
                 fs::write(consumer.path().join("build.rs"), r###"
 use pyo3_bindgen::{Codegen, SchemaIr, selection::{ReferencedTypes, SelectedArtifact, SelectionOptions}};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: This consumer targets CPython, where Py_IsInitialized is callable before
+    // initialization and does not access Python objects or require the GIL.
     assert_eq!(unsafe { pyo3_bindgen::pyo3::ffi::Py_IsInitialized() }, 0);
     let schema: SchemaIr = serde_json::from_str(r##"{"modules":[{"name":"math","is_package":false,"functions":[
         {"name":"math.sqrt","kind":"Function","params":[{"name":"value","annotation":"float","kind":"PositionalOnly"}],"return_type":"float"},
@@ -69,6 +71,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(options.roots(), ["math.sqrt"]);
     assert_eq!(options.referenced_types(), ReferencedTypes::Include);
     let selected: SelectedArtifact = Codegen::default().with_selection(options)?.modules_from_ir(schema)?.generate_artifact_with_selection_detailed()?;
+    // SAFETY: This consumer targets CPython, where Py_IsInitialized is callable before
+    // initialization and does not access Python objects or require the GIL.
     assert_eq!(unsafe { pyo3_bindgen::pyo3::ffi::Py_IsInitialized() }, 0);
     assert_eq!(selected.manifest().selected_model(), "single");
     assert!(selected.manifest().effective_features().iter().any(|value| value == "python>=3.8"));

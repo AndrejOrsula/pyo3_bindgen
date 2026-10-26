@@ -2,11 +2,13 @@ pub(crate) use crate::planning::Path;
 
 impl Path {
     /// Resolve an external-IR import against its normalized module set.
+    #[must_use]
     pub(crate) fn import_quote_static(
         &self,
         known_modules: &rustc_hash::FxHashSet<Self>,
     ) -> proc_macro2::TokenStream {
-        // Find the longest prefix that is a known module, then get the rest via getattr()
+        // Imports always have a root segment. Find their longest known module prefix, then
+        // resolve the remaining attributes with getattr().
         let mut package_path = self.root().expect("an import path is never empty");
         for i in (1..self.len()).rev() {
             let module_name = Self::from(&self[..i]);
@@ -20,7 +22,9 @@ impl Path {
     }
 
     /// Shared, Python-free token emission for pre-resolved import facts.
+    #[must_use]
     fn import_quote_with_package(&self, package_path: &Self) -> proc_macro2::TokenStream {
+        // Callers resolve `package_path` from this import's known module prefixes.
         let remaining_path = self
             .strip_prefix(&package_path[..])
             .expect("the package path is a prefix of the import path");
@@ -51,6 +55,49 @@ pub(crate) enum ImportMode {
 
 impl ImportMode {
     pub(crate) fn resolve(&self, path: &Path) -> crate::Result<proc_macro2::TokenStream> {
+        ImportModeView::from(self).resolve(path)
+    }
+
+    #[must_use]
+    pub(crate) fn is_static(&self) -> bool {
+        ImportModeView::from(self).is_static()
+    }
+
+    pub(crate) fn with_flat_live_model(&self) -> ImportModeView<'_> {
+        flat_live_view(ImportModeView::from(self))
+    }
+}
+
+/// Borrowed import facts with the object-model choice used during emission.
+#[must_use]
+#[derive(Clone, Copy)]
+pub(crate) enum ImportModeView<'a> {
+    /// Live import prefixes captured before emission.
+    Live {
+        prefixes: &'a crate::planning::ImportPrefixes,
+        deduplicated: bool,
+    },
+    /// Resolve imports against a static set of known module paths (IR path).
+    Static(&'a rustc_hash::FxHashSet<Path>),
+}
+
+impl<'a> From<&'a ImportMode> for ImportModeView<'a> {
+    fn from(mode: &'a ImportMode) -> Self {
+        match mode {
+            ImportMode::Live {
+                prefixes,
+                deduplicated,
+            } => Self::Live {
+                prefixes,
+                deduplicated: *deduplicated,
+            },
+            ImportMode::Static(known_modules) => Self::Static(known_modules),
+        }
+    }
+}
+
+impl ImportModeView<'_> {
+    pub(crate) fn resolve(&self, path: &Path) -> crate::Result<proc_macro2::TokenStream> {
         match self {
             Self::Live { prefixes, .. } => {
                 Ok(path.import_quote_with_package(prefixes.package_for(path)?))
@@ -59,6 +106,7 @@ impl ImportMode {
         }
     }
 
+    #[must_use]
     pub(crate) fn uses_dedup_model(&self) -> bool {
         matches!(
             self,
@@ -70,10 +118,12 @@ impl ImportMode {
         )
     }
 
+    #[must_use]
     pub(crate) fn is_static(&self) -> bool {
         matches!(self, Self::Static(_))
     }
 
+    #[must_use]
     pub(crate) fn is_live_deduplicated(&self) -> bool {
         matches!(
             self,
@@ -84,14 +134,18 @@ impl ImportMode {
         )
     }
 
-    pub(crate) fn with_flat_live_model(&self) -> Self {
-        match self {
-            Self::Live { prefixes, .. } => Self::Live {
-                prefixes: prefixes.clone(),
-                deduplicated: false,
-            },
-            Self::Static(modules) => Self::Static(modules.clone()),
-        }
+    pub(crate) fn with_flat_live_model(&self) -> ImportModeView<'_> {
+        flat_live_view(*self)
+    }
+}
+
+fn flat_live_view(mode: ImportModeView<'_>) -> ImportModeView<'_> {
+    match mode {
+        ImportModeView::Live { prefixes, .. } => ImportModeView::Live {
+            prefixes,
+            deduplicated: false,
+        },
+        ImportModeView::Static(modules) => ImportModeView::Static(modules),
     }
 }
 

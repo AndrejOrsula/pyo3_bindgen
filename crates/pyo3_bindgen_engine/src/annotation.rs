@@ -600,7 +600,8 @@ impl AnnotationFacts {
         }
 
         let mut facts = Vec::new();
-        for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
+        let callables = self.callables.iter().chain(&self.ir_callables);
+        for (key, callable) in callables {
             let kind = key.kind.as_str();
             for (index, parameter) in callable.parameters.iter().enumerate() {
                 push(
@@ -634,7 +635,8 @@ impl AnnotationFacts {
                 &callable.observations.return_annotation,
             );
         }
-        for (path, property) in self.properties.iter().chain(&self.ir_properties) {
+        let properties = self.properties.iter().chain(&self.ir_properties);
+        for (path, property) in properties {
             push(
                 &mut facts,
                 path,
@@ -678,7 +680,8 @@ impl AnnotationFacts {
         }
 
         let mut facts = Vec::new();
-        for (key, callable) in self.callables.iter().chain(&self.ir_callables) {
+        let callables = self.callables.iter().chain(&self.ir_callables);
+        for (key, callable) in callables {
             let kind = key.kind.as_str();
             for (index, parameter) in callable.parameters.iter().enumerate() {
                 push(
@@ -712,7 +715,8 @@ impl AnnotationFacts {
                 &callable.observations.return_annotation,
             );
         }
-        for (path, property) in self.properties.iter().chain(&self.ir_properties) {
+        let properties = self.properties.iter().chain(&self.ir_properties);
+        for (path, property) in properties {
             push(
                 &mut facts,
                 path,
@@ -820,11 +824,15 @@ impl AnnotationFacts {
         )
     }
 
-    pub(crate) fn property_annotation_is_declared(&self, path: &str, setter: bool) -> bool {
+    pub(crate) fn property_annotation_is_declared(
+        &self,
+        path: &str,
+        accessor: PropertyAccessor,
+    ) -> bool {
         let Some(observed) = self.get_selected_property(path) else {
             return false;
         };
-        let (origin, direct) = if setter {
+        let (origin, direct) = if accessor == PropertyAccessor::Setter {
             let direct = if observed.setter_origin == PropertyTypeOrigin::Getter {
                 &observed.getter
             } else {
@@ -850,9 +858,13 @@ impl AnnotationFacts {
         }
     }
 
-    pub(crate) fn typed_numpy_property_spelling(&self, path: &str, setter: bool) -> Option<&str> {
+    pub(crate) fn typed_numpy_property_spelling(
+        &self,
+        path: &str,
+        accessor: PropertyAccessor,
+    ) -> Option<&str> {
         let property = self.get_selected_property(path)?;
-        let (origin, observation) = if setter {
+        let (origin, observation) = if accessor == PropertyAccessor::Setter {
             if property.setter_origin == PropertyTypeOrigin::Getter {
                 (property.getter_origin, &property.getter)
             } else {
@@ -877,15 +889,16 @@ impl AnnotationFacts {
     fn literal_union_property_observation(
         &self,
         path: &str,
-        setter: bool,
+        accessor: PropertyAccessor,
     ) -> Option<&AnnotationObservation> {
         let property = self.get_selected_property(path)?;
-        let (origin, observation) =
-            if setter && property.setter_origin != PropertyTypeOrigin::Getter {
-                (property.setter_origin, &property.setter)
-            } else {
-                (property.getter_origin, &property.getter)
-            };
+        let (origin, observation) = if accessor == PropertyAccessor::Setter
+            && property.setter_origin != PropertyTypeOrigin::Getter
+        {
+            (property.setter_origin, &property.setter)
+        } else {
+            (property.getter_origin, &property.getter)
+        };
         match origin {
             PropertyTypeOrigin::Annotation | PropertyTypeOrigin::Getter => Some(observation),
             PropertyTypeOrigin::ClassDeclaration => {
@@ -897,17 +910,21 @@ impl AnnotationFacts {
         }
     }
 
-    pub(crate) fn literal_union_property_spelling(&self, path: &str, setter: bool) -> Option<&str> {
-        self.literal_union_property_observation(path, setter)
+    pub(crate) fn literal_union_property_spelling(
+        &self,
+        path: &str,
+        accessor: PropertyAccessor,
+    ) -> Option<&str> {
+        self.literal_union_property_observation(path, accessor)
             .and_then(Self::literal_union_spelling)
     }
 
     pub(crate) fn literal_union_property_fallback(
         &self,
         path: &str,
-        setter: bool,
+        accessor: PropertyAccessor,
     ) -> Option<crate::typing::literal_union::FallbackReason> {
-        self.literal_union_property_observation(path, setter)
+        self.literal_union_property_observation(path, accessor)
             .and_then(Self::literal_union_fallback)
     }
 
@@ -1893,7 +1910,11 @@ mod selection_tests {
         child
             .selection_mut()
             .expect("selection must be enabled in a child scope")
-            .record_blocked(Path::from_py("pkg.child"), BlockedKind::Unacquired, true);
+            .record_blocked(
+                Path::from_py("pkg.child"),
+                BlockedKind::Unacquired,
+                crate::selection::acquisition::DescendantScope::Subtree,
+            );
         assert!(
             facts
                 .selection()

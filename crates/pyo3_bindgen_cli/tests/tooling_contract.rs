@@ -117,7 +117,8 @@ fn cli_analysis_run_span_fields_are_cataloged() {
 #[test]
 fn rust_2024_edition_and_msrv_are_consistent() {
     let root = workspace_root();
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .expect("workspace Cargo.toml must be readable for tooling contract checks");
     let workspace_msrv = manifest
         .split_once("rust-version = \"")
         .and_then(|(_, version)| version.split_once('"'))
@@ -136,7 +137,8 @@ fn rust_2024_edition_and_msrv_are_consistent() {
         "crates/pyo3_bindgen_macros",
         "examples",
     ] {
-        let manifest = fs::read_to_string(root.join(package).join("Cargo.toml")).unwrap();
+        let manifest = fs::read_to_string(root.join(package).join("Cargo.toml"))
+            .expect("package Cargo.toml must be readable for tooling contract checks");
         assert!(manifest.contains("edition.workspace = true"), "{package}");
         assert!(
             manifest.contains("rust-version.workspace = true"),
@@ -253,12 +255,23 @@ fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
         );
     }
 
+    let codegen_root = fs::read_to_string(root.join("crates/pyo3_bindgen_engine/src/codegen.rs"))
+        .expect("the Codegen root module must exist");
+    assert!(
+        codegen_root
+            .lines()
+            .any(|line| line.trim() == "mod output;"),
+        "Codegen must wire its output implementation module"
+    );
+
     for relative in [
         "crates/pyo3_bindgen_engine/src/codegen.rs",
-        "crates/pyo3_bindgen_cli/src/lib.rs",
+        "crates/pyo3_bindgen_engine/src/codegen/output.rs",
+        "crates/pyo3_bindgen_cli/src/generation.rs",
         "crates/pyo3_bindgen_cli/src/analysis_run.rs",
     ] {
-        let source = fs::read_to_string(root.join(relative)).unwrap();
+        let source =
+            fs::read_to_string(root.join(relative)).expect("source contract file must be readable");
         let production = source
             .split_once("#[cfg(test)]\nmod tests")
             .map_or(source.as_str(), |(production, _)| production);
@@ -274,21 +287,57 @@ fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
                 "{relative} regained direct artifact publication: {forbidden}"
             );
         }
-        assert!(
-            compact.contains(".publish_output("),
-            "{relative} must delegate file output through the publication session"
-        );
     }
+
+    let output = fs::read_to_string(root.join("crates/pyo3_bindgen_engine/src/codegen/output.rs"))
+        .expect("Codegen output implementation must exist");
+    assert!(
+        output.contains("impl Codegen {")
+            && output.contains("publication.publish_output(&emitted.artifact)")
+            && output.contains("publication.publish_output_if_changed(&emitted.artifact)"),
+        "Codegen output methods must delegate both delivery modes through the publication session"
+    );
 }
 
 #[test]
 fn production_cli_leaves_delivery_state_inside_the_facade_session() {
     let root = workspace_root();
+    let public_root = fs::read_to_string(root.join("crates/pyo3_bindgen_cli/src/lib.rs"))
+        .expect("CLI public root must be readable for re-export contract checks");
+    assert!(
+        public_root.contains("pub use generation::run;"),
+        "CLI root must retain the public generation entry point"
+    );
+    let outcome_exports = public_root
+        .split_once("pub use outcome::{")
+        .and_then(|(_, exports)| exports.split_once("};"))
+        .map(|(exports, _)| {
+            exports
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .expect("CLI root must re-export outcome types from `outcome`");
+    for export in ["DeliveryReceipt", "DeliveryState", "RunOutcome", "RunState"] {
+        assert!(
+            outcome_exports.contains(&export),
+            "CLI root must retain the public outcome re-export `{export}`"
+        );
+    }
+
     for relative in [
-        "crates/pyo3_bindgen_cli/src/lib.rs",
+        "crates/pyo3_bindgen_cli/src/generation.rs",
         "crates/pyo3_bindgen_cli/src/analysis_run.rs",
     ] {
-        let source = fs::read_to_string(root.join(relative)).unwrap();
+        let source = fs::read_to_string(root.join(relative))
+            .expect("delivery contract file must be readable");
+        // The generation module keeps a test-only import for its unit tests; the ownership gate
+        // applies to production code.
+        let source = source.replace(
+            "#[cfg(test)]\nuse pyo3_bindgen::{PublicationPlan, PublicationPolicy};\n",
+            "",
+        );
         // Compatibility root reexports remain public. Check command orchestration,
         // including the opt-in adapter; read-only outcome conversion is a separate module.
         let operations = source
@@ -1127,11 +1176,10 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
 mod unix {
     use super::owned_temp::TempDir;
     use super::workspace_root;
-    use std::env;
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
+    use std::{env, fs};
 
     fn executable(path: &Path, body: &str) {
         fs::write(path, body).expect("test executable should be written");

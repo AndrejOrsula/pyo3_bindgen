@@ -1,15 +1,13 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen::{
-    ArtifactStatus, Codegen, DeliveryState, ExitClass,
-    analysis::AnalysisOutputOptions,
-    publication::{AnalysisDeliveryState, Request, SemanticDeliveryState, SemanticRequest},
-    selection::{SelectionOptions, SelectionOutput, SelectionOutputOptions},
+use pyo3_bindgen::analysis::AnalysisOutputOptions;
+use pyo3_bindgen::publication::{
+    AnalysisDeliveryState, Request, SemanticDeliveryState, SemanticRequest,
 };
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use pyo3_bindgen::selection::{SelectionOptions, SelectionOutput, SelectionOutputOptions};
+use pyo3_bindgen::{ArtifactStatus, Codegen, DeliveryState, ExitClass};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 
 #[path = "test_support/bounded_consumer.rs"]
 #[allow(dead_code)]
@@ -160,7 +158,15 @@ fn combined_checks_never_verify_an_incomplete_set() {
                 );
             }
             let outcome = session.finish();
-            assert_eq!(outcome.exit_class(), ExitClass::Failure);
+            assert_eq!(
+                outcome.exit_class(),
+                if missing {
+                    ExitClass::Failure
+                } else {
+                    // Finishing an unaccepted drifted check is an interface misuse.
+                    ExitClass::Usage
+                }
+            );
             assert!(matches!(
                 outcome.semantic_delivery(),
                 SemanticDeliveryState::NotPublished { .. }
@@ -191,7 +197,8 @@ fn combined_checks_never_verify_an_incomplete_set() {
             if accepted {
                 ExitClass::Success
             } else {
-                ExitClass::Failure
+                // An unaccepted check finished without caller failures is session misuse.
+                ExitClass::Usage
             }
         );
         assert_eq!(
@@ -311,8 +318,14 @@ fn wrong_mode_does_not_consume_the_valid_check_attempt() {
     let output = generated(true);
     write_bundle(directory.path(), &output);
     let mut session = request(directory.path(), true).start().unwrap();
-    assert!(session.publish_output(&output).is_err());
-    assert!(session.write_stdout(&output, &mut Vec::new()).is_err());
+    assert!(
+        session.publish_output(&output).is_err(),
+        "file publication is invalid for a check request"
+    );
+    assert!(
+        session.write_stdout(&output, &mut Vec::new()).is_err(),
+        "stdout publication is invalid for a check request"
+    );
     assert!(session.check_output(&output, true).is_ok());
     assert_eq!(session.finish().exit_class(), ExitClass::Success);
 }
@@ -343,7 +356,10 @@ fn sidecar_failures_stop_later_delivery_and_preserve_prior_receipts() {
                 (false, _) => "analysis_durability_failed",
             };
             assert_eq!(failure.code().as_str(), expected);
-            assert!(session.publish_output(&output).is_err());
+            assert!(
+                session.publish_output(&output).is_err(),
+                "a failed sidecar publication must reject retries"
+            );
             let outcome = session.finish();
             assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
             assert_eq!(
@@ -386,9 +402,12 @@ impl Write for Prefix {
 fn mismatched_bundle_and_stdout_prefix_failure_publish_no_sidecars() {
     let directory = bounded_consumer::ConsumerWorkspace::new("semantic-bundle-shape");
     let mut session = request(directory.path(), false).start().unwrap();
-    assert!(session.publish_output(&generated(false)).is_err());
+    assert!(
+        session.publish_output(&generated(false)).is_err(),
+        "a bundle without the configured semantic manifest must be rejected"
+    );
     assert!(!directory.path().join("bindings.rs").exists());
-    assert_eq!(session.finish().exit_class(), ExitClass::Failure);
+    assert_eq!(session.finish().exit_class(), ExitClass::Usage);
     let mut session = Request::new(None, None, None, false)
         .with_semantic_manifest(directory.path().join("semantic.json"))
         .with_analysis(directory.path().join("analysis.json"))

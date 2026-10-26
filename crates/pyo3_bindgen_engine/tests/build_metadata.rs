@@ -1,10 +1,13 @@
 #[path = "../build_support.rs"]
 mod build_support;
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 #[test]
 fn build_script_resolves_manifest_directory_at_execution_time() {
     let build_script =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
             .expect("engine build script should exist");
 
     assert!(
@@ -25,10 +28,10 @@ fn build_script_resolves_manifest_directory_at_execution_time() {
 fn resolve(package: &str, files: &[(&str, &str)]) -> (Option<String>, Vec<String>) {
     let files = files
         .iter()
-        .map(|(path, text)| (std::path::PathBuf::from(path), (*text).to_owned()))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .map(|(path, text)| (PathBuf::from(path), (*text).to_owned()))
+        .collect::<BTreeMap<_, _>>();
     let mut read = Vec::new();
-    let version = build_support::resolve_pyo3_version(std::path::Path::new(package), |path| {
+    let version = build_support::resolve_pyo3_version(Path::new(package), |path| {
         let text = files.get(path).cloned()?;
         read.push(path.display().to_string());
         Some(text)
@@ -230,7 +233,7 @@ pyo3 = "=0.29.2" # pinned
 
 #[test]
 fn compiled_pyo3_version_matches_resolved_manifest() {
-    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let expected = build_support::resolve_pyo3_version(&manifest_path, |path| {
         std::fs::read_to_string(path).ok()
     });

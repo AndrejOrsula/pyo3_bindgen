@@ -52,6 +52,7 @@ pub(crate) struct TypedArrayPlan {
 
 impl TypedArrayPlan {
     /// Emit `Bound<'py, numpy::PyArrayN<T>>`, or its borrowed parameter form.
+    #[must_use]
     pub(crate) fn emit(self, position: TypePosition) -> TokenStream {
         let rank = format_ident!("PyArray{}", self.rank);
         let scalar = match self.scalar {
@@ -111,6 +112,7 @@ pub(crate) fn plan_static(
     Ok(TypedArrayPlan { scalar, rank })
 }
 
+#[must_use]
 fn parse_scalar(source: &str) -> Option<Scalar> {
     Some(match source.trim() {
         "numpy.bool_" => Scalar::Bool,
@@ -157,6 +159,7 @@ fn parse_shape(source: &str) -> Result<u8, Fallback> {
     u8::try_from(entries.len()).map_err(|_| Fallback::UnsupportedRank)
 }
 
+#[must_use]
 fn is_dimension(source: &str) -> bool {
     let source = source.trim();
     if source == "int" || source == "builtins.int" {
@@ -181,6 +184,7 @@ fn is_dimension(source: &str) -> bool {
         })
 }
 
+#[must_use]
 fn generic(source: &str) -> Option<(&str, &str)> {
     let source = source.trim();
     let open = source.find('[')?;
@@ -199,9 +203,11 @@ fn generic(source: &str) -> Option<(&str, &str)> {
     Some((base, arguments))
 }
 
+#[must_use]
 fn matching_close(source: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (index, byte) in source.bytes().enumerate().skip(open) {
+    let indexed_bytes_from_open = source.bytes().enumerate().skip(open);
+    for (index, byte) in indexed_bytes_from_open {
         match byte {
             b'[' => depth += 1,
             b']' => {
@@ -216,6 +222,7 @@ fn matching_close(source: &str, open: usize) -> Option<usize> {
     None
 }
 
+#[must_use]
 fn split_top_level(source: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth = 0usize;

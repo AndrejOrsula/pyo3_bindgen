@@ -102,7 +102,9 @@ fn facade_proc_macro_tracks_imported_python_source_changes() {
     std::fs::write(&init, "def f(value: int) -> int:\n    return value + 1\n")
         .expect("Python package source writable");
     let python_path = consumer.path().join("python");
-    let python_path = python_path.to_str().unwrap();
+    let python_path = python_path
+        .to_str()
+        .expect("consumer Python path must be valid UTF-8");
 
     let output =
         bounded_consumer::cargo_check_with_env(&mut consumer, &[("PYTHONPATH", python_path)])
@@ -152,7 +154,10 @@ fn facade_proc_macro_reports_extension_module_mode_at_call_site() {
     .unwrap_or_else(|error| panic!("extension macro consumer check did not finish: {error}"));
     assert!(
         !output.status.success(),
-        "extension mode must reject macro invocation"
+        "extension mode must reject macro invocation\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        output.stdout,
+        output.stderr
     );
     let diagnostics = format!("{}\n{}", output.stdout, output.stderr);
     assert!(

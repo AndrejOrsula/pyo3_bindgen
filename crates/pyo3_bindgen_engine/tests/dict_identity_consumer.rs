@@ -1,7 +1,8 @@
 //! Runtime coverage for identity-preserving Python dictionary arguments.
 
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -80,10 +81,16 @@ fn main() -> pyo3::PyResult<()> {
         let values = PyDict::new(py);
         values.set_item("before", true)?;
         arbitrary_outer::dict_identity_runtime::mutate(py, &values)?;
-        assert!(values.contains("mutated")?);
+        assert!(
+            values.contains("mutated")?,
+            "dynamic dict arguments must retain the caller's dictionary identity"
+        );
         arbitrary_outer::dict_identity_runtime::mutate_optional(py, None)?;
         arbitrary_outer::dict_identity_runtime::mutate_optional(py, Some(values.clone()))?;
-        assert!(values.contains("optional_mutated")?);
+        assert!(
+            values.contains("optional_mutated")?,
+            "Some dynamic dict arguments must retain the caller's identity"
+        );
 
         // Rust maps still convert into a dynamic dictionary parameter.
         let hash_map = std::collections::HashMap::from([("a".to_owned(), 2_i64), ("b".to_owned(), 3)]);
@@ -92,11 +99,20 @@ fn main() -> pyo3::PyResult<()> {
         arbitrary_outer::dict_identity_runtime::mutate(py, &btree_map)?;
 
         // Typed dictionaries keep their `HashMap` API.
-        assert_eq!(arbitrary_outer::dict_identity_runtime::count(py, &hash_map)?, 5);
-        assert_eq!(arbitrary_outer::dict_identity_runtime::count_optional(py, None)?, 0);
+        assert_eq!(
+            arbitrary_outer::dict_identity_runtime::count(py, &hash_map)?,
+            5,
+            "typed HashMap arguments must convert to Python dictionaries"
+        );
+        assert_eq!(
+            arbitrary_outer::dict_identity_runtime::count_optional(py, None)?,
+            0,
+            "None must survive optional typed dictionary conversion"
+        );
         assert_eq!(
             arbitrary_outer::dict_identity_runtime::count_optional(py, Some(hash_map))?,
-            5
+            5,
+            "Some typed HashMap arguments must convert with their values intact"
         );
         println!("PASS: dict identity preserved; HashMap and BTreeMap converted");
         Ok(())

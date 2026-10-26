@@ -1,14 +1,10 @@
 //! Strict, Python-free reader for `pyo3_bindgen.async` metadata.
 
-use crate::{ModuleIr, SchemaIr};
-use serde::{
-    Serialize,
-    de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use crate::{ClassIr, SchemaIr};
+use serde::Serialize;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 pub(crate) const SCHEMA_HASH_ALGORITHM: &str = "pyo3_bindgen.schema_ir.serde_json";
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
@@ -78,7 +74,8 @@ pub(crate) fn parse_extension(
         return Err(AsyncMetadataError::TooManyBytes);
     }
     check_json_depth(raw)?;
-    let mut deserializer = serde_json::Deserializer::from_slice(raw);
+    let normalized = crate::raw_json_number::normalize_integral_numbers(raw);
+    let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
     let root = JsonSeed {
         depth: 0,
         callable_array: false,
@@ -177,6 +174,7 @@ fn schema_sites(schema: &SchemaIr) -> Result<BTreeMap<String, SiteKind>, AsyncMe
     let mut sites = BTreeMap::new();
     let mut modules = BTreeSet::new();
     let mut classes = BTreeMap::<String, String>::new();
+    let mut class_refs = Vec::<&ClassIr>::new();
     let mut pending = schema
         .modules
         .iter()
@@ -204,6 +202,7 @@ fn schema_sites(schema: &SchemaIr) -> Result<BTreeMap<String, SiteKind>, AsyncMe
                 return Err(AsyncMetadataError::InvalidSchema);
             }
             insert_site(&mut sites, &class.name, SiteKind::Other)?;
+            class_refs.push(class);
         }
         for function in &module.functions {
             let path = member_path(&module.name, &function.name)?;
@@ -240,29 +239,17 @@ fn schema_sites(schema: &SchemaIr) -> Result<BTreeMap<String, SiteKind>, AsyncMe
             return Err(AsyncMetadataError::InvalidSchema);
         }
     }
-    for module in all_modules(schema) {
-        for class in &module.classes {
-            for method in &class.methods {
-                let path = member_path(&class.name, &method.name)?;
-                insert_owned_site(&mut sites, &path, &class.name, SiteKind::Callable)?;
-            }
-            for property in &class.properties {
-                let path = member_path(&class.name, &property.name)?;
-                insert_owned_site(&mut sites, &path, &class.name, SiteKind::Getter)?;
-            }
+    for class in class_refs {
+        for method in &class.methods {
+            let path = member_path(&class.name, &method.name)?;
+            insert_owned_site(&mut sites, &path, &class.name, SiteKind::Callable)?;
+        }
+        for property in &class.properties {
+            let path = member_path(&class.name, &property.name)?;
+            insert_owned_site(&mut sites, &path, &class.name, SiteKind::Getter)?;
         }
     }
     Ok(sites)
-}
-
-fn all_modules(schema: &SchemaIr) -> Vec<&ModuleIr> {
-    let mut output = Vec::new();
-    let mut pending = schema.modules.iter().collect::<Vec<_>>();
-    while let Some(module) = pending.pop() {
-        output.push(module);
-        pending.extend(module.submodules.iter());
-    }
-    output
 }
 
 fn member_path(owner: &str, member: &str) -> Result<String, AsyncMetadataError> {
@@ -564,5 +551,109 @@ fn unsigned(value: &Json) -> Result<u64, AsyncMetadataError> {
     match value {
         Json::Unsigned(value) => Ok(*value),
         _ => Err(AsyncMetadataError::InvalidJson),
+    }
+}
+
+#[cfg(test)]
+mod numeric_wire_tests {
+    use super::*;
+    use sha2::Digest;
+
+    #[test]
+    fn counts_accept_integral_spellings_and_reject_fractional_spellings() {
+        let schema = SchemaIr {
+            modules: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&schema).unwrap();
+        let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+        for token in [format!("{}.0", bytes.len()), format!("{}e0", bytes.len())] {
+            let input = format!(
+                r#"{{"schema":{{"algorithm":"{SCHEMA_HASH_ALGORITHM}","sha256":"{sha}","bytes":{token}}},"callables":[]}}"#,
+            );
+            assert!(
+                parse_extension(input.as_bytes(), &schema).is_ok(),
+                "{token}"
+            );
+        }
+        for token in [
+            "1.5",
+            "1.0000000000000001",
+            "-1.0",
+            "18446744073709551616.0",
+        ] {
+            let input = format!(
+                r#"{{"schema":{{"algorithm":"{SCHEMA_HASH_ALGORITHM}","sha256":"{sha}","bytes":{token}}},"callables":[]}}"#,
+            );
+            assert!(
+                parse_extension(input.as_bytes(), &schema).is_err(),
+                "{token}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod validation_order_tests {
+    use super::*;
+    use crate::ModuleIr;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn module_depth_errors_precede_invalid_class_member_ownership() {
+        let names = (1..=MAX_MODULE_DEPTH)
+            .scan("pkg".to_owned(), |path, depth| {
+                write!(path, ".deep{depth}").expect("writing to a String cannot fail");
+                Some(path.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut nested = None;
+        for name in names.into_iter().rev() {
+            nested = Some(ModuleIr {
+                name,
+                docstring: None,
+                is_package: true,
+                classes: Vec::new(),
+                enums: Vec::new(),
+                functions: Vec::new(),
+                properties: Vec::new(),
+                submodules: nested.into_iter().collect(),
+                prelude: Vec::new(),
+                imports: Vec::new(),
+                type_vars: Vec::new(),
+            });
+        }
+        let schema = SchemaIr {
+            modules: vec![ModuleIr {
+                name: "pkg".to_owned(),
+                docstring: None,
+                is_package: true,
+                classes: vec![ClassIr {
+                    name: "pkg.Widget".to_owned(),
+                    base_classes: Vec::new(),
+                    docstring: None,
+                    methods: Vec::new(),
+                    properties: vec![crate::PropertyIr {
+                        name: "Other.value".to_owned(),
+                        py_type: "int".to_owned(),
+                        setter_type: None,
+                        readonly: true,
+                        docstring: None,
+                        setter_docstring: None,
+                    }],
+                }],
+                enums: Vec::new(),
+                functions: Vec::new(),
+                properties: Vec::new(),
+                submodules: nested.into_iter().collect(),
+                prelude: Vec::new(),
+                imports: Vec::new(),
+                type_vars: Vec::new(),
+            }],
+        };
+
+        assert_eq!(
+            schema_sites(&schema),
+            Err(AsyncMetadataError::ModuleTooDeep)
+        );
     }
 }

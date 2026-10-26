@@ -6,7 +6,8 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 const SCHEMA: &str = r#"{"modules":[{"name":"analysis_cli","is_package":false,"functions":[
   {"name":"analysis_cli.missing","kind":"Function","params":[
@@ -164,10 +165,11 @@ fn parser_dependencies_and_semantic_policy_errors_precede_generation() {
                 value,
             ])
             .assert()
-            .code(1);
+            .code(2);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
-                .contains("ERROR[invalid_precision_policy]")
+                .contains("ERROR[invalid_precision_policy]"),
+            "invalid precision policy accepted for {flag}={value}"
         );
     }
     assert!(!dir.join("analysis.json").exists());
@@ -229,7 +231,11 @@ fn precision_without_sidecar_obeys_filters_reasons_and_inclusive_limit() {
             .args(["--ir", "schema.json"])
             .args(extra)
             .assert()
-            .code(1);
+            .code(if code == "precision_empty_selection" {
+                2
+            } else {
+                1
+            });
         assert_eq!((result.get_output().stdout).len(), 0);
         assert!(
             String::from_utf8_lossy(&result.get_output().stderr)
@@ -317,7 +323,11 @@ fn all_four_cli_target_roles_must_be_distinct() {
                 ])
                 .assert()
                 .code(1);
-            assert_eq!((result.get_output().stdout).len(), 0);
+            assert_eq!(
+                (result.get_output().stdout).len(),
+                0,
+                "overlapping artifact paths {left} and {right} wrote to stdout"
+            );
             assert!(
                 String::from_utf8_lossy(&result.get_output().stderr)
                     .contains("ERROR[unsafe_artifact_path]")
@@ -333,9 +343,8 @@ fn all_four_cli_target_roles_must_be_distinct() {
 mod unix {
     use super::*;
     use clap::Parser;
-    use pyo3_bindgen::{
-        ArtifactUpdate, TestPublicationFailure, publication::AnalysisDeliveryState,
-    };
+    use pyo3_bindgen::publication::AnalysisDeliveryState;
+    use pyo3_bindgen::{ArtifactUpdate, TestPublicationFailure};
     use pyo3_bindgen_cli::{CliArgs, ExitClass, OperationCode, run_cli_detailed, run_cli_outcome};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

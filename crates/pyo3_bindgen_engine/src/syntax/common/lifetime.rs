@@ -18,6 +18,7 @@ pub(crate) struct PyLifetime {
 
 impl PyLifetime {
     /// Names `'py` when any of `uses` mentions it.
+    #[must_use]
     pub(crate) fn for_uses<'a>(uses: impl IntoIterator<Item = &'a TokenStream>) -> Self {
         if uses.into_iter().any(mentions_py_lifetime) {
             Self {

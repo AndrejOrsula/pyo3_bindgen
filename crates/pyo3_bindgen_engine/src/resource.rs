@@ -4,9 +4,11 @@
 //! the cost of one generation operation; the latter controls the shape of the generated API.
 //! Codegen selects and drives this foundation across the generation phases.
 
-use std::{fmt, time::Duration};
+use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use]
 pub(crate) struct StructuralResources {
     pub(crate) definitions: usize,
     pub(crate) recursion_depth: usize,
@@ -349,6 +351,9 @@ fn rss_bytes_from_raw(raw: libc::c_long) -> Option<u64> {
     u64::try_from(raw).ok()?.checked_mul(RSS_UNIT_BYTES)
 }
 
+// Peak resident memory is a process-level OS counter: POSIX exposes it through
+// `getrusage`, while Windows exposes the peak working set through its process
+// status API. These adapters normalize the platform-specific counter units.
 #[cfg(any(
     target_os = "android",
     target_os = "dragonfly",
@@ -361,19 +366,18 @@ fn rss_bytes_from_raw(raw: libc::c_long) -> Option<u64> {
 fn peak_rss_bytes() -> Option<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let status = unsafe {
-        // SAFETY: `usage.as_mut_ptr()` is aligned and valid for one
-        // `libc::rusage` result, and the storage remains live for the call.
-        // `RUSAGE_SELF` is a valid selector; the return status is checked
-        // before the possibly uninitialized value is assumed initialized.
+        // SAFETY: `usage.as_mut_ptr()` points to aligned, writable storage for one
+        // `libc::rusage`, and it stays live for the call. `RUSAGE_SELF` is a valid
+        // selector. The kernel writes the result there on success; the status check
+        // below prevents reading the storage after a failed call.
         libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr())
     };
     if status != 0 {
         return None;
     }
     let usage = unsafe {
-        // SAFETY: the preceding `getrusage` call returned zero, so its output
-        // pointer was populated with a complete `rusage` value before it is
-        // read here.
+        // SAFETY: the preceding `getrusage` call returned zero, which means it
+        // initialized the complete `rusage` value in `usage` before this read.
         usage.assume_init()
     };
     rss_bytes_from_raw(usage.ru_maxrss)
@@ -381,10 +385,10 @@ fn peak_rss_bytes() -> Option<u64> {
 
 #[cfg(windows)]
 fn peak_rss_bytes() -> Option<u64> {
-    use windows_sys::Win32::System::{
-        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-        Threading::GetCurrentProcess,
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,

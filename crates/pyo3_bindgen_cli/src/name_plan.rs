@@ -1,6 +1,5 @@
 use crate::{OperationCode, OperationFailure};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
 
 const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_NAMES: usize = 100_000;
@@ -28,7 +27,12 @@ pub fn run_name_plan_detailed() -> Result<(), OperationFailure> {
     run_name_plan_io(std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
 
-fn run_name_plan_io(reader: impl Read, writer: &mut impl Write) -> Result<(), OperationFailure> {
+fn run_name_plan_io(
+    reader: impl std::io::Read,
+    writer: &mut impl std::io::Write,
+) -> Result<(), OperationFailure> {
+    use std::io::Read as _;
+
     let invalid = |message| OperationFailure::new(OperationCode::InvalidArguments, message);
     let output_error = |error| {
         OperationFailure::new(
@@ -71,7 +75,7 @@ fn run_name_plan_io(reader: impl Read, writer: &mut impl Write) -> Result<(), Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use std::io::{self, Read, Write};
 
     const REQUEST: &[u8] = br#"{"python_names":["Example"]}"#;
 

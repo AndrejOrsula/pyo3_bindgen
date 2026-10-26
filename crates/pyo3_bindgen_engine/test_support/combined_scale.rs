@@ -122,7 +122,10 @@ fn combined_class(
 /// Build one deterministic graph combining scaled inheritance, aliases, normalization, and
 /// incremental registration without relying on a live Python runtime.
 pub(crate) fn combined_external_schema(scale: usize) -> SchemaIr {
-    assert!(scale > 0);
+    assert!(
+        scale > 0,
+        "combined scale fixture requires at least one item"
+    );
     let root = "scale_combined";
     let model = format!("{root}.model");
     let aliases = format!("{root}.aliases");

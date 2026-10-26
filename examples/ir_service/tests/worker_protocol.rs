@@ -1,7 +1,5 @@
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[test]
 fn fixed_worker_generates_without_initializing_python() {
@@ -23,9 +21,12 @@ fn fixed_worker_generates_without_initializing_python() {
     assert!(output.status.success(), "worker exit: {}", output.status);
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("worker JSON");
     assert!(value.get("error").is_none(), "worker returned {value}");
-    assert!(value["rust"].is_string());
-    assert!(value["analysis"].is_object());
-    assert!(value["report"].is_object());
+    assert!(value["rust"].is_string(), "worker rust field: {value}");
+    assert!(
+        value["analysis"].is_object(),
+        "worker analysis field: {value}"
+    );
+    assert!(value["report"].is_object(), "worker report field: {value}");
     assert!(output.stderr.is_empty(), "worker emitted diagnostics");
 }
 
@@ -49,17 +50,19 @@ fn malformed_metadata_is_reported_without_initializing_python() {
     assert!(output.status.success(), "worker exit: {}", output.status);
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("worker JSON");
     assert!(value.get("error").is_none(), "worker returned {value}");
+    let Some(diagnostics) = value["report"]["diagnostics"].as_array() else {
+        panic!(
+            "worker report diagnostics should be an array: {}",
+            value["report"]
+        );
+    };
     assert!(
-        value["report"]["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| {
-                diagnostic["code"] == "overload_unconsumed"
-                    && diagnostic["message"]
-                        .as_str()
-                        .is_some_and(|message| message.contains("status is Unsupported"))
-            }),
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["code"] == "overload_unconsumed"
+                && diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("status is Invalid"))
+        }),
         "malformed metadata status missing: {}",
         value["report"]
     );

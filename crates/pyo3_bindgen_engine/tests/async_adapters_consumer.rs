@@ -4,7 +4,9 @@ use pyo3_bindgen_engine::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -296,14 +298,14 @@ fn probe_async_adapters(py: Python<'_>, loop_: Bound<'_, PyAny>) -> PyResult<()>
     assert_eq!(none.result()?, Some(()), "successful None result");
     let wrong_none = bindings::dishonest_none_task(py, &loop_)?;
     progress!(wrong_none, setup_namespace);
-    assert!(wrong_none.result().unwrap_err().is_instance_of::<PyTypeError>(py));
+    assert!(wrong_none.result().expect_err("dishonest None task must fail").is_instance_of::<PyTypeError>(py));
 
     let wrong = bindings::dishonest_task(py, &loop_)?;
     progress!(wrong, setup_namespace);
-    assert!(wrong.result().unwrap_err().is_instance_of::<PyTypeError>(py));
+    assert!(wrong.result().expect_err("dishonest task result must fail").is_instance_of::<PyTypeError>(py));
     let failed = bindings::fail_task(py, &loop_)?;
     progress!(failed, setup_namespace);
-    assert!(failed.result().unwrap_err().is_instance_of::<PyValueError>(py));
+    assert!(failed.result().expect_err("failed task must expose its exception").is_instance_of::<PyValueError>(py));
 
     let cancelled_task = bindings::wait_forever_task(py, &loop_)?;
     loop_.call_method1("call_soon", (setup_namespace.getattr("noop")?,))?;
@@ -313,7 +315,9 @@ fn probe_async_adapters(py: Python<'_>, loop_: Bound<'_, PyAny>) -> PyResult<()>
     assert!(cancelled_task.cancel()?);
     assert!(!cancelled_task.is_done()?, "cancel requests; caller advances loop");
     progress!(cancelled_task, setup_namespace);
-    let cancelled = cancelled_task.result().unwrap_err();
+    let cancelled = cancelled_task
+        .result()
+        .expect_err("cancelled task must expose its cancellation error");
     let cancelled_type = py.import("asyncio")?.getattr("CancelledError")?;
     assert!(cancelled.value(py).is_instance(&cancelled_type)?);
 

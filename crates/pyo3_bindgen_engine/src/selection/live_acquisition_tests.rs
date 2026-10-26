@@ -1,15 +1,16 @@
 //! Parser-level proof for the private live acquisition sidecar.
 
 use super::acquisition::{BlockedKind, BlockedLookup};
-use crate::{
-    Codegen, Config,
-    annotation::AnnotationFacts,
-    live_operation::{self, LivePolicy},
-    planning::Path,
-    syntax::Module,
-};
-use pyo3::{prelude::*, types::PyModule};
-use std::{ffi::CString, fs, sync::Mutex};
+use crate::annotation::AnnotationFacts;
+use crate::live_operation::{self, LivePolicy};
+use crate::planning::Path;
+use crate::syntax::Module;
+use crate::{Codegen, Config};
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
+use std::ffi::CString;
+use std::fs;
+use std::sync::Mutex;
 
 static LIVE_IMPORT_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -293,7 +294,13 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
         "raise RuntimeError('unvisited child must not execute')\n",
     )
     .expect("write unvisited child");
-    let package_path = serde_json::to_string(directory.path().to_str().unwrap()).unwrap();
+    let package_path = serde_json::to_string(
+        directory
+            .path()
+            .to_str()
+            .expect("temporary package path is UTF-8"),
+    )
+    .expect("temporary package path serializes as JSON");
     let _fixture_lock = live_import_fixture_lock();
     for (declaration_index, declaration) in [
         "class C:\n    def leaf(self) -> int: return 1\n",
@@ -327,7 +334,7 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
             assert!(
                 emitted
                     .selection
-                    .unwrap()
+                    .expect("selected generation includes its selection manifest")
                     .selection
                     .retained
                     .contains_key(&selected_type)
@@ -342,12 +349,12 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
             &["_live_discovery_collision.C"],
             super::ReferencedTypes::Include,
         )
-        .unwrap()
+        .expect("direct binding selection activates")
         .module_from_str(
             &format!("__path__ = [{package_path}]\nC = 1\n"),
             "_live_discovery_collision",
         )
-        .unwrap()
+        .expect("direct binding source registers")
         .generate_selected_fixture()
         .expect("a discovery filter cannot disable an allowed direct property");
 
@@ -356,12 +363,12 @@ fn unvisited_child_filename_does_not_disable_an_acquired_direct_binding() {
             &["live_discovery_without_binding.C"],
             super::ReferencedTypes::Include,
         )
-        .unwrap()
+        .expect("direct binding selection activates")
         .module_from_str(
             &format!("__path__ = [{package_path}]\nvalue = 1\n"),
             "live_discovery_without_binding",
         )
-        .unwrap()
+        .expect("direct binding source registers")
         .generate_selected_fixture()
         .err()
         .expect("an unvisited child without a direct binding remains disabled");
@@ -701,7 +708,14 @@ fn failed_child_discards_partial_model_but_records_boundary() {
         assert!(!ordinary.report.complete);
         assert_eq!(selected.generated.report.complete, ordinary.report.complete);
         super::semantic_tests::assert_manifest_artifact(&selected);
-        assert!(!selected.semantic.as_ref().unwrap().acquisition.complete);
+        assert!(
+            !selected
+                .semantic
+                .as_ref()
+                .expect("selected generation includes its semantic manifest")
+                .acquisition
+                .complete
+        );
         assert_eq!(
             selected.generated.report.diagnostics,
             ordinary.report.diagnostics

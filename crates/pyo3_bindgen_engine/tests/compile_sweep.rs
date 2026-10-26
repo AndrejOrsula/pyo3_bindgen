@@ -23,7 +23,8 @@
 
 use pyo3_bindgen_engine::{Codegen, Config};
 use std::fmt::Write as _;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;

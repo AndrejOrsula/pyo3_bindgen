@@ -17,10 +17,12 @@
 //! print(f"Relative path to Python executable: '{relpath_to_python_exe}'")
 //! ```
 
+use pyo3::{PyResult, Python};
+
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
-fn main() -> pyo3::PyResult<()> {
-    pyo3::Python::attach(|py| {
+fn main() -> PyResult<()> {
+    Python::attach(|py| {
         // Get the path to the Python executable via "sys" Python module
         let python_exe_path = sys::executable(py)?;
         // Get the current working directory via "os" Python module

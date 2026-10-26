@@ -173,7 +173,8 @@ fn linearize(
             }
             state.insert(class, VisitState::Visiting);
             stack.push((class, true));
-            for base in direct_bases[class].iter().rev() {
+            let bases_in_reverse_order = direct_bases[class].iter().rev();
+            for base in bases_in_reverse_order {
                 budget.work(1)?;
                 match state.get(base.as_str()).copied() {
                     Some(VisitState::Visiting) => {
@@ -222,7 +223,8 @@ fn merge(
             };
             budget.work(1)?;
             for other in &sequences {
-                for tail in other.iter().skip(1) {
+                let remaining = other.iter().skip(1);
+                for tail in remaining {
                     budget.work(1)?;
                     if tail == candidate {
                         continue 'candidates;

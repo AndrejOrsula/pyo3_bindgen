@@ -4,18 +4,14 @@
 //! each member. This leaf never invokes enum constructors or formats Python objects, and it
 //! leaves open-enum policy to the caller.
 
-use crate::{
-    enum_metadata::{
-        EnumFamily, EnumMember, EnumStorage, EnumValue, EnumValueEntry, FlagBoundary,
-        FlagClassKind, MetadataSupport,
-    },
-    runtime_sentinels::{self, StdlibModule},
+use crate::enum_metadata::{
+    EnumFamily, EnumMember, EnumStorage, EnumValue, EnumValueEntry, FlagBoundary, FlagClassKind,
+    MetadataSupport,
 };
-use pyo3::{
-    exceptions::PyAttributeError,
-    prelude::*,
-    types::{PyInt, PyType},
-};
+use crate::runtime_sentinels::{self, StdlibModule};
+use pyo3::exceptions::PyAttributeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyInt, PyType};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_PATH_BYTES: usize = 4_096;
@@ -221,8 +217,9 @@ fn collect<'py>(
 
     let (family, storage, support) = match requested {
         RequestedFamily::FlagBits => {
-            let (class_kind, boundary) =
-                flag.expect("a flag request was checked against a flag shape");
+            let Some((class_kind, boundary)) = flag else {
+                return Ok(unsupported(shape, UnsupportedReason::FamilyClassMismatch));
+            };
             let support = if matches!(boundary, FlagBoundary::Conform | FlagBoundary::Eject) {
                 MetadataSupport::UnsupportedBoundary
             } else {

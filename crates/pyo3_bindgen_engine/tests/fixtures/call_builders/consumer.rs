@@ -5,11 +5,9 @@ mod ir {
     include!("ir.rs");
 }
 use ir::builder_probe::ReceiverMethods as _;
-use live::builder_probe::{accept_builder, bump_builder, describe_builder, ReceiverMethods as _};
-use pyo3::{
-    prelude::*,
-    types::{IntoPyDict, PyDict, PyTuple},
-};
+use live::builder_probe::ReceiverMethods as _;
+use pyo3::prelude::*;
+use pyo3::types::{IntoPyDict, PyDict, PyTuple};
 
 fn rejects_before_dispatch<T>(py: Python<'_>, before: i64, result: PyResult<T>) -> PyResult<()> {
     let error = match result {
@@ -31,7 +29,7 @@ fn rejects_before_dispatch<T>(py: Python<'_>, before: i64, result: PyResult<T>) 
 
 macro_rules! check_call_forms {
     ($api:ident, $py:ident) => {{
-        use bindings::ReceiverMethods as _;
+        use $api::builder_probe::ReceiverMethods as _;
         use $api::builder_probe as bindings;
         let py = $py;
         assert_eq!(
@@ -223,13 +221,18 @@ fn main() -> PyResult<()> {
             ir::builder_probe::describe(py, 2, None, "tag", "raw")?,
             "2|None|tag|raw"
         );
-        assert_eq!(describe_builder(py, 3)?.call()?, "3|old|tag|DEFAULT");
         assert_eq!(
-            describe_builder(py, 4)?.with_value(None)?.call()?,
+            live::builder_probe::describe_builder(py, 3)?.call()?,
+            "3|old|tag|DEFAULT"
+        );
+        assert_eq!(
+            live::builder_probe::describe_builder(py, 4)?
+                .with_value(None)?
+                .call()?,
             "4|None|tag|DEFAULT"
         );
         assert_eq!(
-            describe_builder(py, 5)?
+            live::builder_probe::describe_builder(py, 5)?
                 .with_value(Some("first".to_owned()))?
                 .with_value(None)?
                 .with_tag("new")?
@@ -238,11 +241,11 @@ fn main() -> PyResult<()> {
         );
         // Converted strings are owned Python values; their Rust inputs can be dropped.
         let input = String::from("owned");
-        let builder = describe_builder(py, 6)?.with_tag(&input)?;
+        let builder = live::builder_probe::describe_builder(py, 6)?.with_tag(&input)?;
         drop(input);
         assert_eq!(builder.call()?, "6|old|owned|DEFAULT");
         // Defaults are resolved after builder creation, at the actual target call.
-        let builder = describe_builder(py, 7)?;
+        let builder = live::builder_probe::describe_builder(py, 7)?;
         let function = module.getattr("describe")?;
         function.setattr("__defaults__", ("changed",))?;
         function
@@ -251,16 +254,18 @@ fn main() -> PyResult<()> {
             .set_item("tag", "changed-tag")?;
         assert_eq!(builder.call()?, "7|changed|changed-tag|DEFAULT");
         assert_eq!(
-            describe_builder(py, 8)?.with_value(None)?.call()?,
+            live::builder_probe::describe_builder(py, 8)?
+                .with_value(None)?
+                .call()?,
             "8|None|changed-tag|DEFAULT"
         );
-        assert_eq!(bump_builder(py)?.call()?, 1);
-        assert_eq!(bump_builder(py)?.call()?, 2);
+        assert_eq!(live::builder_probe::bump_builder(py)?.call()?, 1);
+        assert_eq!(live::builder_probe::bump_builder(py)?.call()?, 2);
         let values = vec![1, 2, 3];
-        let builder = bump_builder(py)?.with_values(&values)?;
+        let builder = live::builder_probe::bump_builder(py)?.with_values(&values)?;
         drop(values);
         assert_eq!(builder.call()?, 4);
-        assert_eq!(bump_builder(py)?.call()?, 3);
+        assert_eq!(live::builder_probe::bump_builder(py)?.call()?, 3);
         let receiver = live::builder_probe::Receiver::new(py, 40)?;
         let builder = receiver.read_builder(py, 2)?;
         drop(receiver);
@@ -270,18 +275,23 @@ fn main() -> PyResult<()> {
         drop(receiver);
         assert_eq!(builder.call()?, "52|None|tag|DEFAULT");
         let before: i64 = module.getattr("_calls")?.extract()?;
-        let error = describe_builder(py, 99)?
+        let error = live::builder_probe::describe_builder(py, 99)?
             .with_raw(FailedConversion)
             .err()
-            .unwrap();
+            .expect("with_raw rejects a failed conversion");
         assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-        let error = accept_builder(py, FailedConversion).err().unwrap();
+        let error = live::builder_probe::accept_builder(py, FailedConversion)
+            .err()
+            .expect("accept_builder rejects a failed conversion");
         assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
         assert_eq!(module.getattr("_calls")?.extract::<i64>()?, before);
         assert_eq!(module.getattr("_conversions")?.extract::<i64>()?, 2);
-        assert_eq!(accept_builder(py, "accepted")?.call()?, "accepted");
+        assert_eq!(
+            live::builder_probe::accept_builder(py, "accepted")?.call()?,
+            "accepted"
+        );
         // Replacing a callable after construction also uses its current dispatch target.
-        let builder = describe_builder(py, 10)?;
+        let builder = live::builder_probe::describe_builder(py, 10)?;
         let replacement = py.eval(
             pyo3::ffi::c_str!("lambda required, **kwargs: 'replacement:' + str(required)"),
             None,
@@ -289,7 +299,9 @@ fn main() -> PyResult<()> {
         )?;
         module.setattr("describe", replacement)?;
         assert_eq!(builder.call()?, "replacement:10");
-        println!("PASS: typed live/IR calls; omission/None; replacement setters; changed/mutable defaults; owned conversions; retained receivers; conversion failures before dispatch; call-time lookup");
+        println!(
+            "PASS: typed live/IR calls; omission/None; replacement setters; changed/mutable defaults; owned conversions; retained receivers; conversion failures before dispatch; call-time lookup"
+        );
         Ok(())
     })
 }

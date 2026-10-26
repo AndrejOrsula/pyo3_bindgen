@@ -1,32 +1,40 @@
-use super::*;
+use super::{
+    Class, ClassMemberGenerationPolicy, InheritedMemberCollision, InheritedMemberPlan,
+    MEMBER_GENERATION_CALLS,
+};
+use crate::syntax::{Ident, ImportMode, ImportModeView, Path, SelectedMembers};
 use crate::{
-    ClassIr, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr,
-    SchemaIr,
+    ClassIr, Config, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr,
+    ParameterKindIr, SchemaIr,
 };
 use pyo3::prelude::*;
+use pyo3::types::PyType;
 use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::rc::Rc;
 
 #[test]
 fn annotation_owner_with_colliding_mro_path_has_unknown_property_rank() {
     Python::initialize();
     Python::attach(|py| {
-        let source = std::ffi::CString::new(
+        let source = CString::new(
             "from typing import ClassVar\nclass Ancestor:\n    @property\n    def value(self) -> int:\n        return 1\n_Hidden = type('Clash', (Ancestor,), {})\n_Hidden.__module__ = __name__\n_Hidden.__qualname__ = 'Clash'\nclass Clash(_Hidden):\n    value: ClassVar[int]\n",
         )
-        .unwrap();
+        .expect("fixture source contains no NUL bytes");
         let module = PyModule::from_code(
             py,
             source.as_c_str(),
             pyo3::ffi::c_str!("ambiguous_property_owner.py"),
             pyo3::ffi::c_str!("ambiguous_property_owner"),
         )
-        .unwrap();
+        .expect("Python fixture module builds");
         let class = module
             .getattr("Clash")
-            .unwrap()
-            .cast_into::<pyo3::types::PyType>()
-            .unwrap();
-        let annotation_owner = Class::canonical_live_class_path(class.as_any()).unwrap();
+            .expect("fixture defines Clash")
+            .cast_into::<PyType>()
+            .expect("Clash is a Python type");
+        let annotation_owner = Class::canonical_live_class_path(class.as_any())
+            .expect("fixture class has a canonical live path");
 
         assert_eq!(
             Class::annotation_runtime_order(&class, "value", &annotation_owner),
@@ -100,9 +108,11 @@ fn additional_collisions_do_not_regenerate_winner_members() {
             .modules_from_ir(SchemaIr {
                 modules: vec![fixture(method_count)],
             })
-            .unwrap();
+            .expect("forwarder IR fixture is valid");
             MEMBER_GENERATION_CALLS.with(|calls| calls.set(0));
-            let generated = codegen.generate_with_report().unwrap();
+            let generated = codegen
+                .generate_with_report()
+                .expect("forwarder fixture generation succeeds");
             assert_eq!(
                 MEMBER_GENERATION_CALLS.with(std::cell::Cell::get),
                 5,
@@ -130,7 +140,8 @@ fn inherited_plan_preserves_reference_scan_order_and_overrides() {
         name: "forwarder_work.C.member_1".into(),
         ..overridden
     });
-    let module = super::super::Module::from_ir(&Config::default(), &ir).unwrap();
+    let module = super::super::Module::from_ir(&Config::default(), &ir)
+        .expect("forwarder fixture module parses");
     let all_classes = module
         .classes
         .iter()
@@ -164,7 +175,7 @@ fn inherited_plan_preserves_reference_scan_order_and_overrides() {
             let Some(ancestor) = all_classes.get(base) else {
                 continue;
             };
-            for name in ancestor
+            let ancestor_member_names = ancestor
                 .methods
                 .iter()
                 .map(|method| method.name.name().as_py())
@@ -173,8 +184,8 @@ fn inherited_plan_preserves_reference_scan_order_and_overrides() {
                         .properties
                         .iter()
                         .map(|property| property.name.name().as_py()),
-                )
-            {
+                );
+            for name in ancestor_member_names {
                 declarers
                     .entry(name.to_owned())
                     .or_insert_with(|| {
@@ -225,7 +236,8 @@ fn inherited_plan_preserves_reference_scan_order_and_overrides() {
 #[test]
 fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
     let cfg = Config::default();
-    let module = super::super::Module::from_ir(&cfg, &fixture(3)).unwrap();
+    let module =
+        super::super::Module::from_ir(&cfg, &fixture(3)).expect("forwarder fixture module parses");
     let all_classes = module
         .classes
         .iter()
@@ -233,21 +245,22 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
         .collect();
     let class = &module.classes[2];
     let plan = InheritedMemberPlan::build(class, &all_classes);
-    let global = std::rc::Rc::new(
+    let global = Rc::new(
         module
             .classes
             .iter()
             .map(|class| {
                 (
                     class.name.clone(),
-                    crate::planning::LocalType::try_from_path(class.name.clone(), false).unwrap(),
+                    crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                        .expect("fixture class path is a valid local type"),
                 )
             })
             .collect(),
     );
-    let local_types =
-        super::super::LocalTypes::from_maps(std::rc::Rc::clone(&global), global, None);
+    let local_types = super::super::LocalTypes::from_maps(Rc::clone(&global), global, None);
     let mode = ImportMode::Static(std::iter::once(module.name.clone()).collect());
+    let mode_view = ImportModeView::from(&mode);
     let enum_types = rustc_hash::FxHashSet::default();
     let mut retained = BTreeSet::from([module.name.clone()]);
     for class in &module.classes {
@@ -276,7 +289,7 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
             &local_types,
             &enum_types,
             &mut Vec::new(),
-            &mode,
+            &mode_view,
             &all_classes,
             &plan,
             &mut selected_signatures,
@@ -288,14 +301,14 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
             None,
             false,
         )
-        .unwrap();
+        .expect("selected class generation succeeds");
     let selected_second = class
         .generate(
             &cfg,
             &local_types,
             &enum_types,
             &mut Vec::new(),
-            &mode,
+            &mode_view,
             &all_classes,
             &plan,
             &mut Vec::new(),
@@ -307,14 +320,14 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
             None,
             false,
         )
-        .unwrap();
+        .expect("selected class generation succeeds");
     let legacy = class
         .generate(
             &cfg,
             &local_types,
             &enum_types,
             &mut Vec::new(),
-            &mode,
+            &mode_view,
             &all_classes,
             &plan,
             &mut Vec::new(),
@@ -326,7 +339,7 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
             None,
             false,
         )
-        .unwrap();
+        .expect("legacy class generation succeeds");
     assert_eq!(selected_first.to_string(), selected_second.to_string());
     assert_eq!(selected_first.to_string(), legacy.to_string());
 }
@@ -338,7 +351,7 @@ fn validated_signatures_match_legacy_winner_replay() {
     let mut unselected = ir.classes[0].methods[0].clone();
     unselected.name = "forwarder_work.A.unique_member".into();
     ir.classes[0].methods.push(unselected);
-    let module = super::super::Module::from_ir(&cfg, &ir).unwrap();
+    let module = super::super::Module::from_ir(&cfg, &ir).expect("forwarder fixture module parses");
     let all_classes = module
         .classes
         .iter()
@@ -346,21 +359,22 @@ fn validated_signatures_match_legacy_winner_replay() {
         .collect();
     let class = &module.classes[2];
     let plan = InheritedMemberPlan::build(class, &all_classes);
-    let global = std::rc::Rc::new(
+    let global = Rc::new(
         module
             .classes
             .iter()
             .map(|class| {
                 (
                     class.name.clone(),
-                    crate::planning::LocalType::try_from_path(class.name.clone(), false).unwrap(),
+                    crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                        .expect("fixture class path is a valid local type"),
                 )
             })
             .collect(),
     );
-    let local_types =
-        super::super::LocalTypes::from_maps(std::rc::Rc::clone(&global), global, None);
+    let local_types = super::super::LocalTypes::from_maps(Rc::clone(&global), global, None);
     let mode = ImportMode::Static(std::iter::once(module.name.clone()).collect());
+    let mode_view = ImportModeView::from(&mode);
     let enum_types = rustc_hash::FxHashSet::default();
     let mut validated = class
         .validate_forwarder_ident_collisions(
@@ -368,14 +382,17 @@ fn validated_signatures_match_legacy_winner_replay() {
             &enum_types,
             &all_classes,
             &cfg,
-            &mode,
+            &mode_view,
             &plan,
-            false,
-            None,
-            false,
-            None,
+            ClassMemberGenerationPolicy {
+                call_builders: false,
+                selected: None,
+                explicit_none: false,
+                annotations: None,
+                async_adapters: false,
+            },
         )
-        .unwrap();
+        .expect("fixture inherited identities are valid");
     assert_eq!(
         validated.members.len(),
         1,
@@ -399,10 +416,10 @@ fn validated_signatures_match_legacy_winner_replay() {
                                 ident,
                                 params,
                                 args,
-                                ret,
+                                return_type,
                                 ..
                             } = forwarder;
-                            quote::quote! { #ident (#params) (#args) -> #ret }.to_string()
+                            quote::quote! { #ident (#params) (#args) -> #return_type }.to_string()
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -417,7 +434,7 @@ fn validated_signatures_match_legacy_winner_replay() {
                 &cfg,
                 &scope,
                 &mut Vec::new(),
-                &mode,
+                &mode_view,
                 ClassMemberGenerationPolicy {
                     call_builders: false,
                     selected: None,
@@ -426,7 +443,7 @@ fn validated_signatures_match_legacy_winner_replay() {
                     async_adapters: false,
                 },
             )
-            .unwrap();
+            .expect("fixture inherited member generation succeeds");
         legacy.forwarders.retain(|(name, _)| {
             plan.collisions
                 .iter()

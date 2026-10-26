@@ -18,6 +18,7 @@ impl SelectionOptions {
     /// Validation, canonicalization and resource checks occur during generation.
     /// Duplicate roots are equivalent; an explicit empty set fails. Wildcards and
     /// generated Rust names are not roots. Missing means absent from acquired input.
+    #[must_use = "apply these options with Codegen::with_selection"]
     pub fn new(roots: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             roots: roots.into_iter().map(Into::into).collect(),
@@ -89,12 +90,13 @@ impl SemanticManifest {
         self.0.acquisition.complete
     }
 
-    /// Separate advisory producer facts when the manifest carries them.
+    /// Advisory producer facts carried by this manifest, when present.
     pub const fn producer(&self) -> Option<&super::ProducerAssessment> {
         self.0.producer.as_ref()
     }
 
     /// Operation identity shared with the ordinary generation report.
+    /// Returns `None` when the generation report has no operation identity.
     pub fn operation_id(&self) -> Option<&str> {
         self.0.operation_id.as_deref()
     }

@@ -1,13 +1,11 @@
 //! Publication event coverage in its own binary, independent of other subscribers.
 #![allow(clippy::unwrap_used)]
 
-use pyo3_bindgen_engine::{
-    Codegen, PublicationPlan, PublicationPolicy, analysis::AnalysisOutputOptions,
-};
-use std::{
-    io::Write,
-    sync::{Arc, Mutex},
-};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
+use pyo3_bindgen_engine::{Codegen, PublicationPlan, PublicationPolicy};
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

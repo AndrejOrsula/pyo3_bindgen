@@ -2,15 +2,10 @@
 //! paths for Python objects.
 
 use super::{EmittedImport, Module};
-use crate::{
-    Config, Result,
-    report::DomainDiagnostic,
-    syntax::{
-        Ident, Import, ImportMode, Path,
-        naming::{SymbolKind, rust_ident},
-    },
-};
-use itertools::Itertools;
+use crate::report::DomainDiagnostic;
+use crate::syntax::naming::{self, SymbolKind};
+use crate::syntax::{Ident, Import, ImportMode, Path};
+use crate::{Config, Result};
 
 impl Module {
     pub(super) fn emitted_imports<'a>(
@@ -22,7 +17,7 @@ impl Module {
     ) -> Result<Vec<EmittedImport<'a>>> {
         let mut value_names = self.module_value_name_plan(cfg);
         let mut emitted = Vec::new();
-        for import in self
+        let imports = self
             .imports
             .iter()
             // Live introspection distinguishes actual external imports from
@@ -36,8 +31,8 @@ impl Module {
                 } else {
                     import.is_generated_reexport()
                 }
-            })
-        {
+            });
+        for import in imports {
             let Some((resolved_python_origin, emitted_origin, kind)) =
                 Self::resolve_emitted_rust_path(
                     top_level_modules,
@@ -60,7 +55,7 @@ impl Module {
                 );
                 continue;
             };
-            let mut alias = rust_ident(import.target.name(), kind).ok_or_else(|| {
+            let mut alias = naming::rust_ident(import.target.name(), kind).ok_or_else(|| {
                 crate::PyBindgenError::CodegenError(format!(
                     "import target '{}' cannot be represented as an emitted Rust symbol",
                     import.target
@@ -82,6 +77,7 @@ impl Module {
         Ok(emitted)
     }
 
+    #[must_use]
     pub(crate) fn import_is_emitted(import: &Import, import_mode: &ImportMode) -> bool {
         if import_mode.is_static() {
             import.is_nonidentity()
@@ -141,6 +137,8 @@ impl Module {
         applied_targets: &mut Vec<Path>,
         observe: &mut impl FnMut(&Path, &Path, &Path),
     ) -> Result<Option<(Path, Path, SymbolKind)>> {
+        use itertools::Itertools;
+
         const MAX_IMPORT_CHAIN: usize = 256;
         if let Some((rust_path, kind)) = top_level_modules
             .iter()
@@ -221,20 +219,20 @@ impl Module {
         }
     }
 
+    #[must_use]
     pub(crate) fn emitted_rust_path(
         &self,
         path: &Path,
         cfg: &Config,
     ) -> Option<(Path, SymbolKind)> {
         if self.name == *path {
-            return crate::syntax::naming::rust_path(&self.name, SymbolKind::Module)
+            return naming::rust_path(&self.name, SymbolKind::Module)
                 .map(|path| (path, SymbolKind::Module));
         }
         if cfg.generate_classes {
             if let Some(class) = self.classes.iter().find(|class| class.name == *path) {
                 if let Some(segments) = &class.nested_rust_segments {
-                    let module_path =
-                        crate::syntax::naming::rust_path(&self.name, SymbolKind::Module)?;
+                    let module_path = naming::rust_path(&self.name, SymbolKind::Module)?;
                     let nested = segments
                         .iter()
                         .map(|segment| Ident::from_rs(segment))
@@ -244,13 +242,13 @@ impl Module {
                         SymbolKind::Class,
                     ));
                 }
-                return crate::syntax::naming::rust_path(&class.name, SymbolKind::Class)
+                return naming::rust_path(&class.name, SymbolKind::Class)
                     .map(|path| (path, SymbolKind::Class));
             }
         }
         if cfg.generate_enums {
             if let Some(py_enum) = self.enums.iter().find(|py_enum| py_enum.name == *path) {
-                return crate::syntax::naming::rust_path(&py_enum.name, SymbolKind::Enum)
+                return naming::rust_path(&py_enum.name, SymbolKind::Enum)
                     .map(|path| (path, SymbolKind::Enum));
             }
         }
@@ -279,7 +277,7 @@ impl Module {
                 .iter()
                 .find(|type_var| type_var.name == *path)
             {
-                return crate::syntax::naming::rust_path(&type_var.name, SymbolKind::TypeVar)
+                return naming::rust_path(&type_var.name, SymbolKind::TypeVar)
                     .map(|path| (path, SymbolKind::TypeVar));
             }
         }
@@ -292,8 +290,9 @@ impl Module {
         None
     }
 
+    #[must_use]
     fn emitted_value_path(&self, ident: &syn::Ident) -> Option<Path> {
-        crate::syntax::naming::rust_path(&self.name, SymbolKind::Module)
+        naming::rust_path(&self.name, SymbolKind::Module)
             .map(|module_path| module_path.join(&Path::from(Ident::from_rs(&ident.to_string()))))
     }
 }

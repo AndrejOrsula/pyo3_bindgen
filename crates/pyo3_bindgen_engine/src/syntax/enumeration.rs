@@ -1,9 +1,7 @@
 use super::{Ident, ImportMode, Path};
-use crate::{
-    Config, Result,
-    report::{DomainDiagnostic, EnumAliasReport, EnumReport, EnumVariantReport},
-    runtime_sentinels::{self, StdlibModule},
-};
+use crate::report::{DomainDiagnostic, EnumAliasReport, EnumReport, EnumVariantReport};
+use crate::runtime_sentinels::{self, StdlibModule};
+use crate::{Config, Result};
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 

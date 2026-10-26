@@ -1,16 +1,13 @@
 //! Read-only semantic comparison; generation's byte checks remain separate.
 
-use clap::{Parser, ValueEnum, error::ErrorKind};
-use pyo3_bindgen::{
-    comparison::{self, ComparisonOptions, FailurePolicy, Manifest},
-    publication::Request,
-};
+use clap::error::ErrorKind;
+use clap::{Parser, ValueEnum};
+use pyo3_bindgen::comparison::{ComparisonOptions, FailurePolicy, Manifest};
+use pyo3_bindgen::publication::Request;
+use pyo3_bindgen::{TextArtifact, comparison};
 use serde::Serialize;
-use std::{
-    ffi::OsString,
-    io::{Read, Write},
-    path::PathBuf,
-};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 enum Format {
@@ -44,8 +41,10 @@ impl From<Policy> for FailurePolicy {
 )]
 struct Args {
     /// Previous semantic manifest; must be a regular file
+    #[arg(value_parser = crate::args::FilePath)]
     old: PathBuf,
     /// New semantic manifest with the same generation policy
+    #[arg(value_parser = crate::args::FilePath)]
     new: PathBuf,
     #[arg(long, value_enum, default_value_t = Format::Human)]
     format: Format,
@@ -78,7 +77,9 @@ impl From<comparison::ComparisonError> for Failure {
         }
     }
 }
-fn read(path: &std::path::Path, options: &ComparisonOptions) -> Result<Manifest, Failure> {
+fn read(path: &Path, options: &ComparisonOptions) -> Result<Manifest, Failure> {
+    use std::io::Read as _;
+
     let failure = |message: String| Failure {
         code: "comparison_input_read_failed",
         message,
@@ -96,14 +97,14 @@ fn read(path: &std::path::Path, options: &ComparisonOptions) -> Result<Manifest,
         .open_text_input()
         .map_err(|error| failure(error.to_string()))?;
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
+    file.by_ref()
         .take(options.max_input_bytes() as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| failure(error.to_string()))?;
     Manifest::from_slice(&bytes, options).map_err(Into::into)
 }
 
-fn execute(args: &Args) -> Result<(pyo3_bindgen::TextArtifact, u8), Failure> {
+fn execute(args: &Args) -> Result<(TextArtifact, u8), Failure> {
     if args.max_input_bytes > comparison::MAX_BYTES
         || args.max_nodes > 1_000_000
         || args.max_changes > 100_000
@@ -157,6 +158,8 @@ fn error_document<'a>(
 /// Run the separate comparison command. Valid rejected comparisons exit 1;
 /// invalid/incompatible/incomplete input exits 2; an output failure exits 3.
 pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
+    use std::io::Write as _;
+
     let args = match Args::try_parse_from(args) {
         Ok(args) => args,
         Err(error) => {
@@ -164,7 +167,14 @@ pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             );
-            let _ = error.print();
+            if help {
+                let _ = error.print();
+            } else {
+                eprintln!(
+                    "ERROR[invalid_arguments]: {}",
+                    crate::escape_diagnostic(&error.to_string())
+                );
+            }
             return if help { 0 } else { 2 };
         }
     };
@@ -182,7 +192,12 @@ pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
                     bytes
                 }
                 Format::Human => {
-                    format!("ERROR[{}]: {:?}\n", failure.code, failure.message).into_bytes()
+                    eprintln!(
+                        "ERROR[{}]: {}",
+                        failure.code,
+                        crate::escape_diagnostic(&failure.message)
+                    );
+                    Vec::new()
                 }
             };
             (bytes, 2)

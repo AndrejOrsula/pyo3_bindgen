@@ -5,7 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 type MetadataMutation = Box<dyn Fn(&mut Value)>;
 

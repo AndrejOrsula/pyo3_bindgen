@@ -99,8 +99,7 @@
                     "Class",
                     "Static",
                     "Constructor",
-                    "Callable",
-                    "Unknown"
+                    "Callable"
                   ]
                 }
               }

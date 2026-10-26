@@ -2,17 +2,38 @@
 //! the instance-assignment permission that decides property setters.
 
 use super::{Class, InstanceAssignmentPermission, LiveClassAnnotation};
-use crate::{
-    Config,
-    annotation::{
-        AnnotationFacts, AnnotationObservation, AnnotationOutcome, ClassAnnotationIssue,
-        ClassFieldObservation,
-    },
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::{Function, Ident, Path},
+use crate::Config;
+use crate::annotation::{
+    AnnotationFacts, AnnotationObservation, AnnotationOutcome, ClassAnnotationIssue,
+    ClassFieldObservation,
 };
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::{Function, Ident, Path};
 use pyo3::prelude::*;
+
+struct ClassAnnotationEntries<'a, 'py> {
+    cfg: &'a Config,
+    py: Python<'py>,
+    class_name: &'a Path,
+    owner_path: Path,
+    is_dataclass: bool,
+    items: Bound<'py, pyo3::types::PyIterator>,
+    annotation_module: Option<String>,
+    annotation_globals: Option<Bound<'py, pyo3::types::PyDict>>,
+    diagnostics: &'a mut Vec<DomainDiagnostic>,
+    facts: &'a mut AnnotationFacts,
+    annotations: &'a mut Vec<LiveClassAnnotation>,
+    seen: &'a mut rustc_hash::FxHashSet<String>,
+}
+
+struct ClassAnnotationSource<'py> {
+    owner_path: Path,
+    is_dataclass: bool,
+    items: Bound<'py, pyo3::types::PyIterator>,
+    annotation_module: Option<String>,
+    annotation_globals: Option<Bound<'py, pyo3::types::PyDict>>,
+}
 
 impl Class {
     pub(super) fn parse_live_annotations(
@@ -54,258 +75,317 @@ impl Class {
                 );
                 continue;
             };
-            let owner_path =
-                Self::canonical_live_class_path(&owner).unwrap_or_else(|| class_name.clone());
-            let Ok(class_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
-                facts.class_annotation_failure(
-                    class_name.to_py(),
-                    owner_path.to_py(),
-                    ClassAnnotationIssue::OwnerDictionaryUnavailable,
-                );
+            let Some(annotation_source) =
+                Self::acquire_annotation_owner(py, &owner, class_name, diagnostics, facts)
+            else {
                 continue;
             };
-            let is_dataclass = class_dict
-                .get_item(pyo3::intern!(py, "__dataclass_fields__"))
-                .is_ok();
-            // Under PEP 649 the public STRING path must be tried *first*. Reading
-            // `__annotations__` on 3.14 requests VALUE format and may execute annotation
-            // metadata before the generator can inspect it; guarding `annotationlib` behind
-            // that read failing would make the requested path unreachable. STRING preserves
-            // textual annotations, but public introspection may still execute metadata while
-            // producing those strings. `Function::inspect_signature` already requests STRING
-            // for callables.
-            let raw_annotations = if py.version_info() >= (3, 14) {
-                let lazy_annotations = (|| {
-                    let kwargs = pyo3::types::PyDict::new(py);
-                    kwargs.set_item(
-                        pyo3::intern!(py, "format"),
-                        Function::annotationlib_string_format(py)?,
-                    )?;
-                    crate::runtime_sentinels::attr(
-                        py,
-                        crate::runtime_sentinels::StdlibModule::Annotationlib,
-                        "get_annotations",
-                    )?
-                    .call((&owner,), Some(&kwargs))
-                })();
-                if let Ok(annotations) = lazy_annotations {
-                    annotations
-                } else {
-                    facts.class_annotation_failure(
-                        class_name.to_py(),
-                        owner_path.to_py(),
-                        ClassAnnotationIssue::DeferredAnnotationsUnreadable,
-                    );
-                    crate::report::warn(
-                        diagnostics,
-                        "class_annotations_unreadable",
-                        owner_path.to_py(),
-                        format!(
-                            "Class '{owner_path}' has unreadable deferred annotations. \
-                                 Its annotated fields will not be generated for \
-                                 '{class_name}'."
-                        ),
-                    );
-                    continue;
-                }
+            let ClassAnnotationSource {
+                owner_path,
+                is_dataclass,
+                items,
+                annotation_module,
+                annotation_globals,
+            } = annotation_source;
+            Self::lower_annotation_entries(ClassAnnotationEntries {
+                cfg,
+                py,
+                class_name,
+                owner_path,
+                is_dataclass,
+                items,
+                annotation_module,
+                annotation_globals,
+                diagnostics,
+                facts,
+                annotations: &mut annotations,
+                seen: &mut seen,
+            });
+        }
+        annotations
+    }
+
+    fn acquire_annotation_owner<'py>(
+        py: Python<'py>,
+        owner: &Bound<'py, PyAny>,
+        class_name: &Path,
+        diagnostics: &mut Vec<DomainDiagnostic>,
+        facts: &mut AnnotationFacts,
+    ) -> Option<ClassAnnotationSource<'py>> {
+        let owner_path =
+            Self::canonical_live_class_path(owner).unwrap_or_else(|| class_name.clone());
+        let Ok(class_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
+            facts.class_annotation_failure(
+                class_name.to_py(),
+                owner_path.to_py(),
+                ClassAnnotationIssue::OwnerDictionaryUnavailable,
+            );
+            return None;
+        };
+        let is_dataclass = class_dict
+            .get_item(pyo3::intern!(py, "__dataclass_fields__"))
+            .is_ok();
+        // Under PEP 649 the public STRING path must be tried *first*. Reading
+        // `__annotations__` on 3.14 requests VALUE format and may execute annotation
+        // metadata before the generator can inspect it; guarding `annotationlib` behind
+        // that read failing would make the requested path unreachable. STRING preserves
+        // textual annotations, but public introspection may still execute metadata while
+        // producing those strings. `Function::inspect_signature` already requests STRING
+        // for callables.
+        let raw_annotations = if py.version_info() >= (3, 14) {
+            let lazy_annotations = (|| {
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs.set_item(
+                    pyo3::intern!(py, "format"),
+                    Function::annotationlib_string_format(py)?,
+                )?;
+                crate::runtime_sentinels::attr(
+                    py,
+                    crate::runtime_sentinels::StdlibModule::Annotationlib,
+                    "get_annotations",
+                )?
+                .call((&owner,), Some(&kwargs))
+            })();
+            if let Ok(annotations) = lazy_annotations {
+                annotations
             } else {
-                match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
-                    Ok(raw_annotations) => raw_annotations,
-                    Err(error)
-                        if facts.nested_classes_enabled()
-                            && error.is_instance_of::<pyo3::exceptions::PyKeyError>(py) =>
-                    {
-                        // An absent own annotation entry is a known empty declaration set,
-                        // not incomplete source discovery. Nested classes make this common
-                        // while walking each class's MRO.
-                        pyo3::types::PyDict::new(py).into_any()
-                    }
-                    Err(_) => {
-                        facts.class_annotation_failure(
-                            class_name.to_py(),
-                            owner_path.to_py(),
-                            ClassAnnotationIssue::DeclarationsUnavailable,
-                        );
-                        continue;
-                    }
-                }
-            };
-            let Ok(items) = raw_annotations
-                .call_method0(pyo3::intern!(py, "items"))
-                .and_then(|items| items.try_iter())
-            else {
                 facts.class_annotation_failure(
                     class_name.to_py(),
                     owner_path.to_py(),
-                    ClassAnnotationIssue::MappingUnreadable,
+                    ClassAnnotationIssue::DeferredAnnotationsUnreadable,
                 );
                 crate::report::warn(
                     diagnostics,
                     "class_annotations_unreadable",
                     owner_path.to_py(),
                     format!(
-                        "Class '{owner_path}' has an unreadable `__annotations__` mapping. \
+                        "Class '{owner_path}' has unreadable deferred annotations. \
+                                 Its annotated fields will not be generated for \
+                                 '{class_name}'."
+                    ),
+                );
+                return None;
+            }
+        } else {
+            match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
+                Ok(raw_annotations) => raw_annotations,
+                Err(error)
+                    if facts.nested_classes_enabled()
+                        && error.is_instance_of::<pyo3::exceptions::PyKeyError>(py) =>
+                {
+                    // An absent own annotation entry is a known empty declaration set,
+                    // not incomplete source discovery. Nested classes make this common
+                    // while walking each class's MRO.
+                    pyo3::types::PyDict::new(py).into_any()
+                }
+                Err(_) => {
+                    facts.class_annotation_failure(
+                        class_name.to_py(),
+                        owner_path.to_py(),
+                        ClassAnnotationIssue::DeclarationsUnavailable,
+                    );
+                    return None;
+                }
+            }
+        };
+        let Ok(items) = raw_annotations
+            .call_method0(pyo3::intern!(py, "items"))
+            .and_then(|items| items.try_iter())
+        else {
+            facts.class_annotation_failure(
+                class_name.to_py(),
+                owner_path.to_py(),
+                ClassAnnotationIssue::MappingUnreadable,
+            );
+            crate::report::warn(
+                diagnostics,
+                "class_annotations_unreadable",
+                owner_path.to_py(),
+                format!(
+                    "Class '{owner_path}' has an unreadable `__annotations__` mapping. \
                          Its annotated fields will not be generated for '{class_name}'."
+                ),
+            );
+            return None;
+        };
+        let annotation_module = Self::live_class_module(owner);
+        let annotation_globals = annotation_module
+            .as_deref()
+            .and_then(|module| Self::live_class_globals(py, module));
+        Some(ClassAnnotationSource {
+            owner_path,
+            is_dataclass,
+            items,
+            annotation_module,
+            annotation_globals,
+        })
+    }
+
+    fn lower_annotation_entries(context: ClassAnnotationEntries<'_, '_>) {
+        let ClassAnnotationEntries {
+            cfg,
+            py,
+            class_name,
+            owner_path,
+            is_dataclass,
+            items,
+            annotation_module,
+            annotation_globals,
+            diagnostics,
+            facts,
+            annotations,
+            seen,
+        } = context;
+        for item in items {
+            let Ok(item) = item else {
+                facts.class_annotation_failure(
+                    class_name.to_py(),
+                    owner_path.to_py(),
+                    ClassAnnotationIssue::EntryUnreadable,
+                );
+                crate::report::warn(
+                    diagnostics,
+                    "class_annotation_unreadable",
+                    owner_path.to_py(),
+                    format!(
+                        "Class '{owner_path}' yielded an unreadable annotation entry. \
+                         The entry was skipped."
                     ),
                 );
                 continue;
             };
-            let annotation_module = Self::live_class_module(&owner);
-            let annotation_globals = annotation_module
-                .as_deref()
-                .and_then(|module| Self::live_class_globals(py, module));
-            for item in items {
-                let Ok(item) = item else {
-                    facts.class_annotation_failure(
-                        class_name.to_py(),
-                        owner_path.to_py(),
-                        ClassAnnotationIssue::EntryUnreadable,
-                    );
-                    crate::report::warn(
-                        diagnostics,
-                        "class_annotation_unreadable",
-                        owner_path.to_py(),
-                        format!(
-                            "Class '{owner_path}' yielded an unreadable annotation entry. \
-                             The entry was skipped."
-                        ),
-                    );
-                    continue;
-                };
-                let Ok((raw_name, annotation)) = item.extract::<(String, Py<PyAny>)>() else {
-                    facts.class_annotation_failure(
-                        class_name.to_py(),
-                        owner_path.to_py(),
-                        ClassAnnotationIssue::EntryUnreadable,
-                    );
-                    crate::report::warn(
-                        diagnostics,
-                        "class_annotation_unreadable",
-                        owner_path.to_py(),
-                        format!(
-                            "Class '{owner_path}' has an annotation entry without a string name. \
-                             The entry was skipped."
-                        ),
-                    );
-                    continue;
-                };
-                let Ok(name) = Ident::try_from_py(&raw_name, || {
-                    format!("class '{owner_path}' has an empty annotation name")
-                }) else {
-                    facts.class_annotation_failure(
-                        class_name.to_py(),
-                        owner_path.to_py(),
-                        ClassAnnotationIssue::NameInvalid,
-                    );
-                    crate::report::warn(
-                        diagnostics,
-                        "class_annotation_name_invalid",
-                        owner_path.to_py(),
-                        format!(
-                            "Class '{owner_path}' has an empty annotation name. The entry was skipped."
-                        ),
-                    );
-                    continue;
-                };
-                if !seen.insert(raw_name) {
-                    continue;
-                }
-                if !cfg.is_name_allowed(&name) {
-                    if let Some(selection) = facts.selection_mut() {
-                        selection.record_blocked(
-                            class_name.join(&name.clone().into()),
-                            crate::selection::acquisition::BlockedKind::Disabled,
-                            false,
-                        );
-                    }
-                    continue;
-                }
-
-                let annotation = annotation.bind(py);
-                let is_instance_field = !Self::is_non_instance_annotation(
-                    py,
-                    annotation,
-                    annotation_globals.as_ref(),
-                    is_dataclass,
+            let Ok((raw_name, annotation)) = item.extract::<(String, Py<PyAny>)>() else {
+                facts.class_annotation_failure(
+                    class_name.to_py(),
+                    owner_path.to_py(),
+                    ClassAnnotationIssue::EntryUnreadable,
                 );
-                let (form, spelling) = Function::annotation_form(annotation);
-                let typed_numpy_spelling = Function::typed_numpy_annotation_spelling(
-                    annotation,
-                    annotation_globals.as_ref(),
-                    facts.typed_numpy_normalization(),
+                crate::report::warn(
+                    diagnostics,
+                    "class_annotation_unreadable",
+                    owner_path.to_py(),
+                    format!(
+                        "Class '{owner_path}' has an annotation entry without a string name. \
+                         The entry was skipped."
+                    ),
                 );
-                let (literal_union_spelling, literal_union_fallback) =
-                    Function::literal_union_annotation_spelling(
-                        annotation,
-                        annotation_globals.as_ref(),
-                        facts.literal_union_normalization(),
-                    );
-                let mut outcome = AnnotationOutcome::NotLowered;
-                let mut parse_facts = crate::annotation::ParseFacts::default();
-                let annotation = if is_instance_field {
-                    match Function::parse_live_annotation_with_typed_numpy(
-                        annotation.clone(),
-                        annotation_globals.as_ref(),
-                        &mut parse_facts,
-                        facts.typed_numpy_normalization(),
-                    ) {
-                        Ok(annotation) => {
-                            outcome = if matches!(annotation, Type::Unknown) {
-                                AnnotationOutcome::Unmapped
-                            } else {
-                                AnnotationOutcome::Parsed
-                            };
-                            annotation
-                        }
-                        Err(error) => {
-                            parse_facts = crate::annotation::ParseFacts::default();
-                            outcome = AnnotationOutcome::ParseFailed;
-                            let field_name = class_name.join(&name.clone().into());
-                            crate::report::warn(
-                                diagnostics,
-                                "class_annotation_parse_fallback",
-                                field_name.to_py(),
-                                format!(
-                                    "Class field annotation '{field_name}' could not be parsed: \
-                                     {error}. Falling back to an untyped Python object."
-                                ),
-                            );
-                            Type::Unknown
-                        }
-                    }
-                } else {
-                    Type::Unknown
-                };
-                let field_path = class_name.join(&name.clone().into()).to_py();
-                facts.insert_class_field(
-                    field_path.clone(),
-                    ClassFieldObservation {
-                        source_member: owner_path.join(&name.clone().into()).to_py(),
-                        annotation: AnnotationObservation::Declared {
-                            form,
-                            spelling,
-                            typed_numpy_spelling,
-                            literal_union_spelling,
-                            literal_union_fallback,
-                            outcome,
-                            parse_facts,
-                        },
-                        is_instance_field,
-                    },
+                continue;
+            };
+            let Ok(name) = Ident::try_from_py(&raw_name, || {
+                format!("class '{owner_path}' has an empty annotation name")
+            }) else {
+                facts.class_annotation_failure(
+                    class_name.to_py(),
+                    owner_path.to_py(),
+                    ClassAnnotationIssue::NameInvalid,
                 );
-                facts.record_class_field_module(
-                    field_path,
-                    annotation_module.as_deref().map(Path::from_py),
+                crate::report::warn(
+                    diagnostics,
+                    "class_annotation_name_invalid",
+                    owner_path.to_py(),
+                    format!(
+                        "Class '{owner_path}' has an empty annotation name. The entry was skipped."
+                    ),
                 );
-                annotations.push(LiveClassAnnotation {
-                    name,
-                    annotation,
-                    is_instance_field,
-                    owner: owner_path.clone(),
-                });
+                continue;
+            };
+            if !seen.insert(raw_name) {
+                continue;
             }
+            if !cfg.is_name_allowed(&name) {
+                if let Some(selection) = facts.selection_mut() {
+                    selection.record_blocked(
+                        class_name.join(&name.clone().into()),
+                        crate::selection::acquisition::BlockedKind::Disabled,
+                        crate::selection::acquisition::DescendantScope::Exact,
+                    );
+                }
+                continue;
+            }
+
+            let annotation = annotation.bind(py);
+            let is_instance_field = !Self::is_non_instance_annotation(
+                py,
+                annotation,
+                annotation_globals.as_ref(),
+                is_dataclass,
+            );
+            let (form, spelling) = Function::annotation_form(annotation);
+            let typed_numpy_spelling = Function::typed_numpy_annotation_spelling(
+                annotation,
+                annotation_globals.as_ref(),
+                facts.typed_numpy_normalization(),
+            );
+            let (literal_union_spelling, literal_union_fallback) =
+                Function::literal_union_annotation_spelling(
+                    annotation,
+                    annotation_globals.as_ref(),
+                    facts.literal_union_normalization(),
+                );
+            let mut outcome = AnnotationOutcome::NotLowered;
+            let mut parse_facts = crate::annotation::ParseFacts::default();
+            let annotation = if is_instance_field {
+                match Function::parse_live_annotation_with_typed_numpy(
+                    annotation.clone(),
+                    annotation_globals.as_ref(),
+                    &mut parse_facts,
+                    facts.typed_numpy_normalization(),
+                ) {
+                    Ok(annotation) => {
+                        outcome = if matches!(annotation, Type::Unknown) {
+                            AnnotationOutcome::Unmapped
+                        } else {
+                            AnnotationOutcome::Parsed
+                        };
+                        annotation
+                    }
+                    Err(error) => {
+                        parse_facts = crate::annotation::ParseFacts::default();
+                        outcome = AnnotationOutcome::ParseFailed;
+                        let field_name = class_name.join(&name.clone().into());
+                        crate::report::warn(
+                            diagnostics,
+                            "class_annotation_parse_fallback",
+                            field_name.to_py(),
+                            format!(
+                                "Class field annotation '{field_name}' could not be parsed: \
+                                 {error}. Falling back to an untyped Python object."
+                            ),
+                        );
+                        Type::Unknown
+                    }
+                }
+            } else {
+                Type::Unknown
+            };
+            let field_path = class_name.join(&name.clone().into()).to_py();
+            facts.insert_class_field(
+                field_path.clone(),
+                ClassFieldObservation {
+                    source_member: owner_path.join(&name.clone().into()).to_py(),
+                    annotation: AnnotationObservation::Declared {
+                        form,
+                        spelling,
+                        typed_numpy_spelling,
+                        literal_union_spelling,
+                        literal_union_fallback,
+                        outcome,
+                        parse_facts,
+                    },
+                    is_instance_field,
+                },
+            );
+            facts.record_class_field_module(
+                field_path,
+                annotation_module.as_deref().map(Path::from_py),
+            );
+            annotations.push(LiveClassAnnotation {
+                name,
+                annotation,
+                is_instance_field,
+                owner: owner_path.clone(),
+            });
         }
-        annotations
     }
 
     fn live_class_module(class: &Bound<'_, PyAny>) -> Option<String> {
@@ -554,7 +634,8 @@ impl Class {
             return InstanceAssignmentPermission::Unknown;
         };
         let mut reached_actual = false;
-        for owner in mro.filter_map(Result::ok) {
+        let owners = mro.filter_map(Result::ok);
+        for owner in owners {
             let Ok(owner_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
                 continue;
             };
@@ -611,7 +692,8 @@ impl Class {
         else {
             return false;
         };
-        for owner in mro.filter_map(Result::ok) {
+        let owners = mro.filter_map(Result::ok);
+        for owner in owners {
             let Ok(owner_dict) = owner.getattr(pyo3::intern!(py, "__dict__")) else {
                 return false;
             };
@@ -653,7 +735,8 @@ impl Class {
         let mut first_by_path: rustc_hash::FxHashMap<Path, *mut pyo3::ffi::PyObject> =
             rustc_hash::FxHashMap::default();
         let mut ambiguous_paths = rustc_hash::FxHashSet::default();
-        for (rank, owner) in mro.filter_map(Result::ok).enumerate() {
+        let owners = mro.filter_map(Result::ok).enumerate();
+        for (rank, owner) in owners {
             if let Some(path) = Self::canonical_live_class_path(&owner) {
                 if let Some(first) = first_by_path.get(&path) {
                     if *first != owner.as_ptr() {

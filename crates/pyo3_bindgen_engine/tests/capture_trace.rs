@@ -1,12 +1,12 @@
 //! Capture has its own lifecycle, independent of Rust generation events.
 #![allow(clippy::unwrap_used)]
 
-use pyo3_bindgen_engine::{Codegen, Config, capture::CaptureOptions};
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    sync::{Arc, Mutex},
-};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use pyo3_bindgen_engine::capture::CaptureOptions;
+use pyo3_bindgen_engine::{Codegen, Config};
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

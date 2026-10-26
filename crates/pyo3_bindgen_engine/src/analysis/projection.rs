@@ -7,22 +7,19 @@ use super::{
     AnnotationStatus, Direction, EnumReference, Export, ExportKind, GenerationAnalysis,
     PositionIdentity, PositionKind, PositionMapping, PrecisionPolicy, ProjectedAnalysis, Reason,
     RustLocation, RustScope, SymbolKind, SymbolSelection, TypeComponent, TypeOrigin, TypePosition,
-    UninspectedReason, effective_features,
+    UninspectedReason,
 };
-use crate::{
-    Result,
-    annotation::{self as acquired, AnnotationFacts, AnnotationObservation},
-    emission::EmissionDecisions,
-    resource::{BudgetTracker, ResourceKind, ResourcePhase},
-    syntax::common::function_definition::{
-        EmittedSignature, MemberKind, MemberLocation, SignatureResult,
-    },
-    typing::{
-        Type,
-        into_rs::{LoweredType, Mapping, Resolution},
-    },
+use crate::Result;
+use crate::annotation::{self as acquired, AnnotationFacts, AnnotationObservation};
+use crate::emission::EmissionDecisions;
+use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
+use crate::syntax::common::function_definition::{
+    EmittedSignature, MemberKind, MemberLocation, SignatureResult,
 };
-use std::{collections::BTreeMap, ops::Bound};
+use crate::typing::Type;
+use crate::typing::into_rs::{LoweredType, Mapping, Resolution};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 
 impl GenerationAnalysis {
     pub(crate) fn from_selected(
@@ -129,7 +126,7 @@ impl GenerationAnalysis {
             analysis: Self {
                 operation_id: operation_id.to_owned(),
                 selected_model,
-                effective_features: effective_features(),
+                effective_features: super::effective_features(),
                 positions,
                 exports: builder.exports,
                 overloads,
@@ -378,7 +375,7 @@ struct Slot<'a> {
     parameter: Option<String>,
     python_parameter: Option<String>,
     observation: Observation,
-    typ: SlotType<'a>,
+    slot_type: SlotType<'a>,
 }
 
 fn invariant(detail: &str) -> crate::PyBindgenError {
@@ -428,12 +425,12 @@ impl Builder<'_> {
                         acquired::CallableKind::Closure => SymbolKind::Closure,
                     },
                 };
-                for (ordinal, ((name, typ), binding)) in signature
+                let parameters = signature
                     .parameters
                     .iter()
                     .zip(&observed.bindings)
-                    .enumerate()
-                {
+                    .enumerate();
+                for (ordinal, ((name, lowered_type), binding)) in parameters {
                     let (kind, observation) = if let Some(original) = binding.original {
                         let parameter = observed
                             .parameters
@@ -457,13 +454,13 @@ impl Builder<'_> {
                             parameter: Some(name.to_string()),
                             python_parameter: Some(binding.python_name.clone()),
                             observation,
-                            typ: SlotType::Lowered(typ),
+                            slot_type: SlotType::Lowered(lowered_type),
                         },
                     )?;
                 }
                 let mut observation = Observation::callable(&observed.return_annotation, &source);
-                let typ = match &signature.result {
-                    SignatureResult::Lowered(typ) => SlotType::Lowered(typ),
+                let slot_type = match &signature.result {
+                    SignatureResult::Lowered(lowered_type) => SlotType::Lowered(lowered_type),
                     SignatureResult::Constructor => {
                         observation = observation.structural();
                         SlotType::Structural("Self", Reason::ConstructorSelf)
@@ -478,7 +475,7 @@ impl Builder<'_> {
                         parameter: None,
                         python_parameter: None,
                         observation,
-                        typ,
+                        slot_type,
                     },
                 )?;
             }
@@ -506,7 +503,7 @@ impl Builder<'_> {
                 let setter = signature.kind == MemberKind::Setter;
                 let observation = property_observation(self.facts, property, &bound, setter)?;
                 if setter {
-                    let [(name, typ)] = signature.parameters.as_slice() else {
+                    let [(name, lowered_type)] = signature.parameters.as_slice() else {
                         return Err(invariant("setter value slot"));
                     };
                     if !matches!(signature.result, SignatureResult::Setter) {
@@ -520,7 +517,7 @@ impl Builder<'_> {
                             parameter: Some(name.to_string()),
                             python_parameter: None,
                             observation,
-                            typ: SlotType::Lowered(typ),
+                            slot_type: SlotType::Lowered(lowered_type),
                         },
                     )?;
                     self.mapping(
@@ -532,11 +529,11 @@ impl Builder<'_> {
                             python_parameter: None,
                             observation: property_observation(self.facts, property, &bound, true)?
                                 .structural(),
-                            typ: SlotType::Structural("()", Reason::SetterUnit),
+                            slot_type: SlotType::Structural("()", Reason::SetterUnit),
                         },
                     )?;
                 } else {
-                    let SignatureResult::Lowered(typ) = &signature.result else {
+                    let SignatureResult::Lowered(lowered_type) = &signature.result else {
                         return Err(invariant("getter result"));
                     };
                     if !signature.parameters.is_empty() {
@@ -550,7 +547,7 @@ impl Builder<'_> {
                             parameter: None,
                             python_parameter: None,
                             observation,
-                            typ: SlotType::Lowered(typ),
+                            slot_type: SlotType::Lowered(lowered_type),
                         },
                     )?;
                 }
@@ -691,33 +688,33 @@ impl Builder<'_> {
 
     fn mapping(&mut self, context: &Context<'_>, slot: Slot<'_>) -> Result<()> {
         self.meter.add()?;
-        let (owned_type, parameter_type, emitted_type, components, enum_references) = match slot.typ
-        {
-            SlotType::Lowered(typ) => (
-                typ.decision.owned.to_string(),
-                typ.decision.borrowed.to_string(),
-                typ.tokens.to_string(),
-                components(
-                    &typ.decision.input,
-                    &typ.decision.resolution,
-                    &slot.observation,
-                    self.facts,
-                    &mut self.meter,
-                )?,
-                enum_references(
-                    &typ.decision.input,
-                    &typ.decision.resolution,
-                    &mut self.meter,
-                )?,
-            ),
-            SlotType::Structural(tokens, reason) => (
-                tokens.to_owned(),
-                tokens.to_owned(),
-                tokens.to_owned(),
-                self.meter.structural_component(reason)?,
-                Vec::new(),
-            ),
-        };
+        let (owned_type, parameter_type, emitted_type, components, enum_references) =
+            match slot.slot_type {
+                SlotType::Lowered(lowered_type) => (
+                    lowered_type.decision.owned.to_string(),
+                    lowered_type.decision.borrowed.to_string(),
+                    lowered_type.tokens.to_string(),
+                    components(
+                        &lowered_type.decision.input,
+                        &lowered_type.decision.resolution,
+                        &slot.observation,
+                        self.facts,
+                        &mut self.meter,
+                    )?,
+                    enum_references(
+                        &lowered_type.decision.input,
+                        &lowered_type.decision.resolution,
+                        &mut self.meter,
+                    )?,
+                ),
+                SlotType::Structural(tokens, reason) => (
+                    tokens.to_owned(),
+                    tokens.to_owned(),
+                    tokens.to_owned(),
+                    self.meter.structural_component(reason)?,
+                    Vec::new(),
+                ),
+            };
         let mut locations = Vec::new();
         for location in &context.member.locations {
             self.meter.add()?;
@@ -801,12 +798,10 @@ pub(crate) fn canonical_member(
 #[cfg(test)]
 mod overload_tests {
     use super::*;
-    use crate::{
-        GenerationBudget,
-        emission::{
-            EnumMappingDecision, OverloadAnalysisGroup, OverloadAnalysisLocation,
-            OverloadAnalysisParameter, OverloadAnalysisSignature,
-        },
+    use crate::GenerationBudget;
+    use crate::emission::{
+        EnumMappingDecision, OverloadAnalysisGroup, OverloadAnalysisLocation,
+        OverloadAnalysisParameter, OverloadAnalysisSignature,
     };
 
     fn location(bound_symbol: &str, member: &str) -> OverloadAnalysisLocation {
@@ -1105,14 +1100,12 @@ mod async_task_tests {
     pub(super) fn count_position_probe() {
         POSITION_PROBES.with(|probes| probes.set(probes.get() + 1));
     }
-    use crate::{
-        GenerationBudget,
-        annotation::{AnnotationForm, AnnotationOutcome, ParseFacts},
-        emission::{
-            AsyncTaskAnalysisDecision, AsyncTaskAnalysisLocation, AsyncTaskAnalysisParameter,
-        },
-        planning::LocalTypes,
+    use crate::GenerationBudget;
+    use crate::annotation::{AnnotationForm, AnnotationOutcome, ParseFacts};
+    use crate::emission::{
+        AsyncTaskAnalysisDecision, AsyncTaskAnalysisLocation, AsyncTaskAnalysisParameter,
     };
+    use crate::planning::LocalTypes;
 
     fn mapping(
         bound_symbol: &str,
@@ -1668,11 +1661,18 @@ fn components(
             &resolution.mapping,
             observation,
             facts,
-            false,
+            Direction::Owned,
             path.is_empty(),
         );
         let parameter_reasons = if path.is_empty() {
-            reasons(input, &resolution.mapping, observation, facts, true, true)
+            reasons(
+                input,
+                &resolution.mapping,
+                observation,
+                facts,
+                Direction::Parameter,
+                true,
+            )
         } else {
             owned_reasons.clone()
         };
@@ -1769,7 +1769,7 @@ fn reasons(
     mapping: &Mapping,
     observation: &Observation,
     facts: &AnnotationFacts,
-    parameter: bool,
+    direction: Direction,
     root: bool,
 ) -> Vec<Reason> {
     let reason = match mapping {
@@ -1813,7 +1813,9 @@ fn reasons(
             _ => Reason::Mapped,
         },
         Mapping::Direct => match input {
-            Type::IpV4Addr | Type::IpV6Addr if !parameter => Reason::IpAddressWidened,
+            Type::IpV4Addr | Type::IpV6Addr if direction == Direction::Owned => {
+                Reason::IpAddressWidened
+            }
             Type::PyFunction { .. } => Reason::CallableSignatureErased,
             _ => Reason::Mapped,
         },

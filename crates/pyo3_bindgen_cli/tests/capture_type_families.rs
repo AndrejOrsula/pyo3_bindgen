@@ -5,7 +5,8 @@ mod owned_temp;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
 use serde_json::Value;
-use std::{env, fs, time::Duration};
+use std::time::Duration;
+use std::{env, fs};
 
 const OVERLOADS: &str = "pyo3_bindgen.overloads";
 const RUNTIME_PROBE: &str = "_capture_runtime_probe.json";
@@ -77,26 +78,14 @@ fn child_runtime(directory: &TempDir) -> Value {
     probe
 }
 
-fn capture_bytes(directory: &TempDir, args: &[&str]) -> Vec<u8> {
-    capture_bytes_with_expected_annotation_loss(directory, args, None)
-}
-
 fn stdlib_overload_provider_available(runtime: &Value) -> bool {
     runtime["typing_provider"] == true
 }
 
-fn capture_bytes_with_expected_annotation_loss(
-    directory: &TempDir,
-    args: &[&str],
-    expected_annotation_loss: Option<(&str, usize)>,
-) -> Vec<u8> {
+fn capture_bytes(directory: &TempDir, args: &[&str]) -> Vec<u8> {
     let strict = command(directory).args(args).output().unwrap();
     let runtime = child_runtime(directory);
     if strict.status.success() {
-        assert!(
-            expected_annotation_loss.is_none(),
-            "capture unexpectedly succeeded despite expected annotation loss"
-        );
         return strict.stdout;
     }
 
@@ -107,12 +96,10 @@ fn capture_bytes_with_expected_annotation_loss(
     );
     let stderr = String::from_utf8_lossy(&strict.stderr);
     assert!(stderr.contains("capture_incomplete"), "{stderr}");
-    if expected_annotation_loss.is_none() {
-        assert!(
-            !stdlib_overload_provider_available(&runtime),
-            "strict capture failed without the expected overload capability: {runtime}"
-        );
-    }
+    assert!(
+        runtime["typing_provider"] != true,
+        "strict capture failed without the expected overload capability: {runtime}"
+    );
 
     let partial = command(directory)
         .args(args)
@@ -127,37 +114,12 @@ fn capture_bytes_with_expected_annotation_loss(
         captured["extensions"]["pyo3_bindgen.capture"]["assessment"]["representation"]["losses"]
             .as_array()
             .unwrap();
-    let has_overloads_loss = losses
-        .iter()
-        .any(|loss| loss["reason"] == "overloads_unavailable");
     assert_eq!(
-        has_overloads_loss,
-        !stdlib_overload_provider_available(&runtime),
-        "overload loss did not match runtime provider availability: {captured}"
+        losses.len(),
+        1,
+        "expected exactly one overload loss: {captured}"
     );
-    if let Some((symbol, position)) = expected_annotation_loss {
-        let matching_annotation_losses = losses
-            .iter()
-            .filter(|loss| {
-                loss["position"]["kind"] == "parameter"
-                    && loss["position"]["value"] == position
-                    && loss["reason"] == "annotation_not_representable"
-                    && loss["symbol"] == symbol
-            })
-            .count();
-        assert_eq!(
-            matching_annotation_losses, 1,
-            "expected exactly one unsupported annotation loss: {captured}"
-        );
-        assert_eq!(
-            losses.len(),
-            1 + usize::from(has_overloads_loss),
-            "{captured}"
-        );
-    } else {
-        assert_eq!(losses.len(), 1, "{captured}");
-        assert_eq!(losses[0]["reason"], "overloads_unavailable", "{captured}");
-    }
+    assert_eq!(losses[0]["reason"], "overloads_unavailable", "{captured}");
     partial
 }
 
@@ -171,7 +133,12 @@ fn capture_help_lists_independent_type_family_acquisition_flags() {
     let directory = TempDir::create("capture_type_families_help");
     let result = command(&directory).arg("--help").assert().success();
     let help = String::from_utf8_lossy(&result.get_output().stdout);
-    for flag in ["--typed-numpy", "--literal-unions", "--overloads"] {
+    assert_eq!(
+        help.contains("--typed-numpy"),
+        cfg!(feature = "numpy"),
+        "unexpected --typed-numpy help visibility: {help}"
+    );
+    for flag in ["--literal-unions", "--overloads"] {
         assert!(help.contains(flag), "missing {flag}: {help}");
     }
 }
@@ -202,6 +169,7 @@ fn omitted_type_family_flags_keep_deterministic_default_capture_bytes() {
 }
 
 #[test]
+#[cfg(feature = "numpy")]
 fn typed_numpy_flag_is_accepted_independently() {
     let directory = TempDir::create("capture_type_families_numpy");
     fs::write(
@@ -210,23 +178,13 @@ fn typed_numpy_flag_is_accepted_independently() {
     )
     .unwrap();
     let args = ["-m", "sample", "--no-traverse-submodules", "--typed-numpy"];
-    let output = if cfg!(feature = "numpy") {
-        capture_bytes(&directory, &args)
-    } else {
-        capture_bytes_with_expected_annotation_loss(&directory, &args, Some(("sample.identity", 0)))
-    };
+    let output = capture_bytes(&directory, &args);
     let captured = envelope(&output);
     let annotation = &captured["schema"]["modules"][0]["functions"][0]["params"][0]["annotation"];
-    if cfg!(feature = "numpy") {
-        assert_eq!(
-            annotation,
-            "numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]"
-        );
-    } else {
-        // Typed NumPy normalization is gated by the engine's `numpy` Cargo feature.
-        // Without it, capture keeps the existing dynamic fallback even when the flag is set.
-        assert_eq!(annotation, "typing.Any");
-    }
+    assert_eq!(
+        annotation,
+        "numpy.ndarray[tuple[int, int], numpy.dtype[numpy.float32]]"
+    );
 }
 
 #[test]
@@ -341,8 +299,8 @@ def choose(value):
             String::from_utf8_lossy(&result.stderr)
         );
     } else {
-        assert!(!result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{stderr}");
         assert!(stderr.contains("capture_incomplete"), "{stderr}");
     }
 

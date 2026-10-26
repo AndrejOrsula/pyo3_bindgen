@@ -29,6 +29,7 @@ mod operation;
 mod overload;
 mod planning;
 mod publication;
+mod raw_json_number;
 mod report;
 mod resource;
 mod runtime_sentinels;
@@ -137,4 +138,5 @@ pub use stub::{
 };
 #[doc(hidden)]
 pub use stub_manifest::{StubManifestError, StubManifestFacts, read_stub_manifest};
-pub use utils::{error::PyBindgenError, result::PyBindgenResult};
+pub use utils::error::PyBindgenError;
+pub use utils::result::PyBindgenResult;

@@ -1,24 +1,21 @@
-use crate::{
-    ServeError,
-    sandbox::{Backend, BackendError, WorkerOutput},
-    worker,
-};
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
+use crate::sandbox::{Backend, BackendError, WorkerOutput};
+use crate::{ServeError, worker};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
-use std::{future::Future, net::IpAddr, path::Path, pin::Pin, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
-};
+use serde_json::Value;
+use serde_json::value::RawValue;
+use std::future::Future;
+use std::net::IpAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const LISTEN_ADDRESS: &str = "127.0.0.1:8787";
@@ -99,10 +96,10 @@ fn router_with_shutdown(backend: Arc<dyn JobRunner>, shutdown: CancellationToken
 
 fn router_with_state(state: AppState) -> Router {
     Router::new()
-        .route("/", get(index))
-        .route("/assets/app.js", get(app_js))
-        .route("/assets/style.css", get(style_css))
-        .route("/generate", post(generate))
+        .route("/", axum::routing::get(index))
+        .route("/assets/app.js", axum::routing::get(app_js))
+        .route("/assets/style.css", axum::routing::get(style_css))
+        .route("/generate", axum::routing::post(generate))
         .with_state(state)
 }
 
@@ -212,7 +209,10 @@ async fn generate(State(state): State<AppState>, request: Request) -> Response {
         _ = state.shutdown.cancelled() => {
             return service_error(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "The isolated generator is shutting down.");
         }
-        result = timeout(BODY_READ_DEADLINE, to_bytes(body, worker::MAX_REQUEST_BYTES)) => result,
+        result = tokio::time::timeout(
+            BODY_READ_DEADLINE,
+            axum::body::to_bytes(body, worker::MAX_REQUEST_BYTES),
+        ) => result,
     };
     let input = match body_result {
         Ok(Ok(bytes)) => bytes.to_vec(),
@@ -236,7 +236,7 @@ async fn generate(State(state): State<AppState>, request: Request) -> Response {
         _ = state.shutdown.cancelled() => {
             return service_error(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "The isolated generator is shutting down.");
         }
-        result = timeout(QUEUE_DEADLINE, state.active.clone().acquire_owned()) => result,
+        result = tokio::time::timeout(QUEUE_DEADLINE, state.active.clone().acquire_owned()) => result,
     } {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
@@ -572,28 +572,32 @@ fn same_origin_or_non_browser(headers: &HeaderMap) -> bool {
 mod tests {
     use super::*;
     use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN};
-    use std::{
-        convert::Infallible,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
     use tower::ServiceExt;
+
+    #[derive(Clone, Copy)]
+    enum FakeRunnerMode {
+        Complete,
+        WaitForCancellation,
+    }
 
     struct FakeRunner {
         starts: AtomicUsize,
         cancellations: AtomicUsize,
         cancelled: Notify,
-        wait_for_cancel: bool,
+        mode: FakeRunnerMode,
         failure: Option<BackendError>,
     }
 
     impl FakeRunner {
-        fn new(wait_for_cancel: bool) -> Self {
+        fn new(mode: FakeRunnerMode) -> Self {
             Self {
                 starts: AtomicUsize::new(0),
                 cancellations: AtomicUsize::new(0),
                 cancelled: Notify::new(),
-                wait_for_cancel,
+                mode,
                 failure: None,
             }
         }
@@ -601,7 +605,7 @@ mod tests {
         fn failing(error: BackendError) -> Self {
             Self {
                 failure: Some(error),
-                ..Self::new(false)
+                ..Self::new(FakeRunnerMode::Complete)
             }
         }
     }
@@ -613,7 +617,7 @@ mod tests {
                 if let Some(error) = self.failure {
                     return Err(error);
                 }
-                if self.wait_for_cancel {
+                if matches!(self.mode, FakeRunnerMode::WaitForCancellation) {
                     cancel.cancelled().await;
                     self.cancellations.fetch_add(1, Ordering::SeqCst);
                     self.cancelled.notify_one();
@@ -663,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_routes_serve_the_embedded_ui_and_success_manifest() {
-        let runner = Arc::new(FakeRunner::new(false));
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::Complete));
         let app = router(runner.clone());
         let page = app
             .clone()
@@ -679,7 +683,7 @@ mod tests {
         assert_eq!(page.status(), StatusCode::OK);
         assert!(
             String::from_utf8(
-                to_bytes(page.into_body(), 16 * 1024)
+                axum::body::to_bytes(page.into_body(), 16 * 1024)
                     .await
                     .unwrap()
                     .to_vec()
@@ -696,7 +700,7 @@ mod tests {
             .await
             .unwrap();
         let response_status = response.status();
-        let response_body = to_bytes(response.into_body(), worker::MAX_RESPONSE_BYTES)
+        let response_body = axum::body::to_bytes(response.into_body(), worker::MAX_RESPONSE_BYTES)
             .await
             .unwrap();
         assert_eq!(
@@ -714,7 +718,7 @@ mod tests {
 
     #[tokio::test]
     async fn body_limit_and_content_type_reject_before_enqueue() {
-        let runner = Arc::new(FakeRunner::new(false));
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::Complete));
         let app = router(runner.clone());
         let too_large = app
             .clone()
@@ -742,7 +746,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_http_future_cancels_the_worker_job() {
-        let runner = Arc::new(FakeRunner::new(true));
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::WaitForCancellation));
         let app = router(runner.clone());
         let task = tokio::spawn(app.oneshot(request(
             "/generate",
@@ -855,7 +859,7 @@ mod tests {
 
     #[tokio::test]
     async fn queue_accepts_sixteen_waiters_and_rejects_the_next_request() {
-        let runner = Arc::new(FakeRunner::new(true));
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::WaitForCancellation));
         let state = AppState::new(runner.clone(), CancellationToken::new());
         let queue_capacity = state.capacity.clone();
         let app = router_with_state(state);
@@ -888,8 +892,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
-        let value: Value =
-            serde_json::from_slice(&to_bytes(overflow.into_body(), 1024).await.unwrap()).unwrap();
+        let value: Value = serde_json::from_slice(
+            &axum::body::to_bytes(overflow.into_body(), 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(value["error"]["code"], "queue_full");
 
         for request in &requests {
@@ -909,7 +917,7 @@ mod tests {
 
     #[tokio::test]
     async fn body_readers_are_admitted_before_buffering_and_cancel_on_shutdown() {
-        let runner = Arc::new(FakeRunner::new(false));
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::Complete));
         let shutdown = CancellationToken::new();
         let state = AppState::new(runner.clone(), shutdown.clone());
         let capacity = state.capacity.clone();

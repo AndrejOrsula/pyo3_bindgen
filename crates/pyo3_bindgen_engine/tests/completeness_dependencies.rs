@@ -1,19 +1,13 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::{
-    exceptions::PyModuleNotFoundError,
-    types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods},
-};
+use pyo3::exceptions::PyModuleNotFoundError;
+use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
-use std::{
-    fs,
-    io::{self, Write},
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::fs;
+use std::io::{self, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -944,10 +938,13 @@ fn private_alias_to_private_module_is_allowed_with_include_private() {
     .generate_with_report()
     .expect("include_private should allow private dependency aliases");
 
-    assert!(generated.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "discovery_dependency_emitted"
-            && diagnostic.path.as_deref() == Some(format!("{public_name}.Imported").as_str())
-    }));
+    assert!(
+        generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_dependency_emitted"
+                && diagnostic.path.as_deref() == Some(format!("{public_name}.Imported").as_str())
+        }),
+        "included private alias must have an emitted dependency outcome"
+    );
     assert!(
         generated
             .report
@@ -1014,10 +1011,13 @@ fn dependency_discovery_survives_and_keeps_hostile_stdlib_mutations() {
         .unwrap()
         .generate_with_report()
         .expect("hostile dependency discovery should still generate");
-    assert!(generated.report.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "discovery_dependency_emitted"
-            && diagnostic.path.as_deref() == Some(format!("{}.Imported", package.name).as_str())
-    }));
+    assert!(
+        generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_dependency_emitted"
+                && diagnostic.path.as_deref() == Some(format!("{}.Imported", package.name).as_str())
+        }),
+        "hostile dependency must still have an emitted outcome"
+    );
 
     pyo3::Python::attach(|py| {
         assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)

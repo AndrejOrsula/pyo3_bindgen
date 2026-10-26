@@ -1,6 +1,8 @@
 //! Shared external-IR infrastructure emitted once per generation: the universal root
 //! trait, the type-marker trait, the runtime type resolver, and the collection wrapper.
 
+use crate::syntax::lint_allowance;
+
 /// Name of the synthetic, language-neutral universal base trait emitted once per
 /// generation on the external-IR path (see [`generate_root_trait`]).
 ///
@@ -103,7 +105,7 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
             }
         }
     });
-    let allowance = crate::syntax::lint_allowance();
+    let allowance = lint_allowance();
     quote::quote! {
         #allowance
         #[doc = "Synthetic universal base trait of every generated Python-object newtype."]
@@ -229,7 +231,7 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
 /// otherwise carry it as dead code.
 pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
     let collection_ident = quote::format_ident!("{}", COLLECTION_WRAPPER_NAME);
-    let allowance = crate::syntax::lint_allowance();
+    let allowance = lint_allowance();
     quote::quote! {
         #allowance
         #[doc = "Lazy, typed view over an opaque Python object."]

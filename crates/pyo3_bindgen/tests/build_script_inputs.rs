@@ -1,9 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::{Duration, SystemTime},
-};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[path = "test_support/bounded_consumer.rs"]
 #[allow(dead_code)]
@@ -52,10 +50,12 @@ publish = false
 [patch.crates-io]
 pyo3_bindgen = {{ path = {:?} }}
 "#,
-            root.join("crates/pyo3_bindgen").to_str().unwrap()
+            root.join("crates/pyo3_bindgen")
+                .to_str()
+                .expect("workspace facade path must be valid UTF-8")
         ),
     )
-    .unwrap();
+    .expect("consumer manifest must be writable");
     assert!(build.contains("build_if_changed"));
     assert!(build.contains("fn main()"));
     // Observe completed invocations without altering the documented generation function.
@@ -75,8 +75,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 "#
     );
-    fs::write(consumer.path().join("build.rs"), instrumented).unwrap();
-    fs::write(consumer.path().join("src/main.rs"), main).unwrap();
+    fs::write(consumer.path().join("build.rs"), instrumented)
+        .expect("instrumented consumer build script must be writable");
+    fs::write(consumer.path().join("src/main.rs"), main)
+        .expect("consumer main source must be writable");
     consumer
 }
 
@@ -87,14 +89,17 @@ fn run(
     let output =
         bounded_consumer::cargo_run_with_env(consumer, environment).unwrap_or_else(|error| {
             panic!(
-                "documented consumer failed: {error}\n{}\n{}",
+                "documented consumer at {} failed: {error}\n{}\n{}",
+                consumer.path().display(),
                 error.stdout(),
                 error.stderr()
             )
         });
     assert!(
         output.status.success(),
-        "documented consumer failed\n{}\n{}",
+        "documented consumer at {} failed with status {}\n{}\n{}",
+        consumer.path().display(),
+        output.status,
         output.stdout,
         output.stderr
     );
@@ -103,13 +108,18 @@ fn run(
 
 fn output_directory(consumer: &bounded_consumer::ConsumerWorkspace) -> PathBuf {
     // Cargo's build directory layout is private and differs across supported toolchains.
-    let output =
-        PathBuf::from(fs::read_to_string(consumer.path().join("observed-out-dir")).unwrap());
+    let output = PathBuf::from(
+        fs::read_to_string(consumer.path().join("observed-out-dir"))
+            .expect("instrumented build script must record OUT_DIR"),
+    );
     assert!(
         output.is_absolute(),
         "Cargo must provide an absolute OUT_DIR"
     );
-    assert!(output.join("runs").is_file());
+    assert!(
+        output.join("runs").is_file(),
+        "instrumented build script must record at least one completed run"
+    );
     output
 }
 

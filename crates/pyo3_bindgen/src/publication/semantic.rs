@@ -1,13 +1,14 @@
 //! Coordinated Rust/semantic/optional-analysis delivery over the ordinary facade session.
 
-use super::AnalysisDeliveryState;
 use super::{
-    ArtifactStatus, ArtifactUpdate, ExitClass, GenerationReport, IrArtifactOpenError, IrTarget,
-    OperationCode, OperationFailure, Outcome, Request, SemanticDeliveryState,
-    SemanticOperationFailure, Session, engine, frozen_state, receipt,
+    AnalysisDeliveryState, ArtifactStatus, ArtifactUpdate, ExitClass, GenerationReport,
+    IrArtifactOpenError, IrTarget, OperationCode, OperationFailure, Outcome, Request,
+    SemanticDeliveryState, SemanticOperationFailure, Session, engine,
 };
 use crate::selection::SelectionOutput;
-use std::{fs::File, io::Write, path::PathBuf};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
 
 /// A command request extended with a required semantic-file destination.
 #[derive(Debug)]
@@ -81,7 +82,7 @@ impl SemanticRequest {
             Err(failure) => return Err(self.reject(failure.into())),
         };
         let analysis = frozen_analysis(&plan);
-        let state = frozen_state(&plan, self.base.check);
+        let state = super::frozen_state(&plan, self.base.check);
         match plan.acquire() {
             Ok(inner) => Ok(SemanticSession::new(
                 Session::new(inner, state, self.base.check, self.base.write_if_changed),
@@ -147,7 +148,7 @@ impl SemanticRequest {
             );
         };
         let analysis = frozen_analysis(&plan);
-        let mut state = frozen_state(&plan, self.base.check);
+        let mut state = super::frozen_state(&plan, self.base.check);
         state.set_operation_id(report.operation_id.as_deref());
         match plan.acquire() {
             Ok(inner) => SemanticSession::new(
@@ -202,12 +203,18 @@ pub struct SemanticCheck {
 }
 
 impl SemanticCheck {
+    /// Status of the generated Rust artifact.
+    #[must_use]
     pub const fn output(&self) -> ArtifactStatus {
         self.output
     }
+    /// Status of the semantic manifest.
+    #[must_use]
     pub const fn semantic(&self) -> ArtifactStatus {
         self.semantic
     }
+    /// Status of the optional analysis sidecar, when it was requested.
+    #[must_use]
     pub const fn analysis(&self) -> Option<ArtifactStatus> {
         self.analysis
     }
@@ -239,12 +246,15 @@ impl SemanticSession {
         }
     }
 
+    /// Copy captured input diagnostics without exposing its filesystem identity.
     pub fn ir_target(&self) -> Option<IrTarget> {
         self.base.ir_target()
     }
+    /// Copy the frozen Rust output path, or return `None` for standard output.
     pub fn output_path(&self) -> Option<PathBuf> {
         self.base.output_path()
     }
+    /// Copy the frozen semantic manifest path.
     pub fn semantic_path(&self) -> Option<PathBuf> {
         self.base
             .inner
@@ -268,13 +278,16 @@ impl SemanticSession {
     pub fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.base.open_ir()
     }
+    /// Adopt generation correlation for engine events and the eventual outcome.
     pub fn observe_report(&mut self, report: &GenerationReport) {
         self.base.observe_report(report);
     }
+    /// Whether Rust output bytes were positively delivered, even if not durable.
     pub fn output_published(&self) -> bool {
         self.base.output_published()
     }
 
+    /// Copy the frozen analysis sidecar path.
     pub fn analysis_path(&self) -> Option<PathBuf> {
         self.base
             .inner
@@ -434,7 +447,7 @@ impl SemanticSession {
         if current {
             self.semantic = semantic_state;
             self.analysis = analysis_state;
-            self.base.state.output = engine::DeliveryState::Verified(receipt(
+            self.base.state.output = engine::DeliveryState::Verified(super::receipt(
                 artifact,
                 engine::DeliveryKind::OutputFile,
                 self.base.output_path(),
@@ -447,6 +460,10 @@ impl SemanticSession {
         })
     }
 
+    /// Publish a report when this request has a configured report target.
+    ///
+    /// Replaces the retained report attempt and returns its failure, if publication failed.
+    /// Returns `None` when the attempt succeeds or no report target was configured.
     pub fn publish_report(
         &mut self,
         report: &GenerationReport,
@@ -454,6 +471,10 @@ impl SemanticSession {
         self.base.publish_report(report).map(Into::into)
     }
 
+    /// Attempt report recovery under the independently safe report-target policy.
+    ///
+    /// Replaces the retained report attempt and returns its failure, if recovery failed.
+    /// Returns `None` when the attempt succeeds or no report target was configured.
     pub fn publish_report_recovery(
         &mut self,
         report: &GenerationReport,
@@ -524,12 +545,15 @@ pub struct SemanticRunFailure {
 }
 
 impl SemanticRunFailure {
+    /// Return the primary failure.
     pub const fn primary(&self) -> &SemanticOperationFailure {
         &self.primary
     }
+    /// Return the additional failures in their recorded order.
     pub fn related(&self) -> &[SemanticOperationFailure] {
         &self.related
     }
+    /// Format the primary message followed by each related failure message.
     pub fn message(&self) -> String {
         let mut message = self.primary.message().to_owned();
         for related in &self.related {
@@ -541,6 +565,7 @@ impl SemanticRunFailure {
 }
 
 /// Semantic-aware command outcome with an explicit compatibility conversion.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticOutcome {
     inner: Box<OutcomeData>,
@@ -611,10 +636,14 @@ impl SemanticOutcome {
         }
     }
 
+    /// Final delivery evidence for the analysis sidecar.
+    #[must_use]
     pub fn analysis_delivery(&self) -> &AnalysisDeliveryState {
         &self.inner.analysis
     }
 
+    /// Stable command exit classification, including partial sidecar publication.
+    #[must_use]
     pub fn exit_class(&self) -> ExitClass {
         if self.inner.failure.is_some()
             && matches!(
@@ -628,15 +657,23 @@ impl SemanticOutcome {
             self.inner.legacy.exit_class()
         }
     }
+    /// Ordered primary and related failures, if any.
+    #[must_use]
     pub fn failure(&self) -> Option<&SemanticRunFailure> {
         self.inner.failure.as_ref()
     }
+    /// Generation correlation, or `unavailable` before generation establishes it.
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         self.inner.legacy.operation_id()
     }
+    /// Rust output update when known; consult failure state for synchronization errors.
+    #[must_use]
     pub fn output_update(&self) -> Option<ArtifactUpdate> {
         self.inner.legacy.output_update()
     }
+    /// Final delivery evidence for the semantic manifest.
+    #[must_use]
     pub fn semantic_delivery(&self) -> &SemanticDeliveryState {
         &self.inner.semantic
     }
@@ -697,7 +734,11 @@ mod tests {
         let legacy = outcome.into_legacy_outcome();
         assert_eq!(legacy.exit_class(), ExitClass::PartialPublication);
         assert_eq!(
-            legacy.failure().unwrap().primary.code,
+            legacy
+                .failure()
+                .expect("test outcome should retain its failure")
+                .primary
+                .code,
             OperationCode::OutputPublicationUncertain
         );
         assert!(matches!(

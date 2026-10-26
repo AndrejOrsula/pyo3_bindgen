@@ -2,13 +2,10 @@
 //! the module value-name plan, and type-namespace validation.
 
 use super::{EmittedImport, LocalType, LocalTypes, Module, class_rust_ident, enum_rust_ident};
-use crate::{
-    Config, Result,
-    syntax::{
-        Ident, Path,
-        naming::{NameAllocator, SymbolKind, SymbolTable, rust_ident},
-    },
-};
+use crate::planning::PathQualification;
+use crate::syntax::naming::{NameAllocator, SymbolKind, SymbolTable, rust_ident};
+use crate::syntax::{Ident, Path};
+use crate::{Config, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 impl Module {
@@ -66,7 +63,7 @@ impl Module {
                     .iter()
                     .any(|class| class.name == emitted_import.resolved_python_origin)
             });
-            for binding in all_types.iter().filter(|binding| {
+            let imported_type_bindings = all_types.iter().filter(|binding| {
                 binding.python_path.starts_with(&emitted_import.resolved_python_origin)
                     // `all_types` also contains global qualified aliases. Expand only
                     // canonical definitions here, or a module alias rooted under its
@@ -74,7 +71,8 @@ impl Module {
                     && top_level_modules
                         .iter()
                         .any(|module| module.emitted_rust_path(&binding.python_path, cfg).is_some())
-            }) {
+            });
+            for binding in imported_type_bindings {
                 let python_path = &binding.python_path;
                 let emitted_rust_path = &binding.rust_path;
                 let suffix_len = python_path.len() - emitted_import.resolved_python_origin.len();
@@ -109,7 +107,8 @@ impl Module {
                 } else {
                     imported_rust_root.concat(&emitted_suffix)
                 };
-                let relative_path = rust_module_path.relative_to(&imported_rust_path, false);
+                let relative_path =
+                    rust_module_path.relative_to(&imported_rust_path, PathQualification::Minimal);
                 // Both aliases re-export the same origin type, so they share its kind.
                 let origin_is_enum = enum_types.contains(python_path)
                     || (enum_alias_identity && enum_types.contains(binding.definition.as_ref()));
@@ -137,7 +136,8 @@ impl Module {
         // emission is disabled. This is needed before selection and container hashability are
         // decided: the alias resolves to its canonical definition, while its Python lookup
         // address remains the target spelling from the source module.
-        for import in self.imports.iter().filter(|_| enum_alias_identity) {
+        let enum_alias_imports = self.imports.iter().filter(|_| enum_alias_identity);
+        for import in enum_alias_imports {
             if emitted_imports
                 .iter()
                 .any(|emitted| emitted.import.target == import.target)
@@ -145,7 +145,7 @@ impl Module {
                 continue;
             }
             let export = std::rc::Rc::new(import.target.clone());
-            for binding in all_types.iter().filter(|binding| {
+            let aliased_enum_bindings = all_types.iter().filter(|binding| {
                 enum_types.contains(binding.definition.as_ref())
                     && binding.python_path.starts_with(&import.origin)
                     && top_level_modules.iter().any(|module| {
@@ -153,11 +153,13 @@ impl Module {
                             .emitted_rust_path(&binding.python_path, cfg)
                             .is_some()
                     })
-            }) {
+            });
+            for binding in aliased_enum_bindings {
                 let suffix = Path::from(&binding.python_path[import.origin.len()..]);
                 let short_python_path = Path::from(import.target.name().clone()).concat(&suffix);
                 let qualified_python_path = import.target.concat(&suffix);
-                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let relative_path =
+                    rust_module_path.relative_to(&binding.rust_path, PathQualification::Minimal);
                 let is_enum = enum_types.contains(binding.definition.as_ref());
                 let (lookup, local_type) = resolve_local_type(
                     short_python_path,
@@ -184,7 +186,8 @@ impl Module {
         let global_by_python_path = all_types
             .iter()
             .map(|binding| {
-                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let relative_path =
+                    rust_module_path.relative_to(&binding.rust_path, PathQualification::Minimal);
                 let is_enum = enum_types.contains(&binding.python_path);
                 resolve_local_type(
                     binding.python_path.clone(),
@@ -204,7 +207,8 @@ impl Module {
             .filter(|binding| binding.python_path.parent().as_ref() == Some(&self.name))
             .map(|binding| {
                 let short_python_path = Path::from(binding.python_path.name().clone());
-                let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+                let relative_path =
+                    rust_module_path.relative_to(&binding.rust_path, PathQualification::Minimal);
                 let is_enum = enum_types.contains(&binding.python_path);
                 resolve_local_type(
                     short_python_path,
@@ -253,7 +257,8 @@ impl Module {
             .map(|binding| binding.python_path.name().as_py())
             .collect::<HashSet<_>>();
         for (binding, suffix) in nested_types {
-            let relative_path = rust_module_path.relative_to(&binding.rust_path, false);
+            let relative_path =
+                rust_module_path.relative_to(&binding.rust_path, PathQualification::Minimal);
             let is_enum = enum_types.contains(&binding.python_path);
             local_entries.push(resolve_local_type(
                 Path::from_live_module(&suffix)?,
@@ -281,7 +286,8 @@ impl Module {
         let collection_wrapper = emit_collection_wrapper
             .then(|| {
                 let wrapper_name = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
-                let relative_path = rust_module_path.relative_to(&wrapper_name, false);
+                let relative_path =
+                    rust_module_path.relative_to(&wrapper_name, PathQualification::Minimal);
                 resolve_local_type(wrapper_name, relative_path, false, None)
                     .map(|(_, local_type)| std::rc::Rc::new(local_type))
             })
@@ -307,6 +313,7 @@ impl Module {
         })
     }
 
+    #[must_use]
     pub(super) fn module_value_name_plan(&self, cfg: &Config) -> NameAllocator {
         let mut names = if cfg.generate_functions {
             NameAllocator::from_python_names(
@@ -413,6 +420,7 @@ impl Module {
     /// module-level provenance consts can be qualified out of that shadow. This covers a
     /// module's *own* generated items only; generated re-export aliases (`use ... as str;`)
     /// also land at module scope and are checked separately at the provenance call site.
+    #[must_use]
     pub(super) fn declares_item_named(&self, name: &str) -> bool {
         self.classes
             .iter()

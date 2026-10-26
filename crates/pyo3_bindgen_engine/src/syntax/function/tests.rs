@@ -1,10 +1,8 @@
 use super::annotations::rewrite_numpy_annotation_tokens;
 use super::*;
-use crate::{
-    Config,
-    annotation::{AnnotationFacts, AnnotationForm, AnnotationObservation, ParseFacts},
-    syntax::{FunctionImplementation, ImportMode},
-};
+use crate::Config;
+use crate::annotation::{AnnotationFacts, AnnotationForm, AnnotationObservation, ParseFacts};
+use crate::syntax::{FunctionImplementation, ImportMode, ImportModeView};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyType};
 
@@ -232,6 +230,7 @@ fn skipped_function_decisions_are_discarded() {
         docstring: None,
     };
     let mode = ImportMode::Static(std::iter::once(Path::from_py("decision_skipped")).collect());
+    let mode_view = ImportModeView::from(&mode);
     for name in [
         "decision_skipped.Example.unknown",
         "decision_skipped.Example.☃",
@@ -243,7 +242,7 @@ fn skipped_function_decisions_are_discarded() {
                 &mut super::super::naming::NameAllocator::default(),
                 &super::super::LocalTypes::default(),
                 &mut Vec::new(),
-                &mode,
+                &mode_view,
                 FunctionGenerationPolicy {
                     call_builders: false,
                     explicit_none: false,
@@ -317,7 +316,11 @@ fn partialmethod_source_supports_legacy_and_dunder_metadata() {
                 .unwrap_or_else(|| panic!("{helper_name} source was not found"));
             assert!(source.is(&target), "{helper_name} chose the wrong source");
 
-            let chain = Function::signature_annotation_chain(&inspect, &helper, false);
+            let chain = Function::signature_annotation_chain(
+                &inspect,
+                &helper,
+                CallableObjectProjection::Disabled,
+            );
             assert!(
                 chain
                     .as_deref()
@@ -447,36 +450,46 @@ fn callable_projection_fixture_waits_for_runtime_restoration() {
     let (started_tx, started_rx) = mpsc::channel();
     let (finished_tx, finished_rx) = mpsc::channel();
     let (worker, observation) = Python::attach(|py| {
-        let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-        let inspect = py.import(pyo3::intern!(py, "inspect")).unwrap();
-        let original = inspect.getattr("iscoroutine").unwrap();
-        inspect.delattr("iscoroutine").unwrap();
+        let permit = crate::io_utils::acquire_python_runtime(py)
+            .expect("Python runtime permit should be available");
+        let inspect = py
+            .import(pyo3::intern!(py, "inspect"))
+            .expect("inspect module should import");
+        let original = inspect
+            .getattr("iscoroutine")
+            .expect("inspect.iscoroutine should exist before the fixture");
+        inspect
+            .delattr("iscoroutine")
+            .expect("remove inspect.iscoroutine while the worker waits");
         let worker = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let result = std::panic::catch_unwind(
-                callable_projection_binds_descriptors_like_runtime_special_lookup,
-            );
-            let _ = finished_tx.send(result.is_ok());
-            result
+            started_tx
+                .send(())
+                .expect("fixture start receiver should remain available");
+            callable_projection_binds_descriptors_like_runtime_special_lookup();
+            // The timeout path may already have dropped the completion receiver.
+            let _ = finished_tx.send(());
         });
         let observation = py.detach(move || {
             let started = started_rx.recv_timeout(Duration::from_secs(5));
             let finished = finished_rx.recv_timeout(Duration::from_millis(250));
             (started, finished)
         });
-        // Restore and release before inspecting the worker's result, including
-        // the intentionally failing pre-fix path. No poisoned stdlib escapes.
-        inspect.setattr("iscoroutine", original).unwrap();
+        // Restore the Python attribute and release the runtime permit before
+        // joining, so a worker panic cannot leave shared state modified.
+        inspect
+            .setattr("iscoroutine", original)
+            .expect("restore inspect.iscoroutine before releasing the runtime permit");
         drop(permit);
         (worker, observation)
     });
-    let result = worker.join().unwrap();
+    worker
+        .join()
+        .expect("callable projection fixture worker must succeed after restoration");
     assert!(observation.0.is_ok(), "fixture worker must start");
     assert!(
         matches!(observation.1, Err(mpsc::RecvTimeoutError::Timeout)),
         "fixture must wait for the runtime permit before reading inspect"
     );
-    assert!(result.is_ok(), "fixture must succeed after restoration");
 }
 
 #[test]
@@ -632,7 +645,12 @@ fn transparent_wrappers_project_async_callable_objects_and_cap_fresh_chains() {
         );
 
         let exact_partial = globals.get_item("exact_partial").unwrap().unwrap();
-        let chain = Function::signature_annotation_chain(&inspect, &exact_partial, false).unwrap();
+        let chain = Function::signature_annotation_chain(
+            &inspect,
+            &exact_partial,
+            CallableObjectProjection::Disabled,
+        )
+        .unwrap();
         assert!(
             Function::signature_annotation_globals(&chain).is_some(),
             "partial callable-object annotations must reach the type-owned call globals",
@@ -640,7 +658,12 @@ fn transparent_wrappers_project_async_callable_objects_and_cap_fresh_chains() {
 
         let endless = globals.get_item("endless").unwrap().unwrap();
         assert!(
-            Function::signature_annotation_chain(&inspect, &endless, false).is_none(),
+            Function::signature_annotation_chain(
+                &inspect,
+                &endless,
+                CallableObjectProjection::Disabled,
+            )
+            .is_none(),
             "fresh dynamic wrapper chains must stop at the shared traversal cap",
         );
         let mut diagnostics = Vec::new();
@@ -681,7 +704,7 @@ fn nfc_parameter_binding_collision_is_renamed() {
     let first_rs = parameters[0].name.as_rs().to_owned();
     let second_rs = parameters[1].name.as_rs().to_owned();
 
-    Function::finalize_parameters(
+    let _ = Function::finalize_parameters(
         &mut parameters,
         &mut typ,
         &Path::from_py("pkg.run"),
@@ -690,11 +713,27 @@ fn nfc_parameter_binding_collision_is_renamed() {
 
     // The FIRST occurrence always keeps its binding; only later members of a
     // collision are renamed. This pins the rename to signature order.
-    assert_eq!(parameters[0].name.as_rs(), first_rs);
-    assert_eq!(parameters[1].name.as_rs(), format!("{second_rs}_"));
+    assert_eq!(
+        parameters[0].name.as_rs(),
+        first_rs,
+        "the first NFC-colliding parameter must keep its Rust binding",
+    );
+    assert_eq!(
+        parameters[1].name.as_rs(),
+        format!("{second_rs}_"),
+        "only the later NFC-colliding parameter gets a renamed Rust binding",
+    );
     // Only the Rust-side spelling changed: both keyword names are intact.
-    assert_eq!(parameters[0].name.as_py(), "\u{e9}");
-    assert_eq!(parameters[1].name.as_py(), "e\u{301}");
+    assert_eq!(
+        parameters[0].name.as_py(),
+        "\u{e9}",
+        "the first parameter must keep its Python keyword spelling",
+    );
+    assert_eq!(
+        parameters[1].name.as_py(),
+        "e\u{301}",
+        "renaming the Rust binding must preserve the second Python keyword spelling",
+    );
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(
         diagnostics[0].code.as_str(),
@@ -720,7 +759,7 @@ fn ascii_parameters_are_untouched_by_binding_collision_pass() {
     };
     let mut diagnostics = Vec::new();
 
-    Function::finalize_parameters(
+    let _ = Function::finalize_parameters(
         &mut parameters,
         &mut typ,
         &Path::from_py("pkg.Cls.run"),

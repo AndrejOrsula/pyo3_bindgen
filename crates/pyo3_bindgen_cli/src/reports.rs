@@ -190,10 +190,10 @@ pub(crate) fn check_output(
     );
     match publication.check_output(artifact, !*failed) {
         Ok(ArtifactStatus::Current) => {
-            tracing::info!(path = %output_display, "generated output is current");
+            tracing::info!("generated output is current");
         }
         Ok(ArtifactStatus::Drifted) => {
-            tracing::warn!(path = %output_display, "generated output drift detected");
+            tracing::warn!("generated output drift detected");
             report.push_error(
                 "output_drift",
                 Some(output_display.clone()),
@@ -204,7 +204,6 @@ pub(crate) fn check_output(
         Err(err) => {
             let err = err.message;
             tracing::error!(
-                path = %output_display,
                 error = %err,
                 "generated output check failed"
             );
@@ -232,10 +231,8 @@ pub(crate) fn write_report_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -246,7 +243,7 @@ mod tests {
             TEST_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
         let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(&directory).expect("create report recovery test directory");
         directory
     }
 
@@ -254,14 +251,15 @@ mod tests {
     fn recovery_without_report_path_is_a_noop() {
         let directory = test_directory("no_report");
         let ir = directory.join("schema.json");
-        std::fs::write(&ir, "schema").unwrap();
+        std::fs::write(&ir, "schema").expect("write report recovery IR fixture");
         let publication =
             PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&ir), None, None)
-                .unwrap()
+                .expect("snapshot report recovery publication targets")
                 .acquire()
-                .unwrap();
+                .expect("acquire report recovery publication targets");
 
-        write_report_recovery(&publication, &GenerationReport::empty()).unwrap();
+        write_report_recovery(&publication, &GenerationReport::empty())
+            .expect("report recovery without a path succeeds");
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -270,21 +268,21 @@ mod tests {
         let directory = test_directory("shape");
         let ir = directory.join("schema.json");
         let report_path = directory.join("report.json");
-        std::fs::write(&ir, "schema").unwrap();
+        std::fs::write(&ir, "schema").expect("write report recovery IR fixture");
         let publication = PublicationPlan::snapshot(
             PublicationPolicy::cli(),
             Some(&ir),
             None,
             Some(&report_path),
         )
-        .unwrap()
+        .expect("snapshot report recovery publication targets")
         .acquire()
-        .unwrap();
+        .expect("acquire report recovery publication targets");
 
         let resolved_report_path = publication
             .targets()
             .report()
-            .unwrap()
+            .expect("report target exists in recovery publication plan")
             .path()
             .display()
             .to_string();
@@ -299,8 +297,10 @@ mod tests {
                 )
             );
         }
+        let report_text = std::fs::read_to_string(&report_path)
+            .expect("recovery report is written to the requested path");
         let report: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+            serde_json::from_str(&report_text).expect("recovery report is valid JSON");
         assert_eq!(report["outputs"], serde_json::json!([]));
         assert_eq!(report["diagnostics"][0]["code"], "ir_read_failed");
         let _ = std::fs::remove_dir_all(directory);

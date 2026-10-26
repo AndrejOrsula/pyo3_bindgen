@@ -1,5 +1,8 @@
 mod build_support;
 
+use std::path::PathBuf;
+use std::process::Command;
+
 fn main() {
     // Expose #[cfg] flags of pyo3
     pyo3_build_config::use_pyo3_cfgs();
@@ -14,7 +17,7 @@ fn main() {
     // that originally compiled it, and invalidate cached output when that root changes.
     println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .expect("Cargo must provide CARGO_MANIFEST_DIR to build scripts");
     let version = build_support::resolve_pyo3_version(&manifest_dir.join("Cargo.toml"), |path| {
         let manifest = std::fs::read_to_string(path).ok()?;
@@ -35,12 +38,7 @@ fn write_build_environment() {
     let abi = python.target_abi();
     println!("cargo:rerun-if-env-changed=RUSTC");
     let rustc_version = std::env::var_os("RUSTC")
-        .and_then(|rustc| {
-            std::process::Command::new(rustc)
-                .arg("--version")
-                .output()
-                .ok()
-        })
+        .and_then(|rustc| Command::new(rustc).arg("--version").output().ok())
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|version| version.trim().to_owned())
@@ -81,7 +79,7 @@ fn write_build_environment() {
         library_directory = python.lib_dir(),
         pointer_width = python.pointer_width(),
     );
-    let out = std::path::PathBuf::from(
+    let out = PathBuf::from(
         std::env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR to build scripts"),
     );
     std::fs::write(out.join("build_environment.rs"), snapshot)

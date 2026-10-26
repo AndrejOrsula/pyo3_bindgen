@@ -9,11 +9,10 @@ use super::{
     Reason, RustLocation, RustScope, SymbolKind, TypeComponent, TypeOrigin, TypePosition,
     UninspectedReason,
 };
-use crate::{
-    Config, PyBindgenError, RustArtifact, TextArtifact,
-    resource::{BudgetTracker, ResourcePhase},
-};
-use serde::{Serialize, Serializer, ser::SerializeSeq};
+use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::{Config, PyBindgenError, RustArtifact, TextArtifact};
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 

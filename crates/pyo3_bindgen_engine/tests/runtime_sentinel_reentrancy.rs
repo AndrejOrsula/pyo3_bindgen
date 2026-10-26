@@ -1,19 +1,16 @@
-use pyo3::{
-    exceptions::PyRuntimeError,
-    prelude::*,
-    types::{PyAnyMethods, PyCFunction, PyDict, PyDictMethods, PyList, PyListMethods, PyModule},
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::{
+    PyAnyMethods, PyCFunction, PyDict, PyDictMethods, PyList, PyListMethods, PyModule,
 };
 use pyo3_bindgen_engine::Codegen;
-use std::{
-    env, fs,
-    fs::File,
-    io::{self, Write},
-    path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -228,13 +225,13 @@ enum ChildOutcome {
     DeadlockTimeout,
 }
 
-type ChildRunResult = (
-    Result<(), String>,
-    Result<(), String>,
-    Result<(), String>,
-    bool,
-    String,
-);
+struct ChildRunResult {
+    first_initialization: Result<(), String>,
+    retry: Result<(), String>,
+    post_retry_generation: Result<(), String>,
+    hook_triggered: bool,
+    nested_result: String,
+}
 
 #[test]
 fn runtime_sentinel_reentrancy() {
@@ -385,27 +382,37 @@ fn run_child_case() {
             .and_then(Codegen::generate)
             .map(|_| ())
             .map_err(|error| error.to_string());
-        Ok((
+        Ok(ChildRunResult {
             first_initialization,
             retry,
             post_retry_generation,
             hook_triggered,
             nested_result,
-        ))
+        })
     });
 
     match result {
-        Ok((Err(first_error), Ok(()), Ok(()), true, nested_result))
-            if nested_result
-                .contains("reentrant runtime sentinel initialization is unsupported")
-                && first_error
-                    .contains("reentrant runtime sentinel initialization is unsupported") =>
+        Ok(ChildRunResult {
+            first_initialization: Err(first_error),
+            retry: Ok(()),
+            post_retry_generation: Ok(()),
+            hook_triggered: true,
+            nested_result,
+        }) if nested_result
+            .contains("reentrant runtime sentinel initialization is unsupported")
+            && first_error.contains("reentrant runtime sentinel initialization is unsupported") =>
         {
             println!(
                 "SENTINEL_CHILD_RESULT=success; hook_triggered=true; nested_rejected=true; retry_succeeded=true; nested_result={nested_result}"
             );
         }
-        Ok((first, retry, post_retry, hook_triggered, nested_result)) => {
+        Ok(ChildRunResult {
+            first_initialization: first,
+            retry,
+            post_retry_generation: post_retry,
+            hook_triggered,
+            nested_result,
+        }) => {
             eprintln!(
                 "SENTINEL_CHILD_RESULT=error; hook_triggered={hook_triggered}; nested_result={nested_result}; first={first:?}; retry={retry:?}; post_retry={post_retry:?}"
             );

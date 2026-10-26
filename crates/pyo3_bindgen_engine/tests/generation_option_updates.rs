@@ -3,9 +3,15 @@ use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 
 type GenerationOptionUpdate = (&'static str, fn(GenerationOptions) -> GenerationOptions);
 
+#[derive(Clone, Copy)]
+enum FinalOptionMode {
+    ResetToDefault,
+    PreserveLateRequest,
+}
+
 fn generate_with_late_option(
     enable: fn(GenerationOptions) -> GenerationOptions,
-    reset_to_default: bool,
+    final_mode: FinalOptionMode,
 ) -> pyo3_bindgen_engine::PyBindgenResult<pyo3_bindgen_engine::GeneratedArtifact> {
     let codegen = Codegen::new(Config {
         generate_dependencies: false,
@@ -13,10 +19,11 @@ fn generate_with_late_option(
     })
     .module_from_str("value = 1", "late_option_update")?
     .with_generation_options(enable(GenerationOptions::new()));
-    let codegen = if reset_to_default {
-        codegen.with_generation_options(GenerationOptions::new())
-    } else {
-        codegen
+    let codegen = match final_mode {
+        FinalOptionMode::ResetToDefault => {
+            codegen.with_generation_options(GenerationOptions::new())
+        }
+        FinalOptionMode::PreserveLateRequest => codegen,
     };
     codegen.generate_artifact_with_report()
 }
@@ -48,7 +55,7 @@ fn disabled_final_enum_options_clear_transient_late_requests() {
     let baseline = generate_default();
 
     for (name, enable) in options {
-        let generated = generate_with_late_option(enable, true)
+        let generated = generate_with_late_option(enable, FinalOptionMode::ResetToDefault)
             .unwrap_or_else(|error| panic!("final disabled {name} option must succeed: {error}"));
         assert_eq!(
             generated.artifact.bytes(),
@@ -77,7 +84,8 @@ fn final_late_enum_requests_still_fail() {
     ];
 
     for (name, enable) in options {
-        let Err(error) = generate_with_late_option(enable, false) else {
+        let Err(error) = generate_with_late_option(enable, FinalOptionMode::PreserveLateRequest)
+        else {
             panic!("final late {name} request must fail after acquisition");
         };
         let detail = match name {
@@ -87,7 +95,7 @@ fn final_late_enum_requests_still_fail() {
             "flag_enum_values" | "open_enum_values" => {
                 "live enum value observations must be enabled before source registration"
             }
-            _ => unreachable!(),
+            _ => unreachable!("option names come from the three-entry table above"),
         };
         assert!(
             error.to_string().contains(detail),

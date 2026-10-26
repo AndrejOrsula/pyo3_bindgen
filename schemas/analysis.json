@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/analysis.json",
   "title": "pyo3_bindgen analysis",
   "type": "object",
   "additionalProperties": false,

@@ -6,7 +6,8 @@ use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 fn aggregate_enum_member_cap_precedes_live_member_reads() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+            .expect("module test should acquire the Python runtime permit");
         let globals = PyDict::new(py);
         py.run(
             pyo3::ffi::c_str!(
@@ -25,13 +26,13 @@ member_reads.clear()
             Some(&globals),
             None,
         )
-        .unwrap();
+        .expect("enum fixture should execute");
         let class = globals
             .get_item("Counted")
-            .unwrap()
-            .unwrap()
+            .expect("enum fixture should expose Counted")
+            .expect("Counted should be present in fixture globals")
             .cast_into::<pyo3::types::PyType>()
-            .unwrap();
+            .expect("Counted should be a Python class");
         let mut remaining_members = 1;
         let error = PyEnum::parse_with_values(
             &Config::default(),
@@ -46,10 +47,10 @@ member_reads.clear()
         );
         let member_reads = globals
             .get_item("member_reads")
-            .unwrap()
-            .unwrap()
+            .expect("enum fixture should expose member_reads")
+            .expect("member_reads should be present in fixture globals")
             .extract::<Vec<String>>()
-            .unwrap();
+            .expect("member_reads should be a list of names");
         assert!(
             member_reads.is_empty(),
             "member reads occurred: {member_reads:?}"
@@ -96,7 +97,9 @@ fn private_ir_lowering_rejects_module_method_invariant() {
 fn imported_fingerprint_fixture() -> Module {
     fn mark_imported(module: &mut Module) {
         module.ir_input_hash = None;
-        module.submodules.iter_mut().for_each(mark_imported);
+        for submodule in &mut module.submodules {
+            mark_imported(submodule);
+        }
     }
     let ir = serde_json::from_value(serde_json::json!({
         "name": "fingerprint_fixture",
@@ -170,8 +173,9 @@ fn imported_fingerprint_fixture() -> Module {
             "type_vars": ["fingerprint_fixture.child.Item"]
         }]
     }))
-    .unwrap();
-    let mut module = Module::from_ir(&Config::default(), &ir).unwrap();
+    .expect("imported-module fingerprint IR fixture should deserialize");
+    let mut module = Module::from_ir(&Config::default(), &ir)
+        .expect("imported-module fingerprint fixture should lower");
 
     mark_imported(&mut module);
     module
@@ -182,7 +186,9 @@ fn imported_module_fingerprint_has_golden_value() {
     let module = imported_fingerprint_fixture();
 
     assert_eq!(
-        module.input_hash().unwrap(),
+        module
+            .input_hash()
+            .expect("module input hash should compute"),
         "fnv1a64:fbbe4d94b534df57",
         "changing the imported-module fingerprint alters input hashes",
     );
@@ -191,7 +197,9 @@ fn imported_module_fingerprint_has_golden_value() {
 #[test]
 fn imported_module_fingerprint_ignores_non_shape_fields() {
     let module = imported_fingerprint_fixture();
-    let expected = module.imported_module_fingerprint().unwrap();
+    let expected = module
+        .imported_module_fingerprint()
+        .expect("imported-module fingerprint should serialize");
 
     let mut changed = module;
     changed.source_code = Some("print('not part of imported shape')".to_owned());
@@ -203,48 +211,82 @@ fn imported_module_fingerprint_ignores_non_shape_fields() {
         message: "not part of imported shape".to_owned(),
     });
 
-    assert_eq!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_eq!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed imported-module fingerprint should serialize"),
+        expected
+    );
 }
 
 #[test]
 fn imported_module_fingerprint_tracks_shape_fields() {
     let module = imported_fingerprint_fixture();
-    let expected = module.imported_module_fingerprint().unwrap();
+    let expected = module
+        .imported_module_fingerprint()
+        .expect("imported-module fingerprint should serialize");
 
     let mut changed = module.clone();
     changed.docstring = Some("changed fixture".to_owned());
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed docstring fingerprint should serialize"),
+        expected
+    );
 
     let mut changed = module.clone();
     let mut import = changed.imports[0].clone();
     import.target = Path::from_py("fingerprint_fixture.OtherItem");
     changed.imports.push(import);
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed import fingerprint should serialize"),
+        expected
+    );
 
     let mut changed = module.clone();
     let mut submodule = changed.submodules[0].clone();
     submodule.name = Path::from_py("fingerprint_fixture.other_child");
     changed.submodules.push(submodule);
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed submodule fingerprint should serialize"),
+        expected
+    );
 
     let mut changed = module.clone();
     let mut py_enum = changed.enums[0].clone();
     py_enum.name = Path::from_py("fingerprint_fixture.OtherMode");
     changed.enums.push(py_enum);
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed enum fingerprint should serialize"),
+        expected
+    );
 
     let mut changed = module.clone();
     let mut class = changed.classes[0].clone();
     class.name = Path::from_py("fingerprint_fixture.OtherWidget");
     changed.classes.push(class);
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed class fingerprint should serialize"),
+        expected
+    );
 
     let mut changed = module.clone();
     changed.classes[0]
         .direct_base_classes
         .push(Path::from_py("fingerprint_fixture.Base"));
     assert_ne!(
-        changed.imported_module_fingerprint().unwrap(),
+        changed
+            .imported_module_fingerprint()
+            .expect("changed base fingerprint should serialize"),
         expected,
         "direct-base changes can alter MRO without changing dir() members",
     );
@@ -253,16 +295,25 @@ fn imported_module_fingerprint_tracks_shape_fields() {
     let mut function = changed.functions[0].clone();
     function.name = Path::from_py("fingerprint_fixture.other_widget");
     changed.functions.push(function);
-    assert_ne!(changed.imported_module_fingerprint().unwrap(), expected);
+    assert_ne!(
+        changed
+            .imported_module_fingerprint()
+            .expect("changed function fingerprint should serialize"),
+        expected
+    );
 
     let mut reordered = module;
     let mut function = reordered.functions[0].clone();
     function.name = Path::from_py("fingerprint_fixture.other_widget");
     reordered.functions.push(function);
-    let ordered_hash = reordered.imported_module_fingerprint().unwrap();
+    let ordered_hash = reordered
+        .imported_module_fingerprint()
+        .expect("ordered imported-module fingerprint should serialize");
     reordered.functions.swap(0, 1);
     assert_ne!(
-        reordered.imported_module_fingerprint().unwrap(),
+        reordered
+            .imported_module_fingerprint()
+            .expect("reordered fingerprint should serialize"),
         ordered_hash,
         "fingerprints must preserve generation-relevant vector order",
     );
@@ -279,16 +330,17 @@ fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
     Python::initialize();
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock should be after the UNIX epoch")
         .as_nanos();
     let package_dir = std::env::temp_dir().join(format!(
         "pyo3_bindgen_pkgutil_guard_{}_{}",
         std::process::id(),
         unique,
     ));
-    std::fs::create_dir_all(&package_dir).unwrap();
+    std::fs::create_dir_all(&package_dir).expect("temporary package directory should be created");
     let _package_dir_cleanup = RemoveDirectory(package_dir.clone());
-    std::fs::write(package_dir.join("child.py"), "").unwrap();
+    std::fs::write(package_dir.join("child.py"), "")
+        .expect("child module fixture should be written");
 
     let (discovered, poison_restored) = Python::attach(|py| {
         crate::io_utils::with_suppressed_python_output(py, false, false, || {
@@ -319,9 +371,9 @@ fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
             Ok((result, poison_restored))
         })
     })
-    .unwrap();
+    .expect("submodule discovery fixture should run");
 
-    let discovered = discovered.unwrap();
+    let discovered = discovered.expect("submodule discovery should succeed");
     assert!(
         discovered.contains(&Ident::from_py("child")),
         "a poisoned pkgutil.iter_modules silently dropped the real child module",
@@ -339,9 +391,9 @@ fn deduplicated_class_rejects_a_missing_inherited_member_plan() {
         "is_package": false,
         "classes": [{"name": "missing_plan.A"}]
     }))
-    .unwrap();
+    .expect("missing-plan IR fixture should deserialize");
     let cfg = Config::default();
-    let module = Module::from_ir(&cfg, &ir).unwrap();
+    let module = Module::from_ir(&cfg, &ir).expect("missing-plan module should lower");
     let mut diagnostics = Vec::new();
     let mut stats = GenerationStats::default();
     let plans = HashMap::default();
@@ -389,8 +441,9 @@ fn prelude_reexports_all_listed_import_of_a_submodule_class() {
             "classes": [{"name": "prelude_import_fixture.sub.Foo"}]
         }]
     }))
-    .unwrap();
-    let module = Module::from_ir(&Config::default(), &ir).unwrap();
+    .expect("prelude import IR fixture should deserialize");
+    let module =
+        Module::from_ir(&Config::default(), &ir).expect("prelude import module should lower");
     let top_level_modules = [module.clone()];
 
     let mut diagnostics = Vec::new();
@@ -414,8 +467,9 @@ fn prelude_reexports_all_listed_import_of_a_submodule_class() {
             &ImportMode::Static(known_modules),
             &mut state,
         )
-        .unwrap();
-    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("prelude import module should generate");
+    let syntax = syn::parse2(tokens).expect("generated module tokens should parse");
+    let generated = prettyplease::unparse(&syntax);
 
     assert!(
         generated.contains("pub use self::sub::Foo;"),

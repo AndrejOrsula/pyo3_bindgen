@@ -3,7 +3,9 @@ use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr,
     SchemaIr,
 };
-use std::{fs, path::Path, process::Command};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -175,9 +177,15 @@ fn generated_ir() -> String {
 }
 
 fn write_consumer(directory: &Path, edition: &str, live: &str, ir: &str) {
-    fs::create_dir(directory.join("src")).unwrap();
-    fs::write(directory.join("src/live.rs"), live).unwrap();
-    fs::write(directory.join("src/ir.rs"), ir).unwrap();
+    let source_dir = directory.join("src");
+    fs::create_dir(&source_dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", source_dir.display()));
+    let live_path = source_dir.join("live.rs");
+    fs::write(&live_path, live)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", live_path.display()));
+    let ir_path = source_dir.join("ir.rs");
+    fs::write(&ir_path, ir)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", ir_path.display()));
     fs::write(
         directory.join("src/lib.rs"),
         r#"

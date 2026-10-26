@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::{
-    Codegen, Config, SchemaIr,
-    analysis::{AnnotationStatus, GenerationAnalysis, PositionKind, Reason, TypeOrigin},
+use pyo3_bindgen_engine::analysis::{
+    AnnotationStatus, GenerationAnalysis, PositionKind, Reason, TypeOrigin,
 };
+use pyo3_bindgen_engine::{Codegen, Config, SchemaIr};
 use std::fmt::Write as _;
 
 #[path = "test_support/analysis_syntax.rs"]

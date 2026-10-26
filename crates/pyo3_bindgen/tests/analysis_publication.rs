@@ -1,15 +1,10 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen::{
-    ArtifactStatus, Codegen, ExitClass,
-    analysis::{AnalysisOutput, AnalysisOutputOptions},
-    publication::{AnalysisDeliveryState, Request},
-};
+use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
+use pyo3_bindgen::publication::{AnalysisDeliveryState, Request};
+use pyo3_bindgen::{ArtifactStatus, Codegen, ExitClass};
 #[cfg(unix)]
 use pyo3_bindgen::{ArtifactUpdate, DeliveryState};
-use std::{
-    fs,
-    io::{self, Write},
-};
+use std::fs;
 
 #[path = "test_support/bounded_consumer.rs"]
 #[allow(dead_code)]
@@ -97,7 +92,7 @@ fn paired_check_cannot_accept_only_current_rust() {
     assert_eq!(status.output(), ArtifactStatus::Current);
     assert_eq!(status.analysis(), ArtifactStatus::Drifted);
     let outcome = session.finish();
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert!(outcome.failure().is_some());
     assert_eq!(fs::read(&analysis).unwrap(), b"drift");
     assert_eq!(
@@ -151,6 +146,8 @@ fn sidecar_failure_after_rust_is_retained_without_repeating_the_returned_error()
 
 #[test]
 fn stdout_prefix_failure_prevents_analysis_delivery() {
+    use std::io::{self, Write};
+
     struct Prefix(Vec<u8>);
     impl Write for Prefix {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -290,7 +287,7 @@ fn paired_checks_require_acceptance_and_both_existing_files() {
             if accepted {
                 ExitClass::Success
             } else {
-                ExitClass::Failure
+                ExitClass::Usage
             }
         );
         assert_eq!(
@@ -338,7 +335,7 @@ fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
     let outcome = Request::new(None, None, Some(report.clone()), true)
         .with_analysis(analysis.clone())
         .reject_with_report(failure.clone().into(), report_data.clone());
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert_eq!(outcome.operation_id(), "rejected-operation");
     assert!(report.is_file());
     assert!(!analysis.exists());
@@ -346,7 +343,7 @@ fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
     let outcome = Request::new(None, None, Some(report.clone()), true)
         .with_analysis(report.clone())
         .reject_with_report(failure.into(), report_data);
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert_eq!(outcome.operation_id(), "rejected-operation");
     assert_eq!((outcome.failure().unwrap().related()).len(), 0);
     assert_eq!(fs::read(&report).unwrap(), retained);
@@ -364,7 +361,7 @@ fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
         .start()
         .unwrap()
         .finish();
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(outcome.exit_class(), ExitClass::Usage);
     assert_eq!(
         outcome.failure().unwrap().primary().code().as_str(),
         "invalid_arguments"
@@ -403,7 +400,10 @@ fn primary_and_sidecar_durability_failures_keep_distinct_receipts() {
             }
         );
         // An invalid retry cannot erase the retained failure, correlation or receipt.
-        assert!(session.publish_output(&generated).is_err());
+        assert!(
+            session.publish_output(&generated).is_err(),
+            "a failed sidecar publication must reject retries"
+        );
         let outcome = session.finish();
         assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
         assert_eq!(

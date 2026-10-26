@@ -4,12 +4,17 @@ use std::io::Write;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{
+use super::model::{
     CaptureAssessment, CaptureByteLimitExceeded, CaptureDiscovery, CaptureFailure, CaptureLoss,
     CaptureManifest, CaptureOptions, CaptureOutput, CapturePackage, CapturePolicy, CaptureRuntime,
     FailureData, SchemaIdentity,
 };
+use crate::enum_metadata::{
+    EnumFamily, EnumStorage, EnumValue, EnumValueEntry, FlagBoundary, FlagClassKind,
+    MetadataSupport,
+};
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
+use crate::schema::{FunctionKindIr, ParameterKindIr};
 use crate::{Config, PyBindgenError, SchemaIr, TextArtifact};
 
 impl Serialize for CaptureAssessment {
@@ -26,10 +31,10 @@ impl Serialize for CaptureAssessment {
             complete: bool,
         }
         Assessment {
-            discovery: &self.discovery,
+            discovery: self.discovery(),
             representation: Representation {
                 complete: self.representation_complete(),
-                losses: &self.losses,
+                losses: self.losses(),
             },
             complete: self.complete(),
         }
@@ -52,10 +57,19 @@ struct Sink<'a> {
     failure: Option<FailureData>,
 }
 
+#[derive(Clone, Copy)]
+enum SinkRetention {
+    HashOnly,
+    RetainBytes,
+}
+
 impl<'a> Sink<'a> {
-    fn new(retain: bool, maximum: usize, budget: &'a BudgetTracker) -> Self {
+    fn new(retention: SinkRetention, maximum: usize, budget: &'a BudgetTracker) -> Self {
         Self {
-            bytes: retain.then(Vec::new),
+            bytes: match retention {
+                SinkRetention::HashOnly => None,
+                SinkRetention::RetainBytes => Some(Vec::new()),
+            },
             hash: Sha256::new(),
             length: 0,
             maximum,
@@ -136,7 +150,7 @@ pub(crate) fn finish(
     runtime: CaptureRuntime,
     packages: Vec<CapturePackage>,
     budget: &BudgetTracker,
-    enum_value_entries: &BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+    enum_value_entries: &BTreeMap<String, EnumValueEntry>,
 ) -> Result<CaptureOutput, CaptureFailure> {
     #[derive(Serialize)]
     struct Extensions<'a> {
@@ -175,7 +189,7 @@ pub(crate) fn finish(
     #[derive(Serialize)]
     struct OverloadGroup<'a> {
         path: &'a str,
-        kind: &'a crate::schema::FunctionKindIr,
+        kind: &'a FunctionKindIr,
         signatures: Vec<OverloadSignature<'a>>,
     }
     #[derive(Serialize)]
@@ -232,10 +246,9 @@ pub(crate) fn finish(
         value: WireEnumValue<'a>,
         alias_of: Option<&'a str>,
     }
-    struct WireEnumValue<'a>(&'a crate::enum_metadata::EnumValue);
+    struct WireEnumValue<'a>(&'a EnumValue);
     impl Serialize for WireEnumValue<'_> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use crate::enum_metadata::EnumValue;
             match self.0 {
                 EnumValue::Integer {
                     negative: false,
@@ -250,8 +263,7 @@ pub(crate) fn finish(
         }
     }
     impl<'a> EnumValueRecord<'a> {
-        fn from_entry(entry: &'a crate::enum_metadata::EnumValueEntry) -> Self {
-            use crate::enum_metadata::{EnumFamily, EnumStorage, FlagBoundary, FlagClassKind};
+        fn from_entry(entry: &'a EnumValueEntry) -> Self {
             let (family, class_kind, boundary) = match &entry.family {
                 EnumFamily::FlagBits {
                     class_kind,
@@ -295,42 +307,31 @@ pub(crate) fn finish(
             }
         }
     }
-    let assessment = CaptureAssessment {
-        discovery: projection.discovery,
-        losses: projection.losses,
-    };
-    if !options.allow_partial && !assessment.complete() {
+    let assessment = CaptureAssessment::new(projection.discovery, projection.losses);
+    if !options.allow_partial() && !assessment.complete() {
         return Err(CaptureFailure::incomplete(assessment));
     }
-    let mut schema_sink = Sink::new(false, options.max_bytes, budget);
+    let mut schema_sink = Sink::new(SinkRetention::HashOnly, options.max_bytes, budget);
     if let Err(inner) = schema_sink.serialize(&projection.schema, false) {
-        return Err(CaptureFailure {
-            inner,
-            assessment: Some(Box::new(assessment)),
-        });
+        return Err(CaptureFailure::with_assessment(inner, Some(assessment)));
     }
-    let schema_identity = SchemaIdentity {
-        algorithm: "pyo3_bindgen.schema_ir.serde_json",
-        sha256: format!("{:x}", schema_sink.hash.finalize()),
-        bytes: schema_sink.length,
-    };
+    let schema_identity = SchemaIdentity::new(
+        "pyo3_bindgen.schema_ir.serde_json",
+        format!("{:x}", schema_sink.hash.finalize()),
+        schema_sink.length,
+    );
     cfg.blocklist_names.sort();
     cfg.blocklist_names.dedup();
     cfg.enum_raw_fallback_paths.sort();
     cfg.enum_raw_fallback_paths.dedup();
-    let manifest = CaptureManifest {
-        generator_version: env!("CARGO_PKG_VERSION"),
-        effective_features: crate::analysis::effective_features(),
+    let manifest = CaptureManifest::new(
         runtime,
         packages,
-        options: CapturePolicy {
-            acquisition: cfg,
-            allow_partial: options.allow_partial,
-        },
-        schema: schema_identity,
+        CapturePolicy::new(cfg, options.allow_partial()),
+        schema_identity,
         assessment,
-        provenance: options.provenance,
-    };
+        options.provenance,
+    );
     let overload_groups = projection.overloads.as_ref().map(|groups| {
         groups
             .iter()
@@ -347,17 +348,11 @@ pub(crate) fn finish(
                             .map(|parameter| OverloadParameter {
                                 name: &parameter.name,
                                 kind: match parameter.kind {
-                                    crate::schema::ParameterKindIr::PositionalOnly => {
-                                        "positional_only"
-                                    }
-                                    crate::schema::ParameterKindIr::PositionalOrKeyword => {
-                                        "positional_or_keyword"
-                                    }
-                                    crate::schema::ParameterKindIr::VarPositional => {
-                                        "var_positional"
-                                    }
-                                    crate::schema::ParameterKindIr::KeywordOnly => "keyword_only",
-                                    crate::schema::ParameterKindIr::VarKeyword => "var_keyword",
+                                    ParameterKindIr::PositionalOnly => "positional_only",
+                                    ParameterKindIr::PositionalOrKeyword => "positional_or_keyword",
+                                    ParameterKindIr::VarPositional => "var_positional",
+                                    ParameterKindIr::KeywordOnly => "keyword_only",
+                                    ParameterKindIr::VarKeyword => "var_keyword",
                                 },
                                 annotation: &parameter.annotation,
                                 has_default: parameter.has_default,
@@ -373,7 +368,7 @@ pub(crate) fn finish(
         .async_callables
         .as_ref()
         .map(|callables| AsyncManifest {
-            schema: manifest.schema.clone(),
+            schema: manifest.schema_identity().clone(),
             callables: callables
                 .iter()
                 .map(|callable| AsyncRecord {
@@ -396,15 +391,15 @@ pub(crate) fn finish(
         .filter_map(|ir| {
             enum_value_entries.get(&ir.name).filter(|entry| {
                 entry.path == ir.name
-                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                    && entry.support == MetadataSupport::Supported
                     && match &entry.family {
-                        crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                        EnumFamily::FlagBits { .. } => {
                             ir.is_flag && !ir.is_open && !ir.string_backed && !ir.plain_mirror
                         }
-                        crate::enum_metadata::EnumFamily::OpenInteger => {
+                        EnumFamily::OpenInteger => {
                             ir.is_open && !ir.is_flag && !ir.string_backed && !ir.plain_mirror
                         }
-                        crate::enum_metadata::EnumFamily::OpenString => {
+                        EnumFamily::OpenString => {
                             ir.is_open && !ir.is_flag && ir.string_backed && !ir.plain_mirror
                         }
                     }
@@ -413,7 +408,7 @@ pub(crate) fn finish(
         .map(EnumValueRecord::from_entry)
         .collect::<Vec<_>>();
     let enum_values = (!enum_value_records.is_empty()).then(|| EnumValuesManifest {
-        schema_identity: manifest.schema.clone(),
+        schema_identity: manifest.schema_identity().clone(),
         enums: enum_value_records,
     });
     let envelope = Envelope {
@@ -421,7 +416,7 @@ pub(crate) fn finish(
         extensions: Extensions {
             capture: &manifest,
             overloads: overload_groups.as_deref().map(|groups| OverloadManifest {
-                schema_identity: manifest.schema.clone(),
+                schema_identity: manifest.schema_identity().clone(),
                 groups,
             }),
             asynchronous: async_metadata,
@@ -430,7 +425,7 @@ pub(crate) fn finish(
                 .nested_owners
                 .as_ref()
                 .map(|owners| NestedManifest {
-                    schema_identity: manifest.schema.clone(),
+                    schema_identity: manifest.schema_identity().clone(),
                     owners: owners
                         .iter()
                         .map(|(class_path, owner_class_path)| NestedOwner {
@@ -441,29 +436,37 @@ pub(crate) fn finish(
                 }),
         },
     };
-    let mut sink = Sink::new(true, options.max_bytes, budget);
+    let mut sink = Sink::new(SinkRetention::RetainBytes, options.max_bytes, budget);
     if let Err(inner) = sink.serialize(&envelope, true) {
-        return Err(CaptureFailure {
+        return Err(CaptureFailure::with_assessment(
             inner,
-            assessment: Some(Box::new(manifest.assessment)),
-        });
+            Some(manifest.into_assessment()),
+        ));
     }
     let raw_sha256 = format!("{:x}", sink.hash.finalize());
-    let contents =
-        String::from_utf8(sink.bytes.unwrap_or_default()).map_err(|error| CaptureFailure {
-            inner: FailureData::Engine(PyBindgenError::CodegenError(format!(
+    // The final envelope sink retains bytes; only the schema-only sink disables retention.
+    let contents = String::from_utf8(
+        sink.bytes
+            .expect("final capture sink retains serialized envelope bytes"),
+    )
+    .map_err(|error| {
+        CaptureFailure::with_assessment(
+            FailureData::Engine(PyBindgenError::CodegenError(format!(
                 "invalid capture UTF-8: {error}"
             ))),
-            assessment: Some(Box::new(manifest.assessment.clone())),
-        })?;
-    checkpoint(budget).map_err(|error| CaptureFailure {
-        inner: FailureData::Engine(error),
-        assessment: Some(Box::new(manifest.assessment.clone())),
+            Some(manifest.assessment().clone()),
+        )
     })?;
-    Ok(CaptureOutput {
-        schema: projection.schema,
+    checkpoint(budget).map_err(|error| {
+        CaptureFailure::with_assessment(
+            FailureData::Engine(error),
+            Some(manifest.assessment().clone()),
+        )
+    })?;
+    Ok(CaptureOutput::new(
+        projection.schema,
         manifest,
-        artifact: TextArtifact::new(contents),
+        TextArtifact::new(contents),
         raw_sha256,
-    })
+    ))
 }

@@ -1,6 +1,7 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
-use std::{fs, time::Duration};
+use std::fs;
+use std::time::Duration;
 
 #[path = "support/owned_temp.rs"]
 mod owned_temp;
@@ -24,14 +25,14 @@ fn cli_compares_type_family_manifests_without_python() {
     new["generator_version"] = "0.6.1".into();
     fs::write(
         directory.join("old.json"),
-        serde_json::to_vec(&old).unwrap(),
+        serde_json::to_vec(&old).expect("old manifest fixture must serialize"),
     )
-    .unwrap();
+    .expect("old manifest fixture must be writable");
     fs::write(
         directory.join("new.json"),
-        serde_json::to_vec(&new).unwrap(),
+        serde_json::to_vec(&new).expect("new manifest fixture must serialize"),
     )
-    .unwrap();
+    .expect("new manifest fixture must be writable");
 
     let output = cargo_bin_cmd!("pyo3_bindgen")
         .current_dir(&directory)
@@ -51,22 +52,27 @@ fn cli_compares_type_family_manifests_without_python() {
         .success()
         .get_output()
         .clone();
-    assert_eq!(output.stderr.len(), 0);
-    let result: Value = serde_json::from_slice(&output.stdout).expect("comparison JSON");
+    assert!(
+        output.stderr.is_empty(),
+        "successful JSON comparison should not write diagnostics: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)
+        .expect("successful comparison output must be valid JSON");
     assert!(
         jsonschema::validator_for(
             &serde_json::from_str(include_str!("../../../schemas/semantic_comparison.json"))
-                .unwrap()
+                .expect("comparison schema fixture must be valid JSON")
         )
-        .unwrap()
+        .expect("comparison schema fixture must compile")
         .is_valid(&result)
     );
     assert_eq!(
-        fs::read(directory.join("old.json")).unwrap(),
-        serde_json::to_vec(&old).unwrap()
+        fs::read(directory.join("old.json")).expect("old manifest fixture must remain readable"),
+        serde_json::to_vec(&old).expect("old manifest fixture must serialize for comparison")
     );
     assert_eq!(
-        fs::read(directory.join("new.json")).unwrap(),
-        serde_json::to_vec(&new).unwrap()
+        fs::read(directory.join("new.json")).expect("new manifest fixture must remain readable"),
+        serde_json::to_vec(&new).expect("new manifest fixture must serialize for comparison")
     );
 }

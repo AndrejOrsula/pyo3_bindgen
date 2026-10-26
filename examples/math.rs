@@ -9,7 +9,7 @@
 //! assert python_pi == 3.141592653589793
 //! print(f"Python Pi: {python_pi}")
 //! ```
-#![allow(clippy::unwrap_used)]
+use pyo3::Python;
 
 pyo3_bindgen::import_python!("math");
 
@@ -18,10 +18,10 @@ fn main() {
     // a) 🐍 Pi from Python "math" module
     // b) 🦀 Pi from Rust standard library
     // c) 🥧 Pi from your favorite bakery
-    pyo3::Python::attach(|py| {
-        let python_pi = math::pi(py).unwrap();
+    Python::attach(|py| {
+        let python_pi = math::pi(py).expect("Python math.pi should be available");
         let rust_pi = std::f64::consts::PI;
-        assert_eq!(python_pi, rust_pi);
+        assert_eq!(python_pi, rust_pi, "Python math.pi should match Rust's PI");
         println!("Python Pi: {python_pi}");
     });
 }

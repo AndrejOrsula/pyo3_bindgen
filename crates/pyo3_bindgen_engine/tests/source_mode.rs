@@ -3,13 +3,8 @@ use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{
     BindingSource, Codegen, Config, LiveModules, ModuleIr, PyBindgenResult, SchemaIr,
 };
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
@@ -40,7 +35,10 @@ fn built_in_source_adapters_share_one_codegen_seam() {
         .expect("SchemaIr must implement BindingSource")
         .generate()
         .expect("external source must generate");
-    assert!(from_ir.to_string().contains("source_ir"));
+    assert!(
+        from_ir.to_string().contains("source_ir"),
+        "IR source adapter output must include its registered module"
+    );
 
     Codegen::new(Config {
         generate_dependencies: false,
@@ -75,13 +73,13 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
-    struct SideEffectingSource {
-        loads: Arc<AtomicUsize>,
+    struct SideEffectingSource<'a> {
+        loads: &'a Cell<usize>,
     }
 
-    impl BindingSource for SideEffectingSource {
+    impl BindingSource for SideEffectingSource<'_> {
         fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.loads.set(self.loads.get() + 1);
             Ok(pyo3_bindgen_engine::SchemaSource::Ir(SchemaIr {
                 modules: vec![empty_module("must_not_load")],
             }))
@@ -89,30 +87,31 @@ fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
     }
 
     let _fixture = python_fixture::isolate();
-    let loads = Arc::new(AtomicUsize::new(0));
+    let loads = Cell::new(0);
     let codegen = Codegen::default()
         .module_from_str("value = 1", "live_module")
         .expect("live module should parse");
 
     let error = codegen
-        .source(SideEffectingSource {
-            loads: Arc::clone(&loads),
-        })
+        .source(SideEffectingSource { loads: &loads })
         .expect_err("a custom source cannot run after live mode is selected");
 
-    assert!(error.to_string().contains("cannot mix"));
-    assert_eq!(loads.load(Ordering::SeqCst), 0, "load must not execute");
+    assert!(
+        error.to_string().contains("cannot mix"),
+        "live registration must reject the conflicting custom source: {error}"
+    );
+    assert_eq!(loads.get(), 0, "load must not execute");
 }
 
 #[test]
 fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
-    struct SideEffectingSource {
-        loads: Arc<AtomicUsize>,
+    struct SideEffectingSource<'a> {
+        loads: &'a Cell<usize>,
     }
 
-    impl BindingSource for SideEffectingSource {
+    impl BindingSource for SideEffectingSource<'_> {
         fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.loads.set(self.loads.get() + 1);
             Ok(pyo3_bindgen_engine::SchemaSource::Live(vec![
                 "must_not_load".to_owned(),
             ]))
@@ -120,19 +119,20 @@ fn conflicting_custom_source_is_rejected_before_load_after_ir_registration() {
     }
 
     let _fixture = python_fixture::isolate();
-    let loads = Arc::new(AtomicUsize::new(0));
+    let loads = Cell::new(0);
     let codegen = Codegen::default()
         .module_from_ir(empty_module("ir_module"))
         .expect("external IR should parse");
 
     let error = codegen
-        .source(SideEffectingSource {
-            loads: Arc::clone(&loads),
-        })
+        .source(SideEffectingSource { loads: &loads })
         .expect_err("a custom source cannot run after external IR mode is selected");
 
-    assert!(error.to_string().contains("cannot mix"));
-    assert_eq!(loads.load(Ordering::SeqCst), 0, "load must not execute");
+    assert!(
+        error.to_string().contains("cannot mix"),
+        "IR registration must reject the conflicting custom source: {error}"
+    );
+    assert_eq!(loads.get(), 0, "load must not execute");
 }
 
 #[test]
@@ -228,7 +228,10 @@ fn embedded_source_nul_is_an_error_instead_of_a_panic() {
     let error = result
         .expect("interior NUL must not panic")
         .expect_err("interior NUL must be rejected");
-    assert!(error.to_string().contains("source contains a NUL byte"));
+    assert!(
+        error.to_string().contains("source contains a NUL byte"),
+        "embedded source NUL must produce a source-specific error: {error}"
+    );
 }
 
 #[test]
@@ -244,7 +247,8 @@ fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
     assert!(
         error
             .to_string()
-            .contains("module name contains a NUL byte")
+            .contains("module name contains a NUL byte"),
+        "embedded module-name NUL must produce a name-specific error: {error}"
     );
 }
 
@@ -286,14 +290,10 @@ fn malformed_live_object_metadata_is_an_error_instead_of_a_panic() {
         let result = catch_unwind(|| {
             Codegen::default().module_from_str(source, &format!("bad_metadata_{index}"))
         });
-        assert!(
-            result.is_ok(),
-            "malformed metadata must not panic: {source}"
-        );
-        assert!(
-            result.unwrap().is_err(),
-            "malformed metadata must fail: {source}"
-        );
+        let Ok(result) = result else {
+            panic!("malformed metadata must not panic: {source}");
+        };
+        assert!(result.is_err(), "malformed metadata must fail: {source}");
     }
 }
 
@@ -509,7 +509,8 @@ fn embedded_source_cannot_change_registered_module_identity() {
     assert!(
         error.to_string().contains(
             "live module resolved to 'renamed_by_source', expected 'expected_source_name'"
-        )
+        ),
+        "embedded source must not replace the registered module identity: {error}"
     );
 }
 
@@ -530,7 +531,8 @@ fn recursively_discovered_live_module_cannot_be_registered_again() {
     assert!(
         error
             .to_string()
-            .contains("duplicate live module path 'html.entities'")
+            .contains("duplicate live module path 'html.entities'"),
+        "a recursively discovered child must be treated as already registered: {error}"
     );
 }
 
@@ -551,7 +553,8 @@ fn live_package_cannot_rediscover_an_already_registered_child() {
     assert!(
         error
             .to_string()
-            .contains("duplicate live module path 'html.entities'")
+            .contains("duplicate live module path 'html.entities'"),
+        "a package must reject rediscovery of its registered child: {error}"
     );
 }
 
@@ -568,15 +571,24 @@ fn dotted_embedded_source_keeps_its_helper_and_report_identity() {
         .contents()
         .to_owned();
 
-    assert!(source.contains("pyo3_embed_python_source_code"));
+    assert!(
+        source.contains("pyo3_embed_python_source_code"),
+        "dotted embedded module must retain the source-code helper"
+    );
     let module = generated
         .report
         .modules
         .iter()
         .find(|module| module.name == "html.pyo3_bindgen_embedded")
         .unwrap();
-    assert_eq!(module.input_kind, "embedded_source");
-    assert!(module.source_hash.is_some());
+    assert_eq!(
+        module.input_kind, "embedded_source",
+        "dotted embedded module must retain its report input kind"
+    );
+    assert!(
+        module.source_hash.is_some(),
+        "dotted embedded module report must retain its source hash"
+    );
 }
 
 #[test]

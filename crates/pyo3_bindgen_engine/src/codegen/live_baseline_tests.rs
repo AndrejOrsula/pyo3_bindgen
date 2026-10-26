@@ -1,10 +1,13 @@
 use super::*;
-use crate::{
-    annotation::{AnnotationForm, AnnotationObservation, AnnotationOutcome, PropertyTypeOrigin},
-    bounded_consumer,
+use crate::annotation::{
+    AnnotationForm, AnnotationObservation, AnnotationOutcome, PropertyTypeOrigin,
 };
+use crate::bounded_consumer;
 use pyo3::types::PyAnyMethods;
-use std::{ffi::CString, fs, process::Command, sync::Mutex};
+use std::ffi::CString;
+use std::fs;
+use std::process::Command;
+use std::sync::Mutex;
 
 const INHERITED_SCOPE: &str =
     include_str!("../../tests/fixtures/selection/live_inherited_scope.py");
@@ -42,12 +45,18 @@ fn main() -> PyResult<()> {
 
 static INHERITED_SCOPE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn live_config(deduplicate: bool) -> Config {
+#[derive(Clone, Copy)]
+enum InheritanceMode {
+    Flat,
+    Deduplicated,
+}
+
+fn live_config(inheritance: InheritanceMode) -> Config {
     Config {
         generate_dependencies: false,
         traverse_submodules: true,
         generate_provenance: false,
-        deduplicate_inherited_members: deduplicate,
+        deduplicate_inherited_members: matches!(inheritance, InheritanceMode::Deduplicated),
         ..Config::default()
     }
 }
@@ -231,7 +240,7 @@ fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
     let _test_lock = INHERITED_SCOPE_TEST_LOCK
         .lock()
         .expect("inherited-scope tests must serialize fixture installation");
-    let flat = register_inherited_scope(live_config(false), true);
+    let flat = register_inherited_scope(live_config(InheritanceMode::Flat), true);
     assert_eq!(
         flat.annotation_facts
             .member_owner("live_baseline_pkg.b.B.foo"),
@@ -264,7 +273,7 @@ fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
     // remains bound through B; bar remains local to B.
     run_inherited_scope_consumer(&flat_generated.generated().artifact, true);
 
-    let adaptive = register_inherited_scope(live_config(true), false);
+    let adaptive = register_inherited_scope(live_config(InheritanceMode::Deduplicated), false);
     assert_eq!(
         adaptive
             .annotation_facts
@@ -303,7 +312,7 @@ fn live_flat_and_adaptive_baselines_keep_owner_scope_and_bound_dispatch() {
         adaptive_generated.analysis().selected_model() != "deduplicated",
     );
 
-    let selected_flat = register_selected_inherited_scope(live_config(false))
+    let selected_flat = register_selected_inherited_scope(live_config(InheritanceMode::Flat))
         .generate_artifact_with_selection()
         .expect("selected explicit-flat inheritance must generate");
     run_inherited_scope_consumer(&selected_flat.generated().artifact, true);
@@ -329,7 +338,7 @@ fn late_flat_analysis_rejects_without_an_extra_owner_read() {
     let _test_lock = INHERITED_SCOPE_TEST_LOCK
         .lock()
         .expect("inherited-scope tests must serialize fixture installation");
-    let codegen = register_inherited_scope(live_config(false), false);
+    let codegen = register_inherited_scope(live_config(InheritanceMode::Flat), false);
     let reads_after_registration = owner_read_count();
     let error = codegen
         .with_analysis()
@@ -350,7 +359,7 @@ fn late_flat_analysis_rejects_without_an_extra_owner_read() {
 #[test]
 fn mixed_owner_property_fixture_lowers_getter_and_setter_in_their_own_scopes() {
     execute_fixture(MIXED_OWNER_PROPERTY, "live_mixed_owner_property_setup");
-    let codegen = Codegen::new(live_config(false))
+    let codegen = Codegen::new(live_config(InheritanceMode::Flat))
         .with_analysis()
         .expect("property analysis activation must precede registration")
         .module_names([
@@ -422,7 +431,7 @@ fn mixed_owner_property_fixture_lowers_getter_and_setter_in_their_own_scopes() {
         MIXED_OWNER_PROPERTY,
         "live_mixed_owner_property_selected_setup",
     );
-    let selected = Codegen::new(live_config(true))
+    let selected = Codegen::new(live_config(InheritanceMode::Deduplicated))
         .with_selection(crate::selection::SelectionOptions::new([
             "live_baseline_property_pkg.b.B.value",
         ]))

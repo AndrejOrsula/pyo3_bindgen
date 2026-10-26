@@ -1,10 +1,9 @@
 //! A handwritten application API around an owning generated Python class.
 
-use pyo3::{
-    Bound, IntoPyObject, PyErr, Python,
-    types::{PyAny, PyAnyMethods},
-};
-use std::{error::Error, fmt};
+use pyo3::types::PyAny;
+use pyo3::{Bound, IntoPyObject, PyErr, Python};
+use std::error::Error;
+use std::fmt;
 use typed_wrapper::WalletMethods;
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
@@ -15,11 +14,17 @@ pub struct Wallet {
 }
 
 #[derive(Debug)]
+/// Errors returned by the typed wallet wrapper.
 pub enum WalletError {
+    /// The wallet owner is empty or contains only whitespace.
     EmptyOwner,
+    /// An operation received an amount that is zero or negative.
     InvalidAmount,
+    /// A Python operation failed.
     Python {
+        /// The wallet operation that failed.
         operation: &'static str,
+        /// The underlying Python exception.
         source: PyErr,
     },
 }
@@ -184,6 +189,8 @@ fn balance_after_deposit<A: WalletAccount + ?Sized>(
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    use pyo3::types::PyAnyMethods;
+
     let wallet = Python::attach(|py| -> Result<Wallet, WalletError> {
         typed_wrapper::pyo3_embed_python_source_code(py).map_err(|source| WalletError::Python {
             operation: "fixture registration",

@@ -11,6 +11,8 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
     let info: BuildInfo = build_info();
     let assert_no_initialization = || {
         if info.python().initialization_supported() {
+            // SAFETY: The adapter enables this query only for CPython, where
+            // Py_IsInitialized may be called before initialization without the GIL.
             assert_eq!(unsafe { pyo3_bindgen::pyo3::ffi::Py_IsInitialized() }, 0);
         } else {
             // PyPy's initialization query is not safe before embedding startup. The
@@ -26,7 +28,11 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
     assert_eq!(info.pyo3_version(), Some("0.30.1"));
     assert_ne!((info.host()).len(), 0);
     assert_ne!((info.target()).len(), 0);
-    assert!(info.rustc_version().unwrap().starts_with("rustc "));
+    assert!(
+        info.rustc_version()
+            .expect("build information should include the compiler version")
+            .starts_with("rustc ")
+    );
     assert_ne!((python.implementation()).len(), 0);
     assert_eq!(python.version().0, 3);
     assert_eq!(python.target_version().0, 3);

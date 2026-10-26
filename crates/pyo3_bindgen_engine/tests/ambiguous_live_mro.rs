@@ -1,9 +1,8 @@
-use pyo3_bindgen_engine::{
-    Codegen, Config,
-    capture::{CaptureOptions, CaptureOutput},
-    selection::SelectionOptions,
-};
-use std::{fs, process::Command};
+use pyo3_bindgen_engine::capture::{CaptureOptions, CaptureOutput};
+use pyo3_bindgen_engine::selection::SelectionOptions;
+use pyo3_bindgen_engine::{Codegen, Config};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -32,17 +31,23 @@ fn config() -> Config {
     }
 }
 
-fn multiroot_codegen(reverse_roots: bool, capture: bool) -> Codegen {
+#[derive(Debug, Clone, Copy)]
+enum RootOrder {
+    PublicThenDerived,
+    DerivedThenPublic,
+}
+
+fn multiroot_codegen(root_order: RootOrder, capture: Option<CaptureOptions>) -> Codegen {
     let mut codegen = Codegen::new(config());
-    if capture {
+    if let Some(options) = capture {
         codegen = codegen
-            .with_capture(CaptureOptions::default().with_allow_partial(true))
+            .with_capture(options)
             .expect("capture should activate before source registration");
     }
     codegen = codegen
         .module_from_str(MULTIROOT_HIDDEN_SOURCE, "ambiguous_mro_hidden")
         .expect("hidden helper module should load");
-    if reverse_roots {
+    if matches!(root_order, RootOrder::DerivedThenPublic) {
         codegen
             .module_from_str(MULTIROOT_DERIVED_SOURCE, "ambiguous_mro_derived")
             .expect("derived root should load")
@@ -134,8 +139,15 @@ fn mixed_accessor_capture_preserves_each_annotation_module_on_replay() {
                 .find(|property| property.name == "pkg.Holder.value")
         })
         .expect("Holder.value should be captured");
-    assert_eq!(property.py_type, "pkg.Widget");
-    assert_eq!(property.setter_type.as_deref(), Some("ext.Widget"));
+    assert_eq!(
+        property.py_type, "pkg.Widget",
+        "getter annotation should resolve in the class module"
+    );
+    assert_eq!(
+        property.setter_type.as_deref(),
+        Some("ext.Widget"),
+        "setter annotation should retain its defining module"
+    );
     let external_getter = captured
         .schema()
         .modules
@@ -149,7 +161,10 @@ fn mixed_accessor_capture_preserves_each_annotation_module_on_replay() {
                 .find(|property| property.name == "pkg.Holder.external")
         })
         .expect("external getter should be captured");
-    assert_eq!(external_getter.py_type, "ext.Widget");
+    assert_eq!(
+        external_getter.py_type, "ext.Widget",
+        "external getter annotation should retain its defining module"
+    );
 
     let replay = Codegen::new(config())
         .modules_from_ir(captured.schema().clone())
@@ -157,11 +172,26 @@ fn mixed_accessor_capture_preserves_each_annotation_module_on_replay() {
         .generate_artifact_with_report()
         .expect("replayed mixed-accessor schema should generate");
     let generated = replay.artifact.contents();
-    assert!(generated.contains("pub struct Holder"));
-    assert!(generated.contains("::pyo3::PyResult<Widget>"));
-    assert!(generated.contains("p_value: &super::ext::Widget"));
-    assert!(generated_text::declares_fn(generated, "external"));
-    assert!(generated.contains("::pyo3::PyResult<super::ext::Widget>"));
+    assert!(
+        generated.contains("pub struct Holder"),
+        "Holder binding should be emitted"
+    );
+    assert!(
+        generated.contains("::pyo3::PyResult<Widget>"),
+        "class-module getter annotation should use the local Widget"
+    );
+    assert!(
+        generated.contains("p_value: &super::ext::Widget"),
+        "setter parameter should use the external Widget"
+    );
+    assert!(
+        generated_text::declares_fn(generated, "external"),
+        "external property getter should be emitted"
+    );
+    assert!(
+        generated.contains("::pyo3::PyResult<super::ext::Widget>"),
+        "external getter return should use the defining module's Widget"
+    );
 }
 
 #[test]
@@ -187,15 +217,26 @@ fn capture_preserves_each_unreadable_class_annotation_entry_occurrence() {
                 && observation.path() == Some("ambiguous_annotation_failures.InvalidAnnotations")
         })
         .collect::<Vec<_>>();
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].occurrences(), 2);
+    assert_eq!(
+        failures.len(),
+        1,
+        "the invalid annotation mapping should produce one grouped diagnostic"
+    );
+    assert_eq!(
+        failures[0].occurrences(),
+        2,
+        "both unreadable annotation entries should be counted"
+    );
 }
 
 #[test]
 fn stdlib_namedtuple_collisions_capture_as_incomplete_and_replay_safely() {
     let captured = capture_namedtuple_source();
     let class = &captured.schema().modules[0].classes[0];
-    assert_eq!(class.name, "ambiguous_live_mro.TokenInfo");
+    assert_eq!(
+        class.name, "ambiguous_live_mro.TokenInfo",
+        "capture should retain the public namedtuple class identity"
+    );
     assert!(
         class.base_classes.is_empty(),
         "ambiguous hidden base must not become a self edge"
@@ -215,8 +256,16 @@ fn stdlib_namedtuple_collisions_capture_as_incomplete_and_replay_safely() {
                 && observation.path() == Some("ambiguous_live_mro.TokenInfo")
         })
         .collect::<Vec<_>>();
-    assert_eq!(hierarchy_failures.len(), 1);
-    assert_eq!(hierarchy_failures[0].occurrences(), 1);
+    assert_eq!(
+        hierarchy_failures.len(),
+        1,
+        "ambiguous MRO should produce one hierarchy diagnostic"
+    );
+    assert_eq!(
+        hierarchy_failures[0].occurrences(),
+        1,
+        "the namedtuple hierarchy failure should be counted once"
+    );
 
     let replay = Codegen::new(config())
         .modules_from_ir(captured.schema().clone())
@@ -227,7 +276,8 @@ fn stdlib_namedtuple_collisions_capture_as_incomplete_and_replay_safely() {
         replay
             .artifact
             .contents()
-            .contains("pub trait TokenInfoMethods")
+            .contains("pub trait TokenInfoMethods"),
+        "safe replay should still emit the public class methods trait"
     );
     assert!(
         !replay
@@ -317,8 +367,8 @@ fn hidden_direct_base_collision_never_becomes_a_public_ancestor_edge() {
 
 #[test]
 fn ambiguity_propagates_across_roots_in_either_acquisition_order() {
-    for reverse_roots in [false, true] {
-        let generated = multiroot_codegen(reverse_roots, false)
+    for root_order in [RootOrder::PublicThenDerived, RootOrder::DerivedThenPublic] {
+        let generated = multiroot_codegen(root_order, None)
             .generate_artifact_with_report()
             .expect("multi-root graph should generate")
             .artifact
@@ -326,19 +376,22 @@ fn ambiguity_propagates_across_roots_in_either_acquisition_order() {
             .to_owned();
         assert!(
             !generated.contains("DerivedMethods: ClashMethods"),
-            "separate-root collision must not create a trait edge; reverse={reverse_roots}"
+            "separate-root collision must not create a trait edge; order={root_order:?}"
         );
         assert!(
             !generated.contains("From<Derived> for Clash"),
-            "separate-root collision must not create an upcast; reverse={reverse_roots}"
+            "separate-root collision must not create an upcast; order={root_order:?}"
         );
 
-        let captured = multiroot_codegen(reverse_roots, true)
-            .capture()
-            .expect("multi-root graph should produce partial capture");
+        let captured = multiroot_codegen(
+            root_order,
+            Some(CaptureOptions::default().with_allow_partial(true)),
+        )
+        .capture()
+        .expect("multi-root graph should produce partial capture");
         assert!(
             !captured.manifest().assessment().complete(),
-            "global path collision must mark capture incomplete; reverse={reverse_roots}"
+            "global path collision must mark capture incomplete; order={root_order:?}"
         );
         let classes = captured
             .schema()
@@ -352,7 +405,7 @@ fn ambiguity_propagates_across_roots_in_either_acquisition_order() {
             .expect("derived root class should be captured");
         assert!(
             derived.base_classes.is_empty(),
-            "capture must omit the hidden base alias; reverse={reverse_roots}"
+            "capture must omit the hidden base alias; order={root_order:?}"
         );
         let replay = Codegen::new(config())
             .modules_from_ir(captured.schema().clone())
@@ -364,14 +417,14 @@ fn ambiguity_propagates_across_roots_in_either_acquisition_order() {
                 .artifact
                 .contents()
                 .contains("DerivedMethods: ClashMethods"),
-            "replay must not restore the hidden edge; reverse={reverse_roots}"
+            "replay must not restore the hidden edge; order={root_order:?}"
         );
         assert!(
             !replay
                 .artifact
                 .contents()
                 .contains("From<Derived> for Clash"),
-            "replay must not restore the hidden upcast; reverse={reverse_roots}"
+            "replay must not restore the hidden upcast; order={root_order:?}"
         );
     }
 }

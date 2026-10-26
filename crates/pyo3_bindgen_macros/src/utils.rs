@@ -1,9 +1,6 @@
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
 use pyo3::prelude::*;
 
-#[cfg(all(unix, not(any(PyPy, GraalPy))))]
-use std::os::unix::ffi::OsStrExt;
-
 /// Ensure that the symbols of the libpython shared library are loaded globally.
 ///
 /// # Explanation
@@ -120,6 +117,8 @@ fn libpython_path(
 
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
 fn load_libpython_global(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
     let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         format!(
             "libpython path '{}' contains an interior NUL byte",
@@ -127,9 +126,10 @@ fn load_libpython_global(path: &std::path::Path) -> Result<(), String> {
         )
     })?;
 
-    // SAFETY: `path_c` is NUL-terminated and remains alive for the call. The successful
-    // handle is intentionally retained for the process lifetime: `dlclose` could remove
-    // the global symbols while subsequently imported Python extension modules use them.
+    // SAFETY: `path_c` is NUL-terminated and remains alive for the call. `RTLD_GLOBAL`
+    // exposes libpython symbols to extension modules loaded later; retain the successful
+    // handle for the process lifetime because `dlclose` could remove those symbols while
+    // an extension module still uses them.
     let handle = unsafe { libc::dlopen(path_c.as_ptr(), libc::RTLD_GLOBAL | libc::RTLD_NOW) };
     if handle.is_null() {
         // SAFETY: `dlerror` returns either null or a NUL-terminated thread-local error string.
@@ -159,7 +159,8 @@ mod tests {
     #[test]
     fn linux_shared_library_uses_libdir() {
         assert_eq!(
-            libpython_path(Some("/usr/lib"), Some("libpython3.14.so.1.0"), None, None,).unwrap(),
+            libpython_path(Some("/usr/lib"), Some("libpython3.14.so.1.0"), None, None,)
+                .expect("shared-library metadata should resolve through LIBDIR"),
             std::path::PathBuf::from("/usr/lib/libpython3.14.so.1.0")
         );
     }
@@ -173,7 +174,7 @@ mod tests {
                 Some("Python"),
                 Some("/Library/Frameworks"),
             )
-            .unwrap(),
+            .expect("framework metadata should resolve through PYTHONFRAMEWORKPREFIX"),
             std::path::PathBuf::from("/Library/Frameworks/Python.framework/Versions/3.14/Python")
         );
     }
@@ -181,7 +182,8 @@ mod tests {
     #[test]
     fn absolute_install_name_does_not_require_libdir() {
         assert_eq!(
-            libpython_path(None, Some("/opt/python/lib/libpython3.14.so"), None, None).unwrap(),
+            libpython_path(None, Some("/opt/python/lib/libpython3.14.so"), None, None)
+                .expect("absolute library paths should not require LIBDIR"),
             std::path::PathBuf::from("/opt/python/lib/libpython3.14.so")
         );
     }

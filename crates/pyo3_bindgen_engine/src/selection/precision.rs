@@ -5,20 +5,16 @@
 //! the selected resolution.  Joining those two observations here gives one canonical source
 //! position for every final-winner fallback without resolving an annotation a second time.
 
-use super::{
-    FallbackReason,
-    meter::{SelectionMeter, SelectionResourceError},
-    source::SourceSelection,
-};
-use crate::{
-    Result,
-    analysis::{self, PositionKind, SymbolKind},
-    annotation::AnnotationFacts,
-    emission::EmissionDecisions,
-    resource::{BudgetTracker, ResourcePhase},
-    syntax::common::function_definition::{EmittedSignature, MemberKind, SignatureResult},
-    typing::into_rs::{ReferenceTarget, Resolution, TypeDecision},
-};
+use super::FallbackReason;
+use super::meter::{SelectionMeter, SelectionResourceError};
+use super::source::SourceSelection;
+use crate::Result;
+use crate::analysis::{self, PositionKind, SymbolKind};
+use crate::annotation::{AnnotationFacts, CallableKind};
+use crate::emission::EmissionDecisions;
+use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::syntax::common::function_definition::{EmittedSignature, MemberKind, SignatureResult};
+use crate::typing::into_rs::{ReferenceTarget, Resolution, TypeDecision};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonical source position affected by a selection fallback.
@@ -190,17 +186,17 @@ impl<'a> Explanation<'a> {
                 let (source, _) =
                     analysis::canonical_member(facts, member, &observed.source_member);
                 let symbol_kind = match kind {
-                    crate::annotation::CallableKind::Function => SymbolKind::Function,
-                    crate::annotation::CallableKind::Method => SymbolKind::Method,
-                    crate::annotation::CallableKind::Closure => SymbolKind::Closure,
+                    CallableKind::Function => SymbolKind::Function,
+                    CallableKind::Method => SymbolKind::Method,
+                    CallableKind::Closure => SymbolKind::Closure,
                 };
-                for (ordinal, ((_, typ), binding)) in member
+                let parameter_bindings = member
                     .signature
                     .parameters
                     .iter()
                     .zip(&observed.bindings)
-                    .enumerate()
-                {
+                    .enumerate();
+                for (ordinal, ((_, typ), binding)) in parameter_bindings {
                     let kind = binding
                         .original
                         .map_or(PositionKind::SyntheticParameter { ordinal }, |ordinal| {
@@ -423,10 +419,9 @@ fn inconsistent(detail: &str) -> crate::PyBindgenError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Codegen, Config, GenerationBudget, PyBindgenError, SchemaIr, resource::ResourceKind,
-        selection::ReferencedTypes,
-    };
+    use crate::resource::ResourceKind;
+    use crate::selection::ReferencedTypes;
+    use crate::{Codegen, Config, GenerationBudget, PyBindgenError, SchemaIr};
     use serde_json::Value;
 
     fn config() -> Config {

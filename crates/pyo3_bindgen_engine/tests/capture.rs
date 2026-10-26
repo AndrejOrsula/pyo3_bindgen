@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used)]
 use std::collections::BTreeMap;
 
+use pyo3_bindgen_engine::capture::{
+    CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
+};
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, SchemaIr,
-    capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -457,6 +459,8 @@ fn capture_nonlive_rejection_does_not_initialize_python() {
     const TEST: &str = "capture_nonlive_rejection_does_not_initialize_python";
     const MARKER: &str = "PYO3_BINDGEN_CAPTURE_NO_PYTHON_CHILD";
     if std::env::var_os(MARKER).is_some() {
+        // SAFETY: Py_IsInitialized only reads process-global interpreter state and is
+        // documented for use before interpreter initialization; it requires no GIL.
         assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
         assert!(
             Codegen::default()
@@ -476,6 +480,8 @@ fn capture_nonlive_rejection_does_not_initialize_python() {
                 .capture()
                 .is_err()
         );
+        // SAFETY: Py_IsInitialized only reads process-global interpreter state and is
+        // documented for use before interpreter initialization; it requires no GIL.
         assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
         return;
     }
@@ -487,7 +493,9 @@ fn capture_nonlive_rejection_does_not_initialize_python() {
         .unwrap();
     assert!(
         result.status.success(),
-        "{}",
+        "child test {TEST} failed with {}; stdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
 }

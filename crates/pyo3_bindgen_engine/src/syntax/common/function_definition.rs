@@ -1,4 +1,6 @@
-use crate::{annotation::CallableKind, planning::Path, typing::into_rs::LoweredType};
+use crate::annotation::CallableKind;
+use crate::planning::Path;
+use crate::typing::into_rs::LoweredType;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +215,7 @@ pub(crate) struct Forwarder {
     /// The forwarded argument list, e.g. `p_a, p_b` (may be empty).
     pub(crate) args: proc_macro2::TokenStream,
     /// The return type inside `::pyo3::PyResult<...>`.
-    pub(crate) ret: proc_macro2::TokenStream,
+    pub(crate) return_type: proc_macro2::TokenStream,
     /// Shared with its declaration; validation-only copies never enter final results.
     pub(crate) signature: Rc<Signature>,
 }

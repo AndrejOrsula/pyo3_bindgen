@@ -2,17 +2,13 @@
 //! shadowed builtin rewrites, and `numpy` alias token rewriting.
 
 use super::Function;
-use crate::{
-    Result,
-    annotation::{AnnotationForm, AnnotationObservation, AnnotationOutcome, ParseFacts},
-    planning::Type,
-    report::DomainDiagnostic,
-    syntax::Path,
-};
-use pyo3::{
-    prelude::*,
-    types::{PyDict, PyModule, PyString, PyTuple, PyType},
-};
+use crate::Result;
+use crate::annotation::{AnnotationForm, AnnotationObservation, AnnotationOutcome, ParseFacts};
+use crate::planning::Type;
+use crate::report::DomainDiagnostic;
+use crate::syntax::Path;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyModule, PyString, PyTuple, PyType};
 
 impl Function {
     /// Observe an already-fetched annotation using concrete C-level value checks only.
@@ -259,7 +255,7 @@ impl Function {
             let Ok(alias) = key.to_str() else {
                 continue;
             };
-            if !value.is_exact_instance_of::<pyo3::types::PyModule>() {
+            if !value.is_exact_instance_of::<PyModule>() {
                 continue;
             }
             if value
@@ -470,7 +466,7 @@ impl Function {
         exact!(pyo3::types::PyFrame, "frame");
         #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
         exact!(pyo3::types::PyFunction, "function");
-        exact!(pyo3::types::PyModule, "module");
+        exact!(PyModule, "module");
         #[cfg(not(PyPy))]
         exact!(pyo3::types::PySuper, "super");
         exact!(pyo3::types::PyTraceback, "traceback");
@@ -506,7 +502,9 @@ impl Function {
         let py = value.py();
         // SAFETY: `PyImport_GetModuleDict` returns the interpreter-owned, non-null
         // borrowed modules dictionary while `py` is attached. `Bound` acquires its own
-        // reference, and the checked casts protect both concrete wrappers.
+        // reference, and the checked casts protect both concrete wrappers. Reading
+        // this C-level dictionary lets identity verification avoid a replaceable
+        // Python-level `sys.modules` attribute.
         let modules = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
         let modules = modules.cast_into::<PyDict>().ok()?;
         let canonical_module = modules.get_item(&module).ok().flatten()?;

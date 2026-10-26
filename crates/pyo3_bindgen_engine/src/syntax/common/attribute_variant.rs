@@ -1,8 +1,6 @@
-use crate::{
-    Result,
-    runtime_sentinels::{self, StdlibModule},
-    syntax::Path,
-};
+use crate::Result;
+use crate::runtime_sentinels::{self, StdlibModule};
+use crate::syntax::Path;
 use pyo3::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -15,6 +13,15 @@ pub(crate) enum AttributeVariant {
     Closure,
     TypeVar,
     Property,
+}
+
+/// Whether attribute classification should recognize imports from foreign modules.
+#[derive(Clone, Copy)]
+pub(crate) enum ImportClassification {
+    /// Include import classification in the decision.
+    ConsiderImports,
+    /// Treat foreign-module members according to their runtime attribute kind.
+    IgnoreImports,
 }
 
 impl AttributeVariant {
@@ -52,7 +59,7 @@ impl AttributeVariant {
         attr_type: &Bound<'_, pyo3::types::PyType>,
         attr_module: &Path,
         owner_name: &Path,
-        consider_import: bool,
+        import_classification: ImportClassification,
     ) -> Result<Self> {
         // Cheapest signals first: C-level subclass-flag checks, no Python-level call.
         let is_submodule = attr_type.is_subclass_of::<PyModule>().unwrap_or(false);
@@ -63,7 +70,8 @@ impl AttributeVariant {
             .is_subclass_of::<pyo3::types::PyCFunction>()
             .unwrap_or(false);
         let is_builtin_method_descriptor =
-            !consider_import && is_builtin_method_descriptor(py, attr);
+            matches!(import_classification, ImportClassification::IgnoreImports)
+                && is_builtin_method_descriptor(py, attr);
 
         // `inspect.isfunction`/`ismethod` are GIL round-trips; evaluate each at most once,
         // and only when the decision actually reaches for it -- a submodule or class is
@@ -76,9 +84,10 @@ impl AttributeVariant {
         // which can be arbitrarily expensive for a heavy `__repr__` and is never consulted
         // off the import path -- is evaluated last, only once everything else has matched.
         // Boolean `&&`/`||` are commutative in value, so this yields exactly the original
-        // `consider_import && is_external && (is_submodule || is_class || is_function ||
-        // is_method)` (with `is_external = !is_in_locals && attr_module != owner_name`).
-        let is_import = consider_import
+        // `ImportClassification::ConsiderImports && is_external &&
+        // (is_submodule || is_class || is_function || is_method)` (with
+        // `is_external = !is_in_locals && attr_module != owner_name`).
+        let is_import = matches!(import_classification, ImportClassification::ConsiderImports)
             && attr_module != owner_name
             && (is_submodule
                 || is_class
@@ -199,6 +208,8 @@ fn is_method(py: Python<'_>, attr: &Bound<'_, PyAny>) -> Result<bool> {
 fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<'_, PyAny>) -> bool {
     // SAFETY: `attr` is a live PyO3 `Bound` object, and CPython exposes each of
     // these canonical descriptor types as a valid type object for subtype checks.
+    // The C-level test preserves real subtypes without invoking replaceable Python
+    // `types` exports or user-defined instance checks.
     unsafe {
         pyo3::ffi::PyObject_TypeCheck(
             attr.as_ptr(),
@@ -251,43 +262,55 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
         let (worker, observation) = Python::attach(|py| {
-            let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-            let functools = py.import(pyo3::intern!(py, "functools")).unwrap();
-            let original = functools.getattr("partial").unwrap();
-            functools.delattr("partial").unwrap();
+            let permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("fixture must acquire the Python runtime permit");
+            let functools = py
+                .import(pyo3::intern!(py, "functools"))
+                .expect("fixture must import functools");
+            let original = functools
+                .getattr("partial")
+                .expect("fixture must find functools.partial");
+            functools
+                .delattr("partial")
+                .expect("fixture must hide functools.partial while the worker waits");
             let worker = std::thread::spawn(move || {
-                started_tx.send(()).unwrap();
-                let result = std::panic::catch_unwind(
-                    closure_classification_requires_exact_functools_partial_type,
-                );
-                let _ = finished_tx.send(result.is_ok());
-                result
+                started_tx
+                    .send(())
+                    .expect("fixture start receiver must remain connected");
+                closure_classification_requires_exact_functools_partial_type();
+                // The timed observation owns and drops the receiver before this worker
+                // resumes; completion notification is therefore best-effort by design.
+                let _ = finished_tx.send(());
             });
             let observation = py.detach(move || {
                 let started = started_rx.recv_timeout(Duration::from_secs(5));
                 let finished = finished_rx.recv_timeout(Duration::from_millis(250));
                 (started, finished)
             });
-            // Restore and release before inspecting the worker's result, including
-            // the intentionally failing pre-fix path. No poisoned stdlib escapes.
-            functools.setattr("partial", original).unwrap();
+            // Restore and release before joining so the worker can finish against
+            // the canonical stdlib object and no poisoned sentinel escapes.
+            functools
+                .setattr("partial", original)
+                .expect("fixture must restore functools.partial");
             drop(permit);
             (worker, observation)
         });
-        let result = worker.join().unwrap();
+        worker
+            .join()
+            .expect("classification fixture worker must finish without panicking");
         assert!(observation.0.is_ok(), "fixture worker must start");
         assert!(
             matches!(observation.1, Err(mpsc::RecvTimeoutError::Timeout)),
             "fixture must wait for the runtime permit before reading functools"
         );
-        assert!(result.is_ok(), "fixture must succeed after restoration");
     }
 
     #[test]
     fn closure_classification_requires_exact_functools_partial_type() {
         Python::initialize();
         Python::attach(|py| {
-            let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+                .expect("fixture must acquire the Python runtime permit");
             let globals = PyDict::new(py);
             py.run(
                 pyo3::ffi::c_str!(
@@ -299,21 +322,24 @@ mod tests {
                 Some(&globals),
                 None,
             )
-            .unwrap();
+            .expect("fixture Python source must define its partial objects");
 
             let functools = Path::from_py("functools");
             let owner = Path::from_py("fixture");
             let determine = |name: &str| {
-                let value = globals.get_item(name).unwrap().unwrap();
+                let value = globals
+                    .get_item(name)
+                    .expect("fixture global lookup must succeed")
+                    .expect("fixture must define the requested global");
                 AttributeVariant::determine(
                     py,
                     &value,
                     &value.get_type(),
                     &functools,
                     &owner,
-                    false,
+                    ImportClassification::IgnoreImports,
                 )
-                .unwrap()
+                .expect("fixture attribute classification must succeed")
             };
             assert!(
                 matches!(determine("real"), AttributeVariant::Closure),
@@ -368,7 +394,7 @@ mod tests {
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("descriptor classification fixture must succeed");
         });
     }
 
@@ -387,12 +413,12 @@ mod tests {
                 let union_type = types.getattr("UnionType").ok().map(Bound::unbind);
                 let generic = generic_type.as_ref().map(|_| {
                     py.eval(pyo3::ffi::c_str!("list[int]"), None, None)
-                        .unwrap()
+                        .expect("fixture must construct a list generic alias")
                         .unbind()
                 });
                 let union = union_type.as_ref().map(|_| {
                     py.eval(pyo3::ffi::c_str!("int | str"), None, None)
-                        .unwrap()
+                        .expect("fixture must construct a union type")
                         .unbind()
                 });
                 let poison = py.get_type::<PyAny>();
@@ -413,12 +439,18 @@ mod tests {
                             .map(|value| is_union_type(py, value.bind(py))),
                     ))
                 });
-                let generic_poison_restored = generic_type
-                    .as_ref()
-                    .is_none_or(|_| types.getattr("GenericAlias").unwrap().is(poison.as_any()));
-                let union_poison_restored = union_type
-                    .as_ref()
-                    .is_none_or(|_| types.getattr("UnionType").unwrap().is(poison.as_any()));
+                let generic_poison_restored = generic_type.as_ref().is_none_or(|_| {
+                    types
+                        .getattr("GenericAlias")
+                        .expect("types.GenericAlias must remain present")
+                        .is(poison.as_any())
+                });
+                let union_poison_restored = union_type.as_ref().is_none_or(|_| {
+                    types
+                        .getattr("UnionType")
+                        .expect("types.UnionType must remain present")
+                        .is(poison.as_any())
+                });
 
                 let (generic_classified, union_classified) = classified?;
                 assert_ne!(
@@ -437,7 +469,7 @@ mod tests {
                 );
                 Ok(())
             })
-            .unwrap();
+            .expect("type-like classification fixture must succeed");
         });
     }
 }

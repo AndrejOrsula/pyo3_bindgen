@@ -5,12 +5,10 @@
 //! lowered generation model and immutable provenance/diagnostic facts.  Token-producing
 //! methods are deliberately kept out of this module; they are consumed by `emission`.
 
-use crate::{
-    Config, Result,
-    planning::{ImportPrefixes, TypeBinding},
-    report::{DiagnosticCode, DiscoveryOutcome, DomainDiagnostic},
-    syntax::{Class, Import, ImportMode, Module, Path},
-};
+use crate::planning::{ImportPrefixes, TypeBinding};
+use crate::report::{DiagnosticCode, DiscoveryOutcome, DomainDiagnostic};
+use crate::syntax::{Class, Import, ImportMode, ImportModeView, Module, Path};
+use crate::{Config, Result};
 use itertools::Itertools;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeMap;
@@ -531,7 +529,8 @@ pub(crate) fn required_live_parent_paths(modules: &[Module]) -> Vec<Path> {
     let mut paths = Vec::new();
     for module in modules {
         if module.name.len() > 1 {
-            for index in (0..module.name.len() - 1).rev() {
+            let ancestor_indices = (0..module.name.len() - 1).rev();
+            for index in ancestor_indices {
                 paths.push(Path::from(&module.name[..=index]));
             }
         }
@@ -731,7 +730,7 @@ fn snapshot_input_hashes(modules: &[Module]) -> Result<HashMap<Path, String>> {
 
 fn canonicalize(
     source: SourceKind,
-    mut modules: Vec<Module>,
+    modules: Vec<Module>,
     live_parents: Vec<Module>,
 ) -> Result<Vec<Module>> {
     match source {
@@ -743,21 +742,22 @@ fn canonicalize(
             }
             // External IR remains Python-free. Dotted top-level modules are wrapped under
             // synthetic parents before the order-preserving merge collapses equal siblings.
-            for module in &mut modules {
+            let mut wrapped_modules = Vec::with_capacity(modules.len());
+            for mut module in modules {
                 if module.name.len() > 1 {
                     let module_name = module.name.clone();
-                    *module =
-                        (0..module_name.len() - 1)
-                            .rev()
-                            .fold(module.clone(), |package, index| {
-                                let name = Path::from(&module_name[0..=index]);
-                                let mut parent_package = Module::empty_local(name);
-                                parent_package.submodules.push(package);
-                                parent_package
-                            });
+                    module = (0..module_name.len() - 1)
+                        .rev()
+                        .fold(module, |package, index| {
+                            let name = Path::from(&module_name[0..=index]);
+                            let mut parent_package = Module::empty_local(name);
+                            parent_package.submodules.push(package);
+                            parent_package
+                        });
                 }
+                wrapped_modules.push(module);
             }
-            merge_modules_ordered(modules)
+            merge_modules_ordered(wrapped_modules)
         }
         SourceKind::Live => {
             // Match the former live operation's parent-construction order: one module request
@@ -772,22 +772,25 @@ fn canonicalize(
                 )));
             }
             let mut parents = parents.into_iter();
-            for module in &mut modules {
+            let mut wrapped_modules = Vec::with_capacity(modules.len());
+            for module in modules {
                 if module.name.len() > 1 {
                     let module_name = module.name.clone();
-                    let package = (0..module_name.len() - 1).rev().try_fold(
-                        module.clone(),
-                        |package, _| {
-                            let mut parent_package = parents.next().ok_or_else(|| {
-                                crate::PyBindgenError::CodegenError(
-                                    "live parent factory exhausted its module list".to_owned(),
-                                )
+                    let package =
+                        (0..module_name.len() - 1)
+                            .rev()
+                            .try_fold(module, |package, _| {
+                                let mut parent_package = parents.next().ok_or_else(|| {
+                                    crate::PyBindgenError::CodegenError(
+                                        "live parent factory exhausted its module list".to_owned(),
+                                    )
+                                })?;
+                                parent_package.submodules.push(package);
+                                Ok::<_, crate::PyBindgenError>(parent_package)
                             })?;
-                            parent_package.submodules.push(package);
-                            Ok::<_, crate::PyBindgenError>(parent_package)
-                        },
-                    )?;
-                    *module = package;
+                    wrapped_modules.push(package);
+                } else {
+                    wrapped_modules.push(module);
                 }
             }
             if parents.next().is_some() {
@@ -795,8 +798,8 @@ fn canonicalize(
                     "live parent factory returned unused modules".to_owned(),
                 ));
             }
-            merge_duplicate_modules(&mut modules);
-            Ok(modules)
+            merge_duplicate_modules(&mut wrapped_modules);
+            Ok(wrapped_modules)
         }
     }
 }
@@ -833,17 +836,16 @@ fn merge_duplicate_modules(modules: &mut Vec<Module>) {
                 .unique()
                 .collect(),
             submodules: {
-                let mut submodules = input.iter().fold(Vec::default(), |mut all, module| {
-                    all.extend(module.submodules.iter().cloned());
-                    all
-                });
-                duplicate_ranges(&mut submodules)
-                    .into_iter()
-                    .rev()
-                    .for_each(|range| {
-                        submodules[range.start] = merge_recursive(&submodules[range.clone()]);
-                        submodules.drain(range.start + 1..range.end);
-                    });
+                let mut submodules = Vec::new();
+                for module in input {
+                    submodules.extend(module.submodules.iter().cloned());
+                }
+                let duplicate_ranges = duplicate_ranges(&mut submodules);
+                let reverse_duplicate_ranges = duplicate_ranges.into_iter().rev();
+                for range in reverse_duplicate_ranges {
+                    submodules[range.start] = merge_recursive(&submodules[range.clone()]);
+                    submodules.drain(range.start + 1..range.end);
+                }
                 submodules
             },
             enums: input
@@ -879,7 +881,9 @@ fn merge_duplicate_modules(modules: &mut Vec<Module>) {
         }
     }
 
-    for range in duplicate_ranges(modules).into_iter().rev() {
+    let duplicate_ranges = duplicate_ranges(modules);
+    let reverse_duplicate_ranges = duplicate_ranges.into_iter().rev();
+    for range in reverse_duplicate_ranges {
         modules[range.start] = merge_recursive(&modules[range.clone()]);
         modules.drain(range.start + 1..range.end);
     }
@@ -1333,6 +1337,7 @@ impl<'graph> NormalizedPlan<'graph> {
                 ));
             }
         };
+        let import_mode_view = ImportModeView::from(&import_mode);
         let any_class = has_any_class(graph.modules(), &config);
         let any_collection = has_any_collection(graph.modules(), &config);
         let any_dedup_participant = has_any_dedup_participant(graph.modules(), &config);
@@ -1350,7 +1355,7 @@ impl<'graph> NormalizedPlan<'graph> {
         let all_classes = get_all_classes(graph.modules(), &config);
         let inherited_members = all_classes
             .iter()
-            .filter(|(_, class)| class.uses_dedup_model(&import_mode))
+            .filter(|(_, class)| class.uses_dedup_model(&import_mode_view))
             .map(|(path, class)| {
                 (
                     path.clone(),
@@ -1673,12 +1678,10 @@ fn collect_module_diagnostics(modules: &[Module], diagnostics: &mut Vec<DomainDi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Config,
-        schema::{
-            ClassIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ModuleIr,
-            ParameterIr, ParameterKindIr,
-        },
+    use crate::Config;
+    use crate::schema::{
+        ClassIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ModuleIr,
+        ParameterIr, ParameterKindIr,
     };
 
     fn representative_external_module() -> Module {

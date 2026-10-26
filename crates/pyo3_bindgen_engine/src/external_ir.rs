@@ -4,7 +4,11 @@
 //! the private [`Module`] domain model, so wire compatibility can evolve without leaking
 //! serde concerns into orchestration and emission.
 
-use crate::{Config, Result, schema::SchemaIr, syntax::Module};
+#[cfg(test)]
+use crate::GenerationBudget;
+use crate::schema::SchemaIr;
+use crate::syntax::Module;
+use crate::{Config, GenerationOptions, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Private acquisition state for incremental external-IR registration.
@@ -282,7 +286,7 @@ impl ExternalIrState {
         self.finish_observed_fallible_with_options(
             cfg,
             false,
-            &crate::GenerationOptions::new(),
+            &GenerationOptions::new(),
             |_| Ok(()),
         )
         .map(|(finished, ())| finished)
@@ -293,7 +297,7 @@ impl ExternalIrState {
     pub(crate) fn finish_observed<T>(
         self,
         cfg: &Config,
-        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> T,
+        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> T,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible(cfg, true, |validated| Ok(observe(validated)))
     }
@@ -304,12 +308,12 @@ impl ExternalIrState {
         self,
         cfg: &Config,
         retain_ir_selection: bool,
-        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_options(
             cfg,
             retain_ir_selection,
-            &crate::GenerationOptions::new(),
+            &GenerationOptions::new(),
             observe,
         )
     }
@@ -319,8 +323,8 @@ impl ExternalIrState {
         self,
         cfg: &Config,
         retain_ir_selection: bool,
-        options: &crate::GenerationOptions,
-        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        options: &GenerationOptions,
+        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_metadata(
             cfg,
@@ -337,10 +341,10 @@ impl ExternalIrState {
         self,
         cfg: &Config,
         retain_ir_selection: bool,
-        options: &crate::GenerationOptions,
+        options: &GenerationOptions,
         async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
         enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_metadata_and_budget(
             cfg,
@@ -348,7 +352,7 @@ impl ExternalIrState {
             options,
             async_metadata,
             enum_values,
-            &crate::resource::BudgetTracker::new(crate::GenerationBudget::default()),
+            &crate::resource::BudgetTracker::new(GenerationBudget::default()),
             observe,
         )
     }
@@ -358,11 +362,11 @@ impl ExternalIrState {
         self,
         cfg: &Config,
         retain_ir_selection: bool,
-        options: &crate::GenerationOptions,
+        options: &GenerationOptions,
         async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
         enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
         budget: &crate::resource::BudgetTracker,
-        observe: impl FnOnce(crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         fn collect_scopes(
             modules: &[crate::schema::ModuleIr],
@@ -427,16 +431,17 @@ impl ExternalIrState {
             }
         }
 
-        let validated = crate::schema_validation::validate_schema_with_enum_values_and_budget(
-            &self.schema,
-            cfg,
-            options,
-            enum_values,
-            budget,
-        )?;
-        let nested_owners = validated.nested_owners().clone();
-        let observed = observe(validated.clone())?;
-        let schema = validated.into_schema();
+        let validated =
+            crate::schema_validation::validate_schema_with_enum_values_and_budget_and_nested_selection(
+                &self.schema,
+                cfg,
+                options,
+                enum_values,
+                budget,
+                retain_ir_selection,
+            )?;
+        let observed = observe(&validated)?;
+        let (schema, nested_owners) = validated.into_schema_and_nested_owners();
 
         // Prepared once for the whole schema: the mappings it holds are schema-wide, and
         // rebuilding them per module made lowering quadratic in module count.

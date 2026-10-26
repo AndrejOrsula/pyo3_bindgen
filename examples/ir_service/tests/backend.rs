@@ -1,11 +1,11 @@
 use serde_json::Value;
-use std::{
-    io::{Read, Write},
-    process::{Command, Stdio},
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::env;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[path = "../src/limits.rs"]
@@ -43,7 +43,7 @@ async fn linux_backend_preflights_and_runs_the_real_worker() {
 
 #[tokio::test]
 async fn linux_backend_kills_descendants_on_cancel_overflow_oom_and_deadline() {
-    let helper = std::env::current_exe().expect("integration test executable");
+    let helper = env::current_exe().expect("integration test executable");
     let backend =
         Arc::new(Backend::for_test_worker(&helper).expect("prepare real Linux sandbox runtime"));
 
@@ -132,22 +132,20 @@ async fn linux_backend_kills_descendants_on_cancel_overflow_oom_and_deadline() {
 
 #[test]
 fn backend_worker_helper() {
-    if std::env::var_os("IR_BACKEND_TEST_HELPER").is_none() {
+    if env::var_os("IR_BACKEND_TEST_HELPER").is_none() {
         return;
     }
 
     let mut input = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut input)
-        .expect("read test mode");
+    io::stdin().read_to_end(&mut input).expect("read test mode");
     match input.as_slice() {
         b"cancel" | b"timeout" => {
             let mut child = helper_child(b"child");
             if input == b"cancel" {
-                std::io::stdout()
+                io::stdout()
                     .write_all(b"child started\n")
                     .expect("write test handshake");
-                std::io::stdout().flush().expect("flush test handshake");
+                io::stdout().flush().expect("flush test handshake");
             }
             loop {
                 thread::sleep(Duration::from_secs(1));
@@ -158,7 +156,7 @@ fn backend_worker_helper() {
             thread::sleep(Duration::from_secs(60));
         },
         b"overflow" => {
-            let stdout = std::io::stdout();
+            let stdout = io::stdout();
             let mut stdout = stdout.lock();
             let bytes = [b'x'; 8192];
             for _ in 0..(16 * 1024 * 1024 / bytes.len() + 2) {
@@ -183,7 +181,7 @@ fn backend_worker_helper() {
     }
 }
 
-async fn unit_cgroup(unit: &str) -> Option<std::path::PathBuf> {
+async fn unit_cgroup(unit: &str) -> Option<PathBuf> {
     let output = tokio::process::Command::new("/usr/bin/systemctl")
         .args(["--user", "show", "--property=ControlGroup", "--value", unit])
         .output()
@@ -194,10 +192,10 @@ async fn unit_cgroup(unit: &str) -> Option<std::path::PathBuf> {
     }
     let relative = String::from_utf8(output.stdout).ok()?;
     let relative = relative.trim().trim_start_matches('/');
-    (!relative.is_empty()).then(|| std::path::Path::new("/sys/fs/cgroup").join(relative))
+    (!relative.is_empty()).then(|| Path::new("/sys/fs/cgroup").join(relative))
 }
 
-fn helper_child(mode: &[u8]) -> std::process::Child {
+fn helper_child(mode: &[u8]) -> process::Child {
     let mut child = Command::new("/worker")
         .args(["--exact", "backend_worker_helper", "--nocapture"])
         .env_clear()

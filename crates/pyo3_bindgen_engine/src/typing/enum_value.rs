@@ -33,6 +33,7 @@ pub(crate) struct AllocatedEnumMember {
     pub(crate) rust_ident: Ident,
 }
 
+#[must_use = "enum value emission contains generated tokens"]
 #[derive(Debug, Clone)]
 pub(crate) struct EnumValueEmission {
     pub(crate) tokens: TokenStream,
@@ -419,6 +420,7 @@ fn emit_string(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proc_macro2::Span;
 
     #[test]
     fn raw_member_ident_collides_with_its_normalized_spelling() {
@@ -449,11 +451,11 @@ mod tests {
         let allocated = [
             AllocatedEnumMember {
                 python_name: "FIRST".to_owned(),
-                rust_ident: Ident::new("foo", proc_macro2::Span::call_site()),
+                rust_ident: Ident::new("foo", Span::call_site()),
             },
             AllocatedEnumMember {
                 python_name: "SECOND".to_owned(),
-                rust_ident: syn::parse_str("r#foo").expect("raw identifier"),
+                rust_ident: syn::parse_str("r#foo").expect("valid raw identifier for foo"),
             },
         ];
 

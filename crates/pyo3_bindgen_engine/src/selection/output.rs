@@ -1,13 +1,11 @@
 //! One checked semantic/analysis bundle from the selected emission.
 
 use super::SelectedArtifact;
-use crate::{
-    GenerationReport, PyBindgenError, TextArtifact,
-    analysis::{
-        AnalysisOutputFailure, AnalysisOutputOptions, GenerationAnalysis, PrecisionAssessment,
-        PrecisionPolicy,
-    },
+use crate::analysis::{
+    AnalysisByteLimitExceeded, AnalysisOutputFailure, AnalysisOutputOptions, GenerationAnalysis,
+    PrecisionAssessment, PrecisionFailure, PrecisionPolicy,
 };
+use crate::{GenerationReport, PyBindgenError, PyBindgenResult, TextArtifact};
 
 /// Advisory producer facts, separate from generation of the supplied graph.
 ///
@@ -60,7 +58,7 @@ impl ProducerAssessment {
         source_complete: bool,
         representation_complete: bool,
         schema_sha256: impl Into<String>,
-    ) -> crate::PyBindgenResult<Self> {
+    ) -> PyBindgenResult<Self> {
         let schema_sha256 = schema_sha256.into();
         if schema_sha256.len() != 64
             || !schema_sha256
@@ -79,16 +77,21 @@ impl ProducerAssessment {
         })
     }
 
-    /// Stable assessment status; unknown producer facts are never represented as complete.
+    /// Stable status: `not_supplied`, `absent`, `unsupported`, `invalid`,
+    /// `schema_mismatch` or `recognized`. Unknown producer facts are never represented
+    /// as complete.
     pub const fn status(&self) -> &'static str {
         self.status
     }
+    /// Source completeness claim, or `None` unless the assessment is recognized.
     pub const fn source_complete(&self) -> Option<bool> {
         self.source_complete
     }
+    /// Representation completeness claim, or `None` unless the assessment is recognized.
     pub const fn representation_complete(&self) -> Option<bool> {
         self.representation_complete
     }
+    /// Canonical captured-schema digest, or `None` unless the assessment is recognized.
     pub fn schema_sha256(&self) -> Option<&str> {
         self.schema_sha256.as_deref()
     }
@@ -141,15 +144,19 @@ pub struct SelectionOutput {
 }
 
 impl SelectionOutput {
+    /// Selected Rust, ordinary generation report and semantic manifest.
     pub const fn selected(&self) -> &SelectedArtifact {
         &self.selected
     }
+    /// Analysis of the selected emission, when analysis output was requested.
     pub const fn analysis(&self) -> Option<&GenerationAnalysis> {
         self.analysis.as_ref()
     }
+    /// Precision counts when a precision policy was requested and satisfied.
     pub const fn assessment(&self) -> Option<&PrecisionAssessment> {
         self.assessment.as_ref()
     }
+    /// Serialized analysis JSON when analysis output was requested.
     pub const fn analysis_artifact(&self) -> Option<&TextArtifact> {
         self.analysis_artifact.as_ref()
     }
@@ -176,21 +183,26 @@ impl SelectionOutput {
 pub struct SelectionOutputFailure(pub(crate) AnalysisOutputFailure);
 
 impl SelectionOutputFailure {
+    /// Stable machine-readable failure code.
     pub fn code(&self) -> &'static str {
         self.0.code()
     }
+    /// Generation report associated with the failure.
     pub fn report(&self) -> &GenerationReport {
         self.0.report()
     }
+    /// Typed generation error when generation itself failed; `None` for precision
+    /// rejection and analysis-byte-limit rejection.
     pub fn generation_error(&self) -> Option<&PyBindgenError> {
         self.0.generation_error()
     }
-    pub const fn precision_failure(&self) -> Option<&crate::analysis::PrecisionFailure> {
+    /// Precision rejection details, or `None` for generation and byte-limit failures.
+    pub const fn precision_failure(&self) -> Option<&PrecisionFailure> {
         self.0.precision_failure()
     }
-    pub fn analysis_byte_limit_exceeded(
-        &self,
-    ) -> Option<&crate::analysis::AnalysisByteLimitExceeded> {
+    /// Attempted append and configured limit for a byte-cap rejection; `None` for
+    /// generation and precision failures.
+    pub fn analysis_byte_limit_exceeded(&self) -> Option<&AnalysisByteLimitExceeded> {
         self.0.byte_limit_exceeded()
     }
 }

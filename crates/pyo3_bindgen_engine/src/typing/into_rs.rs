@@ -1,7 +1,9 @@
 use super::Type;
 use crate::planning::{KnownTypeResolution, LocalTypes, Path};
-use quote::quote;
+use proc_macro2::{Literal, TokenStream};
+use quote::{ToTokens, quote};
 use std::rc::Rc;
+use syn::{Ident, Path as SynPath};
 
 /// Private branch observations, not the public precision reason taxonomy.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -68,8 +70,8 @@ pub(crate) enum ReferenceTarget {
 )]
 pub(crate) struct TypeDecision {
     pub(crate) input: Type,
-    pub(crate) owned: proc_macro2::TokenStream,
-    pub(crate) borrowed: proc_macro2::TokenStream,
+    pub(crate) owned: TokenStream,
+    pub(crate) borrowed: TokenStream,
     /// The existing lowering flag, not a measure of all erased annotation detail.
     pub(crate) contains_py_any: bool,
     /// Complete-namespace lowering retained beside the final selected mapping. This preserves
@@ -80,15 +82,15 @@ pub(crate) struct TypeDecision {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoweredType {
-    pub(crate) tokens: proc_macro2::TokenStream,
+    pub(crate) tokens: TokenStream,
     /// The selected argument form is anonymous `impl Trait`, carried from the
     /// lowering branch that chose it rather than inferred from rendered tokens.
     pub(crate) argument_impl_trait: bool,
     pub(crate) decision: TypeDecision,
 }
 
-impl quote::ToTokens for LoweredType {
-    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+impl ToTokens for LoweredType {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
         tokens.extend(self.tokens.clone());
     }
 }
@@ -121,7 +123,7 @@ impl Type {
     pub(crate) fn into_rs_literal_union_observed(
         self,
         local_types: &LocalTypes,
-        helper_path: &syn::Path,
+        helper_path: &SynPath,
         plan: &super::literal_union::Plan,
         borrowed: bool,
     ) -> LoweredType {
@@ -301,7 +303,7 @@ impl Type {
                 // `local_types`). When that path is absent — the live path never
                 // emits the wrapper, and never produces `Type::Collection` either — fall
                 // back to the untyped handle instead of referencing an undefined type.
-                let wrapper: Option<syn::Path> = local_types
+                let wrapper: Option<SynPath> = local_types
                     .collection_wrapper()
                     .map(|local_type| local_type.rust_path().clone());
                 match wrapper {
@@ -336,7 +338,7 @@ impl Type {
                 let elem_ty = elem_ty.owned;
                 let mut owned = quote!(#elem_ty);
                 for &dim in dims.iter().rev() {
-                    let len = proc_macro2::Literal::usize_unsuffixed(dim);
+                    let len = Literal::usize_unsuffixed(dim);
                     owned = quote!([#owned; #len]);
                 }
                 OutputType::new_with_dynamic(quote!(#owned), quote!(&#owned), contains_py_any)
@@ -876,11 +878,7 @@ impl TypeDecision {
     /// unchanged, so the callee receives the caller's dictionary; only the synthetic
     /// `**kwargs` parameter (`is_var_keyword`) materializes a fresh dictionary, empty for
     /// `None`.
-    pub(crate) fn preprocess_borrowed(
-        &self,
-        ident: &syn::Ident,
-        is_var_keyword: bool,
-    ) -> proc_macro2::TokenStream {
+    pub(crate) fn preprocess_borrowed(&self, ident: &Ident, is_var_keyword: bool) -> TokenStream {
         let dictionary_handle = |resolution: &Resolution| {
             matches!(resolution.mapping, Mapping::DictionaryHandle { .. })
         };
@@ -903,15 +901,15 @@ impl TypeDecision {
                     };
                 }
             }
-            _ => proc_macro2::TokenStream::new(),
+            _ => TokenStream::new(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct OutputType {
-    owned: Rc<proc_macro2::TokenStream>,
-    borrowed: Rc<proc_macro2::TokenStream>,
+    owned: Rc<TokenStream>,
+    borrowed: Rc<TokenStream>,
     contains_py_any: bool,
     argument_impl_trait: bool,
     resolution: Resolution,
@@ -938,7 +936,7 @@ impl OutputType {
         self
     }
 
-    fn new(owned: proc_macro2::TokenStream, borrowed: proc_macro2::TokenStream) -> Self {
+    fn new(owned: TokenStream, borrowed: TokenStream) -> Self {
         Self {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
@@ -948,7 +946,7 @@ impl OutputType {
         }
     }
 
-    fn new_dynamic(owned: proc_macro2::TokenStream, borrowed: proc_macro2::TokenStream) -> Self {
+    fn new_dynamic(owned: TokenStream, borrowed: TokenStream) -> Self {
         Self {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
@@ -962,11 +960,7 @@ impl OutputType {
         }
     }
 
-    fn new_with_dynamic(
-        owned: proc_macro2::TokenStream,
-        borrowed: proc_macro2::TokenStream,
-        contains_py_any: bool,
-    ) -> Self {
+    fn new_with_dynamic(owned: TokenStream, borrowed: TokenStream, contains_py_any: bool) -> Self {
         Self {
             owned: Rc::new(owned),
             borrowed: Rc::new(borrowed),
@@ -976,7 +970,7 @@ impl OutputType {
         }
     }
 
-    fn new_identical(output_type: proc_macro2::TokenStream) -> Self {
+    fn new_identical(output_type: TokenStream) -> Self {
         let output_type = Rc::new(output_type);
         Self {
             owned: output_type.clone(),
@@ -987,10 +981,7 @@ impl OutputType {
         }
     }
 
-    fn new_identical_with_dynamic(
-        output_type: proc_macro2::TokenStream,
-        contains_py_any: bool,
-    ) -> Self {
+    fn new_identical_with_dynamic(output_type: TokenStream, contains_py_any: bool) -> Self {
         let output_type = Rc::new(output_type);
         Self {
             owned: output_type.clone(),

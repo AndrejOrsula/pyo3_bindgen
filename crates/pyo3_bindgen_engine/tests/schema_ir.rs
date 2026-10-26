@@ -87,13 +87,13 @@ fn generate_authored_parent_with_dotted_child(
     };
     Codegen::default()
         .modules_from_ir(SchemaIr { modules })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap()
+        .expect("valid external IR must generate its report")
 }
 
 fn cstr(value: &str) -> std::ffi::CString {
-    std::ffi::CString::new(value).unwrap()
+    std::ffi::CString::new(value).expect("fixture string must contain no interior NUL byte")
 }
 
 #[test]
@@ -108,9 +108,9 @@ fn bounded_external_source_identity_reaches_report_assembly() {
             },
             context,
         )
-        .unwrap()
+        .expect("bounded external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
 
     assert_eq!(generated.report.modules.len(), 1);
     assert_eq!(
@@ -127,7 +127,7 @@ fn bounded_external_source_context_cannot_claim_incremental_inputs() {
         256,
         "test:bounded_snapshot",
     )
-    .unwrap();
+    .expect("valid bounded-source identity must be accepted");
     let codegen = Codegen::default()
         .modules_from_ir_with_source_context(
             SchemaIr {
@@ -135,7 +135,7 @@ fn bounded_external_source_context_cannot_claim_incremental_inputs() {
             },
             context,
         )
-        .unwrap();
+        .expect("bounded external IR schema must be registered");
     let error = codegen
         .modules_from_ir(SchemaIr {
             modules: vec![empty_module("second_snapshot", false)],
@@ -170,7 +170,7 @@ fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
         128,
         "test:complete_snapshot",
     )
-    .unwrap();
+    .expect("valid bounded-source identity must be accepted");
     let codegen = Codegen::default()
         .modules_from_ir_with_source_context(
             SchemaIr {
@@ -178,7 +178,7 @@ fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
             },
             context,
         )
-        .unwrap();
+        .expect("bounded external IR schema must be registered");
     let error = codegen
         .modules_from_ir(SchemaIr {
             modules: vec![empty_module("incremental", false)],
@@ -217,9 +217,9 @@ fn module_function_named_obj_is_generated() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -848,7 +848,8 @@ fn callable_suffix_inside_unicode_identifier_is_not_treated_as_standard_callable
 fn live_malformed_callable_annotations_retain_best_effort_dynamic_fallback() {
     pyo3::Python::initialize();
     let generated = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr(
@@ -858,12 +859,12 @@ fn live_malformed_callable_annotations_retain_best_effort_dynamic_fallback() {
             cstr("callable_fallback.py").as_c_str(),
             cstr("callable_fallback").as_c_str(),
         )
-        .unwrap();
+        .expect("embedded Python module fixture must compile");
         Codegen::default()
             .module(&module)
-            .unwrap()
+            .expect("valid Python module fixture must be registered")
             .generate()
-            .unwrap()
+            .expect("live Python module fixture must generate bindings")
     });
     let source = prettyplease::unparse(
         &syn::parse2(generated).expect("generated bindings must remain valid Rust syntax"),
@@ -1096,19 +1097,20 @@ fn repeated_ir_ingestion_rebuilds_earlier_standard_root_aliases() {
 fn live_module_function_named_obj_is_generated() {
     pyo3::Python::initialize();
     let tokens = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("def obj() -> int:\n    return 1\n").as_c_str(),
             cstr("reserved_name.py").as_c_str(),
             cstr("reserved_name").as_c_str(),
         )
-        .unwrap();
+        .expect("embedded Python module fixture must compile");
         Codegen::default()
             .module(&module)
-            .unwrap()
+            .expect("valid Python module fixture must be registered")
             .generate()
-            .unwrap()
+            .expect("live Python module fixture must generate bindings")
             .to_string()
     });
 
@@ -1133,17 +1135,23 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
     // Live introspection of a tiny module.
     pyo3::Python::initialize();
     let live_codegen = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("\"\"\"Tiny module.\"\"\"\n\ndef foo(x: int) -> int:\n    return x\n").as_c_str(),
             cstr("tinymod/__init__.py").as_c_str(),
             cstr("tinymod").as_c_str(),
         )
-        .unwrap();
-        Codegen::new(cfg.clone()).module(&module).unwrap()
+        .expect("embedded Python module fixture must compile");
+        Codegen::new(cfg.clone())
+            .module(&module)
+            .expect("valid Python module fixture must be registered")
     });
-    let live_tokens = live_codegen.generate().unwrap().to_string();
+    let live_tokens = live_codegen
+        .generate()
+        .expect("live Python module fixture must generate bindings")
+        .to_string();
 
     // Equivalent hand-built IR (no live introspection).
     let ir = SchemaIr {
@@ -1174,9 +1182,9 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
     };
     let ir_tokens = Codegen::new(cfg)
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert_eq!(
@@ -1275,9 +1283,9 @@ fn ir_path_is_python_free() {
     // NOTE: deliberately do NOT call `pyo3::Python::initialize()`.
     let generated = Codegen::new(Config::default())
         .modules_from_ir(sample_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
 
     // The report must not attach to a Python interpreter for the IR path.
     assert!(
@@ -1331,9 +1339,9 @@ fn external_ir_enum_value_repr_remains_caller_controlled() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
     let enumeration = &generated.report.modules[0].enums[0];
 
     assert_eq!(
@@ -1434,9 +1442,9 @@ fn generate_rna_enum(string_backed: bool) -> String {
         .build();
     Codegen::new(cfg)
         .modules_from_ir(rna_enum_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string()
 }
 
@@ -1591,11 +1599,12 @@ fn external_ir_input_hash_is_byte_neutral_for_absent_per_enum_fields() {
 /// the provenance hash. Byte-neutrality is a claim about absent/false fields only.
 #[test]
 fn external_ir_input_hash_changes_when_a_per_enum_field_is_enabled() {
-    let absent: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS).unwrap();
+    let absent: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS)
+        .expect("valid schema JSON fixture must deserialize");
     let (_, absent_hash) = generate_rna_enum_json_with_provenance(absent);
 
-    let mut string_backed: SchemaIr =
-        serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS).unwrap();
+    let mut string_backed: SchemaIr = serde_json::from_str(RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS)
+        .expect("valid schema JSON fixture must deserialize");
     string_backed.modules[0].enums[0].string_backed = true;
     let (_, string_backed_hash) = generate_rna_enum_json_with_provenance(string_backed);
 
@@ -1630,9 +1639,9 @@ fn generate_rna_enum_with(cfg_string_backed: bool, enum_string_backed_field: boo
         .build();
     Codegen::new(cfg)
         .modules_from_ir(rna_enum_schema_with_field(enum_string_backed_field))
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string()
 }
 
@@ -1707,14 +1716,14 @@ fn enum_ir_string_backed_field_absent_is_byte_neutral() {
 fn ir_input_hash_is_stable_across_regenerations() {
     let first = Codegen::new(Config::default())
         .modules_from_ir(sample_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
     let second = Codegen::new(Config::default())
         .modules_from_ir(sample_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
 
     let hashes = |report: &pyo3_bindgen_engine::GenerationReport| {
         report
@@ -1731,8 +1740,9 @@ fn ir_input_hash_is_stable_across_regenerations() {
 #[test]
 fn schema_ir_serde_round_trip() {
     let schema = sample_schema();
-    let json = serde_json::to_string(&schema).unwrap();
-    let restored: SchemaIr = serde_json::from_str(&json).unwrap();
+    let json = serde_json::to_string(&schema).expect("schema value must serialize to JSON");
+    let restored: SchemaIr =
+        serde_json::from_str(&json).expect("valid schema JSON fixture must deserialize");
     assert_eq!(schema, restored);
 }
 
@@ -1993,7 +2003,7 @@ fn external_ir_method_can_use_owner_relative_name() {
         })
         .expect("ClassIr permits owner-relative method names")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -2186,9 +2196,9 @@ fn dotted_sibling_modules_merge_into_one_root() {
 
     let generated = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
     let tokens = generated.tokens.to_string();
 
     assert_eq!(
@@ -2283,18 +2293,18 @@ fn disabled_side_of_synthetic_module_collision_is_allowed() {
 
     let no_traversal = Codegen::new(Config::builder().traverse_submodules(false).build())
         .modules_from_ir(schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
     assert!(no_traversal.contains("fn foo"), "{no_traversal}");
     assert!(!no_traversal.contains("mod deep"), "{no_traversal}");
 
     let no_functions = Codegen::new(Config::builder().generate_functions(false).build())
         .modules_from_ir(schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
     assert!(!no_functions.contains("fn foo"), "{no_functions}");
     assert!(no_functions.contains("mod foo"), "{no_functions}");
@@ -2316,10 +2326,12 @@ fn sibling_package_reexport_is_emitted_and_compiles() {
         .modules_from_ir(SchemaIr {
             modules: vec![root],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let generated = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         generated.contains("pub use super::a::Widget as WidgetAlias;"),
@@ -2350,10 +2362,12 @@ fn cross_root_external_ir_reexport_is_emitted_and_compiles() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let generated = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         generated.contains("pub use super::other::Widget as WidgetAlias;"),
@@ -2382,10 +2396,12 @@ fn cross_root_external_ir_reexport_can_appear_in_prelude() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let generated = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let generated = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         generated.contains("pub use super::other::Widget as WidgetAlias;"),
@@ -2427,10 +2443,12 @@ fn chained_cross_root_external_ir_reexport_is_emitted_typed_and_compiles() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg, app],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+        .expect("valid external IR must generate its report");
+    let source = prettyplease::unparse(
+        &syn::parse2(generated.tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("pub use super::other::Widget as WidgetAlias;"),
@@ -2487,10 +2505,12 @@ fn chained_module_alias_prefix_resolves_members_and_compiles() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg, app],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("pub use super::other::types::Widget;"),
@@ -2530,10 +2550,12 @@ fn qualified_import_alias_is_visible_to_other_modules() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg, app],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("p_widget: &super::other::Widget")
@@ -2557,10 +2579,12 @@ fn synthetic_dotted_module_root_can_be_imported_without_traversal() {
         .modules_from_ir(SchemaIr {
             modules: vec![child, app],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("pub use super::pkg as pkg_alias;"),
@@ -2671,9 +2695,9 @@ fn import_cycle_is_inert_when_import_generation_is_disabled() {
         .modules_from_ir(SchemaIr {
             modules: vec![pkg, other],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(!tokens.contains("pub use"), "{tokens}");
@@ -2748,10 +2772,12 @@ fn enabled_import_can_supply_prelude_name_of_disabled_declaration() {
         .modules_from_ir(SchemaIr {
             modules: vec![other, pkg],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("pub use super::other as Widget;"),
@@ -2830,9 +2856,9 @@ fn unresolved_cross_root_external_ir_reexport_warns() {
 
     let generated = Codegen::default()
         .modules_from_ir(SchemaIr { modules: vec![pkg] })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
 
     assert!(
         generated
@@ -2856,7 +2882,7 @@ fn authored_parent_metadata_survives_dotted_child_in_either_order() {
             .modules
             .iter()
             .find(|module| module.name == "pkg")
-            .unwrap();
+            .expect("generated report must contain the expected root module");
         assert_eq!(root.input_kind, "external_ir");
         assert!(
             generated
@@ -2882,7 +2908,7 @@ fn merged_parent_hash_tracks_authored_and_dotted_child_input() {
             .modules
             .into_iter()
             .find(|module| module.name == "pkg")
-            .unwrap()
+            .expect("generated report must contain the expected root module")
             .input_hash
     };
 
@@ -2916,14 +2942,14 @@ fn merged_parent_hash_tracks_dotted_child_order() {
             .collect();
         Codegen::default()
             .modules_from_ir(SchemaIr { modules })
-            .unwrap()
+            .expect("valid external IR schema must be registered")
             .generate_with_report()
-            .unwrap()
+            .expect("valid external IR must generate its report")
             .report
             .modules
             .into_iter()
             .find(|module| module.name == "pkg")
-            .unwrap()
+            .expect("generated report must contain the expected root module")
             .input_hash
     };
 
@@ -2952,9 +2978,9 @@ fn direct_bases_expand_to_full_ancestor_impls() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -2983,9 +3009,9 @@ fn multiple_inheritance_exposes_every_direct_base_trait() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3036,9 +3062,9 @@ fn override_emits_empty_ancestor_impl_and_inherent_forwarder() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3068,9 +3094,9 @@ fn diamond_synthesizes_inherent_forwarder_to_nearest_ancestor() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // P1 forwards `bar` to itself (rule (a)); J forwards the inherited `bar` to its
@@ -3108,9 +3134,9 @@ fn nonlinear_diamond_forwarder_targets_c3_nearest_not_dfs() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // XC forwards `foo` to itself (rule a); XD forwards the inherited `foo` to its C3-
@@ -3161,9 +3187,9 @@ fn constructor_new_does_not_duplicate_inherited_new_forwarder() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3194,9 +3220,9 @@ fn member_named_downcast_is_renamed_off_the_root_trait_api() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3240,9 +3266,9 @@ fn int_enum_large_nonnegative_value_gets_repr_u64() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3286,9 +3312,9 @@ fn int_enum_mixed_signed_and_large_unsigned_values_degrades() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
     let tokens = generated.tokens.to_string();
 
     assert!(
@@ -3344,9 +3370,9 @@ fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3395,9 +3421,9 @@ fn int_enum_duplicate_values_emit_no_discriminants_and_no_ord() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3444,9 +3470,9 @@ fn int_enum_plus_prefixed_value_emits_canonical_discriminant() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3494,9 +3520,9 @@ fn unknown_method_ir_with_metacls_receiver_is_a_classmethod() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3535,7 +3561,7 @@ fn class_only_ir_with_type_named_pycollection_is_accepted() {
         })
         .expect("a class-only IR must not reserve the collection-wrapper name")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3574,10 +3600,12 @@ fn user_pycollection_type_and_generated_wrapper_do_not_alias() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap();
-    let source = prettyplease::unparse(&syn::parse2(tokens).unwrap());
+        .expect("valid external IR must generate bindings");
+    let source = prettyplease::unparse(
+        &syn::parse2(tokens).expect("generated Rust token stream must parse"),
+    );
 
     assert!(
         source.contains("PyResult<PyCollection>"),
@@ -3608,7 +3636,7 @@ fn collection_substring_does_not_reserve_wrapper_name() {
         })
         .expect("substring-only Collection spelling must not reserve PyCollection")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -3812,7 +3840,7 @@ fn disabled_flag_and_open_enums_do_not_request_unsupported_semantics() {
         let config = Config::builder().generate_enums(false).build();
         let generated = Codegen::new(config.clone())
             .module_from_ir(module.clone())
-            .unwrap()
+            .expect("valid single-module IR must be registered")
             .generate()
             .expect("disabled enum semantics must not be lowered");
         assert!(!generated.to_string().contains("Permission"));
@@ -3821,7 +3849,7 @@ fn disabled_flag_and_open_enums_do_not_request_unsupported_semantics() {
         assert!(
             Codegen::new(config)
                 .module_from_ir(module)
-                .unwrap()
+                .expect("valid single-module IR must be registered")
                 .generate()
                 .is_err(),
             "disabled enums must retain owner validation"
@@ -4538,7 +4566,7 @@ fn empty_static_method_is_accepted() {
 
     let generated = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate();
     assert!(
         generated.is_ok(),
@@ -4570,9 +4598,9 @@ fn explicit_static_method_keeps_parameter_named_self() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4609,9 +4637,9 @@ fn class_method_ir_uses_the_bound_signature_without_a_receiver() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4649,9 +4677,9 @@ fn class_method_ir_preserves_receiver_shaped_bound_parameters() {
             .modules_from_ir(SchemaIr {
                 modules: vec![module],
             })
-            .unwrap()
+            .expect("valid external IR schema must be registered")
             .generate()
-            .unwrap()
+            .expect("valid external IR must generate bindings")
             .to_string();
 
         assert!(
@@ -4702,9 +4730,9 @@ fn unknown_method_ir_with_cls_receiver_is_a_classmethod() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4746,9 +4774,9 @@ fn unknown_method_ir_with_self_receiver_is_an_instance_method() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4781,9 +4809,9 @@ fn unknown_method_ir_with_var_positional_self_keeps_explicit_argument() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4821,9 +4849,9 @@ fn unknown_method_ir_with_var_keyword_self_keeps_explicit_argument() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -4865,9 +4893,9 @@ fn free_function_ir_with_keyword_only_self_keeps_typed_parameters() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5179,7 +5207,7 @@ fn non_traversed_submodule_preludes_do_not_reject_ignored_descendants() {
         })
         .expect("ignored submodule preludes must not reject an otherwise valid schema")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(!generated.contains("mod child"), "{generated}");
@@ -5205,9 +5233,9 @@ fn external_ir_finalize_diagnostics_reach_generation_report() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate_with_report()
-        .unwrap();
+        .expect("valid external IR must generate its report");
 
     assert!(generated.report.diagnostics.iter().any(|diagnostic| {
         diagnostic.code == "function_self_parameter_renamed"
@@ -5288,9 +5316,9 @@ fn setter_type_is_honored() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5326,9 +5354,9 @@ fn optional_class_property_lowers_to_option_of_newtype() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5352,17 +5380,23 @@ fn var_args_ir_matches_live_forced_types() {
 
     pyo3::Python::initialize();
     let live_codegen = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("def f(value, *args, **kwargs):\n    return None\n").as_c_str(),
             cstr("vmod/__init__.py").as_c_str(),
             cstr("vmod").as_c_str(),
         )
-        .unwrap();
-        Codegen::new(cfg.clone()).module(&module).unwrap()
+        .expect("embedded Python module fixture must compile");
+        Codegen::new(cfg.clone())
+            .module(&module)
+            .expect("valid Python module fixture must be registered")
     });
-    let live_tokens = live_codegen.generate().unwrap().to_string();
+    let live_tokens = live_codegen
+        .generate()
+        .expect("live Python module fixture must generate bindings")
+        .to_string();
 
     // The IR omits the variadic annotations entirely; the kind alone must drive the
     // type, matching the live path.
@@ -5399,9 +5433,9 @@ fn var_args_ir_matches_live_forced_types() {
     };
     let ir_tokens = Codegen::new(cfg)
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // The synthetic `**kwargs` param must still MATERIALIZE to a real dict
@@ -5453,9 +5487,9 @@ fn explicit_keyword_collision_with_var_kwargs_is_rejected_at_runtime() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5484,9 +5518,9 @@ fn collection_without_class_emits_wrapper() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5628,9 +5662,9 @@ fn external_ir_codegen_contract_is_frozen() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // Class newtypes.
@@ -5740,9 +5774,9 @@ fn ip_address_annotations_lower_to_std_net_types() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5780,9 +5814,9 @@ fn dict_with_unhashable_key_falls_back_to_untyped_py_dict() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -5815,9 +5849,9 @@ fn dict_with_hashable_key_emits_typed_hash_map() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6040,9 +6074,9 @@ fn tokens_for_param_annotation(annotation: &str) -> String {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string()
 }
 
@@ -6147,9 +6181,9 @@ fn sanitized_class_name_is_applied_at_reference_sites() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // The trait defined for the sanitized base is `s_SelfMethods`; the child's supertrait
@@ -6201,9 +6235,9 @@ fn underscore_param_is_retained_to_preserve_arity() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // Both parameters must survive, in order: the `_` param under a synthetic name and the
@@ -6252,9 +6286,9 @@ fn underscore_param_synthetic_name_avoids_real_param_collision() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // The real `_arg0` keeps `p__arg0`; the `_` param's synthetic name is bumped to
@@ -6293,9 +6327,9 @@ fn static_method_colliding_with_inherent_api_is_renamed() {
 
     let tokens = Codegen::new(Config::default())
         .modules_from_ir(ir)
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6323,9 +6357,9 @@ fn static_method_named_repr_is_generated() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6350,9 +6384,9 @@ fn module_property_named_bind_keeps_its_name() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6381,9 +6415,9 @@ fn generated_all_reexports_use_a_prelude_module() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6422,15 +6456,19 @@ fn class_name_cannot_collide_with_generated_methods_trait() {
 fn live_class_name_cannot_collide_with_generated_methods_trait() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr("class Widget:\n    pass\n\nclass WidgetMethods:\n    pass\n").as_c_str(),
             cstr("live_collision.py").as_c_str(),
             cstr("live_collision").as_c_str(),
         )
-        .unwrap();
-        Codegen::default().module(&module).unwrap().generate()
+        .expect("embedded Python module fixture must compile");
+        Codegen::default()
+            .module(&module)
+            .expect("valid Python module fixture must be registered")
+            .generate()
     })
     .unwrap_err();
 
@@ -6522,7 +6560,7 @@ fn canonically_equivalent_function_names_cannot_collide() {
 fn sanitized_live_function_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py).expect("PyO3 runtime must initialize before live generation");
         let module = pyo3::types::PyModule::from_code(
             py,
             cstr(
@@ -6532,8 +6570,8 @@ fn sanitized_live_function_names_cannot_collide() {
             cstr("live_value_collision.py").as_c_str(),
             cstr("live_value_collision").as_c_str(),
         )
-        .unwrap();
-        Codegen::default().module(&module).unwrap().generate()
+        .expect("embedded Python module fixture must compile");
+        Codegen::default().module(&module).expect("valid Python module fixture must be registered").generate()
     })
     .unwrap_err();
 
@@ -6564,9 +6602,9 @@ fn dict_value_named_pyanything_remains_typed() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -6646,26 +6684,27 @@ fn sanitized_top_level_module_names_cannot_collide() {
 fn sanitized_live_top_level_module_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
-        Codegen::prime_live_runtime(py).unwrap();
+        Codegen::prime_live_runtime(py)
+            .expect("PyO3 runtime must initialize before live generation");
         let first = pyo3::types::PyModule::from_code(
             py,
             cstr("").as_c_str(),
             cstr("Self.py").as_c_str(),
             cstr("Self").as_c_str(),
         )
-        .unwrap();
+        .expect("embedded Python module fixture must compile");
         let second = pyo3::types::PyModule::from_code(
             py,
             cstr("").as_c_str(),
             cstr("m_Self.py").as_c_str(),
             cstr("m_Self").as_c_str(),
         )
-        .unwrap();
+        .expect("embedded Python module fixture must compile");
         Codegen::default()
             .module(&first)
-            .unwrap()
+            .expect("valid Python module fixture must be registered")
             .module(&second)
-            .unwrap()
+            .expect("valid Python module fixture must be registered")
             .generate()
     })
     .unwrap_err();
@@ -6736,9 +6775,9 @@ fn disabled_type_import_alias_does_not_collide_with_emitted_class() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub struct Alias"), "{tokens}");
@@ -6888,9 +6927,9 @@ fn disabled_value_import_alias_does_not_collide_with_emitted_function() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub fn Alias"), "{tokens}");
@@ -6910,9 +6949,9 @@ fn ignored_submodule_type_symbols_do_not_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(!tokens.contains("pub mod child"), "{tokens}");
@@ -6937,9 +6976,9 @@ fn ignored_submodule_value_symbols_do_not_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(!tokens.contains("pub mod child"), "{tokens}");
@@ -6955,9 +6994,9 @@ fn ignored_flat_dotted_type_symbols_do_not_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![child],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod pkg"), "{tokens}");
@@ -6981,9 +7020,9 @@ fn ignored_flat_dotted_value_symbols_do_not_collide() {
         .modules_from_ir(SchemaIr {
             modules: vec![child],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod pkg"), "{tokens}");
@@ -6999,9 +7038,9 @@ fn ignored_flat_dotted_prelude_target_is_not_validated() {
         .modules_from_ir(SchemaIr {
             modules: vec![child],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod pkg"), "{tokens}");
@@ -7019,9 +7058,9 @@ fn ignored_flat_dotted_class_does_not_require_root_support() {
         .modules_from_ir(SchemaIr {
             modules: vec![child],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod PyObjectBase"), "{tokens}");
@@ -7039,9 +7078,9 @@ fn prelude_resolves_flat_dotted_direct_child() {
         .modules_from_ir(SchemaIr {
             modules: vec![parent, child],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod child"), "{tokens}");
@@ -7058,9 +7097,9 @@ fn prelude_resolves_deep_flat_dotted_synthetic_child() {
         .modules_from_ir(SchemaIr {
             modules: vec![parent, descendant],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("pub mod middle"), "{tokens}");
@@ -7099,9 +7138,9 @@ fn prelude_uses_the_same_sanitized_name_as_its_class() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -7126,9 +7165,9 @@ fn module_function_colliding_with_provenance_constant_is_renamed() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -7157,9 +7196,9 @@ fn provenance_name_is_available_when_provenance_is_disabled() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(tokens.contains("fn PYO3_BINDGEN_MODULE_NAME"));
@@ -7208,9 +7247,9 @@ fn external_ir_int_enum_gets_value_discriminants_for_correct_ord() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     for expected in [
@@ -7262,9 +7301,9 @@ fn external_ir_str_enum_does_not_derive_ord() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert!(
@@ -7341,9 +7380,9 @@ fn free_function_self_rename_avoids_parameter_collision() {
         .modules_from_ir(SchemaIr {
             modules: vec![module],
         })
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     // The literal parameter keeps `p___unknown_self__`; the renamed receiver is bumped to
@@ -7436,7 +7475,8 @@ fn assert_ir_source_compiles(source: &str, tag: &str) {
         panic!("failed to allocate IR compile fixture directory for `{tag}`: {error}")
     });
     let crate_dir = guard.path().to_owned();
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::create_dir_all(crate_dir.join("src"))
+        .expect("temporary consumer source directory must be created");
 
     // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
     // `cargo check` reuses already-cached crate sources and can run offline.
@@ -7457,8 +7497,9 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
 "#
         ),
     )
-    .unwrap();
-    std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+    .expect("temporary consumer Cargo.toml fixture must be written");
+    std::fs::write(crate_dir.join("src/lib.rs"), source)
+        .expect("temporary consumer fixture file must be written");
 
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
@@ -7493,7 +7534,8 @@ fn assert_ir_source_runs(source: &str, tag: &str) {
         panic!("failed to allocate IR runtime fixture directory for `{tag}`: {error}")
     });
     let crate_dir = guard.path().to_owned();
-    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::create_dir_all(crate_dir.join("src"))
+        .expect("temporary consumer source directory must be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -7512,8 +7554,9 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .unwrap();
-    std::fs::write(crate_dir.join("src/lib.rs"), source).unwrap();
+    .expect("temporary consumer Cargo.toml fixture must be written");
+    std::fs::write(crate_dir.join("src/lib.rs"), source)
+        .expect("temporary consumer fixture file must be written");
 
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
@@ -7741,15 +7784,15 @@ fn ir_enum_fallback_covers_classify_variants_error_sites() {
 fn ir_enum_class_fallback_is_byte_neutral_for_representable_enums() {
     let off = Codegen::new(Config::default())
         .modules_from_ir(sample_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
     let on = Codegen::new(Config::builder().enum_ir_class_fallback(true).build())
         .modules_from_ir(sample_schema())
-        .unwrap()
+        .expect("valid external IR schema must be registered")
         .generate()
-        .unwrap()
+        .expect("valid external IR must generate bindings")
         .to_string();
 
     assert_eq!(

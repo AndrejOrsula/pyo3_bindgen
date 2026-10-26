@@ -17,12 +17,14 @@ fn module_level_bound_method_generates_function_binding() {
             " },
             "mod_bindgen_bound_method",
         )
-        .unwrap()
+        .expect("bound-method Python fixture should load")
         .generate_with_report()
-        .unwrap();
+        .expect("bound-method fixture should generate");
 
-    let generated_code =
-        prettyplease::unparse(&syn::parse_str(&generated.tokens.to_string()).unwrap());
+    let generated_code = prettyplease::unparse(
+        &syn::parse_str(&generated.tokens.to_string())
+            .expect("generated bound-method tokens should parse as Rust"),
+    );
     assert!(
         generated_code.contains("pub fn bound_increment"),
         "generated bindings did not expose the bound method:\n{generated_code}"
@@ -81,15 +83,18 @@ fn malformed_live_function_annotations_warn_and_fall_back_to_unknown() {
 fn stdlib_random_bound_methods_generate_function_bindings() {
     let generated = pyo3_bindgen_engine::Codegen::default()
         .module_name("random")
-        .unwrap()
+        .expect("stdlib random module name should be valid")
         .generate()
-        .unwrap();
-    let generated_code = prettyplease::unparse(&syn::parse_str(&generated.to_string()).unwrap());
+        .expect("stdlib random module bindings should generate");
+    let generated_code = prettyplease::unparse(
+        &syn::parse_str(&generated.to_string())
+            .expect("generated random tokens should parse as Rust"),
+    );
 
     for function_name in ["choice", "seed", "shuffle"] {
         assert!(
             generated_code.contains(&format!("pub fn {function_name}")),
-            "generated random bindings did not expose `{function_name}`"
+            "generated random bindings did not expose `{function_name}`:\n{generated_code}"
         );
     }
 }
@@ -155,18 +160,21 @@ fn generated_module_bound_methods_compile_and_run() {
             " },
             "mod_bindgen_bound_method_runtime",
         )
-        .unwrap()
+        .expect("runtime bound-method Python fixture should load")
         .module_name("random")
-        .unwrap()
+        .expect("runtime random module name should be valid")
         .generate()
-        .unwrap();
-    let generated_code = prettyplease::unparse(&syn::parse2(generated).unwrap());
+        .expect("runtime bound-method bindings should generate");
+    let generated_code = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated runtime tokens should parse as Rust"),
+    );
 
     let mut working_directory =
         bounded_consumer::OwnedTempDir::allocate("module-methods-bound-method-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -187,7 +195,7 @@ fn generated_module_bound_methods_compile_and_run() {
             pyo3_version = pyo3_version
         ),
     )
-    .unwrap();
+    .expect("runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -217,7 +225,7 @@ mod tests {{
 "
         ),
     )
-    .unwrap();
+    .expect("runtime consumer generated source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -289,7 +297,8 @@ fn partial_callables_use_annotation_source_globals() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-partial-annotations-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -310,7 +319,7 @@ fn partial_callables_use_annotation_source_globals() {
             pyo3_version = pyo3_version
         ),
     )
-    .unwrap();
+    .expect("runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -345,7 +354,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("runtime consumer generated source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -546,9 +555,9 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
             "# },
             "mod_async_signatureless_runtime",
         )
-        .unwrap();
+        .expect("async/signature-less Python fixture should load");
     let generated_result = codegen.generate_with_report();
-    let generated = generated_result.unwrap();
+    let generated = generated_result.expect("async/signature-less fixture should generate");
 
     assert!(
         !generated.report.diagnostics.iter().any(|diagnostic| {
@@ -592,7 +601,9 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         generated.report.diagnostics,
     );
 
-    let generated_code = prettyplease::unparse(&syn::parse2(generated.tokens).unwrap());
+    let generated_code = prettyplease::unparse(
+        &syn::parse2(generated.tokens).expect("generated async tokens should parse as Rust"),
+    );
     assert!(
         generated_code.contains("PyResult<::pyo3::Bound<'py, ::pyo3::types::PyAny>>"),
         "async callables must return their live coroutine/generator handle: {generated_code}"
@@ -617,7 +628,8 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-async-signatureless-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -638,7 +650,7 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
             pyo3_version = pyo3_version
         ),
     )
-    .unwrap();
+    .expect("runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -981,7 +993,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("runtime consumer generated source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
@@ -1052,7 +1064,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             " },
             "mod_postponed_shadow",
         )
-        .unwrap()
+        .expect("postponed shadow Python fixture should load")
         .module_from_str(
             indoc::indoc! { "
                 from __future__ import annotations
@@ -1066,7 +1078,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             " },
             "mod_postponed_builtin_control",
         )
-        .unwrap()
+        .expect("postponed builtin control fixture should load")
         .module_from_str(
             indoc::indoc! { "
                 from __future__ import annotations
@@ -1079,10 +1091,12 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             " },
             "mod_postponed_builtin_alias_control",
         )
-        .unwrap()
+        .expect("postponed builtin alias control fixture should load")
         .generate()
-        .unwrap();
-    let generated_code = prettyplease::unparse(&syn::parse2(generated).unwrap());
+        .expect("postponed shadow fixtures should generate");
+    let generated_code = prettyplease::unparse(
+        &syn::parse2(generated).expect("generated postponed-shadow tokens should parse as Rust"),
+    );
 
     let echo_signature = generated_text::after_fn(&generated_code, "echo")
         .and_then(|rest| rest.split('{').next())
@@ -1145,7 +1159,8 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-postponed-shadow-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    std::fs::create_dir(crate_dir.join("src"))
+        .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     std::fs::write(
@@ -1166,7 +1181,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
             pyo3_version = pyo3_version
         ),
     )
-    .unwrap();
+    .expect("runtime consumer manifest should be written");
     std::fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
@@ -1285,7 +1300,7 @@ mod tests {{
 "#
         ),
     )
-    .unwrap();
+    .expect("runtime consumer generated source should be written");
 
     let mut command =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));

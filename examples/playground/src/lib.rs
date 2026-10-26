@@ -11,7 +11,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_bindgen::analysis::{AnalysisOutputFailureKind, AnalysisOutputOptions};
-use pyo3_bindgen::{Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError};
+use pyo3_bindgen::{
+    Codegen, Config, GenerationBudget, GenerationOptions, GenerationReport, PyBindgenError,
+};
 
 /// The playground's resource policy. Peak RSS stays unbounded because the
 /// engine cannot measure it in the browser; the report says so.
@@ -145,7 +147,7 @@ fn generate_with_analysis_limit(
     Ok((generated.artifact.as_ref().to_owned(), report, None))
 }
 
-fn report_json(report: &pyo3_bindgen::GenerationReport) -> PyResult<String> {
+fn report_json(report: &GenerationReport) -> PyResult<String> {
     serde_json::to_string(report)
         .map_err(|e| PyRuntimeError::new_err(format!("cannot serialize the report: {e}")))
 }

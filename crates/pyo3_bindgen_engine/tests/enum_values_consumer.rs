@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::capture::CaptureOptions;
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
-    selection::SelectionOptions,
 };
 use sha2::Digest;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -178,6 +178,8 @@ fn dependency_config() -> Config {
 }
 
 fn clear_python_modules(names: &[&str]) {
+    use pyo3::types::PyAnyMethods;
+
     pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
         let modules = py.import("sys")?.getattr("modules")?;
         for name in names {
@@ -199,7 +201,10 @@ fn static_missing_override_generates_open_integer_wrapper() {
         .expect("register static _missing_ enum")
         .generate_artifact_with_report()
         .expect("generate static _missing_ enum");
-    assert!(generated.artifact.contents().contains("pub struct E"));
+    assert!(
+        generated.artifact.contents().contains("pub struct E"),
+        "static _missing_ override must produce an open integer enum wrapper"
+    );
 }
 
 fn generated_dependency_modes() -> (String, String, Vec<(String, String)>) {
@@ -283,8 +288,15 @@ fn generated_modes() -> (String, String, String) {
         .expect("register opt-out enum fixture")
         .generate_artifact_with_report()
         .expect("generate opt-out enum bindings");
-    assert_eq!(disabled.artifact.bytes(), baseline.artifact.bytes());
-    assert_eq!(disabled.report.operation_id, baseline.report.operation_id);
+    assert_eq!(
+        disabled.artifact.bytes(),
+        baseline.artifact.bytes(),
+        "disabling enum value options must preserve generated bindings"
+    );
+    assert_eq!(
+        disabled.report.operation_id, baseline.report.operation_id,
+        "disabling enum value options must preserve operation identity"
+    );
 
     clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let alias_identity = Codegen::new(config())
@@ -329,14 +341,25 @@ fn generated_modes() -> (String, String, String) {
             )
         })
         .collect();
-    assert_eq!(alias_source_hashes, baseline_source_hashes);
-    assert_ne!(live.artifact.bytes(), baseline.artifact.bytes());
+    assert_eq!(
+        alias_source_hashes, baseline_source_hashes,
+        "enum alias identity options must not change source hashes"
+    );
+    assert_ne!(
+        live.artifact.bytes(),
+        baseline.artifact.bytes(),
+        "enabled enum value options must change generated bindings"
+    );
     // String annotations resolve imported aliases to their origin through the module
     // globals on every interpreter, so alias identity changes only the operation.
-    assert_eq!(alias_identity.artifact.bytes(), baseline.artifact.bytes());
+    assert_eq!(
+        alias_identity.artifact.bytes(),
+        baseline.artifact.bytes(),
+        "alias identity tracking changes the report without changing Rust bindings"
+    );
     assert_ne!(
-        alias_identity.report.operation_id,
-        baseline.report.operation_id
+        alias_identity.report.operation_id, baseline.report.operation_id,
+        "alias identity tracking must change the operation identity"
     );
     clear_python_modules(&["enum_values_owner", "enum_values_runtime"]);
     let capture = Codegen::new(config())
@@ -356,7 +379,8 @@ fn generated_modes() -> (String, String, String) {
             .expect("read captured enum metadata");
     assert_eq!(
         metadata.status(MetadataFamily::EnumValues),
-        MetadataStatus::Recognized
+        MetadataStatus::Recognized,
+        "captured enum value metadata must be recognized for replay"
     );
     let replay = Codegen::new(config())
         .with_generation_options(options())
@@ -450,6 +474,8 @@ fn generated_open_string() -> String {
 
 #[test]
 fn rich_enum_consumers_compile_and_execute_in_both_editions() {
+    use pyo3::types::PyAnyMethods;
+
     let _fixture = python_fixture::isolate();
     let (dependency_live, dependency_replay, dependency_records) = generated_dependency_modes();
     for source in [&dependency_live, &dependency_replay] {

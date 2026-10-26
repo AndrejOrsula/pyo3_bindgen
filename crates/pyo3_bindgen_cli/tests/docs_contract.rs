@@ -53,7 +53,11 @@ impl DocumentationFixture {
             .current_dir(&fixture.0)
             .output()
             .unwrap();
-        assert!(init.status.success());
+        assert!(
+            init.status.success(),
+            "git init should create the documentation fixture: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
         std::fs::create_dir(fixture.0.join("scripts")).unwrap();
         std::fs::create_dir_all(fixture.0.join("docs/nested")).unwrap();
         std::fs::copy(
@@ -120,23 +124,53 @@ fn active_document_index_and_local_links_are_complete() {
 #[test]
 fn documentation_contract_covers_nested_new_files_and_root_links() {
     let fixture = DocumentationFixture::new();
-    assert!(fixture.check().status.success());
+    let initial = fixture.check();
+    assert!(
+        initial.status.success(),
+        "complete documentation fixture should pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&initial.stdout),
+        String::from_utf8_lossy(&initial.stderr)
+    );
 
     fixture.write("docs/nested/unfinished.md", "# Unfinished work\n");
     let orphan = fixture.check();
-    assert!(!orphan.status.success());
-    assert!(String::from_utf8_lossy(&orphan.stderr).contains("docs/nested/unfinished.md"));
+    assert!(
+        !orphan.status.success(),
+        "an unindexed nested Markdown file should fail documentation validation\nstderr:\n{}",
+        String::from_utf8_lossy(&orphan.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&orphan.stderr).contains("docs/nested/unfinished.md"),
+        "documentation error should identify the nested file\nstderr:\n{}",
+        String::from_utf8_lossy(&orphan.stderr)
+    );
     std::fs::remove_file(fixture.0.join("docs/nested/unfinished.md")).unwrap();
 
     fixture.write("README.md", "[Missing](deleted-public-fixture.md)\n");
     let broken = fixture.check();
-    assert!(!broken.status.success());
-    assert!(String::from_utf8_lossy(&broken.stderr).contains("missing local Markdown target"));
+    assert!(
+        !broken.status.success(),
+        "a missing local Markdown target should fail documentation validation\nstderr:\n{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("missing local Markdown target"),
+        "documentation error should identify the missing target\nstderr:\n{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
 
     fixture.write("README.md", "[Outside](../outside.md)\n");
     let escaped = fixture.check();
-    assert!(!escaped.status.success());
-    assert!(String::from_utf8_lossy(&escaped.stderr).contains("local link escapes repository"));
+    assert!(
+        !escaped.status.success(),
+        "a local Markdown target outside the repository should fail validation\nstderr:\n{}",
+        String::from_utf8_lossy(&escaped.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&escaped.stderr).contains("local link escapes repository"),
+        "documentation error should report a repository escape\nstderr:\n{}",
+        String::from_utf8_lossy(&escaped.stderr)
+    );
 }
 
 #[test]
@@ -152,7 +186,11 @@ fn fixture_ignores_the_callers_git_repository_environment() {
         .arg(sentinel.0.join("work"))
         .output()
         .unwrap();
-    assert!(init.status.success());
+    assert!(
+        init.status.success(),
+        "git should create the separate repository fixture: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     let config = std::fs::read(git_dir.join("config")).unwrap();
 
     let output = Command::new(std::env::current_exe().unwrap())
@@ -171,5 +209,9 @@ fn fixture_ignores_the_callers_git_repository_environment() {
         "fixture test failed under an inherited Git repository\nstdout:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stderr),
     );
-    assert_eq!(std::fs::read(git_dir.join("config")).unwrap(), config);
+    assert_eq!(
+        std::fs::read(git_dir.join("config")).unwrap(),
+        config,
+        "the fixture test should leave the caller's Git config unchanged"
+    );
 }

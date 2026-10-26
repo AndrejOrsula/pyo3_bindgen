@@ -2,8 +2,6 @@
 use pyo3_bindgen_engine::{
     ClassIr, Codegen, FunctionIr, FunctionKindIr, ImportIr, ModuleIr, SchemaIr,
 };
-use std::fmt::Write as FmtWrite;
-
 pub(super) fn empty_module(name: impl Into<String>) -> ModuleIr {
     ModuleIr {
         name: name.into(),
@@ -78,11 +76,15 @@ pub(super) fn incremental_codegen(count: usize) -> Codegen {
             .modules_from_ir(SchemaIr {
                 modules: vec![empty_module(format!("scale_calls.module_{index}"))],
             })
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!("registering scale_calls.module_{index} fixture must succeed: {error}")
+            })
     })
 }
 
 pub(super) fn adaptive_source(methods: usize) -> String {
+    use std::fmt::Write as _;
+
     let mut source = String::from("class Base:\n");
     for index in 0..methods {
         if index > 0 {

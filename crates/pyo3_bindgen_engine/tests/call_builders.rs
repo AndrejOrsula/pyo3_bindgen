@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used)]
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::{
-    Codegen, Config, GenerationOptions, SchemaIr, analysis::AnalysisOutputOptions,
+    Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, SchemaIr,
 };
 use std::fmt::Write as _;
-use std::{fs, process::Command};
+use std::fs;
+use std::process::Command;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -121,14 +123,15 @@ fn disabled_builders_preserve_default_artifacts_and_identities() {
     assert!(!validator.is_valid(&invalid));
     let failure = ir()
         .with_generation_options(GenerationOptions::new().with_call_builders(true))
-        .with_budget(pyo3_bindgen_engine::GenerationBudget {
+        .with_budget(GenerationBudget {
             max_output_bytes: baseline.artifact.len(),
             ..Default::default()
         })
         .generate_artifact_with_report()
         .unwrap_err();
     assert!(
-        matches!(failure, pyo3_bindgen_engine::PyBindgenError::ResourceLimitExceeded(limit) if limit.kind == pyo3_bindgen_engine::ResourceKind::OutputBytes)
+        matches!(&failure, PyBindgenError::ResourceLimitExceeded(limit) if limit.kind == ResourceKind::OutputBytes),
+        "expected output-byte budget failure, got {failure:?}"
     );
 }
 
@@ -150,12 +153,16 @@ fn helper_storage_and_method_counts_grow_linearly_with_optional_parameters() {
             .items
             .iter()
             .find_map(|item| match item {
-                syn::Item::Mod(module) if module.ident == "wide" => {
-                    Some(&module.content.as_ref().unwrap().1)
-                }
+                syn::Item::Mod(module) if module.ident == "wide" => Some(
+                    &module
+                        .content
+                        .as_ref()
+                        .expect("generated wide module should have inline items")
+                        .1,
+                ),
                 _ => None,
             })
-            .unwrap();
+            .expect("generated wide module should be present");
         let helpers = items
             .iter()
             .filter_map(|item| match item {
@@ -215,7 +222,7 @@ fn deduplicated_builder_output_budgets_include_all_builder_bytes() {
         .with_analysis()
         .unwrap()
         .with_generation_options(GenerationOptions::new().with_call_builders(true))
-        .with_budget(pyo3_bindgen_engine::GenerationBudget {
+        .with_budget(GenerationBudget {
             max_output_bytes: limit,
             ..Default::default()
         })
@@ -242,8 +249,10 @@ fn deduplicated_builder_output_budgets_include_all_builder_bytes() {
         generate(true, limit).unwrap().generated().artifact.bytes(),
         selected.generated().artifact.bytes()
     );
+    let failure = generate(true, limit - 1).unwrap_err();
     assert!(
-        matches!(generate(true, limit - 1).unwrap_err(), pyo3_bindgen_engine::PyBindgenError::ResourceLimitExceeded(error) if error.kind == pyo3_bindgen_engine::ResourceKind::OutputBytes)
+        matches!(&failure, PyBindgenError::ResourceLimitExceeded(error) if error.kind == ResourceKind::OutputBytes),
+        "expected output-byte budget failure, got {failure:?}"
     );
 }
 
@@ -423,7 +432,11 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
             output.stdout,
             output.stderr
         );
-        assert!(output.stdout.contains(marker));
+        assert!(
+            output.stdout.contains(marker),
+            "edition-{edition} builder consumer missed {marker:?}: {}",
+            output.stdout
+        );
         for (name, _, expected) in negative {
             let mut command =
                 Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));

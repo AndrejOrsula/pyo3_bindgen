@@ -6,7 +6,8 @@ fn main() -> PyResult<()> {
     Python::attach(|py| {
         pyo3::types::PyModule::from_code(
             py,
-            &std::ffi::CString::new(include_str!("setup.py")).unwrap(),
+            &std::ffi::CString::new(include_str!("setup.py"))
+                .expect("embedded setup.py fixture must contain no NUL bytes"),
             pyo3::ffi::c_str!("setup.py"),
             pyo3::ffi::c_str!("setup"),
         )?;

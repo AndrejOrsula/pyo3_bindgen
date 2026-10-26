@@ -4,16 +4,13 @@
 
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyTypeMethods};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationReport};
-use std::{
-    env, fs,
-    fs::File,
-    io::{self, Write},
-    path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver},
-    thread,
-    time::{Duration, Instant},
-};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;

@@ -1,5 +1,7 @@
-use super::*;
-use serde_json::json;
+use super::{CaptureMetadata, EXTENSION};
+use crate::input::read_external_ir_snapshot;
+use pyo3_bindgen::GenerationReport;
+use serde_json::{Value, json};
 
 const PREFIX: &str = "/extensions/pyo3_bindgen.capture";
 
@@ -7,7 +9,7 @@ fn historical() -> Value {
     serde_json::from_slice(include_bytes!(
         "../../../tests/fixtures/historical_capture.json"
     ))
-    .unwrap()
+    .expect("historical capture fixture is valid JSON")
 }
 
 fn document() -> Value {
@@ -20,13 +22,13 @@ fn document() -> Value {
 }
 
 fn read_raw(bytes: &[u8]) -> CaptureMetadata {
-    crate::input::read_external_ir_snapshot(bytes, 64 * 1024 * 1024)
-        .unwrap()
+    read_external_ir_snapshot(bytes, 64 * 1024 * 1024)
+        .expect("historical capture fixture parses as external IR")
         .capture_metadata
 }
 
 fn read(value: &Value) -> CaptureMetadata {
-    read_raw(&serde_json::to_vec(value).unwrap())
+    read_raw(&serde_json::to_vec(value).expect("capture metadata fixture serializes"))
 }
 
 fn oracle() -> jsonschema::Validator {
@@ -35,24 +37,24 @@ fn oracle() -> jsonschema::Validator {
         .add(
             format!("{base}schema_ir.json"),
             serde_json::from_str::<Value>(include_str!("../../../../../schemas/schema_ir.json"))
-                .unwrap(),
+                .expect("schema IR schema fixture parses"),
         )
-        .unwrap()
+        .expect("schema IR schema is registered")
         .add(
             format!("{base}analysis.json"),
             serde_json::from_str::<Value>(include_str!("../../../../../schemas/analysis.json"))
-                .unwrap(),
+                .expect("analysis schema fixture parses"),
         )
-        .unwrap()
+        .expect("analysis schema is registered")
         .prepare()
-        .unwrap();
+        .expect("capture schema registry prepares");
     jsonschema::options()
         .with_registry(&registry)
         .build(
             &serde_json::from_str::<Value>(include_str!("../../../../../schemas/capture.json"))
-                .unwrap(),
+                .expect("capture schema fixture parses"),
         )
-        .unwrap()
+        .expect("capture schema validator builds")
 }
 
 #[test]
@@ -105,9 +107,9 @@ fn missing_required_fields_and_unknown_fields_never_claim_recognition() {
         let path = format!("{PREFIX}{object}");
         let keys: Vec<_> = base
             .pointer(&path)
-            .unwrap()
+            .expect("fixture object path exists")
             .as_object()
-            .unwrap()
+            .expect("fixture object path refers to an object")
             .keys()
             .cloned()
             .collect();
@@ -115,9 +117,9 @@ fn missing_required_fields_and_unknown_fields_never_claim_recognition() {
             let mut missing = base.clone();
             missing
                 .pointer_mut(&path)
-                .unwrap()
+                .expect("fixture object path exists")
                 .as_object_mut()
-                .unwrap()
+                .expect("fixture object path refers to a mutable object")
                 .remove(&key);
             assert!(!validator.is_valid(&missing), "{path}/{key}");
             assert_eq!(read(&missing), CaptureMetadata::Invalid, "{path}/{key}");
@@ -125,9 +127,9 @@ fn missing_required_fields_and_unknown_fields_never_claim_recognition() {
         let mut extra = base.clone();
         extra
             .pointer_mut(&path)
-            .unwrap()
+            .expect("fixture object path exists")
             .as_object_mut()
-            .unwrap()
+            .expect("fixture object path refers to a mutable object")
             .insert("extra".to_owned(), json!(true));
         assert!(!validator.is_valid(&extra), "{path}");
         assert_eq!(read(&extra), CaptureMetadata::Invalid, "{path}");
@@ -181,7 +183,9 @@ fn invalid_shapes_enums_and_metadata_bounds_match_the_oracle() {
     ];
     for (suffix, replacement) in cases {
         let mut value = document();
-        *value.pointer_mut(&format!("{PREFIX}{suffix}")).unwrap() = replacement;
+        *value
+            .pointer_mut(&format!("{PREFIX}{suffix}"))
+            .expect("capture metadata fixture contains the replacement path") = replacement;
         assert!(!validator.is_valid(&value), "{suffix}");
         assert_eq!(read(&value), CaptureMetadata::Invalid, "{suffix}");
     }
@@ -195,8 +199,8 @@ fn invalid_shapes_enums_and_metadata_bounds_match_the_oracle() {
 
 #[test]
 fn every_declared_feature_runtime_and_loss_reason_remains_readable() {
-    let schema: Value =
-        serde_json::from_str(include_str!("../../../../../schemas/capture.json")).unwrap();
+    let schema: Value = serde_json::from_str(include_str!("../../../../../schemas/capture.json"))
+        .expect("capture schema fixture parses");
     let validator = oracle();
     for (enumeration, target, array) in [
         (
@@ -215,9 +219,16 @@ fn every_declared_feature_runtime_and_loss_reason_remains_readable() {
             false,
         ),
     ] {
-        for item in schema.pointer(enumeration).unwrap().as_array().unwrap() {
+        for item in schema
+            .pointer(enumeration)
+            .expect("capture schema fixture contains the enum path")
+            .as_array()
+            .expect("capture schema enum is an array")
+        {
             let mut value = document();
-            *value.pointer_mut(&format!("{PREFIX}{target}")).unwrap() =
+            *value
+                .pointer_mut(&format!("{PREFIX}{target}"))
+                .expect("capture metadata fixture contains the enum target") =
                 if array { json!([item]) } else { item.clone() };
             assert!(validator.is_valid(&value), "{item}");
             assert!(
@@ -298,7 +309,7 @@ fn completeness_and_partial_policy_must_be_internally_consistent() {
 
 #[test]
 fn exact_numbers_accept_integer_spellings_without_rounding() {
-    let text = serde_json::to_string(&document()).unwrap();
+    let text = serde_json::to_string(&document()).expect("capture document serializes");
     let raw = text
         .replace("\"version\":[3,10,12]", "\"version\":[3.0,10e0,12.0]")
         .replace("\"occurrences\":1", "\"occurrences\":1e0")
@@ -361,7 +372,7 @@ fn schema_association_and_opaque_extensions_keep_distinct_outcomes() {
     assert_eq!(read(&value), read(&historical()));
     value["extensions"]
         .as_object_mut()
-        .unwrap()
+        .expect("extension manifest is an object")
         .remove(EXTENSION);
     assert_eq!(read(&value), CaptureMetadata::Absent);
     value["extensions"][EXTENSION] = json!({"unknown":"invalid"});
@@ -392,7 +403,7 @@ fn diagnostics_never_copy_metadata_strings_or_overwrite_generation_completeness(
         assert_eq!(report.warning_count(), 2);
         assert!(
             !serde_json::to_string(&report)
-                .unwrap()
+                .expect("metadata report serializes")
                 .contains("NEVER_LOG_THIS_VALUE")
         );
     }

@@ -10,6 +10,7 @@
 use std::path::Path;
 
 /// How a manifest table declares the `pyo3` dependency.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 enum Requirement<'a> {
     /// An exact `=X.Y.Z` requirement.

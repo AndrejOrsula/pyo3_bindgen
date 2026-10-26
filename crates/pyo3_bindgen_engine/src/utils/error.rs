@@ -1,4 +1,5 @@
 /// Error type for `pyo3_bindgen` operations.
+#[must_use]
 #[derive(thiserror::Error, Debug)]
 pub enum PyBindgenError {
     #[error(transparent)]
