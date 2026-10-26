@@ -2623,10 +2623,26 @@ class Bomb:
     fn private_dictionary(py: Python<'_>, count: usize) -> PyResult<Bound<'_, PyDict>> {
         let dictionary = PyDict::new(py);
         for index in 0..count {
-            let value = py.eval(pyo3::ffi::c_str!("object()"), None, None)?;
+            let value = py.get_type::<PyAny>().call0()?;
             dictionary.set_item(PyString::intern(py, &format!("k{index}")), value)?;
         }
         Ok(dictionary)
+    }
+
+    #[test]
+    fn private_dictionary_does_not_depend_on_the_mutable_object_builtin() {
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+            let builtins = py.import(pyo3::intern!(py, "builtins"))?;
+            let _restore = TestAttributeRestore::new(py, &builtins, "object")?;
+            builtins.delattr("object")?;
+
+            let dictionary = private_dictionary(py, 1)?;
+            assert!(dictionary.contains("k0")?);
+            Ok(())
+        })
+        .expect("private dictionary creation must not depend on the mutable object builtin");
     }
 
     fn reassert_cleanly(actual: &Bound<'_, PyDict>, desired: &Bound<'_, PyDict>) {

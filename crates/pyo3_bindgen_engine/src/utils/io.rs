@@ -771,6 +771,9 @@ class OneShotHostileSys(type(sys)):
                 stdout.getattr("buffer")?;
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("file", &stdout)?;
+                // Exercise the stream's file descriptor without inspecting the
+                // interpreter state of unrelated parallel tests.
+                kwargs.set_item("all_threads", false)?;
                 py.import("faulthandler")?
                     .call_method("dump_traceback", (), Some(&kwargs))?;
                 stdout.call_method1("write", ("discarded",))?;
