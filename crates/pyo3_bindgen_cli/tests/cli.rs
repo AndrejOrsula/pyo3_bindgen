@@ -1587,35 +1587,80 @@ def ready():
         }
     }
 
-    /// The dedup flag's functional effect (not just its `--ir` conflict): `pathlib` has a
-    /// deep, documented class hierarchy that deduplicates by default (emitting the synthetic
-    /// `PyObjectBase` root trait and shrinking the output), and
-    /// `--no-deduplicate-inherited-members` turns that off.
+    /// The dedup flag's functional effect (not just its `--ir` conflict) on a controlled
+    /// inheritance hierarchy.
     #[test]
     fn test_cli_deduplicates_by_default_and_flag_disables_it() {
-        let default_assert = cli_command().args(["-m", "pathlib"]).assert().success();
+        let temp_dir = temp_dir("deduplicate_inherited_members");
+        let python_dir = temp_dir.join("python");
+        fs::create_dir_all(&python_dir).unwrap();
+        fs::write(
+            python_dir.join("dedup_fixture.py"),
+            r"
+class Base:
+    def inherited(self) -> int:
+        return 1
+
+class Child(Base):
+    def own(self) -> int:
+        return 2
+",
+        )
+        .unwrap();
+
+        let default_assert = cli_command()
+            .env("PYTHONPATH", &python_dir)
+            .args(["-m", "dedup_fixture", "--no-inherent-forwarders"])
+            .assert()
+            .success();
         let default_stdout =
             String::from_utf8_lossy(&default_assert.get_output().stdout).into_owned();
 
         let flat_assert = cli_command()
-            .args(["-m", "pathlib", "--no-deduplicate-inherited-members"])
+            .env("PYTHONPATH", &python_dir)
+            .args([
+                "-m",
+                "dedup_fixture",
+                "--no-deduplicate-inherited-members",
+                "--no-inherent-forwarders",
+            ])
             .assert()
             .success();
         let flat_stdout = String::from_utf8_lossy(&flat_assert.get_output().stdout).into_owned();
 
         assert!(
+            default_stdout.contains("pub trait BaseMethods"),
+            "default output should generate the base class methods trait",
+        );
+        assert!(
+            default_stdout.contains("pub trait ChildMethods: BaseMethods"),
+            "default output should express inheritance through a supertrait",
+        );
+        assert!(
             default_stdout.contains("trait PyObjectBase"),
-            "pathlib should deduplicate by default, emitting the root-support trait",
+            "default output should emit the shared Python object base trait",
+        );
+        assert!(
+            flat_stdout.contains("pub trait ChildMethods"),
+            "--no-deduplicate-inherited-members should still generate the child methods trait",
+        );
+        assert!(
+            !flat_stdout.contains("pub trait ChildMethods: BaseMethods"),
+            "--no-deduplicate-inherited-members should not express inheritance as a supertrait",
         );
         assert!(
             !flat_stdout.contains("trait PyObjectBase"),
-            "--no-deduplicate-inherited-members should disable the deduplicated object model",
+            "--no-deduplicate-inherited-members should not emit the shared object base trait",
         );
-        assert!(
-            default_stdout.len() < flat_stdout.len(),
-            "deduplicated pathlib ({}) should be smaller than the flat output ({})",
-            default_stdout.len(),
-            flat_stdout.len(),
+        assert_eq!(
+            default_stdout.matches("fn inherited(").count(),
+            1,
+            "default output should emit the inherited method once",
+        );
+        assert_eq!(
+            flat_stdout.matches("fn inherited(").count(),
+            4,
+            "flat output should contain trait declarations and impl bodies for Base and Child",
         );
     }
 

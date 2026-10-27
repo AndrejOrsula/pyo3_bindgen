@@ -275,7 +275,12 @@ pub(super) fn report_for_tokens(
     // Streamed, not materialized: the hash and byte count are identical to those of
     // `tokens.to_string()`, without allocating that (multi-megabyte) rendering.
     let outputs = if policy.token_stream_metadata() {
-        vec![OutputMetadata::from_display("token_stream", None, tokens)]
+        let public_tokens = super::strip_safety_comment_markers(tokens.clone());
+        vec![OutputMetadata::from_display(
+            "token_stream",
+            None,
+            &public_tokens,
+        )]
     } else {
         Vec::new()
     };

@@ -6,6 +6,46 @@
 //! construction, type indexing, model selection, and report assembly stay on this side of the
 //! boundary.
 
+const SAFETY_COMMENT_MARKER: &str = "__pyo3_bindgen_internal_safety_comment_marker";
+
+// Artifact formatting turns this explicit emitter marker into a source comment. Public token
+// streams cannot carry comments, so strip it before returning tokens or describing their hash.
+pub(crate) fn strip_safety_comment_markers(
+    tokens: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    use proc_macro2::{Delimiter, Group, TokenTree};
+
+    let mut input = tokens.into_iter().peekable();
+    let mut output = proc_macro2::TokenStream::new();
+    while let Some(token) = input.next() {
+        if matches!(&token, TokenTree::Ident(ident) if ident == SAFETY_COMMENT_MARKER) {
+            let mut lookahead = input.clone();
+            let is_marker = matches!(lookahead.next(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+                && matches!(lookahead.next(), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis && group.stream().is_empty())
+                && matches!(lookahead.next(), Some(TokenTree::Punct(punct)) if punct.as_char() == ';');
+            if is_marker {
+                input.next();
+                input.next();
+                input.next();
+                continue;
+            }
+        }
+
+        match token {
+            TokenTree::Group(group) => {
+                let mut rebuilt = Group::new(
+                    group.delimiter(),
+                    strip_safety_comment_markers(group.stream()),
+                );
+                rebuilt.set_span(group.span());
+                output.extend([TokenTree::Group(rebuilt)]);
+            }
+            token => output.extend([token]),
+        }
+    }
+    output
+}
+
 mod generation;
 mod model;
 mod report;

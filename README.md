@@ -659,8 +659,12 @@ env PYTHONPATH=. pyo3_bindgen capture --module-name captured_tutorial --no-trave
 ```
 
 Strict capture is the default and refuses output when discovery or representation
-is incomplete. This example explicitly permits partial capture because older
-interpreters cannot inspect the overload registry, even for this small module.
+is incomplete. This example explicitly permits partial capture because overload
+inspection completeness depends on the standard-library provider. Capture uses
+`typing.get_overloads` when available; when it is absent,
+`typing_extensions.get_overloads` may still supply groups for partial capture,
+but capture records an `overloads_unavailable` completeness loss. Extension
+groups do not establish that all overload facts were available.
 Review `extensions["pyo3_bindgen.capture"].assessment`: `discovery.complete`
 describes source discovery, while `representation.complete` and `losses` describe
 what the IR could retain. An IR generation success does not recover lost source

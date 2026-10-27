@@ -6,6 +6,21 @@ fn generate_bindings(code_py: &str, module_name: &str) -> String {
     generate_bindings_with_config(code_py, module_name, pyo3_bindgen_engine::Config::default())
 }
 
+fn generate_formatted_bindings(code_py: &str, module_name: &str) -> String {
+    let cfg = pyo3_bindgen_engine::Config {
+        generate_provenance: false,
+        ..Default::default()
+    };
+    pyo3_bindgen_engine::Codegen::new(cfg)
+        .module_from_str(code_py, module_name)
+        .expect("source module should be valid Python for the generation fixture")
+        .generate_artifact_with_report()
+        .expect("generation fixture should produce a formatted artifact")
+        .artifact
+        .contents()
+        .to_owned()
+}
+
 fn generate_bindings_with_config(
     code_py: &str,
     module_name: &str,
@@ -1496,6 +1511,7 @@ fn bindgen_enum_mirror_contract() {
         "#[doc(alias = \"GREEN\")]\n        Green,",
         "Python enum alias `mod_bindgen_enum.Color.SCARLET` for `mod_bindgen_enum.Color.RED` with value `'red'`.",
         "pub const Scarlet: Self = Self::Red;",
+        "#[must_use]\n        pub fn as_py_name(self) -> &'static ::core::primitive::str",
         "pub fn as_py_name(self) -> &'static ::core::primitive::str",
         "pub fn from_py_name(name: &::core::primitive::str) -> ::pyo3::PyResult<Self>",
         "impl<'py> ::pyo3::FromPyObject<'_, 'py> for Color",
@@ -2963,11 +2979,62 @@ fn live_dedup_preserves_base_traits_for_a_small_hierarchy() {
         class Sub(Base):
             def c(self): ...
     " };
-    let dedup = generate_bindings(code, "mod_marginal");
+    let tokens = generate_bindings(code, "mod_marginal");
+    let dedup = generate_formatted_bindings(code, "mod_marginal");
     let flat = generate_bindings_with_config(code, "mod_marginal", config_without_dedup());
+    let report_cfg = pyo3_bindgen_engine::Config {
+        generate_provenance: false,
+        ..Default::default()
+    };
+    let with_report = pyo3_bindgen_engine::Codegen::new(report_cfg)
+        .module_from_str(code, "mod_marginal")
+        .expect("the small hierarchy fixture must parse")
+        .generate_with_report()
+        .expect("the small hierarchy must generate reported tokens");
+    let reported_tokens = with_report.tokens.to_string();
+    assert!(
+        !tokens.contains("__pyo3_bindgen_internal_safety_comment_marker"),
+        "macro-facing generated tokens must not leak the internal safety marker"
+    );
+    assert!(
+        !reported_tokens.contains("__pyo3_bindgen_internal_safety_comment_marker"),
+        "generate_with_report tokens must not leak the internal safety marker"
+    );
+    let token_metadata = with_report
+        .report
+        .outputs
+        .iter()
+        .find(|output| output.kind == "token_stream")
+        .expect("token-stream metadata must be present when requested");
+    assert_eq!(
+        token_metadata,
+        &pyo3_bindgen_engine::OutputMetadata::from_bytes(
+            "token_stream",
+            None,
+            reported_tokens.as_bytes(),
+        ),
+        "reported token metadata must describe the sanitized public token stream"
+    );
     assert!(
         dedup.contains("pub trait SubMethods: ") && dedup.contains("BaseMethods for Sub"),
         "default output must preserve the base-trait contract for small hierarchies:\n{dedup}"
+    );
+    assert!(
+        dedup.contains("// SAFETY: both types are transparent wrappers around the same Py<PyAny>")
+            && !dedup.contains("__pyo3_bindgen_internal_safety_comment_marker"),
+        "generated upcasts must carry rationale without leaking the internal marker:\n{dedup}"
+    );
+    let syntax_without_safety_comments = format!(
+        "{}\n",
+        dedup
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("// SAFETY:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(
+        syntax_without_safety_comments, tokens,
+        "file artifact formatting must change this output only by adding safety comments"
     );
     assert!(
         flat.contains("pub trait SubMethods {") && !flat.contains("BaseMethods for Sub"),

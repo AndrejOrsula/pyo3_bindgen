@@ -835,6 +835,7 @@ impl Class {
                         impl ::core::convert::AsRef<#ancestor_path> for #struct_ident {
                             #[inline]
                             fn as_ref(&self) -> &#ancestor_path {
+                                __pyo3_bindgen_internal_safety_comment_marker!();
                                 unsafe { &*(self as *const Self as *const #ancestor_path) }
                             }
                         }

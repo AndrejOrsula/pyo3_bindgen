@@ -734,15 +734,29 @@ impl Function {
                     break;
                 }
                 identity_observations.push((index + 1, observations.clone()));
+                // The observations retain the declaration's source order, while parsing
+                // finalizes the callable parameters (including receiver removal and `_`
+                // normalization). Project parsed types back through the recorded origins
+                // instead of assuming those two parameter vectors still share indices.
+                let parsed_annotations_by_origin = observations
+                    .bindings
+                    .iter()
+                    .zip(&signature.parameters)
+                    .filter_map(|(binding, parameter)| {
+                        binding
+                            .original
+                            .map(|origin| (origin, &parameter.annotation))
+                    })
+                    .collect::<rustc_hash::FxHashMap<_, _>>();
                 let parameters = observations
                     .parameters
                     .iter()
                     .enumerate()
                     .map(|(parameter_index, parameter)| {
-                        let parsed_annotation = signature
-                            .parameters
-                            .get(parameter_index)
-                            .map_or(&Type::Unknown, |parameter| &parameter.annotation);
+                        let parsed_annotation = parsed_annotations_by_origin
+                            .get(&parameter_index)
+                            .copied()
+                            .unwrap_or(&Type::Unknown);
                         let annotation = AnnotationFacts::overload_source_spelling(
                             parsed_annotation,
                             &parameter.annotation,

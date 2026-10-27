@@ -278,6 +278,7 @@ pub mod compatibility {
         Red,
     }
     impl Color {
+        #[must_use]
         pub fn as_py_name(self) -> &'static ::core::primitive::str {
             match self {
                 Self::Blue => "BLUE",
@@ -732,6 +733,7 @@ pub mod compatibility {
     impl ::core::convert::AsRef<Base> for Child {
         #[inline]
         fn as_ref(&self) -> &Base {
+            // SAFETY: both types are transparent wrappers around the same Py<PyAny>; the cast preserves layout and the borrow remains valid.
             unsafe { &*(self as *const Self as *const Base) }
         }
     }

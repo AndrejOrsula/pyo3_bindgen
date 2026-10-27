@@ -419,11 +419,9 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
     let selected = Codegen::default()
         .module_from_str(&source, "adaptive_budget")
         .expect("adaptive output fixture must parse")
-        .generate()
+        .generate_artifact_with_report()
         .expect("unbounded adaptive output generation must succeed");
-    let selected_bytes = pyo3_bindgen_engine::RustArtifact::from_tokens(selected)
-        .expect("selected candidate tokens must form an artifact")
-        .len();
+    let selected_bytes = selected.artifact.len();
 
     let generated = Codegen::default()
         .with_budget(GenerationBudget {
@@ -432,14 +430,9 @@ fn adaptive_output_budget_may_discard_only_the_oversized_candidate() {
         })
         .module_from_str(&source, "adaptive_budget")
         .expect("adaptive output fixture must parse")
-        .generate()
+        .generate_artifact_with_report()
         .expect("the exact selected candidate fits even when its fallback does not");
-    assert_eq!(
-        pyo3_bindgen_engine::RustArtifact::from_tokens(generated)
-            .expect("generated candidate tokens must form an artifact")
-            .len(),
-        selected_bytes
-    );
+    assert_eq!(generated.artifact.len(), selected_bytes);
 }
 
 #[cfg(any(

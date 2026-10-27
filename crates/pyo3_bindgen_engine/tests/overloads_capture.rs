@@ -7,29 +7,65 @@ use pyo3_bindgen_engine::{
 };
 use serde_json::{Value, json};
 
-fn runtime_overload_provider_available() -> pyo3::PyResult<bool> {
+fn runtime_overload_provider_availability() -> pyo3::PyResult<(bool, bool)> {
     pyo3::Python::initialize();
-    pyo3::Python::attach(|py| -> pyo3::PyResult<bool> {
+    pyo3::Python::attach(|py| -> pyo3::PyResult<(bool, bool)> {
         let typing = py.import("typing")?;
-        match typing.getattr("get_overloads") {
-            Ok(provider) if !provider.is_none() => return Ok(true),
-            Ok(_) => {}
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {}
-            Err(error) => return Err(error),
+        let stdlib_available = typing
+            .getattr("get_overloads")
+            .is_ok_and(|provider| provider.is_callable());
+        let stdlib_decorator_available = typing
+            .getattr("overload")
+            .is_ok_and(|overload| overload.is_callable());
+        // The first bit tracks the completeness contract; the second tracks whether
+        // either provider can still supply retained overload groups.
+        if stdlib_available && stdlib_decorator_available {
+            return Ok((true, true));
         }
 
         let extensions = match py.import("typing_extensions") {
             Ok(module) => module,
-            Err(error) if error.is_instance_of::<PyModuleNotFoundError>(py) => return Ok(false),
+            Err(error) if error.is_instance_of::<PyModuleNotFoundError>(py) => {
+                return Ok((stdlib_available, false));
+            }
             Err(error) => return Err(error),
         };
-        Ok(extensions
+        let extension_available = extensions
             .getattr("get_overloads")
             .is_ok_and(|provider| provider.is_callable())
             && extensions
                 .getattr("overload")
-                .is_ok_and(|overload| overload.is_callable()))
+                .is_ok_and(|overload| overload.is_callable());
+        Ok((stdlib_available, extension_available))
     })
+}
+
+fn overload_provider_preamble() -> &'static str {
+    r#"
+import typing as _typing
+
+_overload = getattr(_typing, "overload", None)
+_get_overloads = getattr(_typing, "get_overloads", None)
+if not (callable(_overload) and callable(_get_overloads)):
+    try:
+        import typing_extensions as _typing_extensions
+    except ModuleNotFoundError:
+        _overload = None
+        _get_overloads = None
+    else:
+        _extension_overload = getattr(_typing_extensions, "overload", None)
+        _extension_get_overloads = getattr(_typing_extensions, "get_overloads", None)
+        if callable(_extension_overload) and callable(_extension_get_overloads):
+            _overload = _extension_overload
+            _get_overloads = _extension_get_overloads
+        else:
+            _overload = None
+            _get_overloads = None
+
+if not callable(_overload):
+    def _overload(function):
+        return function
+"#
 }
 
 fn config() -> Config {
@@ -39,14 +75,16 @@ fn config() -> Config {
         .build()
 }
 
-fn source() -> &'static str {
-    "
-from typing import overload
+fn source() -> String {
+    format!(
+        "{}\n{}",
+        overload_provider_preamble(),
+        r#"
 
-@overload
+@_overload
 def choose(value: int, label=None) -> int: ...
 
-@overload
+@_overload
 def choose(value: str, label=None) -> str: ...
 
 def choose(value, label=None):
@@ -56,27 +94,98 @@ class Box:
     def __init__(self):
         pass
 
-    @overload
+    @_overload
     def convert(self, value: int) -> int: ...
 
-    @overload
+    @_overload
     def convert(self, value: str) -> str: ...
 
     def convert(self, value):
         return value
 
-    @overload
+    @_overload
     @classmethod
     def build(cls, value: int) -> int: ...
 
-    @overload
+    @_overload
     @classmethod
     def build(cls, value: str) -> str: ...
 
     @classmethod
     def build(cls, value):
         return value
-"
+
+def _set_overload_annotations(function, parameter, annotation):
+    function = getattr(function, "__func__", function)
+    if hasattr(function, "__annotate__"):
+        function.__annotate__ = None
+    function.__annotations__ = {parameter: annotation, "return": annotation}
+
+if _get_overloads is not None:
+    # Materialize runtime-object annotations consistently, including on Python 3.14.
+    for _function, _annotation in zip(_get_overloads(choose), (int, str)):
+        _set_overload_annotations(_function, "value", _annotation)
+    for _function, _annotation in zip(_get_overloads(Box.convert), (int, str)):
+        _set_overload_annotations(_function, "value", _annotation)
+    for _function, _annotation in zip(_get_overloads(Box.build), (int, str)):
+        _set_overload_annotations(_function, "value", _annotation)
+"#,
+    )
+}
+
+fn assert_expected_class_discovery(captured: &pyo3_bindgen_engine::capture::CaptureOutput) {
+    let discovery = captured.manifest().assessment().discovery();
+    #[cfg(Py_3_14)]
+    {
+        assert!(
+            discovery.complete(),
+            "unexpected discovery loss: {discovery:?}"
+        );
+        assert!(discovery.observations().is_empty());
+    }
+    #[cfg(not(Py_3_14))]
+    {
+        assert!(!discovery.complete());
+        let observations = discovery.observations();
+        assert_eq!(observations.len(), 2, "{observations:?}");
+        assert!(observations.iter().all(|observation| {
+            observation.code() == "capture_class_declarations_unknown"
+                && observation.occurrences() == 1
+        }));
+        assert_eq!(
+            observations
+                .iter()
+                .map(|observation| (observation.path(), observation.owner()))
+                .collect::<Vec<_>>(),
+            [
+                (Some("capture_overloads.Box"), Some("capture_overloads.Box")),
+                (Some("capture_overloads.Box"), Some("object")),
+            ]
+        );
+    }
+}
+
+fn assert_overloads_unavailable_only(captured: &pyo3_bindgen_engine::capture::CaptureOutput) {
+    let losses = captured.manifest().assessment().losses();
+    assert_eq!(losses.len(), 4, "{losses:?}");
+    assert!(
+        losses
+            .iter()
+            .all(|loss| loss.reason() == CaptureLossReason::OverloadsUnavailable),
+        "unexpected capture losses without an overload provider: {losses:?}"
+    );
+    assert_eq!(
+        losses
+            .iter()
+            .map(pyo3_bindgen_engine::capture::CaptureLoss::symbol)
+            .collect::<Vec<_>>(),
+        [
+            "capture_overloads.Box.__init__",
+            "capture_overloads.Box.build",
+            "capture_overloads.Box.convert",
+            "capture_overloads.choose",
+        ]
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +200,7 @@ fn capture(scenario: CaptureScenario) -> pyo3_bindgen_engine::capture::CaptureOu
         .with_generation_options(GenerationOptions::new().with_overloads(overloads))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
         .expect("enable partial overload capture")
-        .module_from_str(source(), "capture_overloads")
+        .module_from_str(&source(), "capture_overloads")
         .expect("register the overload capture fixture");
     let codegen = if matches!(scenario, CaptureScenario::DisableAfterRegistration) {
         codegen.with_generation_options(GenerationOptions::new().with_overloads(false))
@@ -112,36 +221,30 @@ fn overload_validator() -> jsonschema::Validator {
 
 #[test]
 fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
-    let captured = match Codegen::new(config())
+    let (stdlib_get_overloads_available, provider_available) =
+        runtime_overload_provider_availability().unwrap();
+    let captured = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(true))
-        .with_capture(CaptureOptions::default())
-        .expect("enable complete overload capture")
-        .module_from_str(source(), "capture_overloads")
-        .expect("register the overload replay fixture")
+        .with_capture(CaptureOptions::default().with_allow_partial(true))
+        .unwrap()
+        .module_from_str(&source(), "capture_overloads")
+        .unwrap()
         .capture()
-    {
-        Ok(captured) => captured,
-        Err(failure) => {
-            #[cfg(Py_3_14)]
-            panic!("CPython 3.14 has typing.get_overloads: {failure}");
-            #[cfg(not(Py_3_14))]
-            {
-                assert_eq!(failure.code(), "capture_incomplete");
-                assert!(
-                    failure
-                        .assessment()
-                        .expect("capture failure assessment")
-                        .losses()
-                        .iter()
-                        .any(|loss| { loss.reason() == CaptureLossReason::OverloadsUnavailable })
-                );
-                return;
-            }
-        }
-    };
-    assert!(captured.manifest().assessment().complete());
-    let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
-        .expect("parse the captured overload envelope");
+        .unwrap();
+    assert_expected_class_discovery(&captured);
+    if stdlib_get_overloads_available {
+        let losses = captured.manifest().assessment().losses();
+        assert!(losses.is_empty(), "unexpected overload losses: {losses:?}");
+    } else {
+        assert_overloads_unavailable_only(&captured);
+    }
+    if !provider_available {
+        let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
+        let groups = &envelope["extensions"]["pyo3_bindgen.overloads"]["groups"];
+        assert!(groups.as_array().is_none_or(Vec::is_empty), "{groups:?}");
+        return;
+    }
+    let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
     let extension = &envelope["extensions"]["pyo3_bindgen.overloads"];
     overload_validator()
         .validate(extension)
@@ -181,15 +284,15 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
     );
     assert_eq!(
         choose["signatures"][0]["parameters"][0]["annotation"],
-        "int"
+        "builtins.int"
     );
     assert_eq!(choose["signatures"][0]["parameters"][1]["annotation"], "");
     assert_eq!(
         choose["signatures"][0]["parameters"][1]["has_default"],
         true
     );
-    assert_eq!(choose["signatures"][0]["return_type"], "int");
-    assert_eq!(choose["signatures"][1]["return_type"], "str");
+    assert_eq!(choose["signatures"][0]["return_type"], "builtins.int");
+    assert_eq!(choose["signatures"][1]["return_type"], "builtins.str");
 
     let widget = groups
         .iter()
@@ -200,6 +303,16 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
         json!({"Method": {"method_type": "Instance"}})
     );
     assert_eq!(widget["signatures"][0]["parameters"][0]["name"], "self");
+    assert_eq!(
+        widget["signatures"][0]["parameters"][1]["annotation"],
+        "builtins.int"
+    );
+    assert_eq!(
+        widget["signatures"][1]["parameters"][1]["annotation"],
+        "builtins.str"
+    );
+    assert_eq!(widget["signatures"][0]["return_type"], "builtins.int");
+    assert_eq!(widget["signatures"][1]["return_type"], "builtins.str");
     let classmethod = groups
         .iter()
         .find(|group| group["path"] == "capture_overloads.Box.build")
@@ -212,6 +325,16 @@ fn live_capture_retains_correlated_function_and_method_groups_for_replay() {
         classmethod["signatures"][0]["parameters"][0]["name"],
         "value"
     );
+    assert_eq!(
+        classmethod["signatures"][0]["parameters"][0]["annotation"],
+        "builtins.int"
+    );
+    assert_eq!(
+        classmethod["signatures"][1]["parameters"][0]["annotation"],
+        "builtins.str"
+    );
+    assert_eq!(classmethod["signatures"][0]["return_type"], "builtins.int");
+    assert_eq!(classmethod["signatures"][1]["return_type"], "builtins.str");
 
     let extensions = serde_json::to_vec(&envelope["extensions"])
         .expect("serialize captured overload extensions for replay");
@@ -263,7 +386,7 @@ fn enabling_overloads_after_registration_fails_until_reset_off() {
     let late_enabled = Codegen::new(config())
         .with_capture(CaptureOptions::default().with_allow_partial(true))
         .expect("enable partial overload capture")
-        .module_from_str(source(), "capture_overloads")
+        .module_from_str(&source(), "capture_overloads")
         .expect("register the overload fixture before enabling inspection")
         .with_generation_options(GenerationOptions::new().with_overloads(true));
 
@@ -314,54 +437,79 @@ fn unrepresentable_live_overload_group_keeps_a_capture_loss() {
 
 #[test]
 fn overload_capture_distinguishes_none_absent_and_unrenderable_annotations() {
-    let source = r#"
-import typing as _typing
-from typing import overload
+    let source = format!(
+        "{}\n{}",
+        overload_provider_preamble(),
+        r#"
 
-@overload
+@_overload
 def nullable(value: int) -> int: ...
 
-@overload
+@_overload
 def nullable(value): ...
 
 def nullable(value): return value
 
-if hasattr(_typing, "get_overloads"):
-    _typing.get_overloads(nullable)[0].__annotations__ = {"value": None, "return": int}
+if _get_overloads is not None:
+    _get_overloads(nullable)[0].__annotations__ = {"value": None, "return": int}
 
-@overload
+@_overload
 def opaque(value: int) -> int: ...
 
-@overload
+@_overload
 def opaque(value: str) -> str: ...
 
 def opaque(value): return value
 
-if hasattr(_typing, "get_overloads"):
-    _typing.get_overloads(opaque)[0].__annotations__ = {"value": object(), "return": int}
-"#;
+if _get_overloads is not None:
+    _get_overloads(opaque)[0].__annotations__ = {"value": object(), "return": int}
+"#,
+    );
+    let (stdlib_get_overloads_available, provider_available) =
+        runtime_overload_provider_availability().unwrap();
     let captured = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
         .expect("enable partial overload capture")
-        .module_from_str(source, "capture_overload_annotation_forms")
+        .module_from_str(&source, "capture_overload_annotation_forms")
         .expect("register the annotation-form overload fixture")
         .capture()
         .expect("capture the annotation-form overload fixture");
 
-    #[cfg(not(Py_3_14))]
-    {
+    if stdlib_get_overloads_available {
+        let losses = captured.manifest().assessment().losses();
+        assert_eq!(losses.len(), 1, "{losses:?}");
+        assert_eq!(losses[0].reason(), CaptureLossReason::Overloads);
+        assert_eq!(
+            losses[0].symbol(),
+            "capture_overload_annotation_forms.opaque"
+        );
+    } else {
+        let losses = captured.manifest().assessment().losses();
+        assert_eq!(losses.len(), 2, "{losses:?}");
         assert!(
-            captured
-                .manifest()
-                .assessment()
-                .losses()
+            losses
                 .iter()
-                .any(|loss| { loss.reason() == CaptureLossReason::OverloadsUnavailable })
+                .all(|loss| { loss.reason() == CaptureLossReason::OverloadsUnavailable }),
+            "{losses:?}"
+        );
+        assert_eq!(
+            losses
+                .iter()
+                .map(pyo3_bindgen_engine::capture::CaptureLoss::symbol)
+                .collect::<Vec<_>>(),
+            [
+                "capture_overload_annotation_forms.nullable",
+                "capture_overload_annotation_forms.opaque",
+            ]
         );
     }
-
-    #[cfg(Py_3_14)]
+    if !provider_available {
+        let envelope: Value = serde_json::from_slice(captured.artifact().bytes()).unwrap();
+        let groups = &envelope["extensions"]["pyo3_bindgen.overloads"]["groups"];
+        assert!(groups.as_array().is_none_or(Vec::is_empty), "{groups:?}");
+        return;
+    }
     {
         let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
             .expect("parse the annotation-form overload envelope");
@@ -394,13 +542,10 @@ if hasattr(_typing, "get_overloads"):
                 .all(|group| group["path"] != "capture_overload_annotation_forms.opaque"),
             "opaque source group was serialized: {groups:?}"
         );
-        assert!(
-            captured
-                .manifest()
-                .assessment()
-                .losses()
-                .iter()
-                .any(|loss| loss.reason() == CaptureLossReason::Overloads)
+        assert!(captured.manifest().assessment().discovery().complete());
+        assert_eq!(
+            captured.manifest().assessment().discovery().observations(),
+            []
         );
     }
 }
@@ -445,7 +590,7 @@ if _get_overloads is not None:
         )
     }
 
-    let provider_available = runtime_overload_provider_available()
+    let (_, provider_available) = runtime_overload_provider_availability()
         .expect("check whether the runtime exposes overload inspection");
 
     let capture_source = |annotation: &str| {
@@ -588,7 +733,7 @@ fn overload_capture_respects_envelope_byte_limit() {
                 .with_max_bytes(256),
         )
         .expect("enable byte-limited overload capture")
-        .module_from_str(source(), "capture_overloads_limit")
+        .module_from_str(&source(), "capture_overloads_limit")
         .expect("register the byte-limited overload fixture")
         .capture()
         .expect_err("capture must exceed the configured envelope byte limit");
@@ -605,7 +750,7 @@ fn overload_metadata_counts_against_capture_model_budget() {
         .with_generation_options(GenerationOptions::new().with_overloads(true))
         .with_capture(CaptureOptions::default().with_allow_partial(true))
         .expect("enable partial overload capture")
-        .module_from_str(source(), "capture_overloads_model_limit")
+        .module_from_str(&source(), "capture_overloads_model_limit")
         .expect("register the model-limited overload fixture")
         .capture()
         .expect_err("overload capture must exceed the configured model-node budget");

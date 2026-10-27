@@ -17,10 +17,11 @@ impl Codegen {
         // The report is dropped wholesale here (this is also the `import_python!` path),
         // so do not pay for the token-stream hash nobody will read.
         let policy = EmissionPolicy::new(TokenStreamMetadata::Omitted);
-        Ok(self
+        let tokens = self
             .generate_with_report_inner_tracking(policy, None)?
             .generated
-            .tokens)
+            .tokens;
+        Ok(crate::emission::strip_safety_comment_markers(tokens))
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
@@ -30,9 +31,11 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_with_report(self) -> Result<GeneratedBindings> {
         let policy = EmissionPolicy::new(TokenStreamMetadata::Included);
-        Ok(self
+        let mut generated = self
             .generate_with_report_inner_tracking(policy, None)?
-            .generated)
+            .generated;
+        generated.tokens = crate::emission::strip_safety_comment_markers(generated.tokens);
+        Ok(generated)
     }
 
     /// Generate one canonical artifact and its report without requiring callers to re-render the

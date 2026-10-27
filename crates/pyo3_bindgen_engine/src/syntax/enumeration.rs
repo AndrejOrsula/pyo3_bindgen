@@ -710,6 +710,7 @@ impl PyEnum {
             impl #enum_ident {
                 #alias_consts
 
+                #[must_use]
                 pub fn as_py_name(self) -> &'static ::core::primitive::str {
                     match self {
                         #name_match_arms

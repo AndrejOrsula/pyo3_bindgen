@@ -70,8 +70,20 @@ impl RustArtifact {
     /// The error reports that the token stream cannot be parsed as a Rust item file.
     pub fn from_tokens(tokens: TokenStream) -> PyBindgenResult<Self> {
         let file = syn::parse2(tokens)?;
+        let formatted = prettyplease::unparse(&file);
+        let mut text = String::with_capacity(formatted.len());
+        for line in formatted.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed == "__pyo3_bindgen_internal_safety_comment_marker!();\n" {
+                let indent = &line[..line.len() - trimmed.len()];
+                text.push_str(indent);
+                text.push_str("// SAFETY: both types are transparent wrappers around the same Py<PyAny>; the cast preserves layout and the borrow remains valid.\n");
+            } else {
+                text.push_str(line);
+            }
+        }
         Ok(Self {
-            text: TextArtifact::new(prettyplease::unparse(&file)),
+            text: TextArtifact::new(text),
         })
     }
 
@@ -149,6 +161,31 @@ mod tests {
             .expect_err("malformed tokens must remain a value-construction error");
 
         assert!(matches!(error, crate::PyBindgenError::SynError(_)));
+    }
+
+    #[test]
+    fn safety_rationale_is_emitted_only_for_explicit_generator_marker() {
+        let artifact = RustArtifact::from_tokens(quote::quote! {
+            fn generated() {
+                __pyo3_bindgen_internal_safety_comment_marker!();
+                unsafe { generated_cast() };
+            }
+            fn unrelated() {
+                unsafe { unrelated_cast() };
+            }
+        })
+        .expect("valid Rust tokens must format");
+
+        assert_eq!(artifact.contents().matches("// SAFETY:").count(), 1);
+        assert!(artifact.contents().contains(
+            "    // SAFETY: both types are transparent wrappers around the same Py<PyAny>; the cast preserves layout and the borrow remains valid.\n    unsafe { generated_cast() };"
+        ), "unexpected formatted source: {}", artifact.contents());
+        assert!(artifact.contents().contains("unsafe { unrelated_cast() };"));
+        assert!(
+            !artifact
+                .contents()
+                .contains("__pyo3_bindgen_internal_safety_comment_marker")
+        );
     }
 
     #[test]

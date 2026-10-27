@@ -61,8 +61,9 @@ The boundaries are:
   definition paths and import prefixes, charging index construction and each traversed
   import-chain step to validation work. Resolution preserves longest-prefix, ambiguity, cycle, and
   chain-depth semantics instead of rescanning the complete schema at each lookup.
-- **Output:** The canonical-output limit applies to exact `prettyplease`-formatted Rust bytes from
-  the single normalized model. An oversized result fails generation; no alternate model is tried.
+- **Output:** The canonical-output limit applies to emitted artifact bytes after `prettyplease`
+  formatting and generated `SAFETY` comments are materialized from the single normalized model. An
+  oversized result fails generation; no alternate model is tried.
 - **Optional call builders:** One builder per callable (not per optional-argument subset), one
   call-shape record and at most one supplied-value slot per finalized parameter. Helper bytes count
   toward the canonical-output limit; they add no source definitions.
