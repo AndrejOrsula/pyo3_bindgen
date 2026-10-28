@@ -57,8 +57,9 @@ bits. The recipe unpacks that root directory and overwrites `.version`
 with `rel-1.16.2-0-gea1b7a0`, the version recorded by the tag, before building.
 It also uses the fixed `EXTRAVERSION=-pyo3-browser-v1`. This uses SeaBIOS's
 upstream version generator in its clean-build mode and avoids embedding a
-wall-clock timestamp or build host name; the script rejects either if they
-appear in the output. The release tarball is used because the Gitiles archive
+wall-clock timestamp or build host name; the script requires the pinned version
+string and rejects an embedded build timestamp, but does not separately scan for
+host names. The release tarball is used because the Gitiles archive
 endpoint rewrites member mtimes between requests and cannot serve as a stable
 byte-pinned build input.
 

@@ -270,7 +270,7 @@ impl Type {
                 .with_children(vec![resolution])
             }
             Self::Union(_inner_types) => {
-                // A union names no Rust enum or conversion, so it stays dynamic.
+                // A union has no named Rust enum or conversion, so it stays dynamic.
                 OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
@@ -830,8 +830,7 @@ impl Type {
     }
 
     fn try_map_external_type(type_name: &str) -> Option<OutputType> {
-        // Only the feature-gated adapters below map other packages' types; a general mapping
-        // needs a specified target type and conversions.
+        // Other packages need explicit target types and conversions.
         let base_type = type_name
             .split_once('[')
             .map_or(type_name, |(base_type, _)| base_type);

@@ -1507,7 +1507,7 @@ mod unix {
     }
 }
 
-/// Every `--exclude <package>` in CI and release scripts must name a real
+/// Every `--exclude <package>` in CI, release scripts, and the release procedure must name a real
 /// workspace member. A silently stale name is not a cargo error: the exclusion simply stops
 /// applying, so a package the release gate believes it skipped is built, tested, and packaged.
 #[test]

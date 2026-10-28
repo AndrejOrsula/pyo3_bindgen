@@ -65,12 +65,13 @@ impl DocumentationFixture {
             fixture.0.join("scripts/check-docs.sh"),
         )
         .unwrap();
-        fixture.write("docs/public-fixture.md", "# Release plan\n");
+        fixture.write("public-fixture.md", "# Plan\n");
+        fixture.write("public-fixture.md", "# Fixture guide\n");
         fixture.write("README.md", "# Overview\n");
         fixture.write("docs/nested/contract.md", "# Contract\n");
         fixture.write(
             "docs/README.md",
-            "[Plan](public-fixture.md)\n[Overview](../README.md)\n[Contract](nested/contract.md)\n",
+            "[Plan](../public-fixture.md)\n[Guide](../public-fixture.md)\n[Overview](../README.md)\n[Contract](nested/contract.md)\n",
         );
         fixture
     }

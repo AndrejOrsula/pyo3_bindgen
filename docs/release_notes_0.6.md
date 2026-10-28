@@ -139,8 +139,9 @@ signature changes affect generated APIs, so regenerate and compile consumers tha
 through generic bounds or trait objects.
 
 Generated documentation keeps a docstring's body: after the summary paragraph, the body is
-emitted verbatim in a `text` code fence with its common indentation removed, so Python
-examples, argument lists, and tables keep their layout and never become Rust doctests.
+emitted in a `text` code fence with its common indentation and trailing whitespace
+removed, so Python examples, argument lists, and tables keep their layout and never
+become Rust doctests.
 Earlier releases trimmed every line and collapsed whitespace. Regeneration changes
 documentation bytes and output hashes for docstrings with a body; items and signatures do
 not change.
@@ -278,13 +279,12 @@ content retain their native `PyDict`/`PySet` fallback.
 
 ## Report format
 
-`Codegen::generate_with_report` and `Codegen::build_with_report` expose
-`GenerationReport`. The CLI writes the same structure as pretty JSON when
-`--report PATH` is present. Its schema-version-1 top level contains `generator`,
-optional `python`, `modules`, `diagnostics`, and `outputs`. The generator's
-`pyo3_version` comes from the engine package manifest; `workspace = true` defers
-to the defining workspace, an unrelated ancestor manifest never supplies it, and a
-build from a moved checkout resolves it again.
+`Codegen::generate_with_report` and `build_with_report` expose
+`GenerationReport`. CLI `--report PATH` writes pretty JSON with top-level fields
+optional `operation_id`, `complete` (default `true`),
+`generator`, nullable `python`, `modules`, `diagnostics`, and `outputs`. Its
+PyO3 version comes from the engine manifest's defining workspace, even after
+the checkout moves.
 
 The report allows non-reserved producer extensions at the root. Nested typed
 objects are closed.
