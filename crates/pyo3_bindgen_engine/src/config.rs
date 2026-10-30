@@ -209,7 +209,9 @@ impl Config {
 
     /// Module-path half of [`Config::is_attr_allowed`]: the rejections that depend on the
     /// attribute type's defining module -- a private segment (when `include_private` is
-    /// disabled), or a `__future__`/`typing` segment. Apply only after [`Config::is_name_allowed`].
+    /// disabled), or the top-level `__future__` or `typing` module itself. A package's own
+    /// submodule of that name, such as `numpy.typing`, is ordinary API. Apply only after
+    /// [`Config::is_name_allowed`].
     pub(crate) fn is_module_allowed(&self, attr_module: &Path) -> bool {
         if !self.include_private
             && attr_module
@@ -218,8 +220,9 @@ impl Config {
         {
             return false;
         }
-        !attr_module
-            .iter()
-            .any(|segment| segment.as_py() == "__future__" || segment.as_py() == "typing")
+        !matches!(
+            attr_module.first().map(Ident::as_py),
+            Some("__future__" | "typing")
+        )
     }
 }

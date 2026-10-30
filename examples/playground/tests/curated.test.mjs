@@ -13,6 +13,8 @@ import { deflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
+import { newPageContext } from './portfolio.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
 const pagesRoot = process.env.PLAYGROUND_PAGES_ROOT ? resolve(process.env.PLAYGROUND_PAGES_ROOT) : null;
@@ -118,7 +120,7 @@ function zipEntries(bytes) {
 
 // `theme` is a scheme the visitor chose earlier, saved as the demo kit saves it.
 async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light', initialPath = CURATED_ROUTE, theme = null } = {}) {
-  const context = await browser.newContext({ viewport, colorScheme, acceptDownloads: true });
+  const context = await newPageContext(browser, { viewport, colorScheme, acceptDownloads: true });
   if (theme) await context.addInitScript(saveThemeOnce, theme);
   const page = await context.newPage();
   const problems = recordProblems(page);

@@ -343,7 +343,9 @@ env -u DISPLAY -u LD_PRELOAD PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner-s
 ```
 
 The browser suites read the built site from `target/site`, or from
-`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. Set
+`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. The
+browser suites serve the portfolio favicon themselves (`tests/portfolio.mjs`), so
+a brief network loss on the runner fails no page check. Set
 `PLAYGROUND_PAGES_ROOT` to the staged Pages directory (the `pyo3_bindgen`
 directory under the preview root printed by the preview recipe) to enable the
 curated test of the root redirect. In another terminal, set `PREVIEW` to the

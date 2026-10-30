@@ -21,6 +21,8 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
+import { newPageContext } from './portfolio.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
 const evidence = resolve(process.env.PLAYGROUND_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'pyo3-bindgen-playground-ui-')));
@@ -118,7 +120,7 @@ function serve(request, response) {
 
 // `theme` is a scheme the visitor chose earlier, saved as the demo kit saves it.
 async function openPlayground({ viewport = { width: 1280, height: 800 }, colorScheme = 'light', hash = '', theme = null } = {}) {
-  const context = await browser.newContext({ viewport, colorScheme, acceptDownloads: true });
+  const context = await newPageContext(browser, { viewport, colorScheme, acceptDownloads: true });
   if (theme) await context.addInitScript(saveThemeOnce, theme);
   const page = await context.newPage();
   const problems = recordProblems(page);
@@ -685,7 +687,7 @@ describe('playground', () => {
   });
 
   it('opens each curated example in the live generator with matching options', async () => {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+    const context = await newPageContext(browser, { viewport: { width: 1280, height: 800 }, acceptDownloads: true });
     const page = await context.newPage();
     const problems = recordProblems(page);
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
@@ -1083,7 +1085,7 @@ describe('playground', () => {
     ['invalid JSON', { status: 200, contentType: 'application/json', body: '{' }],
   ]) {
     it(`recovers from a playground configuration ${failure}`, async () => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+      const context = await newPageContext(browser, { viewport: { width: 1280, height: 800 }, acceptDownloads: true });
       const page = await context.newPage();
       const problems = recordProblems(page);
       let failed = false;
@@ -1132,7 +1134,7 @@ describe('playground', () => {
     ['generator wheel request', { status: 503, body: 'temporarily unavailable' }],
   ]) {
     it(`retries after a ${failure} failure and generates the preserved edits`, async () => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+      const context = await newPageContext(browser, { viewport: { width: 1280, height: 800 }, acceptDownloads: true });
       const page = await context.newPage();
       const problems = recordProblems(page);
       let blocked = false;
@@ -1839,7 +1841,7 @@ describe('playground', () => {
   });
 
   it('tells its parent page that it is ready', async () => {
-    const context = await browser.newContext();
+    const context = await newPageContext(browser);
     const page = await context.newPage();
     const problems = recordProblems(page);
     await page.goto(`${origin}/embed.html`);
@@ -1882,7 +1884,7 @@ describe('playground', () => {
   });
 
   it('keeps the embedded shell interactive while Python startup is blocked', async () => {
-    const context = await browser.newContext();
+    const context = await newPageContext(browser);
     const page = await context.newPage();
     const problems = recordProblems(page);
     let blockedRequest;

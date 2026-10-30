@@ -5,6 +5,7 @@
 /// a `text` code fence, so Python examples, argument lists, and tables survive and rustdoc
 /// never compiles any of it as a doctest.
 pub fn format_docstring(docstring: &mut String) {
+    *docstring = escape_controls(docstring);
     let lines: Vec<&str> = docstring.lines().map(str::trim_end).collect();
     let is_blank = |line: &&str| line.trim_start().is_empty();
     let summary_start = lines.iter().position(|line| !is_blank(line));
@@ -37,6 +38,32 @@ pub fn format_docstring(docstring: &mut String) {
     // A fence longer than every backtick run in the body cannot be closed by the body.
     let fence = "`".repeat(longest_run(&body, '`').max(2) + 1);
     *docstring = format!("{summary}\n\n{fence}text\n{body}\n{fence}\n");
+}
+
+/// Make every line break a `\n` and show other control characters as `\u{…}` text.
+///
+/// rustc rejects a bare carriage return in a doc comment and denies the bidirectional
+/// override and isolate code points (U+202A–U+202E, U+2066–U+2069) in comments, so
+/// neither may reach the generated documentation verbatim. Tabs stay whitespace.
+fn escape_controls(docstring: &str) -> String {
+    let mut escaped = String::with_capacity(docstring.len());
+    let mut chars = docstring.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                escaped.push('\n');
+            }
+            '\n' | '\t' => escaped.push(c),
+            _ if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                escaped.push_str(&c.escape_unicode().to_string());
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Format documentation text that is not fenced, so it can never open a code block.
@@ -194,6 +221,23 @@ mod tests {
         let mut docstring = "Summary\r\n\r\n\u{3000}A\r\n\u{3000}\u{a0}B \r\n".to_owned();
         format_docstring(&mut docstring);
         assert_eq!(docstring, " Summary\n\n```text\nA\n B\n```\n");
+    }
+
+    #[test]
+    fn docstring_lone_carriage_return_breaks_the_line() {
+        let mut docstring = "First\rsecond\r\rBody\rmore".to_owned();
+        format_docstring(&mut docstring);
+        assert_eq!(docstring, " First\nsecond\n\n```text\nBody\nmore\n```\n");
+    }
+
+    #[test]
+    fn docstring_shows_controls_and_bidi_code_points_as_text() {
+        let mut docstring = "a\u{7}b \u{202e}c\u{202c} \u{2066}d\u{2069}\te\u{85}".to_owned();
+        format_docstring(&mut docstring);
+        assert_eq!(
+            docstring,
+            " a\\u{7}b \\u{202e}c\\u{202c} \\u{2066}d\\u{2069}\te\\u{85}"
+        );
     }
 
     #[test]

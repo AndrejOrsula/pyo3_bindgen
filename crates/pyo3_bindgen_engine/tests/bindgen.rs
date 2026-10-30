@@ -721,6 +721,71 @@ fn typing_extensions_metadata_is_an_alias_not_a_mutable_property() {
 }
 
 #[test]
+fn only_top_level_typing_and_future_modules_are_skipped() {
+    // A package's own `typing` submodule, like `numpy.typing`, is ordinary API.
+    let source = indoc::indoc! { r#"
+            class _Plain:
+                pass
+            class _Nested:
+                pass
+            _Nested.__module__ = "geometry.typing"
+            class _NestedFuture:
+                pass
+            _NestedFuture.__module__ = "geometry.__future__"
+            class _Typing:
+                pass
+            _Typing.__module__ = "typing"
+            class _Future:
+                pass
+            _Future.__module__ = "__future__"
+
+            Plain = _Plain()
+            NestedTyping = _Nested()
+            NestedFuture = _NestedFuture()
+            TopTyping = _Typing()
+            TopFuture = _Future()
+
+            class Holder:
+                nested = _Nested()
+                top = _Typing()
+        "# };
+    let assert_selection = |generated: &str, kept: &[&str], skipped: &[&str]| {
+        for name in kept {
+            assert!(
+                generated.contains(&format!("fn {name}")),
+                "attributes from a nested `typing` or `__future__` module must be kept ({name}): {generated}"
+            );
+        }
+        for name in skipped {
+            assert!(
+                !generated.contains(&format!("fn {name}"))
+                    && !generated.contains(&format!("type {name} =")),
+                "attributes from the top-level `typing` or `__future__` module must be skipped ({name}): {generated}"
+            );
+        }
+    };
+
+    let generated = generate_bindings(source, "mod_typing_segments");
+    // `geometry.__future__` is a private segment, which the default excludes.
+    assert_selection(
+        &generated,
+        &["Plain", "NestedTyping", "nested"],
+        &["NestedFuture", "TopTyping", "TopFuture", "top"],
+    );
+
+    let cfg = pyo3_bindgen_engine::Config {
+        include_private: true,
+        ..Default::default()
+    };
+    let generated = generate_bindings_with_config(source, "mod_typing_segments_private", cfg);
+    assert_selection(
+        &generated,
+        &["Plain", "NestedTyping", "NestedFuture", "nested"],
+        &["TopTyping", "TopFuture", "top"],
+    );
+}
+
+#[test]
 fn ir_string_backed_enum_config_does_not_change_live_enums() {
     let generated = generate_bindings_with_config(
         indoc::indoc! { r#"

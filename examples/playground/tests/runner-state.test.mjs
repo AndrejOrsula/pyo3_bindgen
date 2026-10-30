@@ -15,6 +15,8 @@ import { inflateRawSync } from 'node:zlib';
 
 import { chromium } from 'playwright-core';
 
+import { newPageContext } from './portfolio.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
 const evidence = resolve(process.env.PLAYGROUND_EVIDENCE ?? '/tmp/pyo3-bindgen-playground-runner-state');
@@ -59,7 +61,7 @@ function serve(request, response) {
 }
 
 async function openPage({ manifestGate = false, runtimeFixture = false, compileTimeoutFixture = false } = {}) {
-  const context = await browser.newContext({
+  const context = await newPageContext(browser, {
     viewport: { width: 1280, height: 900 }, colorScheme: 'light', acceptDownloads: true,
   });
   let manifestStarted;

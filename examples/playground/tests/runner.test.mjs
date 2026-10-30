@@ -14,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright-core';
 
+import { newPageContext } from './portfolio.mjs';
+
 const enabled = process.env.PLAYGROUND_REQUIRE_COMPILER === '1' || process.env.PLAYGROUND_RUNNER_REQUIRED === '1';
 const smokeOnly = process.env.PLAYGROUND_RUNNER_SMOKE === '1';
 const errorOnly = process.env.PLAYGROUND_RUNNER_ERROR_SMOKE === '1';
@@ -88,7 +90,7 @@ function recordRunnerResult(record) {
 }
 
 async function openPage() {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: 'light' });
+  const context = await newPageContext(browser, { viewport: { width: 1280, height: 900 }, colorScheme: 'light' });
   const page = await context.newPage();
   const errors = [];
   const requestFailures = [];
