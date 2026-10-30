@@ -186,6 +186,9 @@ jobs:
           df -h -- "${workspace}"
       - name: stable | Generate coverage
         if: ${{ matrix.toolchain == 'stable' }}
+        env:
+          # Use the system C compiler explicitly to keep coverage instrumentation working.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
         run: cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info
       - name: stable | Upload coverage (informational)
         if: ${{ matrix.toolchain == 'stable' && env.CODECOV_TOKEN != '' }}
