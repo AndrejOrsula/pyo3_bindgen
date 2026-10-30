@@ -37,7 +37,7 @@ jobs:
           toolchain: stable
           components: rustfmt
       - name: Install pinned cargo-machete
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-machete@0.9.2
       - name: Audit workspace dependencies
@@ -48,7 +48,8 @@ jobs:
   cargo:
     needs: rustfmt
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Allow the full test matrix to finish under normal runner load.
+    timeout-minutes: 90
     env:
       # The dogfood test normally skips when Gymnasium is absent. This lane makes
       # absence a hard failure and pins the package whose surface is inspected.
@@ -81,7 +82,7 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
       - name: Install pinned Python dogfood dependency
@@ -117,7 +118,7 @@ jobs:
         run: cargo doc --workspace --all-features --locked --no-deps --document-private-items --verbose
       - name: stable | Install cargo-hack
         if: ${{ matrix.toolchain == 'stable' }}
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-hack@0.6.45
       - name: stable | feature powerset
@@ -139,7 +140,7 @@ jobs:
         run: cargo doc --workspace --all-features --locked --no-deps --document-private-items --verbose
       - name: stable | Install cargo llvm-cov
         if: ${{ matrix.toolchain == 'stable' }}
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-llvm-cov@0.8.6
       - name: stable | Reclaim completed build artifacts before coverage
@@ -215,7 +216,7 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
       - name: Install pinned Python sweep dependencies
@@ -263,7 +264,9 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
           targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Set up target C compiler for Tree-sitter
         run: scripts/setup-cross-c.sh x86_64-pc-windows-gnu
       - name: Cross-check engine for Windows on MSRV
@@ -297,7 +300,9 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Cross-check engine (compile only)
         run: cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose --target x86_64-pc-windows-msvc
       - name: Cross-check facade (compile only)
@@ -330,7 +335,9 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Set up target C compiler for Tree-sitter
         run: scripts/setup-cross-c.sh ${{ matrix.target }}
       - name: Cross-check engine (compile only)
@@ -362,7 +369,9 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ matrix.python }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Test interpreter boundary
         run: cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose
 
@@ -381,7 +390,9 @@ jobs:
       - uses: ./.github/actions/setup-embedded-python
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Test abi3-py310
         run: cargo test --workspace --lib --bins --tests --examples --features pyo3/abi3-py310 --locked --verbose
       - name: Lint abi3-py310
@@ -398,10 +409,12 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "pypy3.11"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Compile supported PyPy surface
         run: |
           cargo check --locked --lib -p pyo3_bindgen_engine -p pyo3_bindgen -p pyo3_bindgen_macros
@@ -432,7 +445,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Cross-check Python-free GraalPy surface
         run: |
           cargo check --locked --all-features --lib -p pyo3_bindgen_engine

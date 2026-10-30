@@ -10,13 +10,13 @@ resolver = "3"
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-libc = "=0.2.183"
-jsonschema = { version = "=0.59.0", default-features = false, features = ["arbitrary-precision"] }
+libc = "=0.2.191"
+jsonschema = { version = "=0.60.1", default-features = false, features = ["arbitrary-precision"] }
 pyo3_bindgen = { path = "../../crates/pyo3_bindgen", version = "0.6.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
-tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-std", "io-util", "fs", "process"] }
-tokio-util = { version = "=0.7.19", features = ["rt"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-std", "io-util", "fs", "process"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 
 [dev-dependencies]
 futures-util = "=0.3.34"

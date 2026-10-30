@@ -844,13 +844,13 @@ fn all_linux_ci_jobs_use_supported_hosted_runners() {
             .expect("workflow jobs should be a mapping");
         assert!(
             jobs.values().all(|job| {
+                // Any literal GitHub-hosted runner label list would skip the repository guard.
                 yaml_get_opt(job, "runs-on")
                     .and_then(Yaml::as_vec)
                     .is_none_or(|labels| {
-                        labels.len() != 3
-                            || labels[0].as_str() != Some("GitHub-hosted runner")
-                            || labels[1].as_str() != Some("Linux")
-                            || labels[2].as_str() != Some("X64")
+                        labels
+                            .iter()
+                            .all(|label| label.as_str() != Some("GitHub-hosted runner"))
                     })
             }),
             "persistent runner labels must not bypass the workflow conditions"
@@ -967,7 +967,7 @@ fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
     let (install_step, install_audit) = workflow_step_by_field(
         steps,
         "uses",
-        "taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283",
+        "taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91",
     );
     let (_, audit) = workflow_step_by_field(
         steps,

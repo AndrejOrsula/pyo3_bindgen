@@ -2,8 +2,23 @@
 set -euo pipefail
 
 readonly zig_version="0.17.0"
-readonly zig_sha256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
-readonly zig_archive="zig-x86_64-linux-${zig_version}.tar.xz"
+# One pinned Zig release per supported Linux architecture.
+case "$(uname -m)" in
+    x86_64)
+        zig_host="x86_64-linux"
+        zig_sha256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+        ;;
+    aarch64)
+        zig_host="aarch64-linux"
+        zig_sha256="9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8"
+        ;;
+    *)
+        printf 'no pinned Zig for host architecture: %s\n' "$(uname -m)" >&2
+        exit 2
+        ;;
+esac
+readonly zig_host zig_sha256
+readonly zig_archive="zig-${zig_host}-${zig_version}.tar.xz"
 
 if [[ "$#" -ne 1 ]]; then
     printf 'usage: %s <rust-target>\n' "$0" >&2
