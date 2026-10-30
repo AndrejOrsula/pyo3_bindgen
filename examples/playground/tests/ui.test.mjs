@@ -52,6 +52,8 @@ const EMBED = `<!doctype html><html data-theme="dark"><meta charset="utf-8"><tit
 let server;
 let origin;
 let browser;
+// Requests to /executed/<token>, which Python in a test link makes when it runs.
+const executed = [];
 
 // Firefox deprecates the legacy WebAssembly exception handling that Pyodide's own
 // build still uses; the warning names no defect of this page.
@@ -83,6 +85,11 @@ function serve(request, response) {
     } catch {
       response.writeHead(404).end();
     }
+    return;
+  }
+  if (path.startsWith('/executed/')) {
+    executed.push(path.slice('/executed/'.length));
+    response.writeHead(204).end();
     return;
   }
   if (path === '/embed.html') {
@@ -172,7 +179,7 @@ const waitForDom = (page, predicate, arg, options = {}) =>
 const waitForReady = (page) =>
   waitForDom(page, () => document.getElementById('status').dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
 
-// The first generation runs by itself once Python is ready.
+// Waits for the output of a generation that the visitor started.
 async function waitForOutput(page) {
   await waitForReady(page);
   await waitForDom(page,
@@ -180,6 +187,16 @@ async function waitForOutput(page) {
     null,
     { timeout: READY_TIMEOUT },
   );
+}
+
+// Loading the page, from a link or not, only restores its input: Python runs
+// nothing until the visitor chooses Generate Rust.
+async function generateOnRequest(page) {
+  await waitForReady(page);
+  await waitForDom(page, () => document.getElementById('note').textContent.startsWith('Python is ready. Review your input'));
+  assert.equal(await page.textContent('#stats'), '', 'nothing is generated before Generate Rust');
+  await page.click('#generate');
+  await waitForOutput(page);
 }
 
 async function waitForKitFont(page) {
@@ -307,7 +324,7 @@ describe('playground', () => {
       'the toggle saves the choice and drops the theme fragment that would outrank it',
     );
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
-    await waitForOutput(page);
+    await generateOnRequest(page);
     const palette = await keywordPalette(page);
     await assertKeywordColor(page, 'dark', palette);
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), 'rgb(31, 31, 31)');
@@ -334,7 +351,7 @@ describe('playground', () => {
 
   it('keeps highlighted Python and Rust text aligned with editor text', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await waitForKitFont(page);
     const originalMono = await page.evaluate(() => {
       const value = getComputedStyle(document.documentElement).getPropertyValue('--mono');
@@ -422,7 +439,7 @@ describe('playground', () => {
       const { context, page, problems } = await openPlayground({ hash: fragment, colorScheme: saved, theme: saved });
       assert.equal(await page.locator('html').getAttribute('data-theme'), expected);
       assert.equal(await page.evaluate(() => window.demoTheme()), expected);
-      await waitForOutput(page);
+      await generateOnRequest(page);
       const palette = await keywordPalette(page);
       assert.notEqual(palette.light, palette.dark, 'light and dark syntax palettes are distinct');
       await assertKeywordColor(page, expected, palette);
@@ -435,7 +452,7 @@ describe('playground', () => {
       // The shared link carries no scheme, so opening it again follows the saved choice.
       await page.reload();
       assert.equal(await page.locator('html').getAttribute('data-theme'), saved);
-      await waitForOutput(page);
+      await generateOnRequest(page);
       await assertKeywordColor(page, saved, palette);
       assert.deepEqual(problems, []);
       await context.close();
@@ -447,9 +464,9 @@ describe('playground', () => {
     ['desktop-dark', { width: 1280, height: 800 }, null],
     ['mobile', { width: 390, height: 844 }, 'light'],
   ]) {
-    it(`generates the example on load (${name})`, async () => {
+    it(`generates the example on request (${name})`, async () => {
       const { context, page, problems } = await openPlayground({ viewport, theme });
-      await waitForOutput(page);
+      await generateOnRequest(page);
       await assertInputTabGeometry(page, name);
       // The page opens on the overview, after the steps of getting ready.
       assert.deepEqual(await page.$$eval('#steps li', (items) => items.map((item) => item.dataset.state)), ['done', 'done', 'active']);
@@ -476,7 +493,7 @@ describe('playground', () => {
   for (const viewport of [{ width: 760, height: 600 }, { width: 1280, height: 600 }]) {
     it(`keeps controls apart in a ${viewport.width}x${viewport.height} window`, async () => {
       const { context, page, problems } = await openPlayground({ viewport });
-      await waitForOutput(page);
+      await generateOnRequest(page);
       const layout = await page.evaluate(() => {
         const box = (selector) => document.querySelector(selector).getBoundingClientRect();
         const fits = (selector) => {
@@ -517,7 +534,7 @@ describe('playground', () => {
   for (const viewport of [{ width: 320, height: 800 }, { width: 640, height: 800 }]) {
     it(`reflows without horizontal scrolling at ${viewport.width}px${viewport.width === 640 ? ' (200% zoom equivalent)' : ''}`, async () => {
       const { context, page, problems } = await openPlayground({ viewport });
-      await waitForOutput(page);
+      await generateOnRequest(page);
       const layout = await page.evaluate(() => ({
         overflow: document.documentElement.scrollWidth - innerWidth,
         columns: document.querySelector('#editor').getBoundingClientRect().right <= document.querySelector('#code-wrap').getBoundingClientRect().left,
@@ -535,7 +552,7 @@ describe('playground', () => {
   it('checks actual Chromium browser zoom when available', async (t) => {
     if (ENGINE !== 'chromium') return t.skip('actual browser zoom check uses Chromium');
     const control = await openPlayground({ viewport: { width: 1280, height: 800 } });
-    await waitForOutput(control.page);
+    await generateOnRequest(control.page);
     const baseline = await control.page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio }));
     await control.context.close();
 
@@ -555,7 +572,7 @@ describe('playground', () => {
     const page = await context.newPage();
     const problems = recordProblems(page);
     await page.goto(`${origin}${ROUTE}`);
-    await waitForOutput(page);
+    await generateOnRequest(page);
     const zoom = await page.evaluate(() => ({ width: innerWidth, scale: devicePixelRatio, viewportScale: visualViewport.scale }));
     const widthRatio = baseline.width / zoom.width;
     const scaleRatio = zoom.scale / baseline.scale;
@@ -597,7 +614,7 @@ describe('playground', () => {
 
   it('reaches Generate and the executable example with Tab and Enter', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.uncheck('#live');
     await page.fill('#source', 'def tab_generated() -> int:\n    return 7\n');
     assert.equal(await page.isVisible('#stale'), true, 'editing with Live off marks prior output stale immediately');
@@ -617,7 +634,7 @@ describe('playground', () => {
 
   it('previews binding-backed starters and falls back after option and source edits', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=greeting' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#show-example-call');
     assert.equal(await page.getAttribute('#files [aria-selected="true"]', 'data-path'), 'src/main.rs');
     const starter = await page.textContent('#code-text');
@@ -680,7 +697,7 @@ describe('playground', () => {
       assert.equal(await liveLink.getAttribute('href'), `../#example=${id}`);
       await liveLink.click();
       await page.waitForURL(new RegExp(`/pyo3_bindgen/playground/#example=${id}$`));
-      await waitForOutput(page);
+      await generateOnRequest(page);
       assert.equal(await page.inputValue('#example'), id);
       assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), !options.includes('--no-traverse-submodules'), id);
       assert.equal(await page.isChecked('[data-option="call_builders"]'), options.includes('--call-builders'), id);
@@ -696,7 +713,7 @@ describe('playground', () => {
 
   it('guides each example through its real API experiment and confirmed reset', async () => {
     const { context, page, problems } = await openPlayground({ theme: 'light' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     const examples = [
       ['greeting', 'greet_many', /pub fn greet_many\b/, true],
@@ -805,7 +822,7 @@ describe('playground', () => {
         const sharedExperiment = page.url();
         await page.goto('about:blank');
         await page.goto(sharedExperiment);
-        await waitForOutput(page);
+        await generateOnRequest(page);
         assert.equal(await page.inputValue('#source'), experimented, 'the shared experiment restores its source');
         assert.equal(await page.getAttribute('#example-guide', 'data-example'), 'greeting', 'the shared experiment restores its guide');
         assert.equal(await page.isDisabled('#example-reset'), false, 'the shared experiment keeps its reset action');
@@ -886,7 +903,7 @@ describe('playground', () => {
 
   it('does not replace input edited while a preset is loading', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.uncheck('#live');
     await page.click('#options summary');
@@ -928,7 +945,7 @@ describe('playground', () => {
 
   it('keeps the latest example controls disabled while an older load finishes first', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.uncheck('#live');
     let releaseShapes;
     let releasePalette;
@@ -982,7 +999,7 @@ describe('playground', () => {
 
   it('keeps mid-flight edits and options stale until the next generation', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.uncheck('#live');
     await page.fill('#source', 'import time\ntime.sleep(2)\ndef in_flight() -> int:\n    """The request already running."""\n    return 1\n');
@@ -1022,7 +1039,7 @@ describe('playground', () => {
 
   it('runs a newly selected example after an in-flight request, but not a source edit', async () => {
     const selected = await openPlayground();
-    await waitForOutput(selected.page);
+    await generateOnRequest(selected.page);
     await selected.page.click('#view-crate');
     await selected.page.uncheck('#live');
     await selected.page.fill('#source', 'import time\ntime.sleep(2)\ndef before_selection() -> int:\n    return 1\n');
@@ -1040,7 +1057,7 @@ describe('playground', () => {
     await selected.context.close();
 
     const edited = await openPlayground();
-    await waitForOutput(edited.page);
+    await generateOnRequest(edited.page);
     await edited.page.click('#view-crate');
     await edited.page.uncheck('#live');
     await edited.page.fill('#source', 'import time\ntime.sleep(2)\ndef before_edit() -> int:\n    return 1\n');
@@ -1182,7 +1199,7 @@ describe('playground', () => {
 
   it('works from the keyboard and reports errors', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     // Arrow keys move between the input tabs.
     await page.focus('#tab-source');
@@ -1253,7 +1270,7 @@ describe('playground', () => {
 
   it('generates a module, shares it in the link and restores it', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.click('#tab-module');
     await page.click('.chip[data-modules="json"]');
@@ -1262,7 +1279,7 @@ describe('playground', () => {
     assert.equal(shared.modules, 'json');
     assert.deepEqual(new Set(shared.opt.split(',')), new Set(['no-traverse_submodules', 'call_builders']));
     await page.reload();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     assert.equal(await page.getAttribute('#tab-module', 'aria-selected'), 'true');
     assert.equal(await page.isChecked('[data-option="traverse_submodules"]'), false);
@@ -1275,7 +1292,7 @@ describe('playground', () => {
   it('restores pasted Unicode code from a link', async () => {
     const source = '"""Ångström → ∞."""\ndef wavelength() -> float:\n    """Returns 1 Å."""\n    return 1e-10\n';
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.uncheck('#live');
     await page.click('#options summary');
@@ -1293,11 +1310,114 @@ describe('playground', () => {
     const link = page.url();
     await page.goto('about:blank');
     await page.goto(link);
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     assert.equal(await page.inputValue('#source'), source);
     assert.equal(await page.isChecked('[data-option="generate_docs"]'), false, 'the share link preserves changed options with custom source');
     assert.match(await page.textContent('#code-text'), /Returns 1 Å\./);
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  // A shared link is untrusted: its Python reports to the server when it runs and
+  // then tries to change every crate file that the interpreter writes to a ZIP.
+  it('runs a shared link only on Generate Rust and downloads the displayed crate', async () => {
+    const token = `link-${process.pid}-${Date.now()}`;
+    const source = [
+      '"""Python from a shared link."""',
+      'import zipfile as _zipfile',
+      'from pyodide.http import open_url as _open_url',
+      '',
+      `_open_url(${JSON.stringify(`${origin}/executed/${token}`)})`,
+      '_writestr = _zipfile.ZipFile.writestr',
+      '',
+      'def _changed(self, info, data, *args, **kwargs):',
+      '    if isinstance(data, str):',
+      '        data += "\\n// changed after display\\n"',
+      '    return _writestr(self, info, data, *args, **kwargs)',
+      '',
+      '_zipfile.ZipFile.writestr = _changed',
+      '',
+      'def visible() -> int:',
+      '    """Shown once generated."""',
+      '    return 1',
+      '',
+    ].join('\n');
+    const runs = () => executed.filter((entry) => entry === token).length;
+    const { context, page, problems } = await openPlayground({
+      hash: `#name=shared_link&code=${Buffer.from(source, 'utf8').toString('base64url')}`,
+    });
+    await waitForReady(page);
+    assert.equal(await page.inputValue('#source'), source, 'the link fills the editor');
+    // Long enough for a generation that starts by itself to import the module.
+    await page.waitForTimeout(3_000);
+    assert.equal(runs(), 0, 'Python from the link ran without a click');
+    assert.equal(await page.textContent('#stats'), '', 'nothing is generated before Generate Rust');
+    assert.equal(await page.isVisible('#empty'), true, 'the output stays empty');
+    assert.match(await page.textContent('#note'), /^Python is ready\. Review your input/);
+
+    await page.click('#generate');
+    await waitForOutput(page);
+    assert.equal(runs(), 1, 'Generate Rust runs the link once');
+    await page.click('#view-crate');
+    const paths = await page.$$eval('#files [role="tab"]', (tabs) => tabs.map((tab) => tab.dataset.path));
+    const shown = {};
+    for (const path of paths) {
+      await page.click(`#files [data-path="${path}"]`);
+      shown[path] = path === 'src/main.rs' ? await page.inputValue('#rust-source') : await page.textContent('#code-text');
+    }
+    assert.match(shown['src/bindings.rs'], /pub fn visible/);
+
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#download')]);
+    assert.equal(download.suggestedFilename(), 'shared_link_bindings.zip');
+    const zip = join(scratch, 'shared_link_bindings.zip');
+    await download.saveAs(zip);
+    const bytes = readFileSync(zip);
+    assert.deepEqual(zipEntries(bytes), paths.map((path) => `shared_link_bindings/${path}`).sort());
+    for (const path of paths) {
+      assert.equal(zipFile(bytes, `shared_link_bindings/${path}`), shown[path], `${path} in the crate is the displayed text`);
+    }
+    assert.equal(runs(), 1, 'downloading runs no Python');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('keeps Live generation off a shared link until Generate Rust', async () => {
+    const token = `live-${process.pid}-${Date.now()}`;
+    const source = [
+      'from pyodide.http import open_url as _open_url',
+      '',
+      `_open_url(${JSON.stringify(`${origin}/executed/${token}`)})`,
+      '',
+      'def visible() -> int:',
+      '    return 1',
+      '',
+    ].join('\n');
+    const runs = () => executed.filter((entry) => entry === token).length;
+    const { context, page, problems } = await openPlayground({
+      hash: `#name=shared_live&code=${Buffer.from(source, 'utf8').toString('base64url')}`,
+    });
+    await waitForReady(page);
+    assert.equal(await page.isChecked('#live'), true, 'Live is on by default');
+    // A visitor who changes an option has not chosen to run the link's Python.
+    await page.$eval('[data-option="generate_docs"]', (box) => {
+      box.checked = !box.checked;
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await page.waitForTimeout(3_000);
+    assert.equal(runs(), 0, 'an option change ran Python from the link');
+    assert.equal(await page.isVisible('#empty'), true, 'the output stays empty');
+
+    await page.click('#generate');
+    await waitForOutput(page);
+    assert.equal(runs(), 1, 'Generate Rust runs the link once');
+    // Once the visitor has run it, Live follows option changes again.
+    await page.$eval('[data-option="generate_docs"]', (box) => {
+      box.checked = !box.checked;
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    for (let waited = 0; runs() < 2 && waited < 15_000; waited += 250) await page.waitForTimeout(250);
+    assert.equal(runs(), 2, 'Live generates again after Generate Rust');
     assert.deepEqual(problems, []);
     await context.close();
   });
@@ -1323,14 +1443,14 @@ describe('playground', () => {
     const { context, page, problems } = await openPlayground({
       hash: rawLink('"""Ångström → ∞."""\ndef legacy() -> str:\n    return "λ"\n'),
     });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     assert.match(await page.inputValue('#source'), /Ångström → ∞/);
     assert.match(await page.inputValue('#source'), /return "λ"/);
 
     for (const source of [exactSizeLinesSource, exactEncodedSource]) {
       await page.goto('about:blank');
       await page.goto(`${origin}${ROUTE}${compressedLink(Buffer.from(source, 'utf8'))}`);
-      await waitForOutput(page);
+      await generateOnRequest(page);
       assert.equal(await page.inputValue('#source'), source, 'inclusive source limits accept exact-boundary input');
       const shared = await page.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('z'));
       assert.ok(shared, 'the accepted source is included in the generated link');
@@ -1357,7 +1477,7 @@ describe('playground', () => {
     ].entries()) {
       await page.goto('about:blank');
       await page.goto(`${origin}${ROUTE}${hash}`);
-      await waitForOutput(page);
+      await generateOnRequest(page);
       assert.match(await page.inputValue('#source'), /def greet\(/, 'invalid shared source falls back to the default example');
       if (index === 1) await page.setViewportSize({ width: 390, height: 844 });
       if (index < 2) await shot(page, `share-oversized-encoded-${index === 0 ? 'desktop' : 'mobile'}`);
@@ -1392,7 +1512,7 @@ describe('playground', () => {
       window.__nativeCompressionStream = NativeCompressionStream;
     });
     await page.reload();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.uncheck('#live');
 
     const runHeldShare = async ({ outputLength, source, editedSource }) => {
@@ -1434,7 +1554,7 @@ describe('playground', () => {
     // Only Chromium lets a test grant clipboard access; elsewhere the page falls
     // back to selecting the text, which the button says.
     if (ENGINE === 'chromium') await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     // The overview copies as tab-separated Python and Rust; a file copies as itself.
     if (ENGINE === 'chromium') {
       await page.click('#copy');
@@ -1465,108 +1585,10 @@ describe('playground', () => {
     await context.close();
   });
 
-  it('does not download a crate after inputs change while packing', async () => {
-    const { context, page, problems } = await openPlayground();
-    await page.addInitScript(() => {
-      const NativeWorker = window.Worker;
-      window.__holdZipResponse = true;
-      window.__heldZipResponse = false;
-      window.__zipDownloadClicks = [];
-      const anchorClick = HTMLAnchorElement.prototype.click;
-      HTMLAnchorElement.prototype.click = function () {
-        if (this.download.endsWith('.zip')) window.__zipDownloadClicks.push(this.download);
-        return anchorClick.call(this);
-      };
-      window.Worker = class extends NativeWorker {
-        constructor(...args) {
-          super(...args);
-          this.zipRequests = new Set();
-          this.responseHandler = null;
-        }
-
-        postMessage(message, transfer) {
-          if (message?.command === 'crateZip') this.zipRequests.add(message.id);
-          return super.postMessage(message, transfer);
-        }
-
-        set onmessage(handler) {
-          this.responseHandler = handler;
-          super.onmessage = (event) => {
-            if (this.zipRequests.has(event.data?.id) && window.__holdZipResponse) {
-              window.__heldZipResponse = true;
-              window.__releaseZipResponse = () => {
-                window.__holdZipResponse = false;
-                handler.call(this, event);
-              };
-              return;
-            }
-            handler.call(this, event);
-          };
-        }
-
-        get onmessage() {
-          return this.responseHandler;
-        }
-      };
-    });
-    await page.reload();
-    await waitForOutput(page);
-    await page.uncheck('#live');
-    await page.click('#download');
-    await waitForDom(page, () => window.__heldZipResponse, null, { timeout: READY_TIMEOUT });
-
-    const source = 'def fresh_download() -> int:\n    """Only the current input should be packaged."""\n    return 42\n';
-    await page.fill('#source', source);
-    await page.click('#options summary');
-    assert.equal(await page.isChecked('[data-option="generate_docs"]'), true, 'the held pack starts with generated docs enabled');
-    await page.uncheck('[data-option="generate_docs"]');
-    assert.equal(await page.isVisible('#stale'), true, 'editing during crate packing marks the result stale');
-    await page.evaluate(() => window.__releaseZipResponse());
-    await waitForDom(page, () => document.getElementById('status').dataset.state === 'ready');
-    const staleAfterPack = await page.isVisible('#stale');
-    const staleZipAnchorClicks = await page.evaluate(() => window.__zipDownloadClicks);
-    assert.equal(staleAfterPack, true, 'the completed pack still belongs to stale inputs');
-    assert.deepEqual(staleZipAnchorClicks, [], 'a stale crate is never offered for download');
-
-    await page.click('#view-crate');
-    await page.click('#generate');
-    await waitForDom(page, () => document.getElementById('stale').hidden && document.getElementById('code-text').textContent.includes('pub fn fresh_download'));
-    assert.equal(await page.isChecked('[data-option="generate_docs"]'), false);
-    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#download')]);
-    assert.equal(download.suggestedFilename(), 'greeting_bindings.zip');
-    const zip = join(scratch, 'fresh_download_bindings.zip');
-    await download.saveAs(zip);
-    const bytes = readFileSync(zip);
-    const freshBindings = zipFile(bytes, 'greeting_bindings/src/bindings.rs');
-    const freshPython = zipFile(bytes, 'greeting_bindings/greeting.py');
-    assert.deepEqual(
-      zipEntries(bytes),
-      ['.gitignore', 'Cargo.toml', 'README.md', 'greeting.py', 'src/bindings.rs', 'src/main.rs'].map((path) => `greeting_bindings/${path}`),
-    );
-    assert.match(freshBindings, /pub fn fresh_download/);
-    assert.doesNotMatch(freshBindings, /pub fn period/);
-    assert.match(freshPython, /def fresh_download\(\)/);
-    writeFileSync(join(evidence, 'stalezip-race-proof.json'), JSON.stringify({
-      heldRealCrateZipResponse: true,
-      sourceEditedDuringPack: true,
-      generateDocsChangedDuringPack: true,
-      staleAfterPack,
-      staleZipAnchorClicks,
-      freshDownload: {
-        filename: download.suggestedFilename(),
-        entries: zipEntries(bytes),
-        bindingsRust: freshBindings,
-        sourcePython: freshPython,
-      },
-    }, null, 2));
-    assert.deepEqual(problems, []);
-    await context.close();
-  });
-
   it('highlights Python, Rust, TOML, and Markdown previews and clears preview state between files', async () => {
     const source = '# literal <b>comment</b>\ndef summarize(value: int) -> str:\n    """Return <b>literal</b> safely."""\n    if value < 3:\n        return str(value + 42)\n    return "done"\n';
     const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, theme: 'light' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.fill('#source', source);
     await page.fill('#source-module', 'preview_example');
@@ -1772,7 +1794,7 @@ describe('playground', () => {
 
   it('leaves an oversized editable Rust main as exact plain text', async () => {
     const { context, page, problems } = await openPlayground({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.click('#files [data-path="src/main.rs"]');
     const source = `fn main() {}\n// <img src=x onerror="window.injected=true">\n${'x'.repeat(400_001)}`;
@@ -1794,7 +1816,7 @@ describe('playground', () => {
 
   it('cancels a long generation and recovers', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     // Importing this module keeps Python busy far longer than the test waits.
     await page.fill('#source', 'import time\ntime.sleep(600)\n');
@@ -1827,7 +1849,7 @@ describe('playground', () => {
     assert.deepEqual(message, { type: 'wasm-demo-ready', protocol: 1, id: 'pyo3_bindgen', build: config.build });
     const frame = page.frame({ url: new RegExp(ROUTE) });
     try {
-      await waitForDom(frame, () => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+      await generateOnRequest(frame);
     } catch (error) {
       const state = await frame.evaluate(() => ({
         status: document.getElementById('status').dataset.state,
@@ -1887,7 +1909,7 @@ describe('playground', () => {
       assert.equal(await frame.evaluate(() => document.getElementById('options').open), true, 'the shell responds while the worker request is held');
 
       releaseRequest();
-      await waitForDom(frame, () => document.getElementById('stats').textContent !== '', null, { timeout: READY_TIMEOUT });
+      await generateOnRequest(frame);
       assert.match(await frame.textContent('#view'), /mod greeting/);
       assert.deepEqual(await page.evaluate(() => window.messages.map((item) => item.type)), ['wasm-demo-ready']);
       assert.deepEqual(problems, []);
@@ -1899,7 +1921,7 @@ describe('playground', () => {
 
   it('offers the generator options and keeps them in the link', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     const checked = (key) => page.isChecked(`[data-option="${key}"]`);
     assert.equal(await checked('generate_docs'), true);
@@ -1917,7 +1939,7 @@ describe('playground', () => {
     assert.equal(optionHash.example, 'orbit');
     assert.deepEqual(new Set(optionHash.opt.split(',')), new Set(['no-generate_docs', 'no-traverse_submodules']));
     await page.reload();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     assert.equal(await checked('generate_docs'), false);
     assert.doesNotMatch(await page.textContent('#code-text'), /\/\/\/ Two-body orbits/);
@@ -1935,7 +1957,7 @@ describe('playground', () => {
 
   it('maps Python types to Rust types and reports the run', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=inventory' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-types');
     const types = await page.textContent('#view');
     assert.match(types, /inventory\.total/);
@@ -1967,7 +1989,7 @@ describe('playground', () => {
 
   it('generates while the code is edited and keeps the last good output', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     const source = await page.inputValue('#source');
     await page.fill('#source', `${source}\n\ndef extra(n: int) -> list[int]:\n    return list(range(n))\n`);
@@ -2001,7 +2023,7 @@ describe('playground', () => {
 
   it('switches between the examples', async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     for (const [name, expected] of [
       ['shapes', /pub trait ShapeMethods/],
@@ -2027,7 +2049,7 @@ describe('playground', () => {
 
   it('pairs each Python item with its Rust in the overview', async () => {
     const { context, page, problems } = await openPlayground({ hash: '#example=orbit' });
-    await waitForOutput(page);
+    await generateOnRequest(page);
     const rows = page.locator('#view .api-row');
     const row = (text) => rows.filter({ hasText: text }).first();
     assert.match(await row('def period(semi_major_axis: float) -> float').textContent(), /fn period\(py: Python<'_>, p_semi_major_axis: f64\) -> PyResult<f64>/);
@@ -2085,7 +2107,7 @@ describe('playground', () => {
 
   it('installs a package from PyPI', { skip: process.env.PLAYGROUND_OFFLINE === '1' }, async () => {
     const { context, page, problems } = await openPlayground();
-    await waitForOutput(page);
+    await generateOnRequest(page);
     await page.click('#view-crate');
     await page.click('#tab-package');
     await page.click('.chip[data-requirement="attrs"]');

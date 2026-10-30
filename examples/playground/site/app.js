@@ -2,6 +2,7 @@ import { highlightMarkdown, highlightPython, highlightRust, highlightToml } from
 import { overviewText, parseBindings, pythonLines, renderOverview } from './overview.js';
 import { DEFAULT_EXAMPLE, EXAMPLES, selectStarterBody } from './examples.js';
 import { BrowserCompiler } from './compiler.js';
+import { crateZip } from './zip.js';
 
 // The id under which the author's portfolio embeds this page; see README.md.
 const DEMO_ID = 'pyo3_bindgen';
@@ -146,9 +147,10 @@ let bootGeneration = 0;
 let startupBusy = false;
 let initial = null;
 let inputRestored = false;
+// Input from a link is someone else's code: Live waits for one Generate Rust.
+let linkUnreviewed = false;
 let initialOptionsApplied = false;
 let hostReadySent = false;
-let startupRetries = 0;
 let packagesLost = false;
 let exampleSelectionGeneration = 0;
 let userEditRevision = 0;
@@ -1627,7 +1629,7 @@ function scheduleLive(delay = LIVE_DELAY) {
   clearTimeout(liveTimer);
   liveTimer = null;
   livePending = false;
-  if (!ui.live.checked || !state.ready) {
+  if (!ui.live.checked || !state.ready || linkUnreviewed) {
     updateExampleGuide();
     return;
   }
@@ -1647,6 +1649,7 @@ async function generate({ live = false } = {}) {
   if (!live) {
     clearTimeout(liveTimer);
     liveTimer = null;
+    linkUnreviewed = false;
   }
   const mode = state.mode;
   if (mode === 'source') {
@@ -1752,6 +1755,9 @@ async function install() {
   // Editing the package name during the installation discards its result.
   if (!outcome || ui.requirement.value.trim() !== requirement) return;
   const { name, version, modules } = outcome.result;
+  // A package link selects its modules in the first install of its package.
+  const linked = initial?.mode === 'package' && initial.params.get('package') === requirement ? initial.modules : [];
+  if (linked.length) initial.modules = [];
   state.installed = { name, version, modules };
   ui.installedTitle.textContent = `${name} ${version}: modules to bind`;
   ui.installedModules.replaceChildren();
@@ -1760,7 +1766,7 @@ async function install() {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = module;
-    box.checked = index === 0;
+    box.checked = linked.length ? linked.includes(module) : index === 0;
     label.append(box, ` ${module}`);
     ui.installedModules.append(label);
   }
@@ -1815,19 +1821,14 @@ function flash(button, text) {
   }, 1500);
 }
 
-async function download() {
+// Packs the displayed files on the page, never in Python, which may have run
+// pasted or linked code.
+function download() {
   const result = state.result;
   if (!result || state.stale) return;
-  const revision = state.rustRevision;
-  const files = { ...result.files, 'src/main.rs': state.rustDraft };
   const { name } = result;
-  const outcome = await run(() => call('crateZip', { files, name }), 'Packing the crate…');
-  if (!outcome) return;
-  if (state.result !== result || state.stale || state.rustRevision !== revision || files['src/main.rs'] !== state.rustDraft) {
-    showNote('The Rust source changed while the crate was being packed. Download the current source again.');
-    return;
-  }
-  const url = URL.createObjectURL(new Blob([outcome.result], { type: 'application/zip' }));
+  const zip = crateZip({ ...result.files, 'src/main.rs': state.rustDraft }, name);
+  const url = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }));
   const link = document.createElement('a');
   link.href = url;
   link.download = `${name}.zip`;
@@ -2045,10 +2046,7 @@ function wire() {
   });
   ui.generate.addEventListener('click', () => generate());
   ui.cancel.addEventListener('click', cancel);
-  ui.retry.addEventListener('click', () => {
-    startupRetries += 1;
-    start();
-  });
+  ui.retry.addEventListener('click', start);
   ui.copy.addEventListener('click', copy);
   ui.compileRun.addEventListener('click', compileAndRun);
   ui.showExampleCall.addEventListener('click', () => {
@@ -2163,6 +2161,7 @@ async function fetchConfig() {
 async function restoreInputsOnce() {
   if (inputRestored) return;
   const params = new URLSearchParams(location.hash.slice(1));
+  linkUnreviewed = params.toString() !== '';
   if (!state.editedBeforeReady) {
     initial = await loadFromHash();
     if (state.editedBeforeReady) restorePreReadySnapshot();
@@ -2204,17 +2203,9 @@ async function start() {
       initialOptionsApplied = true;
     }
     showMessage('');
-    if (startupRetries === 0 && !state.editedBeforeReady) {
-      if (initial.mode === 'package') {
-        await install();
-        if (state.installed && initial.modules?.length) {
-          for (const box of ui.installedModules.querySelectorAll('input')) box.checked = initial.modules.includes(box.value);
-        }
-        if (state.installed) await generate();
-      } else {
-        await generate();
-      }
-    } else if (hadLostPackages) {
+    // Restored input, including a shared link's Python, runs only when the
+    // visitor chooses Generate Rust.
+    if (hadLostPackages) {
       showNote('Python is ready again. Install the package again before generating package bindings.');
     } else if (!state.result) {
       showNote('Python is ready. Review your input, then choose Generate Rust when you are ready to run it.');

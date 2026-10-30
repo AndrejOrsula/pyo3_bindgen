@@ -27,6 +27,7 @@ ROOT_FILES = (
     "style.css",
     "theme.js",
     "worker.js",
+    "zip.js",
 )
 # The portfolio's demo kit v1 (`static/demo-kit/v1/MANIFEST.json` in the
 # AndrejOrsula.github.io repository) and the Inter font that `tokens.css` loads. The

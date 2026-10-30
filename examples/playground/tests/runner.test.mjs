@@ -139,6 +139,8 @@ async function openPage() {
   await page.goto(`${origin}${ROUTE}`);
   try {
     await waitForDom(page, () => document.getElementById('status')?.dataset.state === 'ready', null, { timeout: READY_TIMEOUT });
+    // Loading the page runs no Python; the visitor generates.
+    await page.locator('#generate').click();
     await waitForDom(page, () => document.getElementById('stats')?.textContent !== '', null, { timeout: READY_TIMEOUT });
   } catch (error) {
     const state = await page.evaluate(() => ({

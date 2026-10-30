@@ -58,7 +58,7 @@ function serve(request, response) {
   } catch { response.writeHead(404).end(); }
 }
 
-async function openPage({ manifestGate = false, archiveDelay = false, runtimeFixture = false, compileTimeoutFixture = false } = {}) {
+async function openPage({ manifestGate = false, runtimeFixture = false, compileTimeoutFixture = false } = {}) {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 }, colorScheme: 'light', acceptDownloads: true,
   });
@@ -87,16 +87,6 @@ async function openPage({ manifestGate = false, archiveDelay = false, runtimeFix
         }
         return originalSetTimeout(callback, delay, ...args);
       };
-    });
-  }
-  if (archiveDelay) {
-    await context.route('**/worker.js', async (requestRoute) => {
-      const response = await requestRoute.fetch();
-      const source = await response.text();
-      const needle = 'crateZip({ files, name }) {';
-      assert.ok(source.includes(needle), 'archive-order fixture found the existing worker command seam');
-      await requestRoute.fulfill({ response, body: source.replace(needle,
-        'async crateZip({ files, name }) { await new Promise((resolveDelay) => setTimeout(resolveDelay, 1200));') });
     });
   }
   if (runtimeFixture) {
@@ -144,13 +134,14 @@ async function openPage({ manifestGate = false, archiveDelay = false, runtimeFix
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
   await page.goto(`${origin}${route}`);
-  await page.waitForFunction(() => {
-    const status = document.getElementById('status');
-    return (status?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '')
-      || status?.dataset.state === 'error';
-  }, null, { timeout: runtimeFixture ? 60_000 : readyTimeout });
+  await page.waitForFunction(() => ['ready', 'error'].includes(document.getElementById('status')?.dataset.state),
+    null, { timeout: runtimeFixture ? 60_000 : readyTimeout });
   assert.equal(await page.getAttribute('#status', 'data-state'), 'ready',
     `Python startup failed: ${await page.textContent('#status-text')}; ${await page.textContent('#message')}; ${errors.join('; ')}`);
+  // Loading the page runs no Python; the visitor generates.
+  await page.locator('#generate').click();
+  await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '',
+    null, { timeout: runtimeFixture ? 60_000 : readyTimeout });
   return { context, page, errors, manifestStartedPromise };
 }
 
@@ -314,23 +305,6 @@ describe('browser runner draft and snapshot states', () => {
       const emptyChunks = [];
       for await (const chunk of bytes) emptyChunks.push(chunk);
       assert.equal(zipFile(Buffer.concat(emptyChunks), 'src/main.rs'), '', 'ZIP preserves an empty Rust draft byte-for-byte');
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  });
-
-  it('discards an archive snapshot when Rust changes while packing', async () => {
-    const { context, page, errors } = await openPage({ archiveDelay: true });
-    try {
-      await openRustMain(page);
-      await page.locator('#rust-source').fill('// snapshot A\nfn main() {}\n');
-      const download = page.waitForEvent('download', { timeout: 5_000 }).then(() => true, () => false);
-      await page.locator('#download').click();
-      await page.waitForFunction(() => document.getElementById('status-text')?.textContent === 'Packing the crate…');
-      await page.locator('#rust-source').fill('// snapshot B\nfn main() {}\n');
-      assert.equal(await download, false, 'the archive built from snapshot A was discarded');
-      await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready');
-      assert.match(await page.locator('#note').textContent(), /changed while the crate was being packed/i);
-      assert.equal(await page.inputValue('#rust-source'), '// snapshot B\nfn main() {}\n');
       assert.deepEqual(errors, []);
     } finally { await context.close(); }
   });

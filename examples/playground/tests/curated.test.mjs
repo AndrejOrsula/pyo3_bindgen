@@ -135,6 +135,13 @@ function saveThemeOnce(scheme) {
   }
 }
 
+// Loading the live page runs no Python until the visitor chooses Generate Rust.
+async function generateLive(page) {
+  await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready', null, { timeout: 120_000 });
+  await page.click('#generate');
+  await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+}
+
 async function waitForKitFont(page) {
   const font = await page.evaluate(async () => {
     const faces = await document.fonts.load('400 16px "Inter Demo"');
@@ -364,7 +371,7 @@ describe('curated examples page', () => {
     assert.ok(statSync(join(pagesRoot, 'index.html')).isFile(), 'staged root index.html exists');
     const { context, page, problems } = await openPage({ initialPath: '/pyo3_bindgen/?from=default' });
     await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=default', ROUTE);
-    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    await generateLive(page);
     assert.equal(new URL(page.url()).pathname, ROUTE);
     assert.equal(new URL(page.url()).search, '?from=default');
     assert.equal(await page.inputValue('#example'), 'greeting');
@@ -377,7 +384,7 @@ describe('curated examples page', () => {
   it('preserves a built-in example and its generation options through the staged root', { skip: !pagesRoot }, async () => {
     const { context, page, problems } = await openPage({ initialPath: '/pyo3_bindgen/?from=reference#example=shapes&opt=no-traverse_submodules' });
     await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=reference', ROUTE);
-    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    await generateLive(page);
     assert.equal(new URL(page.url()).pathname, ROUTE);
     assert.equal(new URL(page.url()).search, '?from=reference');
     assert.equal(await page.inputValue('#example'), 'shapes');
@@ -396,7 +403,7 @@ describe('curated examples page', () => {
     const fragment = `name=routed_custom&z=${compressed}&opt=call_builders`;
     const { context, page, problems } = await openPage({ initialPath: `/pyo3_bindgen/?from=custom#${fragment}` });
     await page.waitForFunction((expectedPath) => location.pathname === expectedPath && location.search === '?from=custom', ROUTE);
-    await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready' && document.getElementById('stats')?.textContent !== '', null, { timeout: 120_000 });
+    await generateLive(page);
     assert.equal(new URL(page.url()).search, '?from=custom');
     assert.equal(await page.inputValue('#source-module'), 'routed_custom');
     assert.equal(await page.inputValue('#source'), source);

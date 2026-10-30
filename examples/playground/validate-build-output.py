@@ -23,6 +23,7 @@ ROOT_FILES = {
     "style.css",
     "theme.js",
     "worker.js",
+    "zip.js",
 }
 PAGE_EXAMPLES = {"greeting.py", "inventory.py", "orbit.py", "palette.py", "shapes.py"}
 CURATED_FILES = {"app.js", "examples.json", "index.html", "style.css"}

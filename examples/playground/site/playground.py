@@ -11,12 +11,10 @@ import importlib
 import importlib.metadata
 import importlib.util
 import inspect
-import io
 import json
 import keyword
 import re
 import sys
-import zipfile
 
 import micropip
 import pyo3_bindgen_playground as engine
@@ -704,15 +702,3 @@ def crate_files(code, report, modules, source, options, main_body=None):
         files[f"{first}.py"] = source if source.endswith("\n") else source + "\n"
     files[".gitignore"] = "/target\n"
     return files
-
-
-def crate_zip(files, name):
-    """Packs the starter crate into a zip archive, under one top-level folder."""
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(files):
-            info = zipfile.ZipInfo(f"{name}/{path}", date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            archive.writestr(info, files[path])
-    return buffer.getvalue()

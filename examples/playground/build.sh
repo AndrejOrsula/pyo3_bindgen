@@ -129,7 +129,7 @@ if [[ -e "${output}" || -L "${output}" ]]; then
     rm -rf "${output}"
 fi
 mkdir -p "${output}/wheels/${wheel_sha256}" "${output}/examples" "${output}/curated" "${output}/compiler" "${output}/fonts"
-cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,compiler.js,compiler-worker.js,highlight.js,overview.js,examples.js,playground.py} "${output}/"
+cp "${here}"/site/{index.html,style.css,theme.js,app.js,worker.js,compiler.js,compiler-worker.js,highlight.js,overview.js,examples.js,playground.py,zip.js} "${output}/"
 cp "${here}/site/tokens.css" "${output}/"
 cp "${here}/site/fonts/"{Inter4.woff2,OFL.txt} "${output}/fonts/"
 cp "${here}"/site/examples/*.py "${output}/examples/"

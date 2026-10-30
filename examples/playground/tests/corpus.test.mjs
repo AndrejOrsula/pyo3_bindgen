@@ -28,6 +28,8 @@ const catalogFile = existsSync(join(site, 'examples.js'))
   ? join(site, 'examples.js')
   : join(here, '..', 'site', 'examples.js');
 const { DEFAULT_EXAMPLE, EXAMPLES, selectStarterBody } = await import(pathToFileURL(catalogFile).href);
+// The page's starter-crate archive, from the built site.
+const { crateZip } = await import(pathToFileURL(join(site, 'zip.js')).href);
 const defaultsFromGenerator = () => toJs(playground.default_options());
 // Starter crates pin the PyO3 version the playground itself builds against.
 const pyo3Pin = /^pyo3 = \{ version = "=([^"]+)"/m.exec(readFileSync(join(here, '..', 'Cargo.toml'), 'utf8'))[1];
@@ -405,7 +407,7 @@ describe('interactive example experiments', () => {
         assert.equal(selectStarterBody(source, name, blocked, defaults, base), null, `${name} changed blocklist falls back`);
 
         const archiveName = `${name}_starter`;
-        const archive = toJs(playground.crate_zip(pyodide.toPy(result.files), archiveName));
+        const archive = crateZip(result.files, archiveName);
         const folder = unzip(archive, archiveName);
         assert.equal(readFileSync(join(folder, 'src', 'main.rs'), 'utf8'), result.files['src/main.rs'], `${name} archive keeps the visible starter`);
         assert.equal(readFileSync(join(folder, `${name}.py`), 'utf8'), source, `${name} archive keeps the matching Python source`);
@@ -764,8 +766,8 @@ describe('incomplete and over limit', () => {
 describe('starter crate', () => {
   it('packs every file under one folder with fixed timestamps', () => {
     const result = generateSource(example('orbit'), 'orbit');
-    const bytes = toJs(playground.crate_zip(pyodide.toPy(result.files), 'orbit_bindings'));
-    const again = toJs(playground.crate_zip(pyodide.toPy(result.files), 'orbit_bindings'));
+    const bytes = crateZip(result.files, 'orbit_bindings');
+    const again = crateZip(result.files, 'orbit_bindings');
     assert.deepEqual(bytes, again, 'the archive is deterministic');
     const folder = unzip(bytes, 'orbit_bindings');
     for (const [path, text] of Object.entries(result.files)) {
@@ -820,7 +822,7 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
     it(`builds and runs the ${name} crate`, () => {
       const result = generate();
       const crate = `${name}_bindings`;
-      const folder = unzip(toJs(playground.crate_zip(pyodide.toPy(result.files), crate)), crate);
+      const folder = unzip(crateZip(result.files, crate), crate);
       const run = spawnSync('cargo', ['run', '--quiet'], {
         cwd: folder,
         env: { ...process.env, CARGO_TARGET_DIR: join(scratch, 'target'), PYTHONPATH: fixtures },
@@ -854,7 +856,7 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
         assert.equal(typeof mainBody, 'string', `${name} ${kind} selects a catalog body`);
         const result = generateSource(source, name, options, mainBody);
         const crate = `${name}_${kind}_bindings`;
-        const folder = unzip(toJs(playground.crate_zip(pyodide.toPy(result.files), crate)), crate);
+        const folder = unzip(crateZip(result.files, crate), crate);
         assert.equal(readFileSync(join(folder, 'src', 'main.rs'), 'utf8'), result.files['src/main.rs']);
         assert.equal(readFileSync(join(folder, `${name}.py`), 'utf8'), source);
         const run = spawnSync('cargo', ['run', '--quiet'], { cwd: folder, env, encoding: 'utf8' });
@@ -869,7 +871,7 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
   it('builds the crate with the build script from its README', () => {
     const options = { generate_docs: false, call_builders: true, blocklist_names: ['tally'] };
     const result = generateSource(example('greeting'), 'greeting', options);
-    const folder = unzip(toJs(playground.crate_zip(pyodide.toPy(result.files), 'greeting_built')), 'greeting_built');
+    const folder = unzip(crateZip(result.files, 'greeting_built'), 'greeting_built');
     const engine = resolve(here, '..', '..', '..', 'crates', 'pyo3_bindgen');
     writeFileSync(join(folder, 'build.rs'), `${fenced(result.files['README.md'], '```rust')}\n`);
     writeFileSync(

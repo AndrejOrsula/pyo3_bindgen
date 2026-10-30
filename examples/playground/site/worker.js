@@ -96,9 +96,6 @@ const commands = {
       ? playground.generate_source(source, module, values)
       : playground.generate_source(source, module, values, mainBody)));
   },
-  crateZip({ files, name }) {
-    return toJs(withPy([files], (contents) => playground.crate_zip(contents, name)));
-  },
   runRust({ moduleName, wasm }, id) {
     if (!/^[A-Za-z_]\w*$/.test(moduleName ?? '')) {
       return { success: false, stdout: '', stderr: '', truncated: false, error: 'invalid Rust module name' };
@@ -221,9 +218,7 @@ self.onmessage = async ({ data }) => {
     const result = command === 'runRust'
       ? commands[command](args ?? {}, id)
       : await commands[command](args ?? {});
-    const ms = performance.now() - started;
-    const transfer = result instanceof Uint8Array ? [result.buffer] : [];
-    postMessage({ id, ok: true, result, ms }, transfer);
+    postMessage({ id, ok: true, result, ms: performance.now() - started });
   } catch (error) {
     reply(id, { ok: false, error: errorText(error), ms: performance.now() - started });
   }

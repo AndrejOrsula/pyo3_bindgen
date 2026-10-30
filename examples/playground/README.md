@@ -20,10 +20,10 @@ release checks stay unchanged.
 | Part | Role |
 | --- | --- |
 | [`src/lib.rs`](src/lib.rs) | A PyO3 extension module, `pyo3_bindgen_playground`, that calls `pyo3_bindgen::Codegen` in the running interpreter and returns the bindings, the generation report as JSON, and on request the type-mapping analysis as JSON. It reports the generator's defaults for the options that the page offers, and applies the playground's limits: 16 MiB of output, 8 MiB of analysis (beyond which the page shows the bindings without it), and 60 s of wall time. Analysis overflow retains the completed Rust artifact and its analyzed report identity; pasted source executes once per request. |
-| [`site/playground.py`](site/playground.py) | Python glue: validates module and skipped names, keeps pasted code from taking the name of a module Python can already import, installs packages with `micropip`, imports pasted code as a module, describes the public Python items of the generated modules with `inspect` (signatures, docstring summaries, enum members, and annotations as written when Python cannot evaluate them), and assembles the starter crate, with a README that says how to regenerate the bindings with the chosen options, and its deterministic ZIP archive. A repeated paste may replace its exact cached module object only while no other module is independently importable under that name. Other cache entries, including `None`, and later importable modules remain collisions. |
+| [`site/playground.py`](site/playground.py) | Python glue: validates module and skipped names, keeps pasted code from taking the name of a module Python can already import, installs packages with `micropip`, imports pasted code as a module, describes the public Python items of the generated modules with `inspect` (signatures, docstring summaries, enum members, and annotations as written when Python cannot evaluate them), and assembles the starter crate, with a README that says how to regenerate the bindings with the chosen options. A repeated paste may replace its exact cached module object only while no other module is independently importable under that name. Other cache entries, including `None`, and later importable modules remain collisions. |
 | [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. It also loads compiled Rust side modules and calls their entry points in the same interpreter. Cancelling generation or execution terminates this worker and starts a new one. |
 | `site/compiler.js`, `site/compiler-worker.js` | A lazy compiler client and dedicated worker. The browser streams and decompresses the verified Rust runtime archive before guest extraction, with a 512 MiB decompressed limit and 16 MiB staging parts. Official Rust 1.93.0 runs in a v86 Linux VM and emits an Emscripten static library; browser-hosted LLD links it for Pyodide. The prepared 1 GiB guest pauses between runs and is released after five idle minutes. The worker caches only the most recent successful compile, keyed by compiler manifest identity and the exact input file map, and only when the compiled WebAssembly is at most 16 MiB. Every execution loads a fresh module with fresh static state; the existing eight-load limit still applies. The cache is in memory for this page session and does not persist across reloads. Compiler cancellation terminates this worker and frees its VM without clearing Python's installed packages. |
-| [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source. All submitted, generated, and docstring text is rendered as text, never as HTML. |
+| [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js), [`site/zip.js`](site/zip.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source; `zip.js` packs the displayed starter crate into a deterministic ZIP archive (stored entries in path order, with fixed timestamps and permissions) on the page, so Python that ran pasted or linked code never handles the download. All submitted, generated, and docstring text is rendered as text, never as HTML. |
 | [`site/theme.js`](site/theme.js), [`site/tokens.css`](site/tokens.css) | The versioned demo kit theme selector and shared light/dark design tokens. The kit files are copied byte for byte from `AndrejOrsula.github.io/static/demo-kit/v1/`; keep `theme.js` and `tokens.css` identical to that reviewed kit release. [`tests/test_build_output.py`](tests/test_build_output.py) pins the sizes and SHA-256 digests of both files and the font, and compares the pins with the kit's `MANIFEST.json` when a sibling `AndrejOrsula.github.io` checkout exists. |
 | [`site/fonts/`](site/fonts) | `Inter4.woff2`, copied byte for byte from `AndrejOrsula.github.io/themes/tabi/static/fonts/Inter4.woff2`, plus the Inter Project Authors' SIL Open Font License 1.1 copied from [`rsms/inter/LICENSE.txt`](https://github.com/rsms/inter/blob/3ac1bd32a473ea60d40d8f444820247e96dd7e70/LICENSE.txt) into [`site/fonts/OFL.txt`](site/fonts/OFL.txt). The font is served at `/fonts/Inter4.woff2`, as required by `tokens.css`. |
 | [`site/examples.js`](site/examples.js) | The ordered live-example catalog: instructional labels, option presets, executable Rust starter bodies, and Python experiments. The starter body applies only to the exact fixture or its exact experiment with the expected module and generator options. |
@@ -32,7 +32,8 @@ release checks stay unchanged.
 The page offers the generator's options (what to generate, the scope, and the
 shape of the Rust API) with their defaults from the generator itself, and
 generates again shortly after an edit or an option change unless **Live** is
-off. The editor colours pasted code, numbers its lines, and marks the line of a
+off; for input from a link, Live waits until the visitor has chosen
+**Generate Rust** once. The editor colours pasted code, numbers its lines, and marks the line of a
 syntax error. While Python loads, the output lists the steps of getting ready.
 
 The output opens on an **Overview** that puts each Python item (class,
@@ -50,7 +51,10 @@ Files over 400,000 characters and other file types stay plain text.
 
 The page keeps its input in the URL fragment, so a link reproduces a result:
 unmodified examples by name, pasted code compressed, and options that differ
-from the defaults. Shared source is limited to 16,000 encoded characters,
+from the defaults. Loading the page, from a link or not, only restores its input
+and options: no Python from the link or the example runs until the visitor
+chooses **Generate Rust**, because linked code is untrusted and Python can make
+network requests. Shared source is limited to 16,000 encoded characters,
 1 MiB of decoded UTF-8, and 10,000 lines; each limit is inclusive. Source above
 any limit is left out of the link, and the page says so. Incoming compressed and
 legacy links use the same limits, with decompression stopped before retaining
@@ -70,11 +74,10 @@ What the browser cannot do, and how the page reports it:
 
 ## Starter crate
 
-The live page downloads only the fresh result that was current when packing
-started, including the current Rust draft. If Python, options, or Rust edits
-change while the archive is being packed, the
-archive is discarded and the page asks you to generate the current bindings
-before downloading.
+The live page downloads only a fresh result, and packs it on the page from the
+files that it displays, including the current Rust draft. The Python
+interpreter, which may have run pasted or linked code, takes no part in the
+download.
 
 **Download crate** produces `<module>_bindings.zip` with:
 
@@ -179,16 +182,16 @@ pair. Crate downloads include the exact current Rust draft; shared links keep
 Python input and options, not Rust edits.
 
 A useful next action stays available while Python loads, after generation, and
-after edits. A failed startup offers retry, and recovery shows
-fresh generated output after connectivity returns without replacing custom code
-with an example. Edits mark previous output stale; copying and downloading stay
+after edits. A failed startup offers retry, and after connectivity returns,
+Generate Rust shows fresh output without replacing custom code with an example.
+Edits mark previous output stale; copying and downloading stay
 disabled until it matches the current input and options. Shared links and
 curated-to-live navigation retain the selected example, source, and options. The
 live page's **Show starter src/main.rs** action opens that generated file for
 editing; a custom-input starter's example call may be commented out. Curated starters
 execute and assert their example calls natively. The UI browser suite exercises
-failed CDN or wheel startup and retry after connectivity returns, then checks
-fresh output and preserved user input/options.
+failed CDN or wheel startup and retry after connectivity returns, then generates
+and checks fresh output and preserved user input/options.
 
 A repeatable build produces each starter archive with fixed entry order, paths,
 permissions, and timestamps. Starters include the original Python, generated
