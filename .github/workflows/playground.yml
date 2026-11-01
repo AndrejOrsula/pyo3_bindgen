@@ -120,6 +120,14 @@ jobs:
           else
             node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell
           fi
+      - name: Audit test dependencies
+        working-directory: examples/playground
+        # Every package here is a devDependency that runs on the runner, so audit
+        # all of them; signature verification also fails on an empty tree.
+        run: |
+          set -euo pipefail
+          npm audit --include=dev
+          npm audit signatures | awk '{ print } /^audited [1-9][0-9]* packages? / { audited = 1 } END { exit !audited }'
       - name: Test the corpus on Pyodide
         working-directory: examples/playground
         env:

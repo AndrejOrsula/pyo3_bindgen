@@ -57,10 +57,16 @@ function withPy(values, action) {
   }
 }
 
-async function init({ pyodideUrl, wheelUrl, glueUrl, generatorRevision = '' }) {
+// The site serves Pyodide's runtime itself, pinned at build time. Packages come
+// from `packagesUrl`; Pyodide checks each against the SHA-256 in that runtime's
+// lock file.
+async function init({ pyodideUrl, packagesUrl, wheelUrl, glueUrl, generatorRevision = '' }) {
   progress('python', 'Downloading Python…');
-  const { loadPyodide } = await import(new URL('pyodide.mjs', pyodideUrl).href);
-  pyodide = await loadPyodide({ indexURL: pyodideUrl, stdout: ordinaryStdout, stderr: ordinaryStderr });
+  const indexURL = new URL(pyodideUrl, self.location.href).href;
+  const { loadPyodide } = await import(new URL('pyodide.mjs', indexURL).href);
+  pyodide = await loadPyodide({
+    indexURL, packageBaseUrl: packagesUrl, stdout: ordinaryStdout, stderr: ordinaryStderr,
+  });
   progress('generator', 'Installing pyo3_bindgen…');
   await pyodide.loadPackage('micropip', quiet);
   const micropip = pyodide.pyimport('micropip');

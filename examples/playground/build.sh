@@ -14,6 +14,9 @@ PYODIDE_BUILD_VERSION="0.39.1"
 PLAYGROUND_COMPILER_CACHE="${PLAYGROUND_COMPILER_CACHE:-${TMPDIR:-/tmp}/pyo3-bindgen-compiler-cache}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The site serves Pyodide's core runtime itself; these SHA-256 pins name its exact
+# bytes. A version bump replaces the pins file with one for the new version.
+pyodide_pins="${here}/pyodide-${PYODIDE_VERSION}.sha256"
 repo="$(cd "${here}/../.." && pwd)"
 output="${1:-${here}/target/site}"
 python="${PYTHON:-python3.14}"
@@ -30,6 +33,11 @@ if [[ -L "${output}" ]]; then
     exit 1
 elif [[ -e "${output}" ]] && ! validate_output "${output}"; then
     echo "refusing to replace ${output}: use a fresh build output, then carry forward Pages notices during delivery" >&2
+    exit 1
+fi
+
+if [[ ! -f "${pyodide_pins}" ]]; then
+    echo "no SHA-256 pins for the Pyodide ${PYODIDE_VERSION} runtime: ${pyodide_pins}" >&2
     exit 1
 fi
 
@@ -59,6 +67,13 @@ fi
 export PATH="${work}/venv/bin:${PATH}"
 
 pyodide xbuildenv install "${PYODIDE_VERSION}"
+# pyodide-build does not verify the cross-build environment it downloads, so the
+# runtime copied from it must match the committed pins.
+pyodide_dist="$(pyodide config get dist_dir)"
+mapfile -t pyodide_runtime < <(sed -n 's/^[0-9a-f]\{64\}  //p' "${pyodide_pins}")
+mkdir "${work}/pyodide"
+cp "${pyodide_runtime[@]/#/${pyodide_dist}/}" "${work}/pyodide/"
+(cd "${work}/pyodide" && sha256sum --check --strict --quiet "${pyodide_pins}")
 pyodide xbuildenv install-emscripten
 emsdk="$(pyodide config get emsdk_dir)"
 # shellcheck source=/dev/null
@@ -137,6 +152,7 @@ cp "${here}"/site/curated/{index.html,style.css,app.js} "${output}/curated/"
 cp "${work}/curated/examples.json" "${output}/curated/"
 cp -R "${work}/curated/archives" "${output}/curated/"
 cp -R "${work}/compiler/." "${output}/compiler/"
+cp -R "${work}/pyodide" "${output}/pyodide"
 cp "${wheels[0]}" "${output}/wheels/${wheel_sha256}/${wheel}"
 cat >"${output}/playground.json" <<EOF
 {
@@ -144,7 +160,8 @@ cat >"${output}/playground.json" <<EOF
   "generator": "${generator}",
   "generator_revision": "${generator_revision}",
   "pyodide": "${PYODIDE_VERSION}",
-  "pyodide_url": "https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/",
+  "pyodide_url": "pyodide/",
+  "pyodide_packages_url": "https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/",
   "compiler": "compiler/manifest.json",
   "compiler_download_bytes": ${compiler_download_bytes},
   "wheel": "wheels/${wheel_sha256}/${wheel}"

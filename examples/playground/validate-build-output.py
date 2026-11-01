@@ -29,6 +29,24 @@ PAGE_EXAMPLES = {"greeting.py", "inventory.py", "orbit.py", "palette.py", "shape
 CURATED_FILES = {"app.js", "examples.json", "index.html", "style.css"}
 CURATED_IDS = {"greeting", "palette", "shapes"}
 FONT_FILES = {"Inter4.woff2", "OFL.txt"}
+# Pyodide's core runtime, which current output serves itself under pyodide/.
+PYODIDE_RUNTIME = {
+    "pyodide.mjs",
+    "pyodide.asm.mjs",
+    "pyodide.asm.wasm",
+    "python_stdlib.zip",
+    "pyodide-lock.json",
+}
+CONFIG_FIELDS = {
+    "build",
+    "generator",
+    "generator_revision",
+    "pyodide",
+    "pyodide_url",
+    "compiler",
+    "compiler_download_bytes",
+    "wheel",
+}
 
 
 class InvalidBuild(ValueError):
@@ -152,6 +170,50 @@ def validate_compiler(
     )
 
 
+def pyodide_pins(version: str) -> dict[str, str]:
+    """Reads the committed SHA-256 pins of one Pyodide version's core runtime."""
+    path = Path(__file__).resolve().parent / f"pyodide-{version}.sha256"
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise InvalidBuild(f"no Pyodide {version} runtime pins") from error
+    pins: dict[str, str] = {}
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        require(
+            match is not None and match.group(2) not in pins,
+            "Pyodide runtime pins are malformed",
+        )
+        assert match is not None
+        pins[match.group(2)] = match.group(1)
+    require(set(pins) == PYODIDE_RUNTIME, "Pyodide runtime pins are incomplete")
+    return pins
+
+
+def validate_pyodide_runtime(root: Path, version: str) -> None:
+    pins = pyodide_pins(version)
+    runtime = root / "pyodide"
+    require(regular_dir(runtime), "pyodide must be a real directory")
+    require(
+        entries(runtime) == set(pins), "Pyodide runtime files do not match the pins"
+    )
+    for name, expected in pins.items():
+        path = runtime / name
+        require(
+            regular_file(path), f"Pyodide runtime entry is not a regular file: {name}"
+        )
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        require(
+            hasher.hexdigest() == expected,
+            f"Pyodide runtime file does not match its pin: {name}",
+        )
+
+
 def validate_curated(root: Path) -> None:
     curated = root / "curated"
     require(regular_dir(curated), "curated must be a real directory")
@@ -209,8 +271,10 @@ def validate(root: Path) -> bool:
 
     required = ROOT_FILES | {"examples", "curated", "compiler", "wheels"}
     kit_assets = {"tokens.css", "fonts"}
+    # Historical output loaded the whole Pyodide runtime from jsDelivr.
+    self_hosted = "pyodide" in entries(root)
     require(
-        entries(root) <= required | kit_assets,
+        entries(root) <= required | kit_assets | {"pyodide"},
         "output contains unrecognized entries",
     )
     require(entries(root) >= required, "playground output is incomplete")
@@ -250,16 +314,7 @@ def validate(root: Path) -> bool:
     require(isinstance(config, dict), "playground.json must be an object")
     require(
         set(config)
-        == {
-            "build",
-            "generator",
-            "generator_revision",
-            "pyodide",
-            "pyodide_url",
-            "compiler",
-            "compiler_download_bytes",
-            "wheel",
-        },
+        == (CONFIG_FIELDS | {"pyodide_packages_url"} if self_hosted else CONFIG_FIELDS),
         "playground.json fields are invalid",
     )
     require(
@@ -281,11 +336,16 @@ def validate(root: Path) -> bool:
         "generator revision is invalid",
     )
     pyodide = config["pyodide"]
+    cdn = f"https://cdn.jsdelivr.net/pyodide/v{pyodide}/full/"
     require(
         isinstance(pyodide, str)
         and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pyodide) is not None
-        and config["pyodide_url"]
-        == f"https://cdn.jsdelivr.net/pyodide/v{pyodide}/full/",
+        and (
+            config["pyodide_url"] == "pyodide/"
+            and config["pyodide_packages_url"] == cdn
+            if self_hosted
+            else config["pyodide_url"] == cdn
+        ),
         "Pyodide metadata is invalid",
     )
     require(
@@ -366,6 +426,8 @@ def validate(root: Path) -> bool:
 
     validate_curated(root)
     validate_compiler(root, config["compiler_download_bytes"], pyodide)
+    if self_hosted:
+        validate_pyodide_runtime(root, pyodide)
     for path in root.rglob("*"):
         require(
             not path.is_symlink(),

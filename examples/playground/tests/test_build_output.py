@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,14 @@ DEMO_KIT_V1 = {
     "tokens.css": (4639, "ce241c3377d7c6803a9489c1c2b035af7e855caabfdb69a70b0d5bae2688d5d2"),
     "fonts/Inter4.woff2": (167128, "90db58a72bb3f1db0fa52b78ea9db30932153807159b78453e664e99f1ded8d8"),
 }
+# Pyodide's core runtime, which the site serves itself under pyodide/.
+PYODIDE_RUNTIME = (
+    "pyodide.mjs",
+    "pyodide.asm.mjs",
+    "pyodide.asm.wasm",
+    "python_stdlib.zip",
+    "pyodide-lock.json",
+)
 PREPARE_VM = PLAYGROUND / "compiler" / "prepare-vm.py"
 PREPARE_VM_SPEC = importlib.util.spec_from_file_location("prepare_vm", PREPARE_VM)
 assert PREPARE_VM_SPEC is not None and PREPARE_VM_SPEC.loader is not None
@@ -64,6 +73,8 @@ class BuildOutputGuardTests(unittest.TestCase):
     def make_generated_site(
         self, output: pathlib.Path, *, demo_kit: bool = False
     ) -> None:
+        # The historical layout, which loaded the Pyodide runtime from jsDelivr;
+        # `host_runtime` turns it into the current self-hosted layout.
         output.mkdir()
         for name in ROOT_FILES:
             (output / name).write_text(f"generated {name}\n", encoding="utf-8")
@@ -143,6 +154,39 @@ class BuildOutputGuardTests(unittest.TestCase):
         digest = hashlib.sha256(encoded).hexdigest()
         (output / "compiler" / "BUILD_TREE.sha256").write_text(
             f"{digest}  manifest.json\n", encoding="ascii"
+        )
+
+    def host_runtime(self, output: pathlib.Path) -> str:
+        """Self-hosts a stand-in Pyodide runtime and returns its pins file text."""
+        runtime = output / "pyodide"
+        runtime.mkdir()
+        pins = ""
+        for name in PYODIDE_RUNTIME:
+            data = f"generated {name}\n".encode()
+            (runtime / name).write_bytes(data)
+            pins += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+        config_path = output / "playground.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        version = config["pyodide"]
+        config["pyodide_url"] = "pyodide/"
+        config["pyodide_packages_url"] = (
+            f"https://cdn.jsdelivr.net/pyodide/v{version}/full/"
+        )
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        return pins
+
+    def validate_with_pins(
+        self, output: pathlib.Path, version: str, pins: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Runs a copy of the validator next to stand-in pins for `version`."""
+        checker = self.temp / "checker"
+        checker.mkdir(exist_ok=True)
+        shutil.copy2(VALIDATOR, checker / VALIDATOR.name)
+        (checker / f"pyodide-{version}.sha256").write_text(pins, encoding="ascii")
+        return subprocess.run(
+            [sys.executable, str(checker / VALIDATOR.name), str(output)],
+            text=True,
+            capture_output=True,
         )
 
     def address_wheel(self, output: pathlib.Path) -> tuple[pathlib.Path, str]:
@@ -225,6 +269,43 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.change_pyodide_version(output, "313.1.0")
         result = self.validate(output)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_self_hosted_runtime_matching_its_pins_is_valid(self) -> None:
+        output = self.temp / "self-hosted-site"
+        self.make_generated_site(output, demo_kit=True)
+        pins = self.host_runtime(output)
+        result = self.validate_with_pins(output, "314.0.7", pins)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_tampered_runtime_file_is_rejected(self) -> None:
+        output = self.temp / "self-hosted-site-with-tampered-runtime"
+        self.make_generated_site(output, demo_kit=True)
+        pins = self.host_runtime(output)
+        (output / "pyodide" / "pyodide.asm.wasm").write_bytes(b"tampered\n")
+        result = self.validate_with_pins(output, "314.0.7", pins)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "Pyodide runtime file does not match its pin: pyodide.asm.wasm",
+            result.stderr,
+        )
+
+    def test_missing_runtime_file_is_rejected(self) -> None:
+        output = self.temp / "self-hosted-site-with-missing-runtime"
+        self.make_generated_site(output, demo_kit=True)
+        pins = self.host_runtime(output)
+        (output / "pyodide" / "python_stdlib.zip").unlink()
+        result = self.validate_with_pins(output, "314.0.7", pins)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Pyodide runtime files do not match the pins", result.stderr)
+
+    def test_runtime_not_matching_committed_pins_is_preserved(self) -> None:
+        output = self.temp / "self-hosted-site-with-unpinned-runtime"
+        self.make_generated_site(output, demo_kit=True)
+        self.host_runtime(output)
+        wasm = output / "pyodide" / "pyodide.asm.wasm"
+        before = wasm.read_bytes()
+        self.assert_rejected_before_build(output)
+        self.assertEqual(wasm.read_bytes(), before)
 
     def test_content_addressed_wheel_is_valid(self) -> None:
         output = self.temp / "addressed-site"
@@ -319,6 +400,25 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertTrue(output_link.is_symlink())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep this file\n")
+
+
+class PyodidePinTests(unittest.TestCase):
+    def test_build_version_has_pins_for_exactly_the_runtime(self) -> None:
+        build = BUILDER.read_text(encoding="utf-8")
+        versions = re.findall(r'^PYODIDE_VERSION="([^"]+)"$', build, re.MULTILINE)
+        self.assertEqual(len(versions), 1, "build.sh pins one Pyodide version")
+        pins = (PLAYGROUND / f"pyodide-{versions[0]}.sha256").read_text(
+            encoding="ascii"
+        )
+        entries = [
+            line.split("  ")
+            for line in pins.splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(sorted(name for _, name in entries), sorted(PYODIDE_RUNTIME))
+        for digest, name in entries:
+            with self.subTest(file=name):
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
 
 class DemoKitParityTests(unittest.TestCase):

@@ -248,6 +248,7 @@ async function boot() {
   try {
     ({ result } = await call('init', {
       pyodideUrl: state.config.pyodide_url,
+      packagesUrl: state.config.pyodide_packages_url,
       wheelUrl: state.config.wheel,
       glueUrl: 'playground.py',
       generatorRevision: state.config.generator_revision ?? '',
@@ -2151,8 +2152,8 @@ async function fetchConfig() {
   const response = await fetch('playground.json', { cache: 'no-cache' });
   if (!response.ok) throw new Error(`playground.json: HTTP ${response.status}`);
   const config = await response.json();
-  if (!config || typeof config !== 'object' || typeof config.build !== 'string' || typeof config.generator !== 'string' || typeof config.pyodide_url !== 'string' || typeof config.wheel !== 'string') {
-    throw new Error('playground.json: missing required build, generator, pyodide_url, or wheel field');
+  if (!config || typeof config !== 'object' || typeof config.build !== 'string' || typeof config.generator !== 'string' || typeof config.pyodide_url !== 'string' || typeof config.pyodide_packages_url !== 'string' || typeof config.wheel !== 'string') {
+    throw new Error('playground.json: missing required build, generator, pyodide_url, pyodide_packages_url, or wheel field');
   }
   state.config = config;
   updateCompilerCost();

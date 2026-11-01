@@ -8,7 +8,8 @@
 //   PLAYGROUND_EVIDENCE  directory for screenshots (default: a system temporary directory)
 //   PLAYGROUND_OFFLINE=1 skips the case that installs from PyPI
 //
-// Needs network access for Pyodide from jsDelivr.
+// The site serves Pyodide's core runtime itself; its packages, such as micropip, load
+// from jsDelivr, so the suite needs network access.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -33,11 +34,16 @@ const READY_TIMEOUT = 120_000;
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.wasm': 'application/wasm',
   '.json': 'application/json',
   '.py': 'text/x-python; charset=utf-8',
   '.whl': 'application/zip',
+  '.zip': 'application/zip',
 };
+// Pyodide's core runtime, which the site serves itself under pyodide/.
+const PYODIDE_RUNTIME = ['pyodide.mjs', 'pyodide.asm.mjs', 'pyodide.asm.wasm', 'python_stdlib.zip', 'pyodide-lock.json'];
 
 // A same-origin parent page, like the portfolio, that records the embedding messages.
 const EMBED = `<!doctype html><html data-theme="dark"><meta charset="utf-8"><title>host</title><link rel="icon" href="data:,">
@@ -1130,7 +1136,8 @@ describe('playground', () => {
   }
 
   for (const [failure, failResponse] of [
-    ['CDN request', null],
+    ['Pyodide runtime request', null],
+    ['CDN package request', null],
     ['generator wheel request', { status: 503, body: 'temporarily unavailable' }],
   ]) {
     it(`retries after a ${failure} failure and generates the preserved edits`, async () => {
@@ -1140,9 +1147,12 @@ describe('playground', () => {
       let blocked = false;
       let attempts = 0;
       const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
-      const selectedPattern = failure === 'generator wheel request'
-        ? new URL(config.wheel, `${origin}${ROUTE}`).href
-        : new URL('pyodide.mjs', config.pyodide_url).href;
+      const lock = JSON.parse(readFileSync(join(site, 'pyodide', 'pyodide-lock.json'), 'utf8'));
+      const selectedPattern = {
+        'Pyodide runtime request': new URL('pyodide.mjs', new URL(config.pyodide_url, `${origin}${ROUTE}`)).href,
+        'CDN package request': new URL(lock.packages.micropip.file_name, config.pyodide_packages_url).href,
+        'generator wheel request': new URL(config.wheel, `${origin}${ROUTE}`).href,
+      }[failure];
       let blockedRequest;
       await page.route(selectedPattern, async (route) => {
         attempts += 1;
@@ -1183,17 +1193,24 @@ describe('playground', () => {
       assert.equal(blocked, true, 'the intended startup request was intercepted');
       assert.equal(blockedRequest, selectedPattern, 'the exact configured request was intercepted');
       assert.ok(attempts >= 2, `expected the blocked request and its retry; saw ${attempts}`);
-      const expectedProblems = failure === 'CDN request'
-        ? {
-          chromium: [],
-          firefox: [`error: [JavaScript Error: "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at ${blockedRequest}. (Reason: CORS request did not succeed). Status code: (null)."]`],
-          webkit: [],
-        }[ENGINE]
-        : {
+      const expectedProblems = {
+        'Pyodide runtime request': { chromium: [], firefox: [], webkit: [] },
+        // Pyodide's package loader reports the failed fetch on the console.
+        'CDN package request': {
+          chromium: ['error: The following error occurred while loading micropip:', 'error: Failed to fetch'],
+          firefox: [
+            `error: [JavaScript Error: "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at ${blockedRequest}. (Reason: CORS request did not succeed). Status code: (null)."]`,
+            'error: The following error occurred while loading micropip:',
+            'error: NetworkError when attempting to fetch resource.',
+          ],
+          webkit: ['error: The following error occurred while loading micropip:', 'error: Load failed'],
+        },
+        'generator wheel request': {
           chromium: [],
           firefox: [],
           webkit: ["error: Failed to load resource: the server responded with a status of 503 (Service Unavailable)"],
-        }[ENGINE];
+        },
+      }[failure][ENGINE];
       assert.deepEqual(problems, expectedProblems);
       await context.close();
     });
@@ -1883,6 +1900,30 @@ describe('playground', () => {
     await context.close();
   });
 
+  it('serves the Pyodide runtime from the site and takes only packages from the CDN', async () => {
+    const context = await newPageContext(browser, { viewport: { width: 1280, height: 800 } });
+    const requests = [];
+    context.on('request', (request) => requests.push(request.url()));
+    const page = await context.newPage();
+    const problems = recordProblems(page);
+    await page.goto(`${origin}${ROUTE}`);
+    await waitForReady(page);
+    const named = (url, name) => new URL(url).pathname.endsWith(`/${name}`);
+    for (const name of PYODIDE_RUNTIME) {
+      const urls = requests.filter((url) => named(url, name));
+      assert.ok(urls.length > 0, `the page requests ${name}`);
+      assert.deepEqual(urls.filter((url) => url !== `${origin}${ROUTE}pyodide/${name}`), [], `${name} loads only from the site`);
+    }
+    const cdn = requests.filter((url) => new URL(url).hostname === 'cdn.jsdelivr.net');
+    const config = JSON.parse(readFileSync(join(site, 'playground.json'), 'utf8'));
+    const packages = `https://cdn.jsdelivr.net/pyodide/v${config.pyodide}/full/`;
+    assert.ok(cdn.some((url) => url.startsWith(`${packages}micropip-`) && url.endsWith('.whl')), `micropip comes from the CDN; saw ${JSON.stringify(cdn)}`);
+    assert.deepEqual(cdn.filter((url) => !url.startsWith(packages) || PYODIDE_RUNTIME.some((name) => named(url, name))), [],
+      'the CDN serves only Pyodide packages');
+    assert.deepEqual(problems, []);
+    await context.close();
+  });
+
   it('keeps the embedded shell interactive while Python startup is blocked', async () => {
     const context = await newPageContext(browser);
     const page = await context.newPage();
@@ -1891,7 +1932,7 @@ describe('playground', () => {
     const intercepted = new Promise((resolveBlocked) => { blockedRequest = resolveBlocked; });
     let releaseRequest;
     const gate = new Promise((resolveGate) => { releaseRequest = resolveGate; });
-    await context.route('https://cdn.jsdelivr.net/pyodide/**', async (route) => {
+    await context.route(`${origin}${ROUTE}pyodide/**`, async (route) => {
       blockedRequest();
       await gate;
       await route.continue();

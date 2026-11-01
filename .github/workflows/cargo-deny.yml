@@ -23,6 +23,15 @@ jobs:
             fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer
           - manifest: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml
             fixture_dir: crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer
+          - manifest: examples/playground/Cargo.toml
+            fixture_dir: ""
+          - manifest: examples/playground/compiler/Cargo.toml
+            fixture_dir: ""
+          # Every curated starter archive ships this lock with the manifest that
+          # build-curated.py generates.
+          - manifest: examples/playground/curated/Cargo.toml
+            fixture_dir: ""
+            curated_starter: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +45,19 @@ jobs:
           cp "$FIXTURE_DIR/Cargo.lock.fixture" "$FIXTURE_DIR/Cargo.lock"
           mkdir -p "$FIXTURE_DIR/src"
           : > "$FIXTURE_DIR/src/lib.rs"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ matrix.curated_starter }}
+        with:
+          python-version: "3.10"
+      - name: Materialize curated starter manifest
+        if: ${{ matrix.curated_starter }}
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: |
+          python -I -c 'import runpy, sys; sys.stdout.write(runpy.run_path(sys.argv[1])["cargo_toml"]())' \
+            examples/playground/build-curated.py > "$MANIFEST"
+          mkdir -p "$(dirname "$MANIFEST")/src"
+          : > "$(dirname "$MANIFEST")/src/main.rs"
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
@@ -44,6 +66,6 @@ jobs:
           tool: cargo-deny@0.20.2
       - name: cargo deny checks
         run: >-
-          cargo deny --manifest-path "${{ matrix.manifest }}"
+          cargo deny --manifest-path "${{ matrix.manifest }}" --locked
           --all-features --config deny.toml
           check --allow license-exception-not-encountered advisories bans licenses sources

@@ -145,7 +145,7 @@ same-origin embeds. The browser tests check the root redirect and state
 restoration when `PLAYGROUND_PAGES_ROOT` points to a staged Pages directory.
 The workflow copies `site/root.html` to `pages/index.html` and sets this variable
 before running that test. Curated examples and downloads remain usable when the
-Pyodide CDN is unavailable. Both pages share a type scale, controls, focus
+Pyodide package CDN is unavailable. Both pages share a type scale, controls, focus
 treatment, and theme; the browser suites save fixed desktop light/dark and mobile
 captures.
 
@@ -190,8 +190,10 @@ curated-to-live navigation retain the selected example, source, and options. The
 live page's **Show starter src/main.rs** action opens that generated file for
 editing; a custom-input starter's example call may be commented out. Curated starters
 execute and assert their example calls natively. The UI browser suite exercises
-failed CDN or wheel startup and retry after connectivity returns, then generates
-and checks fresh output and preserved user input/options.
+failed Pyodide runtime, CDN package, or wheel startup and retry after
+connectivity returns, then generates and checks fresh output and preserved user
+input/options. It also checks that the Pyodide runtime loads only from the site
+and that the CDN serves only Pyodide packages.
 
 A repeatable build produces each starter archive with fixed entry order, paths,
 permissions, and timestamps. Starters include the original Python, generated
@@ -273,8 +275,15 @@ this Pyodide release requires, builds the wheel with `pyodide build`, and writes
 `playground.json` that records the Git revision (suffixed `-dirty` for
 uncommitted trees), the generator version, the Pyodide version, and, when the
 generator's sources (`crates/`, `Cargo.toml`, `Cargo.lock`) are unmodified, the
-commit that the starter crate's README pins. Pyodide itself
-loads from jsDelivr at that version.
+commit that the starter crate's README pins. The site serves Pyodide's core
+runtime itself from `pyodide/`: `pyodide.mjs`, `pyodide.asm.mjs`,
+`pyodide.asm.wasm`, `python_stdlib.zip`, and `pyodide-lock.json`, copied from the
+cross-build environment and checked against the SHA-256 pins in
+`pyodide-314.0.7.sha256`; a mismatch or missing file stops the build. Pyodide
+packages, such as micropip, load from jsDelivr at that version
+(`pyodide_packages_url`), and Pyodide checks each against the SHA-256 that the
+self-hosted lock file names. A Pyodide version bump updates `PYODIDE_VERSION`
+and replaces the pins file with one for the new version.
 
 When the generator sources are clean, the build queries the public repository's
 branches and pins the current commit in the starter crate only when one of them
@@ -343,7 +352,8 @@ env -u DISPLAY -u LD_PRELOAD PLAYGROUND_REQUIRE_COMPILER=1 npm run test:runner-s
 ```
 
 The browser suites read the built site from `target/site`, or from
-`PLAYGROUND_SITE`; the corpus needs network access for Pyodide's packages. The
+`PLAYGROUND_SITE`; the corpus and the live-page suites need network access for
+Pyodide's packages, which load from jsDelivr. The
 browser suites serve the portfolio favicon themselves (`tests/portfolio.mjs`), so
 a brief network loss on the runner fails no page check. Set
 `PLAYGROUND_PAGES_ROOT` to the staged Pages directory (the `pyo3_bindgen`

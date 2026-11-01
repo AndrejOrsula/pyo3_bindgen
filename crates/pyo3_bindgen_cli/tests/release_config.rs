@@ -2376,15 +2376,18 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     assert!(
         normalize_whitespace(&cargo_deny_runs.join("\n")).contains(
-            r#"cargo deny --manifest-path "${{ matrix.manifest }}" --all-features --config deny.toml check --allow license-exception-not-encountered advisories bans licenses sources"#
+            r#"cargo deny --manifest-path "${{ matrix.manifest }}" --locked --all-features --config deny.toml check --allow license-exception-not-encountered advisories bans licenses sources"#
         ),
-        "native cargo-deny invocation must preserve the checked CLI ordering and policy"
+        "native cargo-deny invocation must preserve the checked CLI ordering and policy, and fail rather than re-resolve a drifted lock"
     );
     for manifest in [
         "Cargo.toml",
         "examples/ir_service/Cargo.toml",
         "crates/pyo3_bindgen_engine/tests/fixtures/num_complex_consumer/Cargo.toml",
         "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
+        "examples/playground/Cargo.toml",
+        "examples/playground/compiler/Cargo.toml",
+        "examples/playground/curated/Cargo.toml",
     ] {
         assert!(
             cargo_deny_job["strategy"]["matrix"]["include"]
@@ -2395,6 +2398,42 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "cargo-deny matrix must retain manifest {manifest}"
         );
     }
+    // The curated starter manifest exists only inside each shipped archive, so the
+    // gate must write it from the generator rather than from a drifting copy.
+    assert!(
+        cargo_deny_job["strategy"]["matrix"]["include"]
+            .as_vec()
+            .is_some_and(|entries| entries.iter().any(|entry| {
+                entry["manifest"].as_str() == Some("examples/playground/curated/Cargo.toml")
+                    && entry["curated_starter"].as_bool() == Some(true)
+            })),
+        "cargo-deny must check the curated starter lock with the generated manifest"
+    );
+    let cargo_deny_steps = workflow_job_steps(cargo_deny_job);
+    let curated_python = cargo_deny_steps.iter().position(|step| {
+        step["uses"].as_str()
+            == Some("actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0")
+            && step["if"].as_str() == Some("${{ matrix.curated_starter }}")
+            && step["with"]["python-version"].as_str() == Some("3.10")
+    });
+    let curated_materialize = cargo_deny_steps.iter().position(|step| {
+        step["name"].as_str() == Some("Materialize curated starter manifest")
+            && step["if"].as_str() == Some("${{ matrix.curated_starter }}")
+            && step["env"]["MANIFEST"].as_str() == Some("${{ matrix.manifest }}")
+            && step["run"].as_str().is_some_and(|run| {
+                run.contains(r#"runpy.run_path(sys.argv[1])["cargo_toml"]()"#)
+                    && run.contains("examples/playground/build-curated.py")
+                    && run.contains(r#"> "$MANIFEST""#)
+            })
+    });
+    assert!(
+        curated_materialize.is_some(),
+        "the curated starter manifest must come from build-curated.py's cargo_toml()"
+    );
+    assert!(
+        curated_python.is_some_and(|python| curated_materialize.is_some_and(|step| python < step)),
+        "the curated starter materialization must run on the pinned setup-python, not a runner's system Python"
+    );
     assert_pre_commit_revisions_are_sha_pinned(&pre_commit_config);
     assert!(
         !dependabot_config.to_lowercase().contains("auto-merge")

@@ -633,6 +633,44 @@ fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
 }
 
 #[test]
+fn playground_test_dependencies_pass_a_required_npm_audit() {
+    let root = workspace_root();
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
+    let build = workflow_job(&workflow, "build");
+    let steps = yaml_get(build, "steps");
+    let (_, install_index) = workflow_step_by_name(steps, "Install test dependencies");
+    let (audit, audit_index) = workflow_step_by_name(steps, "Audit test dependencies");
+    let (_, first_test_index) = workflow_step_by_name(steps, "Test the corpus on Pyodide");
+    let audit_run = workflow_run(audit, "test dependency audit");
+
+    assert!(
+        install_index < audit_index && audit_index < first_test_index,
+        "the audit must check the installed tree before any suite runs it"
+    );
+    assert!(
+        yaml_string(
+            yaml_get(audit, "working-directory"),
+            "audit working directory"
+        ) == "examples/playground",
+        "the audit must read the playground lockfile and installed tree"
+    );
+    // Every playground package is a devDependency that runs on the CI runner, so
+    // `--omit=dev` would audit nothing and still pass.
+    assert!(
+        audit_run.contains("set -euo pipefail")
+            && audit_run.contains("npm audit --include=dev\n")
+            && audit_run.contains(
+                "npm audit signatures | awk '{ print } /^audited [1-9][0-9]* packages? / { audited = 1 } END { exit !audited }'"
+            )
+            && !audit_run.contains("--omit")
+            && !audit_run.contains("--audit-level")
+            && !audit_run.contains("|| true")
+            && !yaml_has_field(audit, "continue-on-error"),
+        "the npm advisory and signature audit must cover every installed package and stay required"
+    );
+}
+
+#[test]
 fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
