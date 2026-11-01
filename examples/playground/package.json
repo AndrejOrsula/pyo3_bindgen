@@ -4,12 +4,13 @@
   "type": "module",
   "description": "Checks the browser playground on its real backend: Pyodide and the WebAssembly build of pyo3_bindgen.",
   "scripts": {
-    "test:corpus": "node --test tests/corpus.test.mjs",
-    "test:compiler-runtime": "node --test tests/compiler-*.test.mjs",
-    "test:curated": "node --test tests/curated.test.mjs",
-    "test:ui": "node --test tests/ui.test.mjs",
-    "test:runner": "node --test tests/runner.test.mjs",
-    "test:runner-state": "node --test tests/runner-state.test.mjs"
+    "test:reporter": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/process-exit-reporter.test.mjs",
+    "test:corpus": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/corpus.test.mjs",
+    "test:compiler-runtime": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/compiler-*.test.mjs",
+    "test:curated": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/curated.test.mjs",
+    "test:ui": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/ui.test.mjs",
+    "test:runner": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/runner.test.mjs",
+    "test:runner-state": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/process-exit-reporter.mjs --test-reporter-destination=stderr tests/runner-state.test.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.64.1",

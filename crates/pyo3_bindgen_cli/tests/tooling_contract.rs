@@ -671,6 +671,29 @@ fn playground_test_dependencies_pass_a_required_npm_audit() {
 }
 
 #[test]
+fn playground_checks_its_process_exit_reporter_before_the_suites_use_it() {
+    let root = workspace_root();
+    let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
+    let build = workflow_job(&workflow, "build");
+    let steps = yaml_get(build, "steps");
+    let (reporter, reporter_index) = workflow_step_by_name(steps, "Test the process exit reporter");
+    let (_, first_suite_index) = workflow_step_by_name(steps, "Test the corpus on Pyodide");
+
+    // A suite whose test process dies prints only 'test failed' under the spec reporter;
+    // every suite script also runs this reporter, which names the signal or exit code.
+    assert!(
+        reporter_index < first_suite_index
+            && workflow_run(reporter, "process exit reporter test") == "npm run test:reporter"
+            && yaml_string(
+                yaml_get(reporter, "working-directory"),
+                "reporter working directory"
+            ) == "examples/playground"
+            && !yaml_has_field(reporter, "continue-on-error"),
+        "the process exit reporter must be tested, and required, before the suites rely on it"
+    );
+}
+
+#[test]
 fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));

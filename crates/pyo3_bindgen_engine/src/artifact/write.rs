@@ -1244,6 +1244,21 @@ pub(crate) fn inject_staging_abort() {
 #[cfg(test)]
 fn maybe_inject_staging_unwind() {
     if INJECT_STAGING_ABORT.with(std::cell::Cell::get) {
+        // A deliberate abort must not dump core: a bounded core store such as apport's keeps
+        // only a few, so each run would evict a real crash's core.
+        #[cfg(unix)]
+        {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `none` is a valid, initialized `rlimit` that outlives this synchronous
+            // call, and lowering this process's own core limit cannot fail for permissions.
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const none) },
+                0
+            );
+        }
         std::process::abort();
     }
     if INJECT_STAGING_UNWIND.with(|flag| {

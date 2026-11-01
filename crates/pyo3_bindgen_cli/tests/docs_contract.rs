@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Repository-locating variables, as `git rev-parse --local-env-vars` lists them. Git exports
 /// `GIT_DIR` and `GIT_INDEX_FILE` to hooks, absolute in a linked worktree, so a `git` child that
@@ -36,12 +37,17 @@ struct DocumentationFixture(PathBuf);
 
 impl DocumentationFixture {
     fn empty() -> Self {
+        // The clock alone does not separate fixtures that parallel tests create at once.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("pyo3_bindgen_docs_{}_{nonce}", std::process::id()));
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pyo3_bindgen_docs_{}_{nonce}_{id}",
+            std::process::id()
+        ));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -215,4 +221,27 @@ fn fixture_ignores_the_callers_git_repository_environment() {
         config,
         "the fixture test should leave the caller's Git config unchanged"
     );
+}
+
+#[test]
+fn concurrent_fixtures_get_distinct_directories() {
+    // Tests run on parallel threads of one process, so fixtures created at the same instant
+    // must still get distinct directories (`create_dir` failed with `EEXIST`).
+    const THREADS: usize = 64;
+    let start = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        // Every thread must start before the first join, or the barrier never opens.
+        let mut creators = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            creators.push(scope.spawn(|| {
+                start.wait();
+                DocumentationFixture::empty()
+            }));
+        }
+        let fixtures: Vec<_> = creators
+            .into_iter()
+            .map(|creator| creator.join().expect("fixture creation should not fail"))
+            .collect();
+        assert!(fixtures.iter().all(|fixture| fixture.0.is_dir()));
+    });
 }

@@ -2224,7 +2224,7 @@ mod interface_tests {
             let directory = test_directory();
             let output = directory.join("bindings.rs");
             let report = directory.join("report.json");
-            let _session = PublicationPlan::snapshot(
+            let session = PublicationPlan::snapshot(
                 PublicationPolicy::cli(),
                 None,
                 Some(&output),
@@ -2233,6 +2233,8 @@ mod interface_tests {
             .unwrap()
             .acquire()
             .unwrap();
+            drop(session);
+            std::fs::remove_dir_all(directory).unwrap();
             return;
         }
 

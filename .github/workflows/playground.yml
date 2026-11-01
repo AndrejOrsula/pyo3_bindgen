@@ -91,6 +91,9 @@ jobs:
       - name: Test compiler runtime streaming
         working-directory: examples/playground
         run: npm run test:compiler-runtime
+      - name: Test the process exit reporter
+        working-directory: examples/playground
+        run: npm run test:reporter
 
       - name: Build the native CLI for comparison
         env:

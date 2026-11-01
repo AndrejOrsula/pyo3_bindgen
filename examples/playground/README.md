@@ -315,6 +315,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$PREVIEW"
 ```bash
 cd examples/playground
 npm run test:compiler-runtime  # Node built-ins only; no npm install needed
+npm run test:reporter  # Node built-ins only; checks the process exit reporter
 npm ci
 npm run test:corpus   # Pyodide in Node.js with the built wheel
 npm run test:curated   # static examples and downloads in headless Chrome
@@ -331,6 +332,11 @@ and Python overhead. The compiler qualification builds and executes all ten
 default and experiment starters, edited Rust, a plain Rust `main`, and compile
 errors. It also checks unchanged-file cache hits, fresh Rust static state,
 changed-file compilation in the prepared VM, and recovery after invalid Rust.
+Every suite also runs `tests/process-exit-reporter.mjs` beside Node's spec
+reporter. When a test file's process dies by a signal or an early exit, spec
+shows only `'test failed'`; this reporter adds a stderr line naming the signal
+or exit code.
+
 The Node-only `test:compiler-runtime` command covers runtime integrity and size
 limits, complete-input cache identity and byte ownership, and compiler idle expiry.
 Add `PLAYGROUND_RUNNER_SMOKE=1` alongside

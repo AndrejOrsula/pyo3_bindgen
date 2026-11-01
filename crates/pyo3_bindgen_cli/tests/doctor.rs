@@ -330,18 +330,32 @@ fn timeout_reaps_the_direct_probe_and_removes_captures() {
 fn output_limit_rejects_both_streams_without_spilling_to_disk() {
     let directory = TempDir::create("doctor_noisy");
     // A slow child is caught while alive; a fast child writes far past the limit and exits.
-    for (descriptor, body) in [
-        (1, "os.write(1, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)"),
-        (2, "os.write(2, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)"),
-        (1, "os.write(1, b'x' * (64 * 1024 * 1024))"),
-        (2, "os.write(2, b'x' * (64 * 1024 * 1024))"),
+    // The doctor can kill a fast child while its exit path writes a coverage profile, and one
+    // truncated profile fails the whole `cargo llvm-cov` merge, so those write none.
+    for (descriptor, body, exits) in [
+        (
+            1,
+            "os.write(1, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)",
+            false,
+        ),
+        (
+            2,
+            "os.write(2, b'x' * (1024 * 1024 + 32))\ntime.sleep(60)",
+            false,
+        ),
+        (1, "os.write(1, b'x' * (64 * 1024 * 1024))", true),
+        (2, "os.write(2, b'x' * (64 * 1024 * 1024))", true),
     ] {
         fs::write(
             directory.join("doctor_noisy.py"),
             format!("import os, time\n{body}\n"),
         )
         .unwrap();
-        let result = command(&directory)
+        let mut command = command(&directory);
+        if exits {
+            command.env("LLVM_PROFILE_FILE", "/dev/null");
+        }
+        let result = command
             .args([
                 "--json",
                 "--module-name",
