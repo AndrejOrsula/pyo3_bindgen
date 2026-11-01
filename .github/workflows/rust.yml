@@ -375,6 +375,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
+      # This lane's engine library test binary died by SIGSEGV with no test named.
+      # Its libtest JSON events name the tests still running when it dies. They need
+      # RUSTC_BOOTSTRAP at run time only, so the build is the one the next step reuses.
+      - name: Test the engine library with test events
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$(cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose --no-run --message-format=json-render-diagnostics | "${PYO3_PYTHON}" -I scripts/test-events.py executable pyo3_bindgen_engine)"
+          (cd crates/pyo3_bindgen_engine && RUSTC_BOOTSTRAP=1 "${binary}" -Z unstable-options --format json) | "${PYO3_PYTHON}" -I scripts/test-events.py report
       - name: Test interpreter boundary
         run: cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose
 

@@ -693,6 +693,229 @@ fn playground_checks_its_process_exit_reporter_before_the_suites_use_it() {
     );
 }
 
+fn test_events(mode: &[&str], input: &str) -> (bool, String, String) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let python = std::env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(python)
+        .arg("-I")
+        .arg(workspace_root().join("scripts/test-events.py"))
+        .args(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("test events script should start");
+    child
+        .stdin
+        .take()
+        .expect("test events stdin should be piped")
+        .write_all(input.as_bytes())
+        .expect("test events input should be written");
+    let output = child
+        .wait_with_output()
+        .expect("test events script should finish");
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).expect("test events stdout should be UTF-8"),
+        String::from_utf8(output.stderr).expect("test events stderr should be UTF-8"),
+    )
+}
+
+#[test]
+fn test_events_report_names_the_tests_a_dead_binary_left_running() {
+    let (success, stdout, _) = test_events(
+        &["report"],
+        concat!(
+            r#"{ "type": "suite", "event": "started", "test_count": 4 }"#,
+            "\n",
+            r#"{ "type": "test", "event": "started", "name": "a" }"#,
+            "\n",
+            r#"{ "type": "test", "event": "started", "name": "c" }"#,
+            "\n",
+            "plain line from a child process\n",
+            r#"{ "type": "test", "name": "a", "event": "ok" }"#,
+            "\n",
+            r#"{ "type": "test", "event": "started", "name": "b" }"#,
+            "\n",
+            r#"{ "type": "test", "event": "timeout", "name": "c" }"#,
+            "\n",
+        ),
+    );
+
+    assert!(!success, "a suite without its summary event must fail");
+    assert_eq!(
+        stdout,
+        concat!(
+            "running 4 tests\n",
+            "plain line from a child process\n",
+            "test a ... ok\n",
+            "test c has been running for over 60 seconds\n",
+            "test binary ended before its suite finished; 2 tests were still running:\n",
+            "    b\n",
+            "    c\n",
+        )
+    );
+}
+
+#[test]
+fn test_events_report_prints_failed_tests_with_their_output() {
+    let (success, stdout, _) = test_events(
+        &["report"],
+        concat!(
+            r#"{ "type": "suite", "event": "started", "test_count": 2 }"#,
+            "\n",
+            r#"{ "type": "test", "event": "started", "name": "x" }"#,
+            "\n",
+            r#"{ "type": "test", "event": "started", "name": "y" }"#,
+            "\n",
+            r#"{ "type": "test", "name": "x", "event": "failed", "stdout": "boom\n" }"#,
+            "\n",
+            r#"{ "type": "test", "name": "y", "event": "ignored" }"#,
+            "\n",
+            r#"{ "type": "suite", "event": "failed", "passed": 0, "failed": 1, "ignored": 1, "measured": 0, "filtered_out": 0, "exec_time": 0.25 }"#,
+            "\n",
+        ),
+    );
+
+    assert!(!success, "a failed suite must fail");
+    assert_eq!(
+        stdout,
+        concat!(
+            "running 2 tests\n",
+            "test x ... FAILED\n",
+            "test y ... ignored\n",
+            "\nfailures:\n\n---- x stdout ----\nboom\n\n",
+            "test result: FAILED. 0 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.25s\n",
+        )
+    );
+}
+
+#[test]
+fn test_events_report_passes_only_completed_suites_that_ran_tests() {
+    let passing = concat!(
+        r#"{ "type": "suite", "event": "started", "test_count": 1 }"#,
+        "\n",
+        r#"{ "type": "test", "event": "started", "name": "z" }"#,
+        "\n",
+        r#"{ "type": "test", "name": "z", "event": "ok" }"#,
+        "\n",
+        r#"{ "type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0, "exec_time": 0.5 }"#,
+        "\n",
+    );
+    let (success, stdout, _) = test_events(&["report"], passing);
+    assert!(success, "a completed passing suite must pass: {stdout}");
+    assert!(stdout.ends_with(
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s\n"
+    ));
+
+    // A binary that printed nothing, or filtered every test out, checked nothing.
+    let (success, stdout, _) = test_events(&["report"], "child output without a newline");
+    assert!(
+        !success && stdout == "child output without a newline\nno test suite ran\n",
+        "{stdout}"
+    );
+    let (success, stdout, _) = test_events(
+        &["report"],
+        concat!(
+            r#"{ "type": "suite", "event": "started", "test_count": 0 }"#,
+            "\n",
+            r#"{ "type": "suite", "event": "ok", "passed": 0, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 3, "exec_time": 0.0 }"#,
+            "\n",
+        ),
+    );
+    assert!(!success && stdout.ends_with("no test passed\n"), "{stdout}");
+}
+
+#[test]
+fn test_events_executable_selects_exactly_one_library_test_binary() {
+    let artifact = |name: &str, kind: &str, test: bool, executable: &str| {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": { "name": name, "kind": [kind] },
+            "profile": { "test": test },
+            "executable": executable,
+        })
+        .to_string()
+            + "\n"
+    };
+    let messages = [
+        artifact("pyo3_bindgen_engine", "lib", false, ""),
+        artifact(
+            "pyo3_bindgen_engine",
+            "lib",
+            true,
+            "/target/debug/deps/engine-1",
+        ),
+        artifact(
+            "gymnasium_dogfood",
+            "test",
+            true,
+            "/target/debug/deps/dogfood-2",
+        ),
+        artifact("pyo3_bindgen", "lib", true, "/target/debug/deps/facade-3"),
+        r#"{ "reason": "build-finished", "success": true }"#.to_owned() + "\n",
+    ]
+    .concat();
+
+    let (success, stdout, stderr) = test_events(&["executable", "pyo3_bindgen_engine"], &messages);
+    assert!(success, "{stderr}");
+    assert_eq!(stdout, "/target/debug/deps/engine-1\n");
+
+    let (success, stdout, stderr) = test_events(&["executable", "pyo3_bindgen_cli"], &messages);
+    assert!(
+        !success
+            && stdout.is_empty()
+            && stderr == "expected one library test binary of pyo3_bindgen_cli: []\n",
+        "a missing binary must fail: {stderr}"
+    );
+    let twice = messages + &artifact("pyo3_bindgen_engine", "lib", true, "/other/engine-4");
+    let (success, stdout, _) = test_events(&["executable", "pyo3_bindgen_engine"], &twice);
+    assert!(
+        !success && stdout.is_empty(),
+        "an ambiguous binary must fail"
+    );
+
+    let (success, _, stderr) = test_events(&["report", "pyo3_bindgen_engine"], "");
+    assert!(!success && stderr.starts_with("usage: "), "{stderr}");
+}
+
+#[test]
+fn cpython_matrix_names_the_engine_tests_in_flight_before_the_full_suite() {
+    let root = workspace_root();
+    let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
+    let steps = yaml_get(workflow_job(&workflow, "python-compatibility"), "steps");
+    let (events, events_index) =
+        workflow_step_by_name(steps, "Test the engine library with test events");
+    let (boundary, boundary_index) = workflow_step_by_name(steps, "Test interpreter boundary");
+    let full_suite = workflow_run(boundary, "interpreter boundary test");
+    let run = workflow_run(events, "engine test events");
+
+    // The engine library's test binary died by SIGSEGV with no test named. Its
+    // libtest JSON events name the tests still running; they need `RUSTC_BOOTSTRAP` at run
+    // time only, so the build stays the cached one the full suite reuses.
+    let build = format!(
+        "{full_suite} --no-run --message-format=json-render-diagnostics | \
+         \"${{PYO3_PYTHON}}\" -I scripts/test-events.py executable pyo3_bindgen_engine"
+    );
+    let test = "(cd crates/pyo3_bindgen_engine && RUSTC_BOOTSTRAP=1 \"${binary}\" \
+                -Z unstable-options --format json) | \
+                \"${PYO3_PYTHON}\" -I scripts/test-events.py report";
+    assert!(
+        events_index + 1 == boundary_index
+            && run.starts_with("set -euo pipefail\n")
+            && run.contains(&format!("binary=\"$({build})\"\n"))
+            && run
+                .lines()
+                .filter(|line| !line.starts_with('#') && line.contains("RUSTC_BOOTSTRAP"))
+                .eq([test])
+            && !yaml_has_field(events, "env")
+            && !yaml_has_field(events, "continue-on-error"),
+        "the CPython matrix must run the engine library with test events right before the full suite"
+    );
+}
+
 #[test]
 fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     let root = workspace_root();
