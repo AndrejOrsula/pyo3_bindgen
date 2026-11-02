@@ -715,10 +715,10 @@ impl Codegen {
             ));
         }
         let loaded = {
-            let span = tracing::info_span!(
-                "pyo3_bindgen.source.acquire",
-                adapter = std::any::type_name::<S>(),
-            );
+            // Rust type names are not stable telemetry labels; the loaded mode is recorded
+            // by the nested acquisition events.
+            let span =
+                tracing::info_span!("pyo3_bindgen.source.acquire", adapter = "binding_source");
             let _entered = span.enter();
             let loaded = source.load();
             match &loaded {

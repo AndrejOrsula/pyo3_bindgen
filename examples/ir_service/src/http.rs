@@ -434,6 +434,9 @@ struct ErrorEnvelope {
 #[serde(deny_unknown_fields)]
 struct WorkerError {
     code: String,
+    // Required only so a malformed worker envelope fails closed. Clients receive the fixed
+    // public message for `code`; the service has no log sink, and this text is the worker's
+    // own fixed message for the same code (`worker::error_response`).
     #[allow(dead_code)]
     message: String,
 }
@@ -994,6 +997,35 @@ mod tests {
         assert!(has_declared_oversize(&headers, worker::MAX_REQUEST_BYTES));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         assert!(!is_json_content_type(&headers));
+    }
+
+    #[tokio::test]
+    async fn worker_error_message_is_validated_but_never_forwarded() {
+        let respond = |stdout: &[u8]| {
+            worker_response(WorkerOutput {
+                stdout: stdout.to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+
+        let response = respond(
+            br#"{"error":{"code":"generation_failed","message":"WORKER_PRIVATE_SENTINEL"}}"#,
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("generation_failed"), "{body}");
+        assert!(!body.contains("WORKER_PRIVATE_SENTINEL"), "{body}");
+
+        // The message is deserialized only to hold the worker to its protocol shape.
+        for malformed in [
+            br#"{"error":{"code":"generation_failed"}}"#.as_slice(),
+            br#"{"error":{"code":"generation_failed","message":7}}"#.as_slice(),
+        ] {
+            assert_eq!(respond(malformed).status(), StatusCode::BAD_GATEWAY);
+        }
     }
 
     #[test]

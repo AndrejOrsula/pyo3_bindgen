@@ -72,6 +72,58 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
 }
 
 #[test]
+fn generic_source_acquire_span_records_stable_adapter_kind_not_rust_type_name() {
+    #[derive(Clone)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TypeNameSentinelAdapter(SchemaIr);
+
+    impl BindingSource for TypeNameSentinelAdapter {
+        fn load(self) -> PyBindgenResult<pyo3_bindgen_engine::SchemaSource> {
+            Ok(pyo3_bindgen_engine::SchemaSource::Ir(self.0))
+        }
+    }
+
+    let _fixture = python_fixture::isolate();
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Captured(bytes.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .without_time()
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        Codegen::default()
+            .source(TypeNameSentinelAdapter(SchemaIr {
+                modules: vec![empty_module("adapter_kind_trace")],
+            }))
+            .expect("a downstream adapter must cross the public source seam");
+    });
+    let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+
+    assert!(
+        log.contains("pyo3_bindgen.source.acquire{adapter=\"binding_source\"}"),
+        "the generic acquire span must carry the stable adapter kind: {log}"
+    );
+    assert!(
+        !log.contains("TypeNameSentinelAdapter"),
+        "telemetry must not carry the adapter's Rust type name: {log}"
+    );
+}
+
+#[test]
 fn conflicting_custom_source_is_rejected_before_load_after_live_registration() {
     struct SideEffectingSource<'a> {
         loads: &'a Cell<usize>,
