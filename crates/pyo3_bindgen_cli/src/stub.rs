@@ -20,7 +20,7 @@ use std::path::PathBuf;
     after_help = "The producer reads bounded .pyi source under the explicit roots and never executes Python. Replay the saved envelope with pyo3_bindgen --ir FILE."
 )]
 struct StubArgs {
-    /// Explicit source roots; repeat to search more roots in order
+    /// Explicit source roots; repeat to add roots (a module found under two roots is an error)
     #[arg(long = "source-root", required = true, action = clap::ArgAction::Append, value_parser = crate::args::FilePath)]
     source_roots: Vec<PathBuf>,
     /// Requested dotted Python module names; repeat as needed

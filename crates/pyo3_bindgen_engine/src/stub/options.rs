@@ -140,7 +140,14 @@ impl StubOptions {
         }
     }
 
-    /// Add one explicit source root. Roots are searched in caller order and never enumerated.
+    /// Add one explicit source root. Roots are probed by exact module path and never
+    /// enumerated.
+    ///
+    /// Roots are not a priority list: every root is checked for each module, and a
+    /// module must resolve to exactly one `.pyi` file across all roots. A module
+    /// found under more than one root fails acquisition with
+    /// [`StubFailure::DuplicateModule`], even in
+    /// partial mode, so root order never selects which stub is used.
     #[must_use]
     pub fn with_source_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.source_roots.push(root.into());

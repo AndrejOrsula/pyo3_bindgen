@@ -240,3 +240,118 @@ fn duplicate_parent_initializers_are_ambiguous() {
         Err(StubFailure::DuplicateModule(module)) if module == "pkg"
     ));
 }
+
+#[test]
+fn non_ascii_imported_module_names_are_diagnosed_instead_of_dropped() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_non_ascii_import").unwrap();
+    fs::create_dir_all(root.path().join("pkg")).unwrap();
+    fs::write(root.path().join("café.pyi"), "class Thing: ...\n").unwrap();
+    fs::write(root.path().join("pkg/__init__.pyi"), "class Base: ...\n").unwrap();
+    fs::write(root.path().join("pkg/modé.pyi"), "class Item: ...\n").unwrap();
+    // Both aliases are ASCII, so lowering accepts the bindings; only acquisition sees
+    // the PEP 3131 module names outside the producer's identifier subset.
+    fs::write(
+        root.path().join("host.pyi"),
+        "import café as cafe\nfrom pkg import modé as mode\ndef value() -> int: ...\n",
+    )
+    .unwrap();
+
+    let strict = pyo3_bindgen_engine::produce_stubs(options(&root, "host"))
+        .map(|output| (output.complete(), output.diagnostics().len()));
+    assert!(
+        matches!(strict, Err(StubFailure::Incomplete(2))),
+        "{strict:?}"
+    );
+    let partial =
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
+    assert!(!partial.complete());
+    let diagnostics = partial
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| (diagnostic.code(), diagnostic.path(), diagnostic.message()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                "unsupported_import_name",
+                Some("host.pyi"),
+                "imported module 'café' is outside the supported ASCII identifier subset and was not acquired"
+            ),
+            (
+                "unsupported_import_name",
+                Some("host.pyi"),
+                "imported module 'pkg.modé' is outside the supported ASCII identifier subset and was not acquired"
+            ),
+        ]
+    );
+    assert_eq!(
+        partial
+            .sources()
+            .iter()
+            .map(pyo3_bindgen_engine::StubSource::path)
+            .collect::<Vec<_>>(),
+        ["host.pyi", "pkg/__init__.pyi"]
+    );
+}
+
+#[test]
+fn requests_without_roots_or_names_or_with_invalid_names_are_rejected() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_request_checks").unwrap();
+    fs::write(root.path().join("host.pyi"), "def value() -> int: ...\n").unwrap();
+    let profile = || StubTargetProfile::new(3, 12, "linux").unwrap();
+
+    let no_roots = StubOptions::new(profile()).with_module_name("host");
+    assert!(matches!(
+        pyo3_bindgen_engine::produce_stubs(no_roots),
+        Err(StubFailure::MissingSourceRoots)
+    ));
+    let no_names = StubOptions::new(profile()).with_source_root(root.path());
+    assert!(matches!(
+        pyo3_bindgen_engine::produce_stubs(no_names),
+        Err(StubFailure::MissingModuleNames)
+    ));
+    for name in ["café", "host.", "1host"] {
+        assert!(
+            matches!(
+                pyo3_bindgen_engine::produce_stubs(options(&root, name)),
+                Err(StubFailure::InvalidModuleName(rejected)) if rejected == name
+            ),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        pyo3_bindgen_engine::produce_stubs(options(&root, "host").with_module_name("host")),
+        Err(StubFailure::DuplicateModule(module)) if module == "host"
+    ));
+}
+
+#[test]
+fn sources_exactly_at_the_byte_limits_are_accepted() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_byte_boundaries").unwrap();
+    let host = "import other\ndef value() -> int: ...\n";
+    let other = "def other() -> int: ...\n";
+    fs::write(root.path().join("host.pyi"), host).unwrap();
+    fs::write(root.path().join("other.pyi"), other).unwrap();
+    let limited = |file: usize, total: usize| {
+        pyo3_bindgen_engine::produce_stubs(
+            options(&root, "host").with_limits(
+                pyo3_bindgen_engine::StubLimits::default()
+                    .with_max_file_bytes(file)
+                    .with_max_total_bytes(total),
+            ),
+        )
+    };
+    let total = host.len() + other.len();
+
+    let output = limited(host.len(), total).unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    assert!(matches!(
+        limited(host.len() - 1, total),
+        Err(StubFailure::Limit(message)) if message == format!("'host.pyi' exceeds {} bytes", host.len() - 1)
+    ));
+    assert!(matches!(
+        limited(host.len(), total - 1),
+        Err(StubFailure::Limit(message)) if message == format!("combined .pyi sources exceed {} bytes", total - 1)
+    ));
+}

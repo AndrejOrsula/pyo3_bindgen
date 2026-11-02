@@ -54,9 +54,15 @@ and [final declarations](https://typing.python.org/en/latest/spec/qualifiers.htm
 
 Imports resolve only within the supplied roots; `.pyi` files take precedence over
 implementation files, which are never read or imported. Package identities come
-from `__init__.pyi` and relative paths. Duplicate module definitions across roots,
-ambiguous aliases, unresolved declaration references, and alias cycles produce
-diagnostics. Symlinks are rejected, including roots and path components. Relative
+from `__init__.pyi` and relative paths. Source roots are not a priority list: a
+module found under more than one root, or as both `name.pyi` and
+`name/__init__.pyi`, is an ambiguous source identity and fails with
+`DuplicateModule`, even in partial mode. Ambiguous aliases, unresolved declaration
+references, and alias cycles produce diagnostics. Module names use the ASCII
+identifier subset: a requested non-ASCII (PEP 3131) name fails with
+`InvalidModuleName`, and an imported one is not acquired and produces an
+`unsupported_import_name` diagnostic on the importing file. Symlinks are rejected,
+including roots and path components. Relative
 import probes preserve filesystem and source-identity errors: an absent module
 candidate can name an imported symbol, but an
 unsafe or ambiguous candidate remains an error, including in partial mode. Output

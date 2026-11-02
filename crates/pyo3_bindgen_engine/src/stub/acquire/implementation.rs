@@ -1,7 +1,8 @@
 use super::secure;
 use crate::stub::syntax::ParsedStub;
 use crate::stub::{
-    StubDiagnostic, StubDiagnostics, StubFailure, StubOptions, StubOutput, StubSource, lower,
+    StubDiagnostic, StubDiagnostics, StubFailure, StubLimits, StubOptions, StubOutput,
+    StubOverload, StubSource, lower,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,6 +22,54 @@ struct StubRoot {
 }
 
 pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubFailure> {
+    check_request(&options)?;
+    let roots = checked_roots(&options.source_roots, options.limits.max_files)?;
+    let mut diagnostics = StubDiagnostics::new(options.limits.max_total_bytes);
+    let acquired = acquire(&options, &roots, &mut diagnostics)?;
+
+    let mut overloads = Vec::new();
+    let schema = lower::lower_all(
+        &acquired,
+        &options.profile,
+        options.limits.max_total_bytes,
+        &mut diagnostics,
+        &mut overloads,
+    )?;
+    overloads.sort_by(|left, right| left.path().cmp(right.path()));
+    let overloads = retain_overloads(overloads, &mut diagnostics);
+    if diagnostics.exceeded() {
+        return Err(StubFailure::Limit(
+            "static stub diagnostic budget exhausted".to_owned(),
+        ));
+    }
+    diagnostics.sort();
+    let mut sources = acquired
+        .into_values()
+        .map(|file| StubSource {
+            path: file.relative_path,
+            sha256: format!("{:x}", Sha256::digest(file.parsed.source.as_bytes())),
+            bytes: file.parsed.source.len(),
+        })
+        .collect::<Vec<_>>();
+    sources.sort_by(|left, right| left.path.cmp(&right.path));
+    let complete = diagnostics.is_empty();
+    if !complete && !options.allow_partial {
+        return Err(StubFailure::Incomplete(diagnostics.len()));
+    }
+    let diagnostics = diagnostics.into_vec();
+    Ok(StubOutput {
+        schema,
+        diagnostics,
+        complete,
+        target: options.profile,
+        sources,
+        overloads,
+    })
+}
+
+/// Checks that roots and module names were given and that the requested module names are
+/// distinct and within the supported identifier subset.
+fn check_request(options: &StubOptions) -> Result<(), StubFailure> {
     if options.source_roots.is_empty() {
         return Err(StubFailure::MissingSourceRoots);
     }
@@ -36,7 +85,16 @@ pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubF
             return Err(StubFailure::DuplicateModule(module.clone()));
         }
     }
-    let roots = checked_roots(&options.source_roots, options.limits.max_files)?;
+    Ok(())
+}
+
+/// Reads and parses the requested modules and, breadth first, the local modules they
+/// import, keyed by module name.
+fn acquire(
+    options: &StubOptions,
+    roots: &[StubRoot],
+    diagnostics: &mut StubDiagnostics,
+) -> Result<BTreeMap<String, AcquiredFile>, StubFailure> {
     let mut pending = options
         .module_names
         .iter()
@@ -45,7 +103,6 @@ pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubF
         .collect::<VecDeque<_>>();
     let mut acquired = BTreeMap::<String, AcquiredFile>::new();
     let mut total_bytes = 0usize;
-    let mut diagnostics = StubDiagnostics::new(options.limits.max_total_bytes);
 
     while let Some((module, importer_path)) = pending.pop_front() {
         if acquired.contains_key(&module) {
@@ -57,85 +114,22 @@ pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubF
                 options.limits.max_files
             )));
         }
-        let Some((root_index, relative_path, is_package)) = find_module(&roots, &module)? else {
-            if let Some(importer_path) = importer_path {
-                diagnostics.push(StubDiagnostic::new(
-                    "unresolved_import",
-                    format!("imported module '{module}' was not found under the supplied roots"),
-                    Some(importer_path),
-                    None,
-                    None,
-                ));
-                continue;
-            }
-            return Err(StubFailure::ModuleNotFound(module));
+        let Some((root_index, relative_path, is_package)) = find_module(roots, &module)? else {
+            missing_module(module, importer_path, diagnostics)?;
+            continue;
         };
-        let file = secure::open_regular_at(&roots[root_index].directory, Path::new(&relative_path))
-            .map_err(|error| {
-                #[cfg(unix)]
-                if error.raw_os_error() == Some(libc::ELOOP) {
-                    return StubFailure::Symlink(relative_path.clone());
-                }
-                StubFailure::Read {
-                    path: relative_path.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-        let remaining_total_bytes = options.limits.max_total_bytes.saturating_sub(total_bytes);
-        let accepted_bytes = options.limits.max_file_bytes.min(remaining_total_bytes);
-        let read_cap = accepted_bytes
-            .checked_add(1)
-            .ok_or_else(|| StubFailure::Limit("source byte limit overflow".to_owned()))?;
-        let metadata = file.metadata().map_err(|error| StubFailure::Read {
-            path: relative_path.clone(),
-            message: error.to_string(),
-        })?;
-        let initial_capacity = usize::try_from(metadata.len().min(read_cap as u64))
-            .map_err(|_| StubFailure::Limit("file capacity exceeds this platform".to_owned()))?;
-        let mut bytes = Vec::with_capacity(initial_capacity);
-        read_bounded(file, read_cap, &mut bytes).map_err(|error| StubFailure::Read {
-            path: relative_path.clone(),
-            message: error.to_string(),
-        })?;
-        if bytes.len() > options.limits.max_file_bytes {
-            return Err(StubFailure::Limit(format!(
-                "'{relative_path}' exceeds {} bytes",
-                options.limits.max_file_bytes
-            )));
-        }
-        if bytes.len() > remaining_total_bytes {
-            return Err(StubFailure::Limit(format!(
-                "combined .pyi sources exceed {} bytes",
-                options.limits.max_total_bytes
-            )));
-        }
-        total_bytes = total_bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| StubFailure::Limit("total source byte count overflow".to_owned()))?;
-        if total_bytes > options.limits.max_total_bytes {
-            return Err(StubFailure::Limit(format!(
-                "combined .pyi sources exceed {} bytes",
-                options.limits.max_total_bytes
-            )));
-        }
-        let source = String::from_utf8(bytes)
-            .map_err(|_| StubFailure::InvalidUtf8(relative_path.clone()))?;
-        let parsed = ParsedStub::parse(
-            &relative_path,
-            source,
-            options.limits.max_syntax_nodes,
-            options.limits.max_nesting,
-        )?;
-        for import in local_imports(
-            parsed.root(),
-            &parsed.source,
+        let (parsed, imports) = load_module(
+            options,
+            roots,
+            root_index,
             &module,
+            &relative_path,
             is_package,
-            &options.profile,
-            &roots,
-        )? {
-            if !modules.contains(&import) && !acquired.contains_key(&import) {
-                pending.push_back((import, Some(relative_path.clone())));
+            &mut total_bytes,
+        )?;
+        for import in imports {
+            if let Some(import) = supported_import(import, &relative_path, diagnostics) {
+                queue_import(import, &relative_path, &acquired, &mut pending);
             }
         }
         acquired.insert(
@@ -147,16 +141,175 @@ pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubF
             },
         );
     }
+    Ok(acquired)
+}
 
-    let mut overloads = Vec::new();
-    let schema = lower::lower_all(
-        &acquired,
-        &options.profile,
-        options.limits.max_total_bytes,
-        &mut diagnostics,
-        &mut overloads,
+/// Queues an import for acquisition unless it is already acquired.
+///
+/// A requested module needs no check here: the requested names lead the queue, so each
+/// is acquired, or has failed the run, before any import of it is dequeued.
+fn queue_import(
+    import: String,
+    importer_path: &str,
+    acquired: &BTreeMap<String, AcquiredFile>,
+    pending: &mut VecDeque<(String, Option<String>)>,
+) {
+    if !acquired.contains_key(&import) {
+        pending.push_back((import, Some(importer_path.to_owned())));
+    }
+}
+
+/// Reads and parses one module's source under `roots[root_index]` and returns it with
+/// the local modules it imports.
+fn load_module(
+    options: &StubOptions,
+    roots: &[StubRoot],
+    root_index: usize,
+    module: &str,
+    relative_path: &str,
+    is_package: bool,
+    total_bytes: &mut usize,
+) -> Result<(ParsedStub, Vec<String>), StubFailure> {
+    let source = read_source(
+        &roots[root_index],
+        relative_path,
+        &options.limits,
+        total_bytes,
     )?;
-    overloads.sort_by(|left, right| left.path().cmp(right.path()));
+    let parsed = ParsedStub::parse(
+        relative_path,
+        source,
+        options.limits.max_syntax_nodes,
+        options.limits.max_nesting,
+    )?;
+    let imports = local_imports(
+        parsed.root(),
+        &parsed.source,
+        module,
+        is_package,
+        &options.profile,
+        roots,
+    )?;
+    Ok((parsed, imports))
+}
+
+/// Diagnoses an imported module that no root holds; a requested one is an error.
+fn missing_module(
+    module: String,
+    importer_path: Option<String>,
+    diagnostics: &mut StubDiagnostics,
+) -> Result<(), StubFailure> {
+    let Some(importer_path) = importer_path else {
+        return Err(StubFailure::ModuleNotFound(module));
+    };
+    diagnostics.push(StubDiagnostic::new(
+        "unresolved_import",
+        format!("imported module '{module}' was not found under the supplied roots"),
+        Some(importer_path),
+        None,
+        None,
+    ));
+    Ok(())
+}
+
+/// Returns an imported module name the producer can resolve, or diagnoses it on the
+/// importing file.
+///
+/// Python accepts PEP 3131 identifiers, but this producer resolves only the ASCII subset.
+/// Such an import is never dropped silently: that would leave a stub that claims
+/// completeness without its imported module.
+fn supported_import(
+    import: String,
+    importer_path: &str,
+    diagnostics: &mut StubDiagnostics,
+) -> Option<String> {
+    if valid_module_name(&import) {
+        return Some(import);
+    }
+    diagnostics.push(StubDiagnostic::new(
+        "unsupported_import_name",
+        format!(
+            "imported module '{import}' is outside the supported ASCII identifier subset and was not acquired"
+        ),
+        Some(importer_path.to_owned()),
+        None,
+        None,
+    ));
+    None
+}
+
+/// Reads one module's source within the per-file and combined byte limits, adding its
+/// length to `total_bytes`.
+fn read_source(
+    root: &StubRoot,
+    relative_path: &str,
+    limits: &StubLimits,
+    total_bytes: &mut usize,
+) -> Result<String, StubFailure> {
+    let file = secure::open_regular_at(&root.directory, Path::new(relative_path))
+        .map_err(|error| open_failure(relative_path, &error))?;
+    let remaining_total_bytes = limits.max_total_bytes.saturating_sub(*total_bytes);
+    let accepted_bytes = limits.max_file_bytes.min(remaining_total_bytes);
+    let read_cap = accepted_bytes
+        .checked_add(1)
+        .ok_or_else(|| StubFailure::Limit("source byte limit overflow".to_owned()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| read_failure(relative_path, &error))?;
+    let initial_capacity = usize::try_from(metadata.len().min(read_cap as u64))
+        .map_err(|_| StubFailure::Limit("file capacity exceeds this platform".to_owned()))?;
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    read_bounded(file, read_cap, &mut bytes)
+        .map_err(|error| read_failure(relative_path, &error))?;
+    check_source_size(relative_path, bytes.len(), remaining_total_bytes, limits)?;
+    // Within `remaining_total_bytes`, so the sum stays within the combined limit.
+    *total_bytes += bytes.len();
+    String::from_utf8(bytes).map_err(|_| StubFailure::InvalidUtf8(relative_path.to_owned()))
+}
+
+fn open_failure(relative_path: &str, error: &std::io::Error) -> StubFailure {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return StubFailure::Symlink(relative_path.to_owned());
+    }
+    read_failure(relative_path, error)
+}
+
+fn read_failure(relative_path: &str, error: &std::io::Error) -> StubFailure {
+    StubFailure::Read {
+        path: relative_path.to_owned(),
+        message: error.to_string(),
+    }
+}
+
+/// Rejects a source over the per-file limit or over what remains of the combined limit.
+fn check_source_size(
+    relative_path: &str,
+    bytes: usize,
+    remaining_total_bytes: usize,
+    limits: &StubLimits,
+) -> Result<(), StubFailure> {
+    if bytes > limits.max_file_bytes {
+        return Err(StubFailure::Limit(format!(
+            "'{relative_path}' exceeds {} bytes",
+            limits.max_file_bytes
+        )));
+    }
+    if bytes > remaining_total_bytes {
+        return Err(StubFailure::Limit(format!(
+            "combined .pyi sources exceed {} bytes",
+            limits.max_total_bytes
+        )));
+    }
+    Ok(())
+}
+
+/// Keeps the sorted overload groups that pass validation and the group and signature
+/// limits; each omitted group adds an `overload_limit` diagnostic.
+fn retain_overloads(
+    overloads: Vec<StubOverload>,
+    diagnostics: &mut StubDiagnostics,
+) -> Vec<StubOverload> {
     let mut retained_overloads =
         Vec::with_capacity(overloads.len().min(crate::overload::MAX_GROUPS));
     let mut signatures_total = 0usize;
@@ -194,35 +347,7 @@ pub(in crate::stub) fn produce(options: StubOptions) -> Result<StubOutput, StubF
             retained_overloads.push(group);
         }
     }
-    overloads = retained_overloads;
-    if diagnostics.exceeded() {
-        return Err(StubFailure::Limit(
-            "static stub diagnostic budget exhausted".to_owned(),
-        ));
-    }
-    diagnostics.sort();
-    let mut sources = acquired
-        .into_values()
-        .map(|file| StubSource {
-            path: file.relative_path,
-            sha256: format!("{:x}", Sha256::digest(file.parsed.source.as_bytes())),
-            bytes: file.parsed.source.len(),
-        })
-        .collect::<Vec<_>>();
-    sources.sort_by(|left, right| left.path.cmp(&right.path));
-    let complete = diagnostics.is_empty();
-    if !complete && !options.allow_partial {
-        return Err(StubFailure::Incomplete(diagnostics.len()));
-    }
-    let diagnostics = diagnostics.into_vec();
-    Ok(StubOutput {
-        schema,
-        diagnostics,
-        complete,
-        target: options.profile,
-        sources,
-        overloads,
-    })
+    retained_overloads
 }
 
 fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std::io::Result<()> {
@@ -231,6 +356,12 @@ fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std
     reader.take(read_cap).read_to_end(bytes).map(|_| ())
 }
 
+/// The producer's dotted module-name subset: ASCII identifier segments only.
+///
+/// Python also accepts non-ASCII (PEP 3131) identifiers. Supporting them here would
+/// also require NFKC normalization before the module-to-path mapping and Unicode
+/// identifiers throughout lowering, which stays ASCII-only. Requested names outside
+/// the subset fail with `InvalidModuleName`; imported ones are diagnosed by `produce`.
 fn valid_module_name(name: &str) -> bool {
     !name.is_empty()
         && name.split('.').all(|part| {
@@ -446,10 +577,8 @@ fn local_imports(
             }
         }
     }
-    Ok(imports
-        .into_iter()
-        .filter(|name| name != module && valid_module_name(name))
-        .collect())
+    // Names outside `valid_module_name` are returned too, so the caller diagnoses them.
+    Ok(imports.into_iter().filter(|name| name != module).collect())
 }
 
 fn insert_dotted_import(
