@@ -17,6 +17,27 @@ pub fn render_argument_error(error: &clap::Error) -> String {
     output
 }
 
+use crate::{ExitClass, OperationCode};
+use std::io::{self, Write};
+
+/// Prints the help or version text that clap returned as an error, flushing it, and
+/// returns the exit class: success, or a partial publication when stdout rejected it,
+/// because some of the text may already have been written.
+#[must_use]
+pub fn print_help_or_version(error: &clap::Error) -> ExitClass {
+    match error.print().and_then(|()| io::stdout().flush()) {
+        Ok(()) => ExitClass::Success,
+        Err(failure) => {
+            eprintln!(
+                "ERROR[{}]: cannot print help or version: {}",
+                OperationCode::OutputPublicationUncertain.as_str(),
+                escape_diagnostic(&failure.to_string())
+            );
+            ExitClass::PartialPublication
+        }
+    }
+}
+
 /// Escapes control characters, so one diagnostic stays on one line, and the bidirectional
 /// embedding, override, isolate, and mark characters, so a terminal cannot reorder it;
 /// other text, including quotes and non-ASCII characters, is kept as written.

@@ -308,5 +308,13 @@ reap it; unconfirmed termination is a `probe_cleanup_failed` error. After the di
 probe stops, the parent waits at most five more seconds for both streams to close.
 A stream that a descendant keeps open past that grace fails the inspection with
 `probe_io_failed` and reports the bytes read so far; the parent neither waits for
-nor terminates descendants. The probe executes trusted code and is not a security
-sandbox.
+nor terminates descendants. On Unix the readers wait for pipe data in 20 ms poll
+steps, so once the grace passes each reader stops and closes its pipe end, and the
+descendant's later writes to it fail. Elsewhere such a reader stays blocked until
+the descendant closes the stream or the doctor process exits.
+
+The parent passes its deadline to the probe, which enforces it as well, measured
+from its own later start: a probe whose parent is gone, or one started directly
+through the private transport, exits with status 1 one second after that deadline
+passes. The parent's earlier deadline still decides the reported `probe_timeout`. The probe
+executes trusted code and is not a security sandbox.

@@ -89,6 +89,44 @@ def ready():
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn help_and_version_that_cannot_reach_stdout_exit_as_uncertain_publication() {
+        let mut arguments = vec![
+            vec!["--help"],
+            vec!["--version"],
+            vec!["capture", "--help"],
+            vec!["compare", "--help"],
+            vec!["doctor", "--version"],
+            vec!["doctor", "--help"],
+        ];
+        if cfg!(feature = "stubs") {
+            arguments.push(vec!["stub", "--help"]);
+        }
+
+        for args in arguments {
+            let full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
+                .args(&args)
+                .stdout(full)
+                .output()
+                .unwrap();
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "{args:?}: {stderr}");
+            assert!(
+                stderr.starts_with(
+                    "ERROR[output_publication_uncertain]: cannot print help or version: "
+                ),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+        }
+    }
+
     #[test]
     fn test_cli_default() {
         // Arrange

@@ -68,7 +68,10 @@ where
         Err(class) => return class,
     };
     if args.probe {
-        return super::probe::run_child(&args.modules);
+        return super::probe::run_child(
+            &args.modules,
+            std::time::Duration::from_secs(args.timeout_seconds),
+        );
     }
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.doctor",
@@ -127,21 +130,15 @@ where
     let args = match DoctorArgs::try_parse_from(args) {
         Ok(args) => args,
         Err(error) => {
-            let display = matches!(
+            if matches!(
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            );
-            if display {
-                let _ = error.print();
-            } else {
-                eprintln!("ERROR[invalid_arguments]: doctor arguments were rejected");
-                eprint!("{}", crate::render_argument_error(&error));
+            ) {
+                return Err(crate::print_help_or_version(&error));
             }
-            return Err(if display {
-                ExitClass::Success
-            } else {
-                ExitClass::Usage
-            });
+            eprintln!("ERROR[invalid_arguments]: doctor arguments were rejected");
+            eprint!("{}", crate::render_argument_error(&error));
+            return Err(ExitClass::Usage);
         }
     };
     if args.modules.len() > 32 {

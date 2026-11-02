@@ -252,21 +252,15 @@ where
     let args = match CaptureArgs::try_parse_from(args) {
         Ok(args) => args,
         Err(error) => {
-            let display = matches!(
+            if matches!(
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            );
-            if display {
-                let _ = error.print();
-            } else {
-                eprintln!("ERROR[invalid_arguments]: capture arguments were rejected");
-                eprint!("{}", crate::render_argument_error(&error));
+            ) {
+                return crate::print_help_or_version(&error);
             }
-            return if display {
-                ExitClass::Success
-            } else {
-                ExitClass::Usage
-            };
+            eprintln!("ERROR[invalid_arguments]: capture arguments were rejected");
+            eprint!("{}", crate::render_argument_error(&error));
+            return ExitClass::Usage;
         }
     };
     let options = match args.options() {

@@ -7,8 +7,9 @@ use pyo3_bindgen::pyo3::prelude::*;
 use pyo3_bindgen::pyo3::types::PyString;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{mem, thread};
 
@@ -17,6 +18,7 @@ const READ_CHUNK: usize = 8 * 1024;
 const POLL: Duration = Duration::from_millis(20);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const SELF_DEADLINE_GRACE: Duration = Duration::from_secs(1);
 const FRAME: &[u8] = b"\n\x1ePYO3_BINDGEN_DOCTOR ";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -71,50 +73,50 @@ fn runtime(py: Python<'_>) -> PyResult<Runtime> {
     })
 }
 
-pub(super) fn run_child(modules: &[String]) -> ExitClass {
+/// Stops the probe one `SELF_DEADLINE_GRACE` after `timeout` passes, whoever started it.
+///
+/// The parent forwards its own deadline and measures it from before the spawn, so it reaches
+/// the deadline, kills and reports `probe_timeout` first; the grace keeps a briefly
+/// descheduled parent from seeing this exit instead. This bound only takes effect when no
+/// parent does, such as a probe started by hand or one whose parent died.
+fn arm_deadline(timeout: Duration) -> io::Result<()> {
+    thread::Builder::new()
+        .name("doctor-probe-deadline".to_owned())
+        .spawn(move || {
+            // `sleep` never returns early.
+            thread::sleep(timeout + SELF_DEADLINE_GRACE);
+            expire();
+        })
+        .map(drop)
+}
+
+#[cfg(unix)]
+fn expire() -> ! {
+    // `_exit` runs no atexit handlers and flushes no stdio, either of which trusted startup
+    // or import code may hold locked.
+    // SAFETY: `_exit` takes an integer, dereferences nothing and does not return.
+    unsafe { libc::_exit(i32::from(ExitClass::Failure.code())) }
+}
+
+#[cfg(not(unix))]
+fn expire() -> ! {
+    std::process::exit(i32::from(ExitClass::Failure.code()))
+}
+
+pub(super) fn run_child(modules: &[String], timeout: Duration) -> ExitClass {
     // Startup and imports can terminate the process or run arbitrary trusted hooks. The
     // parent remains outside Python and owns the deadline; this is not a sandbox.
+    if let Err(error) = arm_deadline(timeout) {
+        eprintln!(
+            "ERROR[probe_start_failed]: cannot arm the probe deadline: {}",
+            crate::escape_diagnostic(&error.to_string())
+        );
+        return ExitClass::Failure;
+    }
     if !pyo3_bindgen::environment::initialize_probe_python() {
         return ExitClass::Failure;
     }
-    let response = Python::attach(|py| {
-        let (runtime, runtime_error) = match runtime(py) {
-            Ok(runtime) => (Some(runtime), None),
-            Err(error) => (None, Some(error.to_string())),
-        };
-        let modules = modules
-            .iter()
-            .map(|name| {
-                let error = py
-                    .import(name.as_str())
-                    .err()
-                    .map(|error| error.to_string());
-                Module {
-                    name: name.clone(),
-                    status: if error.is_some() { "error" } else { "ok" }.to_owned(),
-                    error,
-                }
-            })
-            .collect();
-        // The embedding API does not finalize Python. Flush ordinary Python buffers before
-        // writing the frame; overridden streams remain trusted and inside the deadline.
-        let mut output_errors = Vec::new();
-        if let Ok(sys) = py.import("sys") {
-            for name in ["stdout", "stderr"] {
-                if let Ok(stream) = sys.getattr(name) {
-                    if let Err(error) = stream.call_method0("flush") {
-                        output_errors.push(format!("{name}: {error}"));
-                    }
-                }
-            }
-        }
-        Response {
-            runtime,
-            runtime_error,
-            modules,
-            output_error: (!output_errors.is_empty()).then(|| output_errors.join("; ")),
-        }
-    });
+    let response = Python::attach(|py| respond(py, modules));
     let result = serde_json::to_vec(&response)
         .map_err(io::Error::other)
         .and_then(|json| {
@@ -131,6 +133,51 @@ pub(super) fn run_child(modules: &[String]) -> ExitClass {
     }
 }
 
+/// Inspects the runtime and imports `modules`, in order, inside the attached interpreter.
+fn respond(py: Python<'_>, modules: &[String]) -> Response {
+    let (runtime, runtime_error) = match runtime(py) {
+        Ok(runtime) => (Some(runtime), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let modules = modules
+        .iter()
+        .map(|name| {
+            let error = py
+                .import(name.as_str())
+                .err()
+                .map(|error| error.to_string());
+            Module {
+                name: name.clone(),
+                status: if error.is_some() { "error" } else { "ok" }.to_owned(),
+                error,
+            }
+        })
+        .collect();
+    let output_errors = flush_python_output(py);
+    Response {
+        runtime,
+        runtime_error,
+        modules,
+        output_error: (!output_errors.is_empty()).then(|| output_errors.join("; ")),
+    }
+}
+
+/// The embedding API does not finalize Python. Flush ordinary Python buffers before
+/// writing the frame; overridden streams remain trusted and inside the deadline.
+fn flush_python_output(py: Python<'_>) -> Vec<String> {
+    let mut output_errors = Vec::new();
+    if let Ok(sys) = py.import("sys") {
+        for name in ["stdout", "stderr"] {
+            if let Ok(stream) = sys.getattr(name) {
+                if let Err(error) = stream.call_method0("flush") {
+                    output_errors.push(format!("{name}: {error}"));
+                }
+            }
+        }
+    }
+    output_errors
+}
+
 /// Bytes read from one probe stream by its reader thread.
 #[derive(Default)]
 struct Captured {
@@ -138,6 +185,69 @@ struct Captured {
     oversized: bool,
     error: Option<io::Error>,
     closed: bool,
+    /// Set once the parent stops collecting; the reader then stops at its next wake-up.
+    cancelled: bool,
+}
+
+/// A probe stream whose reader waits for data in bounded steps.
+trait Source: Read + Send + 'static {
+    /// Whether every `ready` call returns within its timeout, so a cancelled reader stops.
+    const CANCELLABLE: bool;
+
+    /// Waits at most `timeout` for data, end of stream or an error; `false` means none yet.
+    fn ready(&mut self, timeout: Duration) -> io::Result<bool>;
+}
+
+impl Source for ChildStdout {
+    const CANCELLABLE: bool = cfg!(unix);
+
+    fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
+        readable(self, timeout)
+    }
+}
+
+impl Source for ChildStderr {
+    const CANCELLABLE: bool = cfg!(unix);
+
+    fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
+        readable(self, timeout)
+    }
+}
+
+#[cfg(unix)]
+fn readable(stream: &impl std::os::fd::AsFd, timeout: Duration) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut request = libc::pollfd {
+        fd: stream.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `request` is one initialized `pollfd` that outlives the call, and the borrowed
+    // descriptor stays open throughout it.
+    match unsafe { libc::poll(&raw mut request, 1, timeout) } {
+        0 => Ok(false),
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+        // Data, hang-up or an error: the next read returns it without blocking.
+        _ => Ok(true),
+    }
+}
+
+/// Without a readiness wait here, the reader blocks in `read` until the stream closes.
+#[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches the fallible Unix readiness wait"
+)]
+fn readable<T>(_stream: &T, _timeout: Duration) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// One probe stream drained into memory by a dedicated reader thread.
@@ -145,20 +255,30 @@ struct Captured {
 /// The reader keeps at most `MAX_CAPTURE` bytes plus one sentinel byte. On the sentinel it
 /// stops and drops its pipe end, so further writes fail rather than grow the capture. A
 /// descendant that inherited the write end can keep the stream open indefinitely; the
-/// parent therefore only ever waits for a closed stream with a deadline.
+/// parent therefore only ever waits for a closed stream with a deadline. When that deadline
+/// passes, a cancellable reader (Unix pipes) also stops within one poll interval and drops
+/// its pipe end; elsewhere the reader stays blocked until the stream closes or the process
+/// exits.
 struct Capture {
     name: &'static str,
     state: Arc<Mutex<Captured>>,
+    reader: Option<JoinHandle<()>>,
+    cancellable: bool,
 }
 
 impl Capture {
-    fn spawn(name: &'static str, stream: impl Read + Send + 'static) -> io::Result<Self> {
+    fn spawn<S: Source>(name: &'static str, stream: S) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(Captured::default()));
         let shared = Arc::clone(&state);
-        thread::Builder::new()
+        let reader = thread::Builder::new()
             .name(format!("doctor-probe-{name}"))
             .spawn(move || drain(stream, &shared))?;
-        Ok(Self { name, state })
+        Ok(Self {
+            name,
+            state,
+            reader: Some(reader),
+            cancellable: S::CANCELLABLE,
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Captured> {
@@ -173,8 +293,22 @@ impl Capture {
     }
 
     /// Waits until the stream closes or `deadline` passes and returns the retained bytes
-    /// with the diagnostic, if any, that makes them untrustworthy.
-    fn collect(&self, deadline: Instant) -> (Option<Vec<u8>>, Option<Diagnostic>) {
+    /// with the diagnostic, if any, that makes them untrustworthy. Returns once the reader
+    /// has stopped, unless it is blocked on a stream that cannot be cancelled.
+    fn collect(mut self, deadline: Instant) -> (Option<Vec<u8>>, Option<Diagnostic>) {
+        let outcome = self.wait(deadline);
+        // Only an expired drain cancels; every other outcome comes from a reader that has
+        // already returned.
+        if self.cancellable || !self.lock().cancelled {
+            if let Some(reader) = self.reader.take() {
+                // `drain` does not panic; a panicked reader leaves nothing more to collect.
+                let _ = reader.join();
+            }
+        }
+        outcome
+    }
+
+    fn wait(&self, deadline: Instant) -> (Option<Vec<u8>>, Option<Diagnostic>) {
         loop {
             {
                 let mut captured = self.lock();
@@ -200,11 +334,19 @@ impl Capture {
                             DRAIN_TIMEOUT.as_secs()
                         ),
                     );
-                    return (Some(captured.bytes.clone()), Some(failure));
+                    captured.cancelled = true;
+                    return (Some(mem::take(&mut captured.bytes)), Some(failure));
                 }
             }
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // A capture abandoned without `collect` stops its reader too.
+        self.lock().cancelled = true;
     }
 }
 
@@ -213,17 +355,23 @@ fn lock(state: &Mutex<Captured>) -> MutexGuard<'_, Captured> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn drain(mut stream: impl Read, state: &Mutex<Captured>) {
+fn drain(mut stream: impl Source, state: &Mutex<Captured>) {
     let mut buffer = [0; READ_CHUNK];
     loop {
-        let result = stream.read(&mut buffer);
+        let result = stream
+            .ready(POLL)
+            .and_then(|ready| ready.then(|| stream.read(&mut buffer)).transpose());
         let mut captured = lock(state);
+        if captured.cancelled {
+            return;
+        }
         match result {
-            Ok(0) => {
+            Ok(None) => (),
+            Ok(Some(0)) => {
                 captured.closed = true;
                 return;
             }
-            Ok(read) => {
+            Ok(Some(read)) => {
                 let room = (MAX_CAPTURE + 1).saturating_sub(captured.bytes.len());
                 captured.bytes.extend_from_slice(&buffer[..read.min(room)]);
                 if captured.bytes.len() > MAX_CAPTURE {
@@ -362,6 +510,22 @@ fn decode(bytes: &[u8], modules: &[String]) -> Result<(Response, usize), Diagnos
     Ok((response, position))
 }
 
+/// The private same-executable invocation of the probe for `args`.
+fn probe_command(executable: impl AsRef<std::ffi::OsStr>, args: &DoctorArgs) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args(["doctor", "--__probe"])
+        .arg(format!("--timeout-seconds={}", args.timeout_seconds))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in &args.modules {
+        command.arg(format!("--module-name={name}"));
+    }
+    command
+}
+
 fn execute(
     args: &DoctorArgs,
     started: Instant,
@@ -374,17 +538,7 @@ fn execute(
             format!("Cannot locate this executable: {error}"),
         )
     })?;
-    let mut command = Command::new(executable);
-    command
-        .args(["doctor", "--__probe-v1"])
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in &args.modules {
-        command.arg(format!("--module-name={name}"));
-    }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = probe_command(executable, args).spawn().map_err(|error| {
         diagnostic(
             "probe_start_failed",
             format!("Cannot start the Python probe: {error}"),
@@ -510,41 +664,79 @@ pub(super) fn inspect(args: &DoctorArgs, diagnostics: &mut Vec<Diagnostic>) -> I
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, FRAME, MAX_CAPTURE, READ_CHUNK, decode};
+    use super::{Capture, FRAME, MAX_CAPTURE, READ_CHUNK, Source, decode};
     use serde_json::{Value, json};
     use std::io::{self, Read};
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    /// A pipe stand-in whose reads block until the test sends the next result.
-    struct Scripted(Receiver<io::Result<Vec<u8>>>);
+    /// A pipe stand-in whose data arrives only when the test sends the next result.
+    struct Scripted {
+        receiver: Receiver<io::Result<Vec<u8>>>,
+        next: Option<io::Result<Vec<u8>>>,
+    }
+
+    impl Source for Scripted {
+        const CANCELLABLE: bool = true;
+
+        fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
+            if self.next.is_none() {
+                self.next = match self.receiver.recv_timeout(timeout) {
+                    Ok(result) => Some(result),
+                    Err(RecvTimeoutError::Timeout) => return Ok(false),
+                    Err(RecvTimeoutError::Disconnected) => Some(Ok(Vec::new())),
+                };
+            }
+            Ok(true)
+        }
+    }
 
     impl Read for Scripted {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            match self.0.recv() {
-                Ok(Ok(chunk)) => {
-                    buffer[..chunk.len()].copy_from_slice(&chunk);
-                    Ok(chunk.len())
-                }
-                Ok(Err(error)) => Err(error),
-                Err(_) => Ok(0),
-            }
+            let next = match self.next.take() {
+                Some(next) => next,
+                None => self.receiver.recv().unwrap_or_else(|_| Ok(Vec::new())),
+            };
+            let chunk = next?;
+            buffer[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
         }
     }
 
     fn scripted() -> (SyncSender<io::Result<Vec<u8>>>, Capture) {
         // A rendezvous channel completes each send only once the reader has taken it.
         let (sender, receiver) = sync_channel(0);
+        let source = Scripted {
+            receiver,
+            next: None,
+        };
         (
             sender,
-            Capture::spawn("stdout", Scripted(receiver))
-                .expect("scripted stdout capture reader should start"),
+            Capture::spawn("stdout", source).expect("scripted stdout capture reader should start"),
         )
     }
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn an_abandoned_capture_stops_its_reader() {
+        let (sender, capture) = scripted();
+        drop(capture);
+        // The reader drops the scripted stream, and with it the receiver, once it stops.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            sender.try_send(Ok(b"x".to_vec())),
+            Err(TrySendError::Disconnected(_))
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "the abandoned reader kept running"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -621,6 +813,89 @@ mod tests {
             failure.message
         );
         drop(sender);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readers_release_a_pipe_that_a_descendant_holds_open_once_the_drain_deadline_passes() {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+        use std::sync::Arc;
+        // The shell exits at once; its backgrounded `sleep` keeps the inherited stdout pipe
+        // open, exactly as a probe's descendant can.
+        let mut shell = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 30 2>/dev/null & echo \"$!\" >&2; printf partial",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("shell fixture starts");
+        let capture = Capture::spawn(
+            "stdout",
+            shell.stdout.take().expect("shell stdout is piped"),
+        )
+        .expect("stdout capture reader should start");
+        let state = Arc::clone(&capture.state);
+        let mut descendant = String::new();
+        shell
+            .stderr
+            .take()
+            .expect("shell stderr is piped")
+            .read_to_string(&mut descendant)
+            .expect("shell fixture reports its descendant");
+        assert!(shell.wait().expect("shell fixture exits").success());
+        while capture.lock().bytes.is_empty() {
+            thread::yield_now();
+        }
+        let (bytes, failure) = capture.collect(Instant::now() + Duration::from_millis(50));
+        // Observe the reader before the descendant goes away and closes the pipe itself. The
+        // reader thread owns the pipe end and the only other reference to the state.
+        let holders = Arc::strong_count(&state);
+        let descendant: libc::pid_t = descendant
+            .trim()
+            .parse()
+            .expect("shell fixture reports a numeric PID");
+        // SAFETY: The PID is the fixture's own backgrounded `sleep`; `kill` dereferences nothing.
+        assert_eq!(unsafe { libc::kill(descendant, libc::SIGKILL) }, 0);
+        assert_eq!(bytes.as_deref(), Some(&b"partial"[..]));
+        assert_eq!(
+            failure
+                .expect("open descendant keeps the capture incomplete")
+                .code,
+            "probe_io_failed"
+        );
+        assert_eq!(holders, 1, "the reader still holds the descendant's pipe");
+    }
+
+    #[test]
+    fn probe_command_forwards_requests_and_the_parent_deadline() {
+        use super::super::dispatch::DoctorArgs;
+        use clap::Parser;
+        let args = DoctorArgs::try_parse_from([
+            "doctor",
+            "--json",
+            "--timeout-seconds",
+            "7",
+            "--module-name",
+            "first",
+            "--module-name",
+            "second",
+        ])
+        .expect("doctor arguments parse");
+        let command = super::probe_command("pyo3_bindgen", &args);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "doctor",
+                "--__probe",
+                "--timeout-seconds=7",
+                "--module-name=first",
+                "--module-name=second",
+            ]
+        );
     }
 
     fn frame(response: &Value) -> Vec<u8> {

@@ -38,10 +38,14 @@ pub use observability::init_observability;
 #[doc(hidden)]
 pub use diagnostic::render_argument_error;
 
-/// Escapes control characters so one diagnostic stays on one line; other text, including
-/// quotes and non-ASCII characters, is kept as written.
+/// Escapes control and bidirectional formatting characters so one diagnostic stays on one
+/// line in its written order; other text, including quotes and non-ASCII characters, is
+/// kept as written.
 #[doc(hidden)]
 pub use diagnostic::escape_diagnostic;
+/// Prints clap's help or version text and returns the exit class of that output.
+#[doc(hidden)]
+pub use diagnostic::print_help_or_version;
 #[doc(hidden)]
 pub use outcome::{
     DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass, OperationCode,

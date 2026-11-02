@@ -163,19 +163,17 @@ pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
     let args = match Args::try_parse_from(args) {
         Ok(args) => args,
         Err(error) => {
-            let help = matches!(
+            if matches!(
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            );
-            if help {
-                let _ = error.print();
-            } else {
-                eprintln!(
-                    "ERROR[invalid_arguments]: {}",
-                    crate::escape_diagnostic(&error.to_string())
-                );
+            ) {
+                return crate::print_help_or_version(&error).code();
             }
-            return if help { 0 } else { 2 };
+            eprintln!(
+                "ERROR[invalid_arguments]: {}",
+                crate::escape_diagnostic(&error.to_string())
+            );
+            return 2;
         }
     };
     let (bytes, code) = match execute(&args) {

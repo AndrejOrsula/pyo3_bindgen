@@ -443,6 +443,33 @@ fn descendants_holding_inherited_streams_fail_after_the_drain_grace() {
 }
 
 #[test]
+fn private_probe_mode_without_its_parent_still_stops_at_the_deadline() {
+    let directory = TempDir::create("doctor_unparented");
+    fs::write(
+        directory.join("doctor_stall.py"),
+        "import time\ntime.sleep(60)\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let result = command(&directory)
+        .args([
+            "--__probe",
+            "--module-name",
+            "doctor_stall",
+            "--timeout-seconds",
+            "1",
+        ])
+        .assert()
+        .code(1);
+    let elapsed = started.elapsed();
+    // The unparented probe stops one second after its own deadline.
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    assert!(!String::from_utf8_lossy(&result.get_output().stdout).contains("PYO3_BINDGEN_DOCTOR"));
+    captures_removed(&directory);
+}
+
+#[test]
 fn feature_requirements_use_effective_engine_features() {
     let directory = TempDir::create("doctor_features");
     let info = pyo3_bindgen::environment::build_info();

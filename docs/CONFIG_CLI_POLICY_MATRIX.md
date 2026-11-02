@@ -934,7 +934,7 @@ reproducibility identity, or readiness guarantee.
 | `--module-name NAME` | empty | Repeat nonempty module names; preserve order. Implies initialization and explicitly authorizes these trusted imports. |
 | `--require-feature NAME` | empty | Repeat exact `numpy` or `num-complex` requirements. Diagnose missing effective engine features without changing generation configuration. |
 | `--timeout-seconds N` | 30 | Deadline for the optional startup/import probe. |
-| `--help`, `--version` | display only | Exit zero without inspection. |
+| `--help`, `--version` | display only | Exit zero without inspection; exit 3 with `ERROR[output_publication_uncertain]` when stdout rejects the text. |
 
 Probe limits (module-name count and size, timeout range, output thresholds,
 termination and cleanup) are in the

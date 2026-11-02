@@ -102,8 +102,7 @@ fn main() -> ExitCode {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) =>
         {
-            let _ = error.print();
-            return ExitCode::from(ExitClass::Success.code());
+            return ExitCode::from(pyo3_bindgen_cli::print_help_or_version(&error).code());
         }
         Err(error) => {
             eprintln!(
