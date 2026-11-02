@@ -22,7 +22,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
-import { newPageContext } from './portfolio.mjs';
+import { CONTENT_SECURITY_REFUSAL, newPageContext, probeContentSecurityPolicy } from './portfolio.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
@@ -380,6 +380,14 @@ describe('playground', () => {
       'Python and Rust highlight overlay typography matches its textarea',
     );
     assert.deepEqual(problems, []);
+    await context.close();
+  });
+
+  it('refuses injected inline script and other-origin fetches through its content security policy', async () => {
+    const { context, page, problems } = await openPlayground();
+    await page.locator('#generate').waitFor();
+    assert.deepEqual(await probeContentSecurityPolicy(page), { inlineScriptRan: false, violations: ['connect-src', 'script-src-elem'] });
+    assert.deepEqual(problems.filter((problem) => !CONTENT_SECURITY_REFUSAL.test(problem)), []);
     await context.close();
   });
 

@@ -2057,7 +2057,7 @@ mod interface_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(all(feature = "internal-test-hooks", any(unix, windows)))]
+    #[cfg(all(feature = "__internal-test-hooks", any(unix, windows)))]
     #[test]
     fn unchanged_publication_keeps_each_callers_durability_policy() {
         let directory = test_directory();
@@ -2401,7 +2401,7 @@ mod interface_tests {
         assert!(matches!(outcome, RunOutcome::PartialSuccess { .. }));
     }
 
-    #[cfg(feature = "internal-test-hooks")]
+    #[cfg(feature = "__internal-test-hooks")]
     #[test]
     fn codegen_policy_keeps_platform_unsupported_as_success() {
         let directory = test_directory();
@@ -2479,8 +2479,8 @@ fn host_name() -> Option<Vec<u8>> {
 ///
 /// A default build has no injection state at all: this reduces to the real write, and the selector
 /// type below does not exist. Exporting a way to fail a real publication is exactly what the
-/// `internal-test-hooks` feature keeps out of published crates.
-#[cfg(not(feature = "internal-test-hooks"))]
+/// `__internal-test-hooks` feature keeps out of published crates.
+#[cfg(not(feature = "__internal-test-hooks"))]
 fn write_output_artifact(
     artifact: &TextArtifact,
     path: &Path,
@@ -2505,17 +2505,17 @@ fn synchronize_unchanged_output_artifact(
             durability: crate::artifact::parent_directory_durability(parent),
         })
     };
-    #[cfg(feature = "internal-test-hooks")]
+    #[cfg(feature = "__internal-test-hooks")]
     {
         test_hooks::output_operation(synchronize)
     }
-    #[cfg(not(feature = "internal-test-hooks"))]
+    #[cfg(not(feature = "__internal-test-hooks"))]
     {
         synchronize()
     }
 }
 
-#[cfg(not(feature = "internal-test-hooks"))]
+#[cfg(not(feature = "__internal-test-hooks"))]
 fn write_report_artifact(
     artifact: &TextArtifact,
     path: &Path,
@@ -2523,7 +2523,7 @@ fn write_report_artifact(
     write_locked_artifact(artifact, path)
 }
 
-#[cfg(not(feature = "internal-test-hooks"))]
+#[cfg(not(feature = "__internal-test-hooks"))]
 pub(super) fn write_analysis_artifact(
     artifact: &TextArtifact,
     path: &Path,
@@ -2531,7 +2531,7 @@ pub(super) fn write_analysis_artifact(
     write_locked_artifact(artifact, path)
 }
 
-#[cfg(not(feature = "internal-test-hooks"))]
+#[cfg(not(feature = "__internal-test-hooks"))]
 pub(super) fn write_semantic_artifact(
     artifact: &TextArtifact,
     path: &Path,
@@ -2539,7 +2539,7 @@ pub(super) fn write_semantic_artifact(
     write_locked_artifact(artifact, path)
 }
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 mod test_hooks {
     use super::{
         ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact, write_locked_artifact,
@@ -2672,15 +2672,15 @@ mod test_hooks {
     }
 }
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 pub use test_hooks::{
     TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
     inject_semantic_publication_failure_once,
 };
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 pub(super) use test_hooks::{write_analysis_artifact, write_semantic_artifact};
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 use test_hooks::{write_output_artifact, write_report_artifact};

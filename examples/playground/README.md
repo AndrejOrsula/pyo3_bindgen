@@ -54,7 +54,12 @@ unmodified examples by name, pasted code compressed, and options that differ
 from the defaults. Loading the page, from a link or not, only restores its input
 and options: no Python from the link or the example runs until the visitor
 chooses **Generate Rust**, because linked code is untrusted and Python can make
-network requests. Shared source is limited to 16,000 encoded characters,
+network requests. Both pages carry a content security policy in a `<meta>` tag:
+the page itself runs only its own scripts and styles, fetches only from its own
+origin, and loads images only from itself, `data:` URLs, and the portfolio (for
+the favicon). GitHub Pages sends no policy header, so the workers, which load
+Pyodide's packages from jsDelivr and wheels from PyPI, stay unrestricted, and a
+`<meta>` policy cannot set `frame-ancestors`. Shared source is limited to 16,000 encoded characters,
 1 MiB of decoded UTF-8, and 10,000 lines; each limit is inclusive. Source above
 any limit is left out of the link, and the page says so. Incoming compressed and
 legacy links use the same limits, with decompression stopped before retaining
@@ -361,7 +366,9 @@ The browser suites read the built site from `target/site`, or from
 `PLAYGROUND_SITE`; the corpus and the live-page suites need network access for
 Pyodide's packages, which load from jsDelivr. The
 browser suites serve the portfolio favicon themselves (`tests/portfolio.mjs`), so
-a brief network loss on the runner fails no page check. Set
+a brief network loss on the runner fails no page check. Both page suites also
+check that the policy refuses an injected inline script and a fetch from another
+origin. Set
 `PLAYGROUND_PAGES_ROOT` to the staged Pages directory (the `pyo3_bindgen`
 directory under the preview root printed by the preview recipe) to enable the
 curated test of the root redirect. In another terminal, set `PREVIEW` to the

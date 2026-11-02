@@ -13,7 +13,7 @@ import { deflateRawSync } from 'node:zlib';
 
 import { chromium, firefox, webkit } from 'playwright-core';
 
-import { newPageContext } from './portfolio.mjs';
+import { CONTENT_SECURITY_REFUSAL, newPageContext, probeContentSecurityPolicy } from './portfolio.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(process.env.PLAYGROUND_SITE ?? join(here, '..', 'target', 'site'));
@@ -182,6 +182,13 @@ after(async () => {
 });
 
 describe('curated examples page', () => {
+  it('refuses injected inline script and other-origin fetches through its content security policy', async () => {
+    const { context, page, problems } = await openPage();
+    assert.deepEqual(await probeContentSecurityPolicy(page), { inlineScriptRan: false, violations: ['connect-src', 'script-src-elem'] });
+    assert.deepEqual(problems.filter((problem) => !CONTENT_SECURITY_REFUSAL.test(problem)), []);
+    await context.close();
+  });
+
   it('loads the demo kit before page styles and links back to the portfolio', async () => {
     const { context, page, problems } = await openPage();
     const assets = await page.evaluate(() => [...document.head.querySelectorAll('script[src], link[rel="stylesheet"]')]

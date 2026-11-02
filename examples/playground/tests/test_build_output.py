@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 PLAYGROUND = pathlib.Path(__file__).resolve().parents[1]
@@ -51,6 +53,12 @@ PREPARE_VM_SPEC = importlib.util.spec_from_file_location("prepare_vm", PREPARE_V
 assert PREPARE_VM_SPEC is not None and PREPARE_VM_SPEC.loader is not None
 prepare_vm = importlib.util.module_from_spec(PREPARE_VM_SPEC)
 PREPARE_VM_SPEC.loader.exec_module(prepare_vm)
+BUILD_COMPILER_SPEC = importlib.util.spec_from_file_location(
+    "build_compiler", PLAYGROUND / "build-compiler.py"
+)
+assert BUILD_COMPILER_SPEC is not None and BUILD_COMPILER_SPEC.loader is not None
+build_compiler = importlib.util.module_from_spec(BUILD_COMPILER_SPEC)
+BUILD_COMPILER_SPEC.loader.exec_module(build_compiler)
 
 
 class BuildOutputGuardTests(unittest.TestCase):
@@ -473,6 +481,56 @@ class VmBuildEnvironmentTests(unittest.TestCase):
                 root,
             )
             self.assertIn("task-local loader path reached m4", output)
+
+
+class PinnedDownloadTests(unittest.TestCase):
+    PAYLOAD = b"pinned input bytes\n"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="pyo3-playground-download-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.temp = pathlib.Path(self.temporary.name)
+        self.cache = self.temp / "cache"
+        self.cache.mkdir()
+        self.item = {
+            "file": "input.tar",
+            "url": "https://example.invalid/input.tar",
+            "bytes": len(self.PAYLOAD),
+            "sha256": hashlib.sha256(self.PAYLOAD).hexdigest(),
+        }
+
+    def acquire(self) -> pathlib.Path:
+        payload = self.PAYLOAD
+
+        class Response(io.BytesIO):
+            def __init__(self, request: object, timeout: float) -> None:
+                super().__init__(payload)
+
+        with unittest.mock.patch.object(build_compiler.urllib.request, "urlopen", Response):
+            return build_compiler.acquire(self.cache, self.item)
+
+    def test_download_does_not_follow_a_planted_staging_symlink(self) -> None:
+        victim = self.temp / "victim"
+        victim.write_bytes(b"unrelated\n")
+        (self.cache / "input.tar.download").symlink_to(victim)
+
+        target = self.acquire()
+
+        self.assertEqual(victim.read_bytes(), b"unrelated\n")
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), self.PAYLOAD)
+        self.assertEqual(
+            sorted(path.name for path in self.cache.iterdir()),
+            ["input.tar", "input.tar.download"],
+        )
+
+    def test_a_failed_download_leaves_no_staging_file(self) -> None:
+        self.item["sha256"] = "0" * 64
+
+        with self.assertRaisesRegex(RuntimeError, "download hash or size mismatch"):
+            self.acquire()
+
+        self.assertEqual(list(self.cache.iterdir()), [])
 
 
 if __name__ == "__main__":

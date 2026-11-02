@@ -21,10 +21,14 @@ ignore = []
 # Considered when running `cargo deny check bans`
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
 deny = []
-skip = []
+# Reviewed duplicates only; remove an entry once its dependents move on.
+skip = [
+    # tracing-attributes, typed-builder-macro, strum_macros and zerocopy-derive still use syn 2.
+    { crate = "syn@2", reason = "proc-macro dependencies not yet on syn 3" },
+]
 skip-tree = []
 
 # Considered when running `cargo deny check licenses`

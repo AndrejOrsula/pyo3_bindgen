@@ -1850,7 +1850,7 @@ fn excluded_package_names_exist_in_the_workspace() {
 }
 
 /// Collect the names re-exported by `#[doc(hidden)] pub use` blocks in one crate root, skipping
-/// blocks gated behind `internal-test-hooks`. Platform-gated source blocks remain in the inventory.
+/// blocks gated behind `__internal-test-hooks`. Platform-gated source blocks remain in the inventory.
 fn non_test_hidden_exports(source: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = source;
@@ -1860,7 +1860,7 @@ fn non_test_hidden_exports(source: &str) -> Vec<String> {
             .lines()
             .rev()
             .take_while(|line| line.trim_start().starts_with("#[") || line.trim().is_empty())
-            .any(|line| line.contains("internal-test-hooks"));
+            .any(|line| line.contains("__internal-test-hooks"));
         let after = &rest[offset..];
         let Some(end) = after.find(';') else { break };
         let item = &after[..end];
@@ -1886,7 +1886,7 @@ fn non_test_hidden_exports(source: &str) -> Vec<String> {
 
 /// The `#[doc(hidden)]` re-exports are a real semver surface on two published crates, so their
 /// membership must change deliberately. Publication fault injection and the lock-owner counter
-/// must never appear here: they are reachable only behind `internal-test-hooks`, which no
+/// must never appear here: they are reachable only behind `__internal-test-hooks`, which no
 /// published consumer enables.
 #[test]
 fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
@@ -2010,11 +2010,11 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
     for name in TEST_ONLY {
         assert!(
             !engine_hidden.contains(&name.to_owned()),
-            "{name} must stay behind the `internal-test-hooks` feature in the engine"
+            "{name} must stay behind the `__internal-test-hooks` feature in the engine"
         );
         assert!(
             !facade_hidden.contains(&name.to_owned()),
-            "{name} must stay behind the `internal-test-hooks` feature in the facade"
+            "{name} must stay behind the `__internal-test-hooks` feature in the facade"
         );
         assert!(
             engine.contains(name) && facade.contains(name),

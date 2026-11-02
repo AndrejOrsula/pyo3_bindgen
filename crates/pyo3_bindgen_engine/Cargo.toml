@@ -67,7 +67,7 @@ num-complex = ["pyo3/num-complex"]
 stubs = ["dep:tree-sitter", "dep:tree-sitter-language", "dep:tree-sitter-python"]
 # Publication fault injection and lock instrumentation for this workspace's own tests.
 # Never enable it for a published consumer: it exposes a way to fail a real publication.
-internal-test-hooks = []
+__internal-test-hooks = []
 
 [[bench]]
 name = "bindgen"

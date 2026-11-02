@@ -330,7 +330,7 @@ fn wrong_mode_does_not_consume_the_valid_check_attempt() {
     assert_eq!(session.finish().exit_class(), ExitClass::Success);
 }
 
-#[cfg(all(unix, feature = "internal-test-hooks"))]
+#[cfg(all(unix, feature = "__internal-test-hooks"))]
 #[test]
 fn sidecar_failures_stop_later_delivery_and_preserve_prior_receipts() {
     use pyo3_bindgen::TestPublicationFailure;

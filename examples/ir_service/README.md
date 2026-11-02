@@ -61,7 +61,9 @@ limits: 1 MiB per request, 5,000 definitions, 100,000 model nodes, depth 32,
 deadline, 512 MiB cgroup memory with swap disabled, a 64 MiB writable tmpfs,
 128 KiB diagnostics per stream, and a 16-task limit. At most two jobs run and
 sixteen wait in the queue; request bodies and queue residence also have
-deadlines. Cancellation and shutdown terminate and reap the complete job
+deadlines. The listener holds at most 64 HTTP/1.1 connections and closes one
+whose request headers take more than 10 seconds; further clients wait to be
+accepted. Cancellation and shutdown terminate and reap the complete job
 control group before its slot can be reused.
 
 The fixed worker and needed runtime libraries are mounted read-only inside a

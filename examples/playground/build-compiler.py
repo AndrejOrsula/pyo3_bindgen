@@ -266,12 +266,18 @@ def acquire(cache: Path, item: dict[str, object]) -> Path:
                 f"missing pinned input {target}; provide it through --cache-dir"
             )
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".download")
         digest = hashlib.sha256()
         count = 0
         request = urllib.request.Request(url, headers={"User-Agent": "pyo3-bindgen-playground-builder"})
+        # A fresh exclusive name: a predictable staging path could be a planted symlink.
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".download"
+        )
+        temporary = Path(temporary_name)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response, temporary.open("wb") as stream:
+            with os.fdopen(descriptor, "wb") as stream, urllib.request.urlopen(
+                request, timeout=60
+            ) as response:
                 while block := response.read(1024 * 1024):
                     count += len(block)
                     if count > MAX_DOWNLOAD_BYTES:

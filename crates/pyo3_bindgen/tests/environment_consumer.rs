@@ -49,6 +49,6 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
         features.contains(&"num-complex"),
         cfg!(feature = "num-complex")
     );
-    assert!(!features.contains(&"internal-test-hooks"));
+    assert!(!features.contains(&"__internal-test-hooks"));
     assert_no_initialization();
 }

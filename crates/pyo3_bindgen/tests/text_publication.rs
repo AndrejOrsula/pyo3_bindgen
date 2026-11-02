@@ -356,7 +356,7 @@ fn text_revalidates_late_aliases_symlinks_and_changed_parents() {
     }
 }
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 #[test]
 fn text_file_failures_preserve_actual_delivery_and_durability() {
     use pyo3_bindgen::{TestPublicationFailure, inject_output_publication_failure_once};

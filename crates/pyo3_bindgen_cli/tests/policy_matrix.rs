@@ -814,7 +814,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     let internal_rows = rows_by_kind(&rows, "workspace-internal");
     assert_eq!(
         internal_rows.keys().cloned().collect::<BTreeSet<_>>(),
-        std::iter::once("feature:internal-test-hooks")
+        std::iter::once("feature:__internal-test-hooks")
             .map(str::to_owned)
             .collect(),
         "every workspace-internal control needs exactly one matrix row"
@@ -822,15 +822,16 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     assert!(
         ENGINE_MANIFEST
             .lines()
-            .any(|line| line.trim() == "internal-test-hooks = []")
+            .any(|line| line.trim() == "__internal-test-hooks = []")
             && FACADE_MANIFEST.lines().any(|line| {
-                line.trim() == "internal-test-hooks = [\"pyo3_bindgen_engine/internal-test-hooks\"]"
+                line.trim()
+                    == "__internal-test-hooks = [\"pyo3_bindgen_engine/__internal-test-hooks\"]"
             }),
         "the internal test hooks must stay a declared, non-default feature of engine and facade"
     );
     assert!(
-        !FACADE_MANIFEST.contains("default = [\"internal-test-hooks\"")
-            && !ENGINE_MANIFEST.contains("default = [\"internal-test-hooks\""),
+        !FACADE_MANIFEST.contains("default = [\"__internal-test-hooks\"")
+            && !ENGINE_MANIFEST.contains("default = [\"__internal-test-hooks\""),
         "publication fault injection must never reach a default build"
     );
     assert!(
@@ -838,7 +839,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
             && CLI_MANIFEST
                 .split("[dev-dependencies]")
                 .nth(1)
-                .is_some_and(|section| section.contains("features = [\"internal-test-hooks\"]")),
+                .is_some_and(|section| section.contains("features = [\"__internal-test-hooks\"]")),
         "the CLI must request the internal test hooks as a dev-dependency only"
     );
 }

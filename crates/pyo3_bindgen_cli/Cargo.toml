@@ -38,7 +38,7 @@ jsonschema = { workspace = true }
 predicates = { workspace = true }
 # The publication-guarantee tests inject write failures. Requesting the feature here keeps it out
 # of the binary this crate publishes while still enabling it whenever these tests are built.
-pyo3_bindgen = { workspace = true, features = ["internal-test-hooks"] }
+pyo3_bindgen = { workspace = true, features = ["__internal-test-hooks"] }
 # Workflow tests parse YAML structure instead of matching its text.
 yaml-rust2 = { workspace = true }
 

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(unix, feature = "internal-test-hooks"))]
+#[cfg(any(unix, feature = "__internal-test-hooks"))]
 use pyo3_bindgen_engine::OperationCode;
 use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::{
@@ -316,7 +316,7 @@ fn analysis_lock_contends_with_every_write_role_and_releases() {
     );
 }
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 #[test]
 fn analysis_write_and_durability_failures_keep_actual_delivery_evidence() {
     use pyo3_bindgen_engine::{TestPublicationFailure, inject_analysis_publication_failure_once};

@@ -187,8 +187,8 @@ pub use pyo3_bindgen_engine::{
     validate_windows_artifact_component,
 };
 
-/// Re-exported only for this workspace's own tests; see the engine's `internal-test-hooks` feature.
-#[cfg(feature = "internal-test-hooks")]
+/// Re-exported only for this workspace's own tests; see the engine's `__internal-test-hooks` feature.
+#[cfg(feature = "__internal-test-hooks")]
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,

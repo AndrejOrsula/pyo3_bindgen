@@ -101,7 +101,7 @@ fn paired_check_cannot_accept_only_current_rust() {
     );
 }
 
-#[cfg(all(unix, feature = "internal-test-hooks"))]
+#[cfg(all(unix, feature = "__internal-test-hooks"))]
 #[test]
 fn sidecar_failure_after_rust_is_retained_without_repeating_the_returned_error() {
     let directory = bounded_consumer::ConsumerWorkspace::new("analysis-partial");
@@ -186,7 +186,7 @@ fn stdout_prefix_failure_prevents_analysis_delivery() {
     ));
 }
 
-#[cfg(all(unix, feature = "internal-test-hooks"))]
+#[cfg(all(unix, feature = "__internal-test-hooks"))]
 #[test]
 fn recovering_an_attempt_failure_reports_it_once() {
     let directory = bounded_consumer::ConsumerWorkspace::new("analysis-recovery");
@@ -368,7 +368,7 @@ fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
     );
 }
 
-#[cfg(all(unix, feature = "internal-test-hooks"))]
+#[cfg(all(unix, feature = "__internal-test-hooks"))]
 #[test]
 fn primary_and_sidecar_durability_failures_keep_distinct_receipts() {
     use pyo3_bindgen::{DeliveryDurability, TestPublicationFailure};
@@ -437,7 +437,7 @@ fn primary_and_sidecar_durability_failures_keep_distinct_receipts() {
     }
 }
 
-#[cfg(all(unix, feature = "internal-test-hooks"))]
+#[cfg(all(unix, feature = "__internal-test-hooks"))]
 #[test]
 fn report_failure_preserves_both_published_artifacts() {
     let directory = bounded_consumer::ConsumerWorkspace::new("analysis-report-failure");

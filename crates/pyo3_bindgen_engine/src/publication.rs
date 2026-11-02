@@ -39,7 +39,7 @@ pub use identity::{
 
 pub use locking::{artifact_lock_keys, artifact_lock_path, open_artifact_lock};
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 pub use locking::LOCK_OWNER_COUNTER;
 
 #[cfg(windows)]
@@ -48,7 +48,7 @@ pub use identity::{
     windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
 };
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 pub use implementation::{
     TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,

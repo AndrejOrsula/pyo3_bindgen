@@ -5,6 +5,10 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -24,6 +28,9 @@ const ACTIVE_JOBS: usize = 2;
 const MAX_DIAGNOSTICS_BYTES: usize = 128 * 1024;
 const QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 const BODY_READ_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 64;
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<WorkerOutput, BackendError>> + Send + 'a>>;
 
@@ -73,16 +80,75 @@ pub(crate) async fn serve() -> Result<(), ServeError> {
 
 async fn serve_listener(listener: TcpListener, backend: Arc<dyn JobRunner>) -> std::io::Result<()> {
     let shutdown = CancellationToken::new();
-    let graceful_shutdown = shutdown.clone();
-    axum::serve(listener, router_with_shutdown(backend, shutdown.clone()))
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown_signal() => {},
-                _ = graceful_shutdown.cancelled() => {},
+    let app = router_with_shutdown(backend, shutdown.clone());
+    serve_connections(
+        listener,
+        app,
+        ConnectionLimits::DEFAULT,
+        shutdown,
+        shutdown_signal(),
+    )
+    .await
+}
+
+struct ConnectionLimits {
+    max_connections: usize,
+    header_read: Duration,
+}
+
+impl ConnectionLimits {
+    const DEFAULT: Self = Self {
+        max_connections: MAX_CONNECTIONS,
+        header_read: HEADER_READ_DEADLINE,
+    };
+}
+
+async fn serve_connections(
+    listener: TcpListener,
+    app: Router,
+    limits: ConnectionLimits,
+    shutdown: CancellationToken,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    // `axum::serve` sets no header deadline and no connection cap, so a client that
+    // opens connections and never finishes its headers would hold them forever.
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(stop);
+    loop {
+        let permit = tokio::select! {
+            () = &mut stop => break,
+            () = shutdown.cancelled() => break,
+            permit = Arc::clone(&slots).acquire_owned() => {
+                permit.expect("the connection semaphore is never closed")
             }
-            graceful_shutdown.cancel();
-        })
-        .await
+        };
+        let stream = tokio::select! {
+            () = &mut stop => break,
+            () = shutdown.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    // Like `axum::serve`: back off on a transient failure such as EMFILE.
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    continue;
+                }
+            },
+        };
+        let connection = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(limits.header_read)
+            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
+        let connection = graceful.watch(connection);
+        tokio::spawn(async move {
+            // A failed connection concerns only its client.
+            let _ = connection.await;
+            drop(permit);
+        });
+    }
+    shutdown.cancel();
+    graceful.shutdown().await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1039,5 +1105,135 @@ mod tests {
             worker_error("unknown_internal_code").1,
             "backend_unavailable"
         );
+    }
+
+    async fn listening(
+        limits: ConnectionLimits,
+    ) -> (
+        std::net::SocketAddr,
+        CancellationToken,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::Complete));
+        let app = router_with_shutdown(runner, shutdown.clone());
+        let server = tokio::spawn(serve_connections(
+            listener,
+            app,
+            limits,
+            shutdown.clone(),
+            std::future::pending(),
+        ));
+        (address, shutdown, server)
+    }
+
+    async fn get_index(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn stalled_request_headers_close_the_connection_at_the_header_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (address, shutdown, server) = listening(ConnectionLimits {
+            max_connections: 4,
+            header_read: Duration::from_millis(200),
+        })
+        .await;
+        let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+        stalled
+            .write_all(b"GET / HTTP/1.1\r\nHost: loc")
+            .await
+            .unwrap();
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stalled.read_to_end(&mut rest))
+            .await
+            .expect("the server must close a connection whose headers stall")
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&rest).contains("200 OK"));
+
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_cap_wait_for_a_free_slot() {
+        let (address, shutdown, server) = listening(ConnectionLimits {
+            max_connections: 1,
+            header_read: Duration::from_secs(30),
+        })
+        .await;
+        let holder = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut waiting = tokio::net::TcpStream::connect(address).await.unwrap();
+        let response = tokio::spawn(async move { get_index(&mut waiting).await });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !response.is_finished(),
+            "a connection beyond the cap must not be served while the slot is held"
+        );
+        drop(holder);
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("a freed slot must admit the waiting connection")
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_cancels_jobs_and_closes_idle_keep_alive_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let runner = Arc::new(FakeRunner::new(FakeRunnerMode::Complete));
+        let app = router_with_shutdown(runner, shutdown.clone());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_connections(
+            listener,
+            app,
+            ConnectionLimits::DEFAULT,
+            shutdown.clone(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while !String::from_utf8_lossy(&response).contains("200 OK") {
+            let mut chunk = [0; 1024];
+            let read = client.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "the server closed a keep-alive connection early");
+            response.extend_from_slice(&chunk[..read]);
+        }
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must stop")
+            .unwrap()
+            .unwrap();
+        assert!(shutdown.is_cancelled());
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("stopping must close idle keep-alive connections")
+            .unwrap();
     }
 }

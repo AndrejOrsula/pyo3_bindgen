@@ -901,7 +901,7 @@ fn repeated_output_attempt_preserves_initial_receipt() {
     ));
 }
 
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 #[test]
 fn repeated_output_attempt_preserves_initial_uncertain_outcome() {
     let workspace = bounded_consumer::ConsumerWorkspace::new(

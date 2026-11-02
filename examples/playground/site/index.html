@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- Workers take their policy from their own response headers, which GitHub Pages does not send. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://andrejorsula.github.io; font-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pyo3_bindgen playground</title>
   <meta name="description" content="Generate Rust bindings to any Python module in your browser with pyo3_bindgen, then download them as a ready-to-run crate.">

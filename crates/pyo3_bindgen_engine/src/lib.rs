@@ -98,11 +98,11 @@ pub use publication::{
 /// Publication fault injection and lock-owner instrumentation for this workspace's own tests.
 ///
 /// These items are deliberately absent from a default build: exporting them would let any
-/// downstream caller fail a real publication. The CLI enables `internal-test-hooks` as a
+/// downstream caller fail a real publication. The CLI enables `__internal-test-hooks` as a
 /// dev-dependency feature, keeping them out of its normal binary. Explicitly enabling that
 /// feature (including through `--all-features`) also exposes them in a downstream build;
 /// this is unsupported for consumers.
-#[cfg(feature = "internal-test-hooks")]
+#[cfg(feature = "__internal-test-hooks")]
 #[doc(hidden)]
 pub use publication::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
