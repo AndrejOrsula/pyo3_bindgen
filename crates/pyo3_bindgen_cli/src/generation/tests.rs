@@ -9,6 +9,22 @@ fn diagnostic_escaping_keeps_one_line_and_readable_text() {
 }
 
 #[test]
+fn diagnostic_escaping_shows_bidi_controls_as_text() {
+    // A terminal reorders text around these, so a message could hide or forge a code.
+    assert_eq!(
+        crate::escape_diagnostic(
+            "a\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}b\u{2066}\u{2067}\u{2068}\u{2069}c\u{200e}\u{200f}\u{61c}d"
+        ),
+        "a\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}b\\u{2066}\\u{2067}\\u{2068}\\u{2069}c\\u{200e}\\u{200f}\\u{61c}d"
+    );
+    // Neighbouring format characters that do not reorder text stay as written.
+    assert_eq!(
+        crate::escape_diagnostic("\u{202f}\u{2065}\u{206a}\u{200d}\u{2060}"),
+        "\u{202f}\u{2065}\u{206a}\u{200d}\u{2060}"
+    );
+}
+
+#[test]
 fn rejected_argument_values_cannot_forge_diagnostic_lines() {
     let error = clap::Command::new("probe")
         .arg(clap::Arg::new("mode").long("mode").value_parser(["a", "b"]))

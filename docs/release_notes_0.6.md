@@ -352,7 +352,7 @@ A literal `-` is rejected for every file-path argument instead of naming a file
 called `-`. `--typed-numpy` exists only in CLI builds with the `numpy` feature;
 other builds reject it instead of silently generating untyped arrays. `compare`
 writes human-format and argument errors to stderr. `ERROR[...]` lines escape
-control characters, and the parser report after a rejected command line cannot
+control and bidirectional formatting characters, and the parser report after a rejected command line cannot
 forge one. INFO and WARN telemetry carries path hashes instead of raw
 paths, and the completion event reports `operation_code="ok"` on success and is
 emitted once per run, including early argument failures.

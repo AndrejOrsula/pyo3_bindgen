@@ -17,13 +17,19 @@ pub fn render_argument_error(error: &clap::Error) -> String {
     output
 }
 
-/// Escapes control characters so one diagnostic stays on one line; other text, including
-/// quotes and non-ASCII characters, is kept as written.
+/// Escapes control characters, so one diagnostic stays on one line, and the bidirectional
+/// embedding, override, isolate, and mark characters, so a terminal cannot reorder it;
+/// other text, including quotes and non-ASCII characters, is kept as written.
 #[must_use]
 pub fn escape_diagnostic(message: &str) -> String {
     let mut escaped = String::with_capacity(message.len());
     for character in message.chars() {
-        if character.is_control() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{61c}'
+            )
+        {
             escaped.extend(character.escape_default());
         } else {
             escaped.push(character);

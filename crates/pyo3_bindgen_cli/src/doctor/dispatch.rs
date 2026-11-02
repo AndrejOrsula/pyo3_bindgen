@@ -63,30 +63,10 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let args = match DoctorArgs::try_parse_from(args) {
+    let args = match parse_arguments(args) {
         Ok(args) => args,
-        Err(error) => {
-            let display = matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            );
-            if display {
-                let _ = error.print();
-            } else {
-                eprintln!("ERROR[invalid_arguments]: doctor arguments were rejected");
-                eprint!("{}", crate::render_argument_error(&error));
-            }
-            return if display {
-                ExitClass::Success
-            } else {
-                ExitClass::Usage
-            };
-        }
+        Err(class) => return class,
     };
-    if args.modules.len() > 32 {
-        eprintln!("ERROR[invalid_arguments]: doctor accepts at most 32 module names");
-        return ExitClass::Usage;
-    }
     if args.probe {
         return super::probe::run_child(&args.modules);
     }
@@ -103,22 +83,10 @@ where
         .filter(|item| item.severity == "error")
         .count();
     let warnings = document.diagnostics.len() - errors;
-    let mut output = if args.json {
-        // This document contains only supported scalar/sequence/struct values.
-        match serde_json::to_string_pretty(&document) {
-            Ok(value) => value,
-            Err(error) => {
-                eprintln!("ERROR[doctor_serialization_failed]: {error}");
-                completed(ExitClass::Failure, warnings, errors + 1);
-                return ExitClass::Failure;
-            }
-        }
-    } else {
-        document::human(&document)
+    let Some(output) = render_document(&args, &document) else {
+        completed(ExitClass::Failure, warnings, errors + 1);
+        return ExitClass::Failure;
     };
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
     for diagnostic in &document.diagnostics {
         eprintln!(
             "{}[{}]: {} {}",
@@ -133,7 +101,10 @@ where
         .write_all(output.as_bytes())
         .and_then(|()| stdout.flush())
     {
-        eprintln!("ERROR[doctor_output_failed]: {error}");
+        eprintln!(
+            "ERROR[doctor_output_failed]: {}",
+            crate::escape_diagnostic(&error.to_string())
+        );
         completed(ExitClass::PartialPublication, warnings, errors + 1);
         return ExitClass::PartialPublication;
     }
@@ -144,6 +115,63 @@ where
     };
     completed(class, warnings, errors);
     class
+}
+
+/// Parses the doctor's arguments, or returns the exit class after printing help, the
+/// version, or the rejection.
+fn parse_arguments<I, T>(args: I) -> Result<DoctorArgs, ExitClass>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args = match DoctorArgs::try_parse_from(args) {
+        Ok(args) => args,
+        Err(error) => {
+            let display = matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            );
+            if display {
+                let _ = error.print();
+            } else {
+                eprintln!("ERROR[invalid_arguments]: doctor arguments were rejected");
+                eprint!("{}", crate::render_argument_error(&error));
+            }
+            return Err(if display {
+                ExitClass::Success
+            } else {
+                ExitClass::Usage
+            });
+        }
+    };
+    if args.modules.len() > 32 {
+        eprintln!("ERROR[invalid_arguments]: doctor accepts at most 32 module names");
+        return Err(ExitClass::Usage);
+    }
+    Ok(args)
+}
+
+/// Renders the report for stdout, ending in a newline, or prints why it could not.
+fn render_document(args: &DoctorArgs, document: &document::DoctorDocument) -> Option<String> {
+    let mut output = if args.json {
+        // This document contains only supported scalar/sequence/struct values.
+        match serde_json::to_string_pretty(document) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!(
+                    "ERROR[doctor_serialization_failed]: {}",
+                    crate::escape_diagnostic(&error.to_string())
+                );
+                return None;
+            }
+        }
+    } else {
+        document::human(document)
+    };
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+    Some(output)
 }
 
 fn completed(class: ExitClass, warnings: usize, errors: usize) {

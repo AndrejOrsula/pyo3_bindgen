@@ -104,7 +104,8 @@ typed partial publication (exit class 3).
   exception strings are excluded from the stable catalog. INFO and WARN events identify CLI and
   artifact paths only by `path_hash` or `parent_hash` (the stable hash of the path bytes). Report
   diagnostics and human `ERROR[...]` lines keep paths; those lines escape control characters, so
-  each diagnostic stays on one line. The parser's report that follows a rejected command line
+  each diagnostic stays on one line, and bidirectional embedding, override, isolate, and mark
+  characters, so a terminal cannot reorder it. The parser's report that follows a rejected command line
   escapes control characters per line and indents any line that would begin with `ERROR[`. Debug-only path fields remain compatibility output, not
   telemetry labels.
 - Content hashes and external SHA-256 identities are retained. Operation IDs and hashes are
