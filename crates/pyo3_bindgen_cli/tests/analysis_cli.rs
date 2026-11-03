@@ -506,7 +506,7 @@ mod unix {
             }
             let exit = outcome.exit_class();
             let legacy = outcome.into_legacy_outcome();
-            assert_eq!(legacy.exit_class(), exit);
+            assert_eq!(ExitClass::from(&legacy), exit);
             if expected_code == "analysis_write_failed" {
                 assert_eq!(
                     legacy.failure().unwrap().primary.code,
@@ -562,7 +562,7 @@ mod unix {
                 AnalysisDeliveryState::Published(_)
             ));
             assert_eq!(
-                outcome.into_legacy_outcome().exit_class(),
+                ExitClass::from(&outcome.into_legacy_outcome()),
                 ExitClass::PartialPublication
             );
         }

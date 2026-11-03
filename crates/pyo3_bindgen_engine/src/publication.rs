@@ -4,11 +4,16 @@
 //! private implementation modules.
 
 mod analysis;
+mod deliver;
 mod identity;
-mod implementation;
+#[cfg(test)]
+mod interface_tests;
 mod lock_set;
 mod locking;
+mod outcome;
 mod semantic;
+mod session;
+mod writers;
 
 #[cfg(windows)]
 pub(crate) use identity::opened_file_identity;
@@ -23,11 +28,14 @@ pub use semantic::{
     SemanticOperationFailure, SemanticPublicationAttempt,
 };
 
-pub use implementation::{
-    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass,
-    IrArtifactOpenError, OperationCode, OperationFailure, PublicationAttempt, PublicationPlan,
-    PublicationPolicy, PublicationSession, PublicationTarget, PublicationTargets,
-    ReportWriteAttempt, RunFailure, RunOutcome, RunState, open_ir_artifact_file, publish_report,
+pub use deliver::{IrArtifactOpenError, open_ir_artifact_file, publish_report};
+pub use outcome::{
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, OperationCode,
+    OperationFailure, RunFailure, RunOutcome, RunState,
+};
+pub use session::{
+    PublicationAttempt, PublicationPlan, PublicationPolicy, PublicationSession, PublicationTarget,
+    PublicationTargets, ReportWriteAttempt,
 };
 
 pub use identity::{
@@ -49,7 +57,7 @@ pub use identity::{
 };
 
 #[cfg(feature = "__internal-test-hooks")]
-pub use implementation::{
+pub use writers::{
     TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
     inject_semantic_publication_failure_once,

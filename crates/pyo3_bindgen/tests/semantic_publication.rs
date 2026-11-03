@@ -377,7 +377,7 @@ fn sidecar_failures_stop_later_delivery_and_preserve_prior_receipts() {
                 ));
             }
             assert_eq!(
-                outcome.into_legacy_outcome().exit_class(),
+                ExitClass::from(&outcome.into_legacy_outcome()),
                 ExitClass::PartialPublication
             );
         }

@@ -1,11 +1,9 @@
 //! Semantic-manifest delivery without extending legacy exhaustive outcome types.
 
 use super::identity::ArtifactPaths;
-use super::implementation;
-use super::implementation::{
-    DeliveryDurability, OperationCode, OperationFailure, PublicationPlan, PublicationPolicy,
-    PublicationSession,
-};
+use super::outcome::{DeliveryDurability, OperationCode, OperationFailure};
+use super::session::{PublicationPlan, PublicationPolicy, PublicationSession};
+use super::writers;
 use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
 use std::path::{Path, PathBuf};
 
@@ -254,7 +252,7 @@ impl PublicationSession {
         let attempt = semantic_attempt(
             path.resolved(),
             artifact,
-            implementation::write_semantic_artifact(artifact, path.resolved()),
+            writers::write_semantic_artifact(artifact, path.resolved()),
         );
         if let SemanticDeliveryState::Published(receipt) = &attempt.delivery {
             tracing::info!(

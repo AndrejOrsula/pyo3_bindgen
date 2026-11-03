@@ -1890,7 +1890,7 @@ fn non_test_hidden_exports(source: &str) -> Vec<String> {
 /// published consumer enables.
 #[test]
 fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
-    const ENGINE_EXPECTED: [&str; 45] = [
+    const ENGINE_EXPECTED: [&str; 44] = [
         "ArtifactLockSet",
         "ArtifactPath",
         "ArtifactPathKind",
@@ -1900,7 +1900,6 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "DeliveryKind",
         "DeliveryReceipt",
         "DeliveryState",
-        "ExitClass",
         "ExternalIrMetadata",
         "ExternalIrSourceContext",
         "IrArtifactOpenError",
@@ -1982,6 +1981,9 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "windows_legacy_file_identity_is_sound",
         "windows_lexically_normalized_absolute_path",
     ];
+    // Hidden items the facade defines itself rather than re-exporting from the engine. The
+    // there and must not reappear in the engine.
+    const FACADE_OWNED: [&str; 1] = ["ExitClass"];
     const TEST_ONLY: [&str; 6] = [
         "LOCK_OWNER_COUNTER",
         "TestPublicationFailure",
@@ -2022,10 +2024,22 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         );
     }
 
-    // The facade omits exactly the engine-only publication target types.
+    for name in FACADE_OWNED {
+        assert!(
+            !engine_hidden.contains(&name.to_owned()),
+            "{name} is facade-owned and must not be re-exported by the engine"
+        );
+        assert!(
+            facade.contains(&format!("pub use publication::{name};")),
+            "{name} should be re-exported from the facade's own publication module"
+        );
+    }
+
+    // Apart from its own items, the facade omits exactly the engine-only publication target
+    // types and adds no other engine re-exports.
     let facade_only: Vec<_> = facade_hidden
         .iter()
-        .filter(|name| !engine_hidden.contains(name))
+        .filter(|name| !engine_hidden.contains(name) && !FACADE_OWNED.contains(&name.as_str()))
         .collect();
     assert!(
         facade_only.is_empty(),

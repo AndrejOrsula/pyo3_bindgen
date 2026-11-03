@@ -604,7 +604,7 @@ impl Outcome {
     }
     /// Stable command exit classification.
     pub fn exit_class(&self) -> ExitClass {
-        self.inner.exit_class()
+        ExitClass::from(&*self.inner)
     }
     /// Ordered primary and related failures, if any.
     pub fn failure(&self) -> Option<&RunFailure> {

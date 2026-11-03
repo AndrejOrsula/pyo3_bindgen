@@ -1,10 +1,9 @@
 //! Fourth-artifact delivery without extending legacy exhaustive outcome types.
 
 use super::identity::ArtifactPaths;
-use super::implementation::{
-    DeliveryDurability, OperationCode, OperationFailure, PublicationPlan, PublicationPolicy,
-    PublicationSession, write_analysis_artifact,
-};
+use super::outcome::{DeliveryDurability, OperationCode, OperationFailure};
+use super::session::{PublicationPlan, PublicationPolicy, PublicationSession};
+use super::writers::write_analysis_artifact;
 use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
 use std::path::{Path, PathBuf};
 

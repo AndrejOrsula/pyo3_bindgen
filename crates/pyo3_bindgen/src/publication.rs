@@ -6,12 +6,15 @@
 
 pub use engine::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,
-    AnalysisOperationFailure, ExitClass, IrArtifactOpenError, OperationCode, OperationFailure,
-    RunFailure, SemanticDeliveryReceipt, SemanticDeliveryState, SemanticOperationCode,
+    AnalysisOperationFailure, IrArtifactOpenError, OperationCode, OperationFailure, RunFailure,
+    SemanticDeliveryReceipt, SemanticDeliveryState, SemanticOperationCode,
     SemanticOperationFailure,
 };
 pub(super) use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport};
 pub(super) use pyo3_bindgen_engine as engine;
+
+mod exit;
+pub use exit::ExitClass;
 
 mod analysis;
 mod semantic;

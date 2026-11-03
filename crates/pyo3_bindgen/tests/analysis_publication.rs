@@ -68,7 +68,7 @@ fn paired_publication_retains_individual_receipts_and_legacy_state() {
     );
     assert_eq!(fs::read(&analysis).unwrap(), generated.sidecar().bytes());
     let legacy = outcome.into_legacy_outcome();
-    assert_eq!(legacy.exit_class(), ExitClass::Success);
+    assert_eq!(ExitClass::from(&legacy), ExitClass::Success);
     assert!(matches!(legacy.state().output, DeliveryState::Published(_)));
     let DeliveryState::Published(receipt) = &legacy.state().report else {
         panic!("missing report receipt")
@@ -136,7 +136,7 @@ fn sidecar_failure_after_rust_is_retained_without_repeating_the_returned_error()
     );
     assert_eq!(fs::read(&analysis).unwrap(), b"retained");
     let legacy = outcome.into_legacy_outcome();
-    assert_eq!(legacy.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&legacy), ExitClass::PartialPublication);
     assert_eq!(
         legacy.failure().unwrap().primary.code.as_str(),
         "output_write_failed"
@@ -431,7 +431,7 @@ fn primary_and_sidecar_durability_failures_keep_distinct_receipts() {
             );
         }
         assert_eq!(
-            outcome.into_legacy_outcome().exit_class(),
+            ExitClass::from(&outcome.into_legacy_outcome()),
             ExitClass::PartialPublication
         );
     }
@@ -475,7 +475,7 @@ fn report_failure_preserves_both_published_artifacts() {
     assert_eq!(fs::read(&analysis).unwrap(), generated.sidecar().bytes());
     assert!(!report.exists());
     assert_eq!(
-        outcome.into_legacy_outcome().exit_class(),
+        ExitClass::from(&outcome.into_legacy_outcome()),
         ExitClass::PartialPublication
     );
 }

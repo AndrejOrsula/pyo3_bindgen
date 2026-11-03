@@ -237,7 +237,7 @@ impl CliOutcome {
     /// Stable process exit classification.
     #[must_use]
     pub fn exit_class(&self) -> ExitClass {
-        self.inner.legacy.exit_class()
+        ExitClass::from(&self.inner.legacy)
     }
     /// Generation correlation, or `unavailable` before generation establishes it.
     #[must_use]

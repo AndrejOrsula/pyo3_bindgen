@@ -732,7 +732,7 @@ mod tests {
             SemanticDeliveryState::PossiblyPublished { .. }
         ));
         let legacy = outcome.into_legacy_outcome();
-        assert_eq!(legacy.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(ExitClass::from(&legacy), ExitClass::PartialPublication);
         assert_eq!(
             legacy
                 .failure()

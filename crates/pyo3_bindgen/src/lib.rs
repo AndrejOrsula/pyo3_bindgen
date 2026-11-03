@@ -176,11 +176,14 @@ pub use pyo3_bindgen_engine::{
 };
 
 #[doc(hidden)]
+pub use publication::ExitClass;
+
+#[doc(hidden)]
 pub use pyo3_bindgen_engine::{
     ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
-    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass,
-    IrArtifactOpenError, OperationCode, OperationFailure, PublicationAttempt, PublicationPlan,
-    PublicationPolicy, PublicationSession, ReportWriteAttempt, RunFailure, RunOutcome, RunState,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, IrArtifactOpenError,
+    OperationCode, OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy,
+    PublicationSession, ReportWriteAttempt, RunFailure, RunOutcome, RunState,
     artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
     artifact_revalidation_identity_matches, conservative_casefold_identity_key,
     existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,

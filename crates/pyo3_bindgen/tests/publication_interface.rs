@@ -332,7 +332,7 @@ fn start_rejects_invalid_check_before_unsafe_path_io() {
             Ok(_) => panic!("invalid check arguments must win before path validation"),
             Err(outcome) => outcome.into(),
         };
-    assert_eq!(outcome.exit_class(), ExitClass::Usage);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Usage);
     assert_eq!(
         outcome
             .failure()
@@ -364,7 +364,7 @@ fn reject_preserves_provisional_state_without_io() {
         .reject(primary)
         .into();
 
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert_eq!(
         outcome
             .failure()
@@ -418,7 +418,7 @@ fn reject_with_report_safe_path_delivers_report_but_keeps_caller_primary() {
         "caller primary"
     );
     assert_eq!(
-        outcome.exit_class(),
+        ExitClass::from(&outcome),
         if cfg!(unix) {
             ExitClass::Failure
         } else {
@@ -464,7 +464,7 @@ fn reject_with_report_unsafe_path_keeps_primary_and_does_not_write() {
         failure.related.is_empty(),
         "unsafe recovery must not add a report failure"
     );
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert!(matches!(
         &outcome.state().output,
         DeliveryState::NotPublished {
@@ -504,7 +504,7 @@ fn rejected_check_keeps_primary_and_frozen_paths_when_report_lock_is_held() {
     assert_eq!(failure.primary.code, OperationCode::InvalidArguments);
     assert_eq!(failure.related.len(), 1);
     assert_eq!(failure.related[0].code, OperationCode::ArtifactLockFailed);
-    assert_eq!(outcome.exit_class(), ExitClass::Usage);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Usage);
     assert!(matches!(
         outcome.state().output,
         DeliveryState::NotRequested
@@ -535,7 +535,7 @@ fn output_file_checks_track_current_drift_and_acceptance() {
         ArtifactStatus::Current
     );
     let current: RunOutcome = current.finish(Vec::new()).into();
-    assert_eq!(current.exit_class(), ExitClass::Success);
+    assert_eq!(ExitClass::from(&current), ExitClass::Success);
     assert!(matches!(
         &current.state().output,
         DeliveryState::Verified(receipt)
@@ -561,7 +561,7 @@ fn output_file_checks_track_current_drift_and_acceptance() {
             "caller policy rejected verification",
         )])
         .into();
-    assert_eq!(accepted_false.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&accepted_false), ExitClass::Failure);
     assert!(matches!(
         &accepted_false.state().output,
         DeliveryState::NotPublished {
@@ -586,7 +586,7 @@ fn output_file_checks_track_current_drift_and_acceptance() {
             "generated output drifted",
         )])
         .into();
-    assert_eq!(drift.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&drift), ExitClass::Failure);
     assert_eq!(
         drift
             .failure()
@@ -639,7 +639,7 @@ fn stdout_success_and_prefix_failure_have_typed_delivery_outcomes() {
         .expect("stdout writer should receive the complete artifact");
     assert_eq!(stdout, generated.bytes());
     let success: RunOutcome = success_session.finish(Vec::new()).into();
-    assert_eq!(success.exit_class(), ExitClass::Success);
+    assert_eq!(ExitClass::from(&success), ExitClass::Success);
     assert!(matches!(
         &success.state().output,
         DeliveryState::Published(receipt)
@@ -664,7 +664,7 @@ fn stdout_success_and_prefix_failure_have_typed_delivery_outcomes() {
     assert_eq!(writer.bytes, &generated.bytes()[..4]);
 
     let uncertain: RunOutcome = failure_session.finish(vec![failure]).into();
-    assert_eq!(uncertain.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&uncertain), ExitClass::PartialPublication);
     assert_eq!(
         uncertain
             .failure()
@@ -709,7 +709,7 @@ fn stdout_revalidation_failure_happens_before_writer() {
     );
 
     let outcome: RunOutcome = session.finish(vec![failure]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert_eq!(
         outcome
             .failure()
@@ -749,7 +749,7 @@ fn repeated_stdout_attempt_preserves_uncertain_prefix() {
     assert_eq!((second_writer).len(), 0);
     assert_eq!(first_writer.bytes, generated.bytes()[..4]);
     let outcome: RunOutcome = session.finish(vec![initial, repeat]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert_eq!(
         outcome
             .failure()
@@ -793,7 +793,7 @@ fn report_failure_is_related_after_caller_primary_failure() {
     assert_eq!(failure.primary.message, "caller primary");
     assert_eq!(failure.related.len(), 1);
     assert_eq!(failure.related[0], report_failure);
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert!(matches!(
         &outcome.state().report,
         DeliveryState::NotPublished {
@@ -816,7 +816,7 @@ fn observe_report_preserves_operation_id_in_final_outcome() {
         .expect("observed artifact should be written to stdout");
 
     let outcome: RunOutcome = session.finish(Vec::new()).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Success);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Success);
     assert_eq!(outcome.operation_id(), "op:facade-publication-test");
 }
 
@@ -845,7 +845,7 @@ fn write_stdout_rejects_file_output_without_mutating_writer_or_state() {
     );
 
     let outcome: RunOutcome = session.finish(vec![failure]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Usage);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Usage);
     assert_eq!(
         outcome
             .failure()
@@ -890,7 +890,7 @@ fn repeated_output_attempt_preserves_initial_receipt() {
     let mut failures = initial_failure.into_iter().collect::<Vec<_>>();
     failures.push(repeat);
     let outcome: RunOutcome = session.finish(failures).into();
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert!(matches!(
         &outcome.state().output,
         DeliveryState::Published(receipt)
@@ -931,7 +931,7 @@ fn repeated_output_attempt_preserves_initial_uncertain_outcome() {
     );
 
     let outcome: RunOutcome = session.finish(vec![initial, repeat]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert!(matches!(
         &outcome.state().output,
         DeliveryState::Published(receipt)

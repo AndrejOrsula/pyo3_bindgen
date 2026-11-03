@@ -85,12 +85,11 @@ pub fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
 #[doc(hidden)]
 pub use publication::{
     ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
-    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass,
-    IrArtifactOpenError, OperationCode, OperationFailure, PublicationAttempt, PublicationPlan,
-    PublicationPolicy, PublicationSession, PublicationTarget, PublicationTargets,
-    ReportWriteAttempt, RunFailure, RunOutcome, RunState, artifact_identity_key,
-    artifact_identity_path, artifact_lock_keys, artifact_lock_path,
-    artifact_revalidation_identity_matches, conservative_casefold_identity_key,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, IrArtifactOpenError,
+    OperationCode, OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy,
+    PublicationSession, PublicationTarget, PublicationTargets, ReportWriteAttempt, RunFailure,
+    RunOutcome, RunState, artifact_identity_key, artifact_identity_path, artifact_lock_keys,
+    artifact_lock_path, artifact_revalidation_identity_matches, conservative_casefold_identity_key,
     existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
     validate_windows_artifact_component,
 };

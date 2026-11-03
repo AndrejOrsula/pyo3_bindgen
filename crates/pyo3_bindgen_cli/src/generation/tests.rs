@@ -131,7 +131,10 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
     let output = directory.join("bindings.rs");
     let report = directory.join("report.json");
     let initial = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
-    assert_eq!(initial.exit_class(), expected_file_publication_exit_class());
+    assert_eq!(
+        ExitClass::from(&initial),
+        expected_file_publication_exit_class()
+    );
     let bytes = std::fs::read(&output).unwrap();
     let before = std::fs::metadata(&output).unwrap().modified().unwrap();
     for fault in [
@@ -143,7 +146,7 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
         let outcome = crate::run_cli_detailed(external_ir_conditional_cli_args(&output, &report));
         let not_accepted = matches!(fault, InjectedOutputWrite::NotPublished);
         assert_eq!(
-            outcome.exit_class(),
+            ExitClass::from(&outcome),
             if not_accepted {
                 expected_failure_report_exit_class()
             } else {
@@ -172,7 +175,7 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
     }
     inject_report_write_failure_once();
     let outcome = crate::run_cli_detailed(external_ir_conditional_cli_args(&output, &report));
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert!(matches!(
         outcome.state().output,
         DeliveryState::Published(_)
@@ -195,7 +198,7 @@ fn invalid_reusable_command_has_typed_validation_failure() {
 
     let outcome = crate::run_cli_detailed(args);
 
-    assert_eq!(outcome.exit_class(), ExitClass::Usage);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Usage);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::InvalidArguments
@@ -218,7 +221,7 @@ fn invalid_check_command_delivers_distinct_safe_failure_report() {
 
     let outcome = crate::run_cli_detailed(args);
 
-    assert_eq!(outcome.exit_class(), ExitClass::Usage);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Usage);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::InvalidArguments
@@ -245,7 +248,10 @@ fn successful_command_has_complete_typed_delivery_state() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), expected_file_publication_exit_class());
+    assert_eq!(
+        ExitClass::from(&outcome),
+        expected_file_publication_exit_class()
+    );
     if cfg!(unix) {
         assert!(outcome.failure().is_none());
     } else {
@@ -293,7 +299,10 @@ fn malformed_input_has_typed_parse_failure_and_report_receipt() {
 
     let outcome = crate::run_cli_detailed(args);
 
-    assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
+    assert_eq!(
+        ExitClass::from(&outcome),
+        expected_failure_report_exit_class()
+    );
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::InputParseFailed
@@ -316,7 +325,7 @@ fn colliding_artifacts_have_typed_unsafe_path_failure() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&collision, &collision));
 
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::UnsafeArtifactPath
@@ -343,7 +352,7 @@ fn lock_contention_has_typed_lock_failure() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::ArtifactLockFailed
@@ -379,7 +388,10 @@ fn warning_policy_has_typed_failure_and_no_output_publication() {
 
     let outcome = crate::run_cli_detailed(args);
 
-    assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
+    assert_eq!(
+        ExitClass::from(&outcome),
+        expected_failure_report_exit_class()
+    );
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::WarningPolicyFailed
@@ -402,7 +414,10 @@ fn output_failure_with_recovered_report_is_an_ordinary_typed_failure() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report_path));
 
-    assert_eq!(outcome.exit_class(), expected_failure_report_exit_class());
+    assert_eq!(
+        ExitClass::from(&outcome),
+        expected_failure_report_exit_class()
+    );
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::OutputWriteFailed
@@ -444,7 +459,7 @@ fn output_success_then_report_failure_is_typed_partial_success() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     let failure = outcome.failure().unwrap();
     if cfg!(unix) {
         assert_eq!(failure.primary.code, OperationCode::ReportWriteFailed);
@@ -494,7 +509,7 @@ fn visible_output_with_directory_sync_failure_is_typed_partial_success() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report_path));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::OutputDurabilityFailed
@@ -536,7 +551,7 @@ fn visible_report_with_directory_sync_failure_is_typed_partial_success() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     let failure = outcome.failure().unwrap();
     if cfg!(unix) {
         assert_eq!(failure.primary.code, OperationCode::ReportDurabilityFailed);
@@ -589,7 +604,7 @@ fn visible_output_with_platform_unsupported_is_typed_partial_success() {
 
     let outcome = crate::run_cli_detailed(external_ir_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::OutputDurabilityFailed
@@ -624,7 +639,7 @@ fn visible_report_with_platform_unsupported_is_typed_partial_success() {
 
     let outcome = crate::run_cli_detailed(external_ir_report_only_cli_args(&report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::ReportDurabilityFailed
@@ -665,7 +680,7 @@ fn check_mode_report_only_platform_unsupported_is_typed_partial_success() {
     inject_report_platform_unsupported_once();
     let outcome = crate::run_cli_detailed(external_ir_check_cli_args(&output, &report));
 
-    assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
     assert_eq!(
         outcome.failure().unwrap().primary.code,
         OperationCode::ReportDurabilityFailed

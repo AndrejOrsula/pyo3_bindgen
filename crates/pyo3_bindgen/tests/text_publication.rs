@@ -24,7 +24,7 @@ fn text_stdout_preserves_exact_json_bytes_and_generic_receipt() {
     session.write_text_stdout(&text, &mut stdout).unwrap();
     assert_eq!(stdout, text.bytes());
     let outcome: RunOutcome = session.finish(Vec::new()).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Success);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Success);
     assert_eq!(outcome.operation_id(), "unavailable");
     assert!(matches!(
         &outcome.state().output,
@@ -61,7 +61,7 @@ fn text_and_rust_share_one_attempt_and_immutable_bytes() {
         assert_eq!(repeated.code, OperationCode::InvalidArguments);
         assert_eq!(stdout, rust.bytes());
         let outcome: RunOutcome = session.finish(vec![repeated]).into();
-        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
         assert!(matches!(
             outcome.state().output,
             DeliveryState::Published(_)
@@ -78,7 +78,7 @@ fn text_check_keeps_missing_drift_and_caller_acceptance_distinct() {
     let error = missing.check_text_output(&text, true).unwrap_err();
     assert_eq!(error.code, OperationCode::OutputCheckFailed);
     let outcome: RunOutcome = missing.finish(vec![error]).into();
-    assert_eq!(outcome.exit_class(), ExitClass::Failure);
+    assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
     assert!(!path.exists());
 
     for (contents, accepted, status) in [
@@ -128,7 +128,7 @@ fn text_file_publication_preserves_bytes_and_conditional_identity() {
     let initial = initial.finish(failures);
     assert_eq!(initial.output_update(), Some(ArtifactUpdate::Replaced));
     let initial: RunOutcome = initial.into();
-    assert_eq!(initial.exit_class(), file_exit());
+    assert_eq!(ExitClass::from(&initial), file_exit());
     assert!(
         matches!(&initial.state().output, DeliveryState::Published(receipt)
         if receipt.bytes == text.len() && receipt.hash == text.hash()
@@ -261,7 +261,7 @@ fn text_stdout_failure_retains_uncertain_prefix_and_original_rust_wording() {
             OperationCode::InvalidArguments
         );
         let outcome: RunOutcome = session.finish(vec![failure]).into();
-        assert_eq!(outcome.exit_class(), ExitClass::PartialPublication);
+        assert_eq!(ExitClass::from(&outcome), ExitClass::PartialPublication);
         assert!(matches!(
             outcome.state().output,
             DeliveryState::PossiblyPublished {
@@ -346,7 +346,7 @@ fn text_revalidates_late_aliases_symlinks_and_changed_parents() {
                 "{attack}"
             );
             let outcome: RunOutcome = session.finish(vec![failure]).into();
-            assert_eq!(outcome.exit_class(), ExitClass::Failure);
+            assert_eq!(ExitClass::from(&outcome), ExitClass::Failure);
             assert!(matches!(
                 outcome.state().output,
                 DeliveryState::NotPublished { .. }
@@ -397,7 +397,7 @@ fn text_file_failures_preserve_actual_delivery_and_durability() {
             assert_eq!(session.output_published(), delivered);
             let outcome: RunOutcome = session.finish(vec![error]).into();
             assert_eq!(
-                outcome.exit_class(),
+                ExitClass::from(&outcome),
                 if delivered {
                     ExitClass::PartialPublication
                 } else {
