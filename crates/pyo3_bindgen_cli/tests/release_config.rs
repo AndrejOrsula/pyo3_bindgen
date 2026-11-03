@@ -155,6 +155,7 @@ fn workflow_job_has_continued_step(job: &Yaml) -> bool {
             .any(|step| !step["continue-on-error"].is_badvalue())
 }
 
+const PUBLISH_RUNNER: &str = "ubuntu-24.04";
 const DENY_ADMISSION: &str = "${{ always() }}";
 
 fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
@@ -2017,6 +2018,10 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             .expect("reusable cargo-deny workflow should exist");
     let publish_workflow = std::fs::read_to_string(root.join(".github/workflows/publish.yml"))
         .expect("manual publish workflow should exist");
+    assert!(
+        publish_workflow.contains(&format!("    runs-on: {PUBLISH_RUNNER}\n")),
+        "publish must use the supported hosted Linux runner"
+    );
     let security_policy = std::fs::read_to_string(root.join("SECURITY.md"))
         .expect("repository security policy should exist");
     let deny_config =

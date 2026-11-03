@@ -482,6 +482,14 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
     assert!(runner.contains("fromJSON('[\"GitHub-hosted runner\", \"Linux\", \"X64\"]')"));
     assert_eq!(
         yaml_string(
+            yaml_get(workflow_job(&workflow, "deploy"), "runs-on"),
+            "Pages deployment runner"
+        ),
+        runner,
+        "Pages deployment must share the build job's guarded hosted runner behavior"
+    );
+    assert_eq!(
+        yaml_string(
             yaml_get(
                 workflow_step(build, "Enforce public main Pages source"),
                 "name"
