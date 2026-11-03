@@ -8,15 +8,15 @@ use crate::{
 };
 use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
 use pyo3_bindgen::publication::{
-    AnalysisOperationCode, AnalysisSession, IrTarget, Request, SemanticOperationCode,
-    SemanticSession, Session,
+    AnalysisOperationCode, AnalysisSession, IrArtifactOpenError, IrTarget, Request,
+    SemanticOperationCode, SemanticSession, Session,
 };
 use pyo3_bindgen::selection::{
     ProducerAssessment, SelectionOptions, SelectionOutput, SelectionOutputOptions,
 };
 use pyo3_bindgen::{
     ArtifactStatus, Codegen, DiagnosticSeverity, ExternalIrSourceContext, GeneratedArtifact,
-    GenerationOptions, GenerationReport, IrArtifactOpenError, OutputMetadata,
+    GenerationOptions, GenerationReport, OutputMetadata,
 };
 use std::fs::File;
 use std::path::PathBuf;

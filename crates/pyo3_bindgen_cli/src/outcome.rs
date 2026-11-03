@@ -1,8 +1,8 @@
 //! CLI adapter for the engine-owned typed publication outcomes and the facade-owned exit classes.
 
+pub use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, RunFailure};
 pub use pyo3_bindgen::{
-    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass, OperationCode,
-    OperationFailure, RunFailure, RunOutcome, RunState,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, RunOutcome, RunState,
 };
 
 use pyo3_bindgen::publication::{Outcome, Session};

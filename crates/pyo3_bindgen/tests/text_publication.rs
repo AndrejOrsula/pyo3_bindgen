@@ -2,10 +2,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use pyo3_bindgen::publication::Request;
+use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, Request};
 use pyo3_bindgen::{
-    ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, ExitClass,
-    OperationCode, OperationFailure, RunOutcome, RustArtifact, TextArtifact,
+    ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, RunOutcome,
+    RustArtifact, TextArtifact,
 };
 
 #[path = "test_support/bounded_consumer.rs"]

@@ -1,6 +1,6 @@
 //! Platform lock keys, lock files, and cross-process locking mechanics.
 
-use super::identity::{ArtifactPath, artifact_identity_key, existing_file_identity};
+use super::identity::{ArtifactPath, artifact_identity_key};
 use std::fs::File;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,11 +15,6 @@ fn unix_time_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_millis()
-}
-
-#[doc(hidden)]
-fn artifact_lock_keys_inner(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
-    artifact_lock_keys_with(path, existing_file_identity)
 }
 
 pub(super) fn artifact_lock_keys_with(
@@ -45,7 +40,7 @@ pub(super) fn artifact_lock_keys_with(
     if let (Some(parent), Some(file_name)) = (path.resolved().parent(), path.resolved().file_name())
     {
         if let Some(parent_identity) = identity(parent)? {
-            let final_component_key = artifact_identity_key(Path::new(file_name))?;
+            let final_component_key = artifact_identity_key(Path::new(file_name));
             keys.push(tagged_key(
                 b"directory-entry\0",
                 &[&parent_identity, &final_component_key],
@@ -58,10 +53,10 @@ pub(super) fn artifact_lock_keys_with(
 /// Tag of the lock key derived from a target's file (inode) identity.
 pub(super) const FILE_LOCK_KEY_TAG: &[u8] = b"file\0";
 
-/// Compatibility shim for the pre-session hidden facade surface.
-#[doc(hidden)]
-pub fn artifact_lock_keys(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
-    artifact_lock_keys_inner(path)
+/// Test entry point: lock keys of one path, using the live file identity.
+#[cfg(test)]
+pub(super) fn artifact_lock_keys(path: &ArtifactPath) -> Result<Vec<Vec<u8>>, String> {
+    artifact_lock_keys_with(path, super::identity::existing_file_identity)
 }
 
 #[derive(Debug)]
@@ -239,9 +234,9 @@ fn create_artifact_lock_directory(directory: &Path) -> io::Result<()> {
     std::fs::create_dir_all(directory)
 }
 
-/// Compatibility shim for the pre-session hidden facade surface.
-#[doc(hidden)]
-pub fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
+/// Test entry point for the lock-file path of one identity key.
+#[cfg(test)]
+pub(super) fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String> {
     artifact_lock_path_inner(identity_key)
 }
 
@@ -620,9 +615,9 @@ pub(super) fn open_artifact_lock_inner(_path: &Path) -> io::Result<File> {
     ))
 }
 
-/// Compatibility shim for the pre-session hidden facade surface.
-#[doc(hidden)]
-pub fn open_artifact_lock(path: &Path) -> io::Result<File> {
+/// Test entry point for opening one lock file.
+#[cfg(test)]
+pub(super) fn open_artifact_lock(path: &Path) -> io::Result<File> {
     open_artifact_lock_inner(path)
 }
 

@@ -1890,12 +1890,7 @@ fn non_test_hidden_exports(source: &str) -> Vec<String> {
 /// published consumer enables.
 #[test]
 fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
-    const ENGINE_EXPECTED: [&str; 44] = [
-        "ArtifactLockSet",
-        "ArtifactPath",
-        "ArtifactPathKind",
-        "ArtifactPaths",
-        "CurrentArtifactIdentity",
+    const ENGINE_EXPECTED: [&str; 24] = [
         "DeliveryDurability",
         "DeliveryKind",
         "DeliveryReceipt",
@@ -1919,71 +1914,31 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "RunState",
         "StubManifestError",
         "StubManifestFacts",
-        "artifact_identity_key",
-        "artifact_identity_path",
-        "artifact_lock_keys",
-        "artifact_lock_path",
-        "artifact_revalidation_identity_matches",
-        "conservative_casefold_identity_key",
-        "existing_file_identity",
-        "open_artifact_lock",
-        "open_ir_artifact_file",
-        "publish_report",
         "read_stub_manifest",
-        "validate_windows_artifact_component",
-        "validate_windows_artifact_path",
-        "windows_file_id_identity",
-        "windows_legacy_file_identity_is_sound",
-        "windows_lexically_normalized_absolute_path",
     ];
-    const FACADE_EXPECTED: [&str; 43] = [
-        "ArtifactLockSet",
-        "ArtifactPath",
-        "ArtifactPathKind",
-        "ArtifactPaths",
-        "CurrentArtifactIdentity",
+    const FACADE_EXPECTED: [&str; 15] = [
         "DeliveryDurability",
         "DeliveryKind",
         "DeliveryReceipt",
         "DeliveryState",
-        "ExitClass",
         "ExternalIrMetadata",
         "ExternalIrSourceContext",
-        "IrArtifactOpenError",
         "MetadataFamily",
         "MetadataStatus",
-        "OperationCode",
-        "OperationFailure",
         "PublicationAttempt",
-        "PublicationPlan",
-        "PublicationPolicy",
-        "PublicationSession",
         "ReportWriteAttempt",
-        "RunFailure",
         "RunOutcome",
         "RunState",
         "StubManifestError",
         "StubManifestFacts",
-        "artifact_identity_key",
-        "artifact_identity_path",
-        "artifact_lock_keys",
-        "artifact_lock_path",
-        "artifact_revalidation_identity_matches",
-        "conservative_casefold_identity_key",
-        "existing_file_identity",
-        "open_artifact_lock",
-        "open_ir_artifact_file",
-        "publish_report",
         "read_stub_manifest",
-        "validate_windows_artifact_component",
-        "validate_windows_artifact_path",
-        "windows_file_id_identity",
-        "windows_legacy_file_identity_is_sound",
-        "windows_lexically_normalized_absolute_path",
     ];
     // Hidden items the facade defines itself rather than re-exporting from the engine. The
-    // there and must not reappear in the engine.
+    // there, is reachable only as `pyo3_bindgen::publication::ExitClass`, and must not
+    // reappear in the engine.
     const FACADE_OWNED: [&str; 1] = ["ExitClass"];
+    const FACADE_TEST_ONLY: [&str; 3] =
+        ["PublicationPlan", "PublicationPolicy", "PublicationSession"];
     const TEST_ONLY: [&str; 6] = [
         "LOCK_OWNER_COUNTER",
         "TestPublicationFailure",
@@ -1997,6 +1952,9 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         .expect("engine crate root should exist");
     let facade = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("facade crate root should exist");
+    let facade_publication =
+        fs::read_to_string(root.join("crates/pyo3_bindgen/src/publication.rs"))
+            .expect("facade publication module should exist");
 
     let engine_hidden = non_test_hidden_exports(&engine);
     let facade_hidden = non_test_hidden_exports(&facade);
@@ -2024,19 +1982,36 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         );
     }
 
+    // The engine's plan and session types stay public for the facade, which wraps them; the
+    // facade re-exports them only behind `__internal-test-hooks` for workspace tests.
+    for name in FACADE_TEST_ONLY {
+        assert!(
+            engine_hidden.contains(&name.to_owned()) && !facade_hidden.contains(&name.to_owned()),
+            "{name} must stay behind the `__internal-test-hooks` feature in the facade"
+        );
+        assert!(
+            facade.contains(name),
+            "{name} should still be re-exported by the facade behind the feature"
+        );
+    }
+
     for name in FACADE_OWNED {
         assert!(
             !engine_hidden.contains(&name.to_owned()),
             "{name} is facade-owned and must not be re-exported by the engine"
         );
         assert!(
-            facade.contains(&format!("pub use publication::{name};")),
+            !facade_hidden.contains(&name.to_owned()),
+            "{name} must be reachable only through the facade's publication module"
+        );
+        assert!(
+            facade_publication.contains(&format!("pub use exit::{name};")),
             "{name} should be re-exported from the facade's own publication module"
         );
     }
 
-    // Apart from its own items, the facade omits exactly the engine-only publication target
-    // types and adds no other engine re-exports.
+    // Apart from its own items, the facade omits the engine-only publication target types and
+    // the test-gated plan and session types, and adds no other engine re-exports.
     let facade_only: Vec<_> = facade_hidden
         .iter()
         .filter(|name| !engine_hidden.contains(name) && !FACADE_OWNED.contains(&name.as_str()))

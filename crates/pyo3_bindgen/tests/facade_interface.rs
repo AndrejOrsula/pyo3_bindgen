@@ -59,10 +59,6 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen_engine::ExternalIrSourceContext
     );
     assert_engine_reexport!(
-        pyo3_bindgen::ArtifactPaths,
-        pyo3_bindgen_engine::ArtifactPaths
-    );
-    assert_engine_reexport!(
         pyo3_bindgen::DiagnosticSeverity,
         pyo3_bindgen_engine::DiagnosticSeverity
     );
@@ -144,18 +140,21 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen_engine::ParameterKindIr
     );
     assert_engine_reexport!(pyo3_bindgen::PropertyIr, pyo3_bindgen_engine::PropertyIr);
-    assert_engine_reexport!(
-        pyo3_bindgen::PublicationPlan,
-        pyo3_bindgen_engine::PublicationPlan
-    );
-    assert_engine_reexport!(
-        pyo3_bindgen::PublicationPolicy,
-        pyo3_bindgen_engine::PublicationPolicy
-    );
-    assert_engine_reexport!(
-        pyo3_bindgen::PublicationSession,
-        pyo3_bindgen_engine::PublicationSession
-    );
+    #[cfg(feature = "__internal-test-hooks")]
+    {
+        assert_engine_reexport!(
+            pyo3_bindgen::PublicationPlan,
+            pyo3_bindgen_engine::PublicationPlan
+        );
+        assert_engine_reexport!(
+            pyo3_bindgen::PublicationPolicy,
+            pyo3_bindgen_engine::PublicationPolicy
+        );
+        assert_engine_reexport!(
+            pyo3_bindgen::PublicationSession,
+            pyo3_bindgen_engine::PublicationSession
+        );
+    }
     assert_engine_reexport!(
         pyo3_bindgen::PyBindgenError,
         pyo3_bindgen_engine::PyBindgenError

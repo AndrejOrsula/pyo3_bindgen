@@ -5,9 +5,7 @@ use super::outcome::{
     DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, OperationCode,
     OperationFailure,
 };
-use super::session::{
-    PublicationAttempt, PublicationPolicy, PublicationSession, ReportWriteAttempt,
-};
+use super::session::{PublicationAttempt, PublicationPolicy, ReportWriteAttempt};
 use super::writers::write_report_artifact;
 use crate::artifact::{ArtifactDurability, ArtifactUpdate, ArtifactWriteFailure, TextArtifact};
 use crate::report::GenerationReport;
@@ -96,14 +94,6 @@ pub(super) fn open_ir_artifact_file_inner(
             "the opened --ir artifact is not a regular file".to_owned(),
         ))
     }
-}
-
-/// Compatibility shim for the pre-session hidden facade surface.
-#[doc(hidden)]
-pub fn open_ir_artifact_file(
-    publication: &PublicationSession,
-) -> Result<File, IrArtifactOpenError> {
-    publication.open_ir()
 }
 
 fn delivery_receipt(
@@ -377,14 +367,4 @@ pub(super) fn publish_report_inner(
             }
         }
     }
-}
-
-/// Compatibility shim for the pre-session hidden facade surface.
-#[doc(hidden)]
-pub fn publish_report(
-    publication: &PublicationSession,
-    report: &GenerationReport,
-    recovery: bool,
-) -> ReportWriteAttempt {
-    publish_report_inner(publication.policy, &publication.paths, report, recovery)
 }

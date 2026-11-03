@@ -176,19 +176,16 @@ pub use pyo3_bindgen_engine::{
 };
 
 #[doc(hidden)]
-pub use publication::ExitClass;
-
-#[doc(hidden)]
 pub use pyo3_bindgen_engine::{
-    ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
-    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, IrArtifactOpenError,
-    OperationCode, OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy,
-    PublicationSession, ReportWriteAttempt, RunFailure, RunOutcome, RunState,
-    artifact_identity_key, artifact_identity_path, artifact_lock_keys, artifact_lock_path,
-    artifact_revalidation_identity_matches, conservative_casefold_identity_key,
-    existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
-    validate_windows_artifact_component,
+    DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, PublicationAttempt,
+    ReportWriteAttempt, RunOutcome, RunState,
 };
+
+/// Engine publication plans and sessions, re-exported only for this workspace's own tests;
+/// production callers use the `publication` request and session types instead.
+#[cfg(feature = "__internal-test-hooks")]
+#[doc(hidden)]
+pub use pyo3_bindgen_engine::{PublicationPlan, PublicationPolicy, PublicationSession};
 
 /// Re-exported only for this workspace's own tests; see the engine's `__internal-test-hooks` feature.
 #[cfg(feature = "__internal-test-hooks")]
@@ -197,13 +194,6 @@ pub use pyo3_bindgen_engine::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
     inject_semantic_publication_failure_once,
-};
-
-#[cfg(windows)]
-#[doc(hidden)]
-pub use pyo3_bindgen_engine::{
-    validate_windows_artifact_path, windows_file_id_identity,
-    windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
 };
 
 // Public API re-exports from macros

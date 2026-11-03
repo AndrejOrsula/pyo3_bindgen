@@ -9,22 +9,9 @@ use std::io;
 use std::path::Path;
 
 #[cfg(test)]
-use crate::artifacts::{
-    ArtifactPath, ArtifactPathKind, IrArtifactOpenError, artifact_identity_key,
-    artifact_identity_path, artifact_revalidation_identity_matches,
-    conservative_casefold_identity_key, validate_windows_artifact_component,
-};
-#[cfg(all(test, windows))]
-use crate::artifacts::{
-    validate_windows_artifact_path, windows_file_id_identity,
-    windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
-};
-#[cfg(test)]
 use crate::input::external_ir_open_failure;
 #[cfg(test)]
-use crate::locking::{
-    LOCK_OWNER_COUNTER, artifact_lock_keys, artifact_lock_path, open_artifact_lock,
-};
+use crate::locking::LOCK_OWNER_COUNTER;
 #[cfg(all(test, unix))]
 use crate::reports::revalidate_ir_artifacts_for_read;
 #[cfg(test)]
@@ -34,6 +21,8 @@ use crate::reports::{
 };
 #[cfg(test)]
 use clap::Parser;
+#[cfg(test)]
+use pyo3_bindgen::publication::IrArtifactOpenError;
 #[cfg(test)]
 use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
 #[cfg(test)]

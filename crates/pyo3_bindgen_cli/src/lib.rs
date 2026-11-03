@@ -5,7 +5,6 @@
 mod analysis_outcome;
 mod analysis_run;
 mod args;
-mod artifacts;
 mod capture;
 mod compare;
 mod diagnostic;

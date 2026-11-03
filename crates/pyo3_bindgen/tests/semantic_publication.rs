@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used)]
 use pyo3_bindgen::analysis::AnalysisOutputOptions;
 use pyo3_bindgen::publication::{
-    AnalysisDeliveryState, Request, SemanticDeliveryState, SemanticRequest,
+    AnalysisDeliveryState, ExitClass, Request, SemanticDeliveryState, SemanticRequest,
 };
 use pyo3_bindgen::selection::{SelectionOptions, SelectionOutput, SelectionOutputOptions};
-use pyo3_bindgen::{ArtifactStatus, Codegen, DeliveryState, ExitClass};
+use pyo3_bindgen::{ArtifactStatus, Codegen, DeliveryState};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;

@@ -2,7 +2,8 @@
 
 use super::{ExternalIrInputError, ExternalIrSnapshot, read_external_ir_snapshot_with_policy};
 use crate::outcome::{OperationCode, OperationFailure};
-use pyo3_bindgen::{GenerationReport, IrArtifactOpenError, publication};
+use pyo3_bindgen::GenerationReport;
+use pyo3_bindgen::publication::{self, IrArtifactOpenError};
 use std::io;
 
 pub(crate) struct ExternalIrLoadFailure {

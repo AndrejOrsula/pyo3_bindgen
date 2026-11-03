@@ -84,14 +84,10 @@ pub fn plan_enum_variants(python_names: &[String]) -> Vec<EnumVariantPlan> {
 
 #[doc(hidden)]
 pub use publication::{
-    ArtifactLockSet, ArtifactPath, ArtifactPathKind, ArtifactPaths, CurrentArtifactIdentity,
     DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, IrArtifactOpenError,
     OperationCode, OperationFailure, PublicationAttempt, PublicationPlan, PublicationPolicy,
     PublicationSession, PublicationTarget, PublicationTargets, ReportWriteAttempt, RunFailure,
-    RunOutcome, RunState, artifact_identity_key, artifact_identity_path, artifact_lock_keys,
-    artifact_lock_path, artifact_revalidation_identity_matches, conservative_casefold_identity_key,
-    existing_file_identity, open_artifact_lock, open_ir_artifact_file, publish_report,
-    validate_windows_artifact_component,
+    RunOutcome, RunState,
 };
 
 /// Publication fault injection and lock-owner instrumentation for this workspace's own tests.
@@ -107,12 +103,6 @@ pub use publication::{
     LOCK_OWNER_COUNTER, TestPublicationFailure, inject_analysis_publication_failure_once,
     inject_output_publication_failure_once, inject_report_publication_failure_once,
     inject_semantic_publication_failure_once,
-};
-#[cfg(windows)]
-#[doc(hidden)]
-pub use publication::{
-    validate_windows_artifact_path, windows_file_id_identity,
-    windows_legacy_file_identity_is_sound, windows_lexically_normalized_absolute_path,
 };
 pub use report::{
     DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport, GeneratedCounts,

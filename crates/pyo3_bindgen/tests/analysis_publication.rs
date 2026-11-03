@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
-use pyo3_bindgen::publication::{AnalysisDeliveryState, Request};
-use pyo3_bindgen::{ArtifactStatus, Codegen, ExitClass};
+use pyo3_bindgen::publication::{AnalysisDeliveryState, ExitClass, Request};
+use pyo3_bindgen::{ArtifactStatus, Codegen};
 #[cfg(unix)]
 use pyo3_bindgen::{ArtifactUpdate, DeliveryState};
 use std::fs;
@@ -323,7 +323,8 @@ fn paired_checks_require_acceptance_and_both_existing_files() {
 #[cfg(unix)]
 #[test]
 fn rejection_recovery_preserves_correlation_and_respects_analysis_aliases() {
-    use pyo3_bindgen::{GenerationReport, OperationCode, OperationFailure};
+    use pyo3_bindgen::GenerationReport;
+    use pyo3_bindgen::publication::{OperationCode, OperationFailure};
     let directory = bounded_consumer::ConsumerWorkspace::new("analysis-rejected-request");
     let report = directory.path().join("report.json");
     let analysis = directory.path().join("analysis.json");

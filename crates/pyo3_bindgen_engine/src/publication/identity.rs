@@ -61,7 +61,7 @@ impl CurrentArtifactIdentity {
     #[doc(hidden)]
     pub fn from_absolute(absolute: &Path) -> Result<Self, String> {
         let resolved = artifact_identity_path(absolute)?;
-        let identity_key = artifact_identity_key(&resolved)?;
+        let identity_key = artifact_identity_key(&resolved);
         let existing_file_identity = current_file_identity(&resolved)?;
         Ok(Self {
             resolved,
@@ -107,7 +107,7 @@ impl ArtifactPath {
         if kind.is_ir() {
             validate_ir_artifact_file(&resolved, true)?;
         }
-        let identity_key = artifact_identity_key(&resolved)?;
+        let identity_key = artifact_identity_key(&resolved);
         let (snapshot_file_identity, snapshot_pin) = if kind.is_ir() {
             snapshot_ir_file(&absolute, &resolved)?
         } else {
@@ -136,6 +136,7 @@ impl ArtifactPath {
         &self.absolute
     }
 
+    #[cfg(test)]
     #[doc(hidden)]
     #[must_use]
     pub const fn was_present_at_snapshot(&self) -> bool {
@@ -869,6 +870,7 @@ fn raw_final_component_is_normal(path: &Path) -> bool {
 }
 
 /// Conservative case-folded identity used for collision and lock keys.
+#[cfg(any(unix, test))]
 #[doc(hidden)]
 #[must_use]
 pub fn conservative_casefold_identity_key(path: &Path) -> Vec<u8> {
@@ -886,20 +888,22 @@ pub fn conservative_casefold_identity_key(path: &Path) -> Vec<u8> {
 
 #[cfg(unix)]
 #[doc(hidden)]
-pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
-    Ok(conservative_casefold_identity_key(path))
+#[must_use]
+pub fn artifact_identity_key(path: &Path) -> Vec<u8> {
+    conservative_casefold_identity_key(path)
 }
 
 #[cfg(windows)]
 #[doc(hidden)]
-pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
+#[must_use]
+pub fn artifact_identity_key(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
 
     let encoded = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    Ok(utf16_uppercase_fold(&encoded)
+    utf16_uppercase_fold(&encoded)
         .into_iter()
         .flat_map(u16::to_le_bytes)
-        .collect())
+        .collect()
 }
 
 /// Ordinal uppercase fold over UTF-16 code units, used for the Windows identity key.
@@ -945,8 +949,9 @@ fn utf16_uppercase_fold(input: &[u16]) -> Vec<u16> {
 
 #[cfg(not(any(unix, windows)))]
 #[doc(hidden)]
-pub fn artifact_identity_key(path: &Path) -> Result<Vec<u8>, String> {
-    Ok(path.to_string_lossy().into_owned().into_bytes())
+#[must_use]
+pub fn artifact_identity_key(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 #[cfg(windows)]
@@ -1068,6 +1073,7 @@ pub fn validate_windows_artifact_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 #[doc(hidden)]
 pub fn validate_windows_artifact_component(component: &[u16]) -> Result<(), &'static str> {
     validate_windows_component_syntax(component)?;
@@ -1085,6 +1091,7 @@ pub fn validate_windows_artifact_component(component: &[u16]) -> Result<(), &'st
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn validate_windows_component_syntax(component: &[u16]) -> Result<(), &'static str> {
     if component.is_empty() {
         return Err("is empty");
@@ -1107,6 +1114,7 @@ fn validate_windows_component_syntax(component: &[u16]) -> Result<(), &'static s
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn windows_reserved_device_name(stem: &[u16]) -> bool {
     [
         &b"CON"[..],
@@ -1124,6 +1132,7 @@ fn windows_reserved_device_name(stem: &[u16]) -> bool {
             && matches!(stem[3], 0x31..=0x39 | 0x00b9 | 0x00b2 | 0x00b3))
 }
 
+#[cfg(any(windows, test))]
 fn wide_eq_ignore_ascii_case(value: &[u16], expected: &[u8]) -> bool {
     value.len() == expected.len()
         && value.iter().zip(expected).all(|(left, right)| {
