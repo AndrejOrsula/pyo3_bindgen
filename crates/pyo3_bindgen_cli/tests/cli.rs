@@ -89,6 +89,106 @@ def ready():
         );
     }
 
+    #[test]
+    fn root_help_lists_every_subcommand_including_stub() {
+        for flag in ["-h", "--help"] {
+            let output = cli_command().arg(flag).output().unwrap();
+            assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
+            let help = String::from_utf8(output.stdout).unwrap();
+            assert!(help.contains("\nCommands:\n"), "{flag}: {help}");
+            for subcommand in ["capture", "compare", "doctor", "name-plan", "stub"] {
+                assert!(
+                    help.lines()
+                        .any(|line| line.split_whitespace().next() == Some(subcommand)),
+                    "{flag} must list {subcommand}: {help}"
+                );
+            }
+            let stub_line = help
+                .lines()
+                .find(|line| line.trim_start().starts_with("stub "))
+                .unwrap();
+            assert_eq!(
+                stub_line.contains("requires the `stubs` feature"),
+                cfg!(not(feature = "stubs")),
+                "{flag}: {stub_line}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "stubs"))]
+    #[test]
+    fn stub_without_the_stubs_feature_reports_the_missing_feature() {
+        for args in [
+            vec!["stub"],
+            vec!["stub", "--help"],
+            vec!["stub", "--source-root", ".", "--module-name", "m"],
+        ] {
+            let output = cli_command().args(&args).output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+            assert_eq!(
+                stderr,
+                "ERROR[invalid_arguments]: the stub command is unavailable because this \
+                 pyo3_bindgen was built without the `stubs` feature; reinstall with \
+                 `--features stubs`\n",
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_help_summaries_match_each_subcommand_help() {
+        let mut subcommands = vec!["compare", "capture", "doctor"];
+        if cfg!(feature = "stubs") {
+            subcommands.push("stub");
+        }
+        let root = cli_command().arg("--help").output().unwrap();
+        let root = String::from_utf8(root.stdout).unwrap();
+        for subcommand in subcommands {
+            let own = cli_command().args([subcommand, "--help"]).output().unwrap();
+            assert_eq!(own.status.code(), Some(0), "{subcommand}: {own:?}");
+            let own = String::from_utf8(own.stdout).unwrap();
+            let summary = own.lines().next().unwrap();
+            let listed = root
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(subcommand))
+                .map(str::trim)
+                .unwrap();
+            assert_eq!(listed, summary, "{subcommand}");
+        }
+    }
+
+    #[test]
+    fn root_options_cannot_precede_a_subcommand() {
+        // A subcommand is recognized only as the first argument, as before.
+        let output = cli_command().args(["--check", "capture"]).output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.starts_with("ERROR[invalid_arguments]: command-line arguments were rejected\n"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("the subcommand 'capture' cannot be used with '--check'"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn subcommands_receive_their_arguments_verbatim_including_a_leading_separator() {
+        // `doctor` takes no positional arguments, so `--json` after `--` must reach it as a
+        // rejected positional rather than as the `--json` flag.
+        cli_command()
+            .args(["doctor", "--", "--json"])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(
+                "ERROR[invalid_arguments]: doctor arguments were rejected",
+            ));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn help_and_version_that_cannot_reach_stdout_exit_as_uncertain_publication() {
@@ -417,7 +517,9 @@ def ready():
             .assert()
             .code(2)
             .stderr(predicate::str::contains("ERROR[invalid_arguments]"))
-            .stderr(predicate::str::contains("unexpected argument 'stub' found"));
+            .stderr(predicate::str::contains(
+                "built without the `stubs` feature",
+            ));
     }
 
     #[test]

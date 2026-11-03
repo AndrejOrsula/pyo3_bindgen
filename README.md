@@ -871,7 +871,8 @@ installation and formatting.
 ## Static interface stubs
 
 Build the CLI with `--features stubs` to generate from `.pyi` files without
-importing their implementation modules:
+importing their implementation modules; other builds list `stub` in
+`pyo3_bindgen --help` but reject it with a usage error naming the feature:
 
 ```bash
 pyo3_bindgen stub --source-root ./stubs --module-name my_package \

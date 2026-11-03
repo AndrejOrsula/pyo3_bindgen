@@ -1,7 +1,8 @@
 #![warn(clippy::panic, clippy::unreachable)]
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{Parser, Subcommand};
 use pyo3_bindgen_cli::{CliArgs, ExitClass, OperationCode};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 const NAME_PLAN_HELP: &str = concat!(
@@ -14,88 +15,76 @@ const NAME_PLAN_HELP: &str = concat!(
     "No Python interpreter is started.\n",
 );
 
+// Process command line: the generation options, or one subcommand named by the first
+// argument. Each subcommand parses, documents, and reports its own arguments, so this
+// parser only routes them. Root options before a subcommand name keep their meaning:
+// `--check capture` is rejected as an unexpected argument.
+#[derive(Debug, Parser)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
+)]
+struct RootCommand {
+    #[command(flatten)]
+    generation: CliArgs,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+// Subcommands listed in root help; each summary matches the command's own help.
+#[derive(Debug, Subcommand)]
+enum Command {
+    #[command(about = "Compare observed semantic APIs without executing Python")]
+    Compare(Forwarded),
+    #[command(about = "Capture trusted Python modules as a portable external-IR envelope")]
+    Capture(Forwarded),
+    #[command(
+        about = "Inspect build and linked Python facts; optionally start trusted Python for inspection"
+    )]
+    Doctor(Forwarded),
+    #[cfg_attr(
+        feature = "stubs",
+        command(
+            about = "Produce external IR from Python interface stubs without importing Python"
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "stubs"),
+        command(
+            about = "Produce external IR from Python interface stubs (requires the `stubs` feature)"
+        )
+    )]
+    Stub(Forwarded),
+    #[command(about = "Write the canonical enum-variant name plan for a JSON batch on stdin")]
+    NamePlan(Forwarded),
+}
+
+// Accepts any arguments after a subcommand name, help and version flags included. The
+// subcommand receives the raw process arguments instead of these, because clap consumes a
+// leading `--` that the subcommand's own parser must see.
+#[derive(Debug, clap::Args)]
+#[command(disable_help_flag = true)]
+struct Forwarded {
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(OsString)
+    )]
+    _arguments: Vec<OsString>,
+}
+
+/// The subcommand's argument vector: `program`, then every process argument after the
+/// subcommand name, which `args_conflicts_with_subcommands` keeps in first position.
+fn forwarded(program: &str, raw: &[OsString]) -> impl Iterator<Item = OsString> {
+    std::iter::once(OsString::from(program)).chain(raw.iter().skip(2).cloned())
+}
+
 fn main() -> ExitCode {
     pyo3_bindgen_cli::init_observability();
-    let mut raw_args = std::env::args_os();
-    let _program = raw_args.next();
-    let command = raw_args.next();
-    if command.as_deref() == Some(std::ffi::OsStr::new("compare")) {
-        return ExitCode::from(pyo3_bindgen_cli::run_compare(
-            std::iter::once(std::ffi::OsString::from("pyo3_bindgen compare")).chain(raw_args),
-        ));
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("capture")) {
-        return ExitCode::from(
-            pyo3_bindgen_cli::run_capture(
-                std::iter::once(std::ffi::OsString::from("pyo3_bindgen capture")).chain(raw_args),
-            )
-            .code(),
-        );
-    }
-    #[cfg(feature = "stubs")]
-    if command.as_deref() == Some(std::ffi::OsStr::new("stub")) {
-        return ExitCode::from(
-            pyo3_bindgen_cli::run_stub(
-                std::iter::once(std::ffi::OsString::from("pyo3_bindgen stub")).chain(raw_args),
-            )
-            .code(),
-        );
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
-        return ExitCode::from(
-            pyo3_bindgen_cli::run_doctor(
-                std::iter::once(std::ffi::OsString::from("pyo3_bindgen doctor")).chain(raw_args),
-            )
-            .code(),
-        );
-    }
-    if command.as_deref() == Some(std::ffi::OsStr::new("name-plan")) {
-        let args: Vec<_> = raw_args.collect();
-        if args.len() == 1
-            && (args[0].as_os_str() == std::ffi::OsStr::new("--help")
-                || args[0].as_os_str() == std::ffi::OsStr::new("-h"))
-        {
-            use std::io::Write;
-
-            let mut stdout = std::io::stdout().lock();
-            return match stdout
-                .write_all(NAME_PLAN_HELP.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
-                Ok(()) => ExitCode::from(ExitClass::Success.code()),
-                Err(error) => {
-                    eprintln!(
-                        "ERROR[{}]: failed to deliver name-plan help: {}",
-                        OperationCode::OutputPublicationUncertain.as_str(),
-                        pyo3_bindgen_cli::escape_diagnostic(&error.to_string())
-                    );
-                    ExitCode::from(ExitClass::PartialPublication.code())
-                }
-            };
-        }
-        if !args.is_empty() {
-            eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
-            return ExitCode::from(ExitClass::Usage.code());
-        }
-        return match pyo3_bindgen_cli::run_name_plan_detailed() {
-            Ok(()) => ExitCode::from(ExitClass::Success.code()),
-            Err(error) => {
-                eprintln!(
-                    "ERROR[{}]: {}",
-                    error.code.as_str(),
-                    pyo3_bindgen_cli::escape_diagnostic(&error.message)
-                );
-                let class = match error.code {
-                    OperationCode::InvalidArguments => ExitClass::Usage,
-                    OperationCode::OutputPublicationUncertain => ExitClass::PartialPublication,
-                    _ => ExitClass::Failure,
-                };
-                ExitCode::from(class.code())
-            }
-        };
-    }
-    let args = match CliArgs::try_parse() {
-        Ok(args) => args,
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    let root = match RootCommand::try_parse_from(&raw) {
+        Ok(root) => root,
         Err(error)
             if matches!(
                 error.kind(),
@@ -113,6 +102,82 @@ fn main() -> ExitCode {
             return ExitCode::from(ExitClass::Usage.code());
         }
     };
+    let Some(command) = root.command else {
+        return run_generation(root.generation);
+    };
+    ExitCode::from(match command {
+        Command::Compare(_) => {
+            pyo3_bindgen_cli::run_compare(forwarded("pyo3_bindgen compare", &raw))
+        }
+        Command::Capture(_) => {
+            pyo3_bindgen_cli::run_capture(forwarded("pyo3_bindgen capture", &raw)).code()
+        }
+        Command::Doctor(_) => {
+            pyo3_bindgen_cli::run_doctor(forwarded("pyo3_bindgen doctor", &raw)).code()
+        }
+        #[cfg(feature = "stubs")]
+        Command::Stub(_) => pyo3_bindgen_cli::run_stub(forwarded("pyo3_bindgen stub", &raw)).code(),
+        #[cfg(not(feature = "stubs"))]
+        Command::Stub(_) => {
+            eprintln!(
+                "ERROR[{}]: the stub command is unavailable because this pyo3_bindgen was built \
+                 without the `stubs` feature; reinstall with `--features stubs`",
+                OperationCode::InvalidArguments.as_str()
+            );
+            ExitClass::Usage.code()
+        }
+        Command::NamePlan(_) => run_name_plan(&raw[2..]),
+    })
+}
+
+/// Runs `name-plan`, which accepts only a sole help flag on its command line.
+fn run_name_plan(args: &[OsString]) -> u8 {
+    if args.len() == 1
+        && (args[0].as_os_str() == std::ffi::OsStr::new("--help")
+            || args[0].as_os_str() == std::ffi::OsStr::new("-h"))
+    {
+        use std::io::Write;
+
+        let mut stdout = std::io::stdout().lock();
+        return match stdout
+            .write_all(NAME_PLAN_HELP.as_bytes())
+            .and_then(|()| stdout.flush())
+        {
+            Ok(()) => ExitClass::Success.code(),
+            Err(error) => {
+                eprintln!(
+                    "ERROR[{}]: failed to deliver name-plan help: {}",
+                    OperationCode::OutputPublicationUncertain.as_str(),
+                    pyo3_bindgen_cli::escape_diagnostic(&error.to_string())
+                );
+                ExitClass::PartialPublication.code()
+            }
+        };
+    }
+    if !args.is_empty() {
+        eprintln!("ERROR[invalid_arguments]: name-plan accepts no command-line arguments");
+        return ExitClass::Usage.code();
+    }
+    match pyo3_bindgen_cli::run_name_plan_detailed() {
+        Ok(()) => ExitClass::Success.code(),
+        Err(error) => {
+            eprintln!(
+                "ERROR[{}]: {}",
+                error.code.as_str(),
+                pyo3_bindgen_cli::escape_diagnostic(&error.message)
+            );
+            let class = match error.code {
+                OperationCode::InvalidArguments => ExitClass::Usage,
+                OperationCode::OutputPublicationUncertain => ExitClass::PartialPublication,
+                _ => ExitClass::Failure,
+            };
+            class.code()
+        }
+    }
+}
+
+/// Runs the root generation command and reports its failures.
+fn run_generation(args: CliArgs) -> ExitCode {
     let outcome = pyo3_bindgen_cli::run_cli_outcome(args);
     if let Some(failure) = outcome.failure() {
         eprintln!(

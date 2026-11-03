@@ -309,6 +309,10 @@ delivery returns 3. Unsupported producer facts and replay warnings follow the
 [stub producer contract](PRODUCER_SUPPORT.md#static-stubs) and
 [IR metadata contract](EXTERNAL_IR_LOWERING_CONTRACT.md#stub-manifest).
 
+Root `--help` lists `stub` in every build. A build without the feature marks it
+as requiring `stubs` and rejects any `stub` command line, including `--help`, with
+exit 2 and one `ERROR[invalid_arguments]` line naming the missing feature.
+
 ## Optional type families
 
 Family options default off. Any enabled family changes operation identity and adds
