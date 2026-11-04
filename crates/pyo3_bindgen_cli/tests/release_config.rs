@@ -1998,6 +1998,49 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     );
 }
 
+/// The local doc checks deny rustdoc warnings exactly as CI's `cargo doc` steps do.
+#[test]
+fn local_doc_checks_deny_rustdoc_warnings_like_ci() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let command =
+        "cargo doc --workspace --all-features --locked --no-deps --document-private-items";
+
+    let config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
+        .expect("pre-commit configuration should exist");
+    let config = parse_yaml("pre-commit configuration", &config);
+    let hooks = config["repos"]
+        .as_vec()
+        .expect("pre-commit configuration should list repositories")
+        .iter()
+        .filter_map(|repo| repo["hooks"].as_vec())
+        .flatten()
+        .filter(|hook| hook["id"].as_str() == Some("cargo-doc"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hooks.len(),
+        1,
+        "pre-commit should define one cargo-doc hook"
+    );
+    assert_eq!(
+        hooks[0]["entry"].as_str(),
+        Some("env RUSTDOCFLAGS='-D warnings' cargo doc"),
+        "the cargo-doc hook should deny rustdoc warnings"
+    );
+    let args = hooks[0]["args"]
+        .as_vec()
+        .expect("the cargo-doc hook should pass arguments")
+        .iter()
+        .map(|arg| arg.as_str().expect("hook arguments should be strings"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        format!("cargo doc {}", args.join(" ")),
+        command,
+        "the cargo-doc hook should run the CI doc command"
+    );
+}
+
 #[test]
 fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let Some(root) = workspace_root() else {

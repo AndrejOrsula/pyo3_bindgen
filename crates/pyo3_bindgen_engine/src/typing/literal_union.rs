@@ -110,6 +110,8 @@ pub(crate) struct Plan {
 pub(crate) struct HelperRegistry {
     names: Rc<RefCell<crate::syntax::naming::NameAllocator>>,
     helpers: RefCell<BTreeMap<String, (Ident, Plan)>>,
+    /// Helper identities handed out while a selected class is being prepared.
+    observed: RefCell<Option<Vec<Ident>>>,
 }
 
 impl HelperRegistry {
@@ -117,17 +119,36 @@ impl HelperRegistry {
         Self {
             names,
             helpers: RefCell::new(BTreeMap::new()),
+            observed: RefCell::new(None),
         }
     }
 
     pub(crate) fn ident_for(&self, plan: Plan) -> Ident {
-        if let Some((ident, _)) = self.helpers.borrow().get(plan.canonical_key()) {
-            return ident.clone();
+        let existing = self
+            .helpers
+            .borrow()
+            .get(plan.canonical_key())
+            .map(|(ident, _)| ident.clone());
+        let ident = existing.unwrap_or_else(|| {
+            let ident = self.names.borrow_mut().allocate("Pyo3BindgenLiteralUnion");
+            let key = plan.canonical_key().to_owned();
+            self.helpers.borrow_mut().insert(key, (ident.clone(), plan));
+            ident
+        });
+        if let Some(observed) = self.observed.borrow_mut().as_mut() {
+            observed.push(ident.clone());
         }
-        let ident = self.names.borrow_mut().allocate("Pyo3BindgenLiteralUnion");
-        let key = plan.canonical_key().to_owned();
-        self.helpers.borrow_mut().insert(key, (ident.clone(), plan));
         ident
+    }
+
+    /// Start recording every helper identity returned by [`Self::ident_for`].
+    pub(crate) fn observe(&self) {
+        *self.observed.borrow_mut() = Some(Vec::new());
+    }
+
+    /// Stop recording and return the identities in request order.
+    pub(crate) fn finish_observing(&self) -> Vec<Ident> {
+        self.observed.borrow_mut().take().unwrap_or_default()
     }
 
     #[must_use]

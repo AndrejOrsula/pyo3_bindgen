@@ -371,9 +371,15 @@ generation no longer builds a semantic manifest it does not return.
 
 ## Warning policy and known fallbacks
 
-Warnings are always present in `diagnostics` and do not fail generation by
-default. `--deny-warnings` fails when at least one warning exists and appends a
-`warning_policy` error. `--warning-budget N` fails only when the warning count is
+Warnings do not fail generation by default. Every warning appears in
+`diagnostics` except legacy external-IR unknown-field warnings, whose detail the
+CLI caps: it keeps the first 256 `ir_bare_unknown_field` paths in encounter
+order and, when more occur, adds one `ir_bare_unknown_field_summary` info
+diagnostic recording the exact total (`count=N;retained=256;truncated=true`).
+Both warning policies count that total. `--deny-warnings` fails when at least one
+warning exists and appends a `warning_policy` error; legacy external IR with an
+unknown field is rejected before generation, reporting the first path.
+`--warning-budget N` fails only when the warning count is
 greater than `N` and appends `warning_budget_exceeded`. When either policy fails,
 the report is still written when possible, generated code is not delivered, and
 `outputs` stays empty.

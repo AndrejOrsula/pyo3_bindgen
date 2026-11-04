@@ -160,3 +160,76 @@ impl Type {
         )
     }
 }
+
+#[cfg(test)]
+mod resource_shape_tests {
+    use super::Type;
+
+    fn boxed(ty: Type) -> Box<Type> {
+        Box::new(ty)
+    }
+
+    #[test]
+    fn resource_shape_counts_every_node_and_the_deepest_level() {
+        // A leaf is one node at depth one.
+        assert_eq!(Type::PyInt.resource_shape(), (1, 1));
+        // Each single-child wrapper adds a node and a level.
+        for wrapper in [
+            Type::Optional(boxed(Type::PyInt)),
+            Type::Collection(boxed(Type::PyInt)),
+            Type::PyFrozenSet(boxed(Type::PyInt)),
+            Type::PyList(boxed(Type::PyInt)),
+            Type::PySet(boxed(Type::PyInt)),
+        ] {
+            assert_eq!(wrapper.resource_shape(), (2, 2), "{wrapper:?}");
+        }
+        // Fixed-array dimensions count as nodes but not as levels.
+        assert_eq!(
+            Type::FixedArray(boxed(Type::PyFloat), vec![2, 3, 4]).resource_shape(),
+            (5, 2)
+        );
+        // Union and tuple members sit one level below; the deepest member decides depth.
+        for members in [Type::Union, Type::PyTuple] {
+            let ty = members(vec![
+                Type::PyInt,
+                Type::PyString,
+                Type::Optional(boxed(Type::PyBytes)),
+            ]);
+            assert_eq!(ty.resource_shape(), (5, 3), "{ty:?}");
+        }
+        // Dictionaries count both key and value subtrees.
+        assert_eq!(
+            Type::PyDict {
+                key_type: boxed(Type::PyString),
+                value_type: boxed(Type::PyList(boxed(Type::PyInt))),
+            }
+            .resource_shape(),
+            (4, 3)
+        );
+        assert_eq!(
+            Type::PyDict {
+                key_type: boxed(Type::Optional(boxed(Type::PyString))),
+                value_type: boxed(Type::PyInt),
+            }
+            .resource_shape(),
+            (4, 3)
+        );
+        // Callables count every parameter and the return annotation.
+        assert_eq!(
+            Type::PyFunction {
+                param_types: vec![Type::PyInt, Type::PyBool],
+                return_annotation: boxed(Type::Optional(boxed(Type::PyString))),
+            }
+            .resource_shape(),
+            (5, 3)
+        );
+        assert_eq!(
+            Type::PyFunction {
+                param_types: vec![Type::PyInt, Type::PyList(boxed(Type::PyBool))],
+                return_annotation: boxed(Type::PyString),
+            }
+            .resource_shape(),
+            (5, 3)
+        );
+    }
+}

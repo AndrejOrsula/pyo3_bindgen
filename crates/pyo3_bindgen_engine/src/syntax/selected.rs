@@ -97,6 +97,36 @@ pub(crate) struct SelectedMembers {
     functions: RefCell<HashMap<CacheKey, CachedFunction>>,
     properties: RefCell<HashMap<CacheKey, FunctionImplementation>>,
     accounting: Option<Rc<SelectionAccounting>>,
+    /// Ordered retention answers observed while one class is being prepared.
+    retention_log: RefCell<Option<Vec<(Path, bool)>>>,
+    /// The latest pure render of each retained class, keyed by its complete inputs.
+    class_renders: RefCell<HashMap<Path, (ClassRenderInputs, proc_macro2::TokenStream)>>,
+}
+
+/// Every input of a prepared class render that can differ between fixpoint rounds of one
+/// selected emission. Everything else a class render reads (configuration, the normalized
+/// plan, the completed module namespace, and builder entry names) is fixed for the whole
+/// emission. Retained member surfaces reach a render only through answered retention
+/// queries, and the member caches return one immutable value per key, so equal inputs
+/// prove an equal render description.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClassRenderInputs {
+    pub(crate) namespace: (Option<Path>, Option<Path>, Option<Path>),
+    pub(crate) annotation_scope: Option<Path>,
+    pub(crate) deduplicated: bool,
+    /// Ordered retention queries and answers, covering own and ancestor members,
+    /// forwarder winners, overload groups, and the class itself.
+    pub(crate) retention: Vec<(Path, bool)>,
+    /// Literal-union helper identities returned by the module registry.
+    pub(crate) helpers: Vec<syn::Ident>,
+    /// Call-builder helper type identities reserved from the module allocator.
+    pub(crate) builders: Vec<syn::Ident>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch that renders every prepared class, as before memoization.
+    pub(crate) static CLASS_RENDER_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +164,8 @@ impl SelectedMembers {
             functions: RefCell::new(HashMap::new()),
             properties: RefCell::new(HashMap::new()),
             accounting: None,
+            retention_log: RefCell::new(None),
+            class_renders: RefCell::new(HashMap::new()),
         }
     }
 
@@ -160,7 +192,50 @@ impl SelectedMembers {
     }
 
     pub(crate) fn retains(&self, path: &Path) -> bool {
-        self.retained.borrow().contains(path)
+        let retained = self.retained.borrow().contains(path);
+        if let Some(log) = self.retention_log.borrow_mut().as_mut() {
+            log.push((path.clone(), retained));
+        }
+        retained
+    }
+
+    /// Start recording retention queries for one class preparation.
+    pub(crate) fn record_retention(&self) {
+        let previous = self.retention_log.borrow_mut().replace(Vec::new());
+        debug_assert!(previous.is_none(), "class preparations do not nest");
+    }
+
+    /// Stop recording and return the ordered queries with their answers.
+    pub(crate) fn finish_retention(&self) -> Vec<(Path, bool)> {
+        self.retention_log.borrow_mut().take().unwrap_or_default()
+    }
+
+    /// Reuse this class's previous render when its complete inputs are unchanged.
+    ///
+    /// Only the pure token assembly is skipped: the caller has already run the class's
+    /// whole preparation, including every validation, diagnostic, name reservation,
+    /// cache decision, and charge. At most one entry is kept per class, holding the same
+    /// shared tokens that the emission output carries.
+    pub(crate) fn render_class(
+        &self,
+        class: &Path,
+        inputs: ClassRenderInputs,
+        render: impl FnOnce() -> proc_macro2::TokenStream,
+    ) -> proc_macro2::TokenStream {
+        #[cfg(test)]
+        if !CLASS_RENDER_MEMO.with(std::cell::Cell::get) {
+            return render();
+        }
+        if let Some((previous, tokens)) = self.class_renders.borrow().get(class) {
+            if previous == &inputs {
+                return tokens.clone();
+            }
+        }
+        let tokens = render();
+        self.class_renders
+            .borrow_mut()
+            .insert(class.clone(), (inputs, tokens.clone()));
+        tokens
     }
 
     fn replay_function_names(

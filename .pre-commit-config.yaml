@@ -63,5 +63,6 @@ repos:
       - id: cargo-test-doc
         args: ["--workspace", "--all-features", "--locked"]
       - id: cargo-doc
+        entry: env RUSTDOCFLAGS='-D warnings' cargo doc
         args: ["--workspace", "--all-features", "--locked", "--no-deps", "--document-private-items"]
       - id: cargo-deny-check

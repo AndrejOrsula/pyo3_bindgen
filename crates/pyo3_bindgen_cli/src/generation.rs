@@ -67,6 +67,10 @@ pub(super) fn run_with_process_policy(
         check = args.check,
         output_requested = args.output.is_some() || args.output_dir.is_some(),
         report_requested = args.report.is_some(),
+        // The analysis path records these from its arguments; an ordinary run requests none.
+        analysis_requested = false,
+        semantic_requested = false,
+        precision_requested = false,
     );
     let _entered = span.enter();
     tracing::info!(operation_id = "unavailable", "CLI run started");

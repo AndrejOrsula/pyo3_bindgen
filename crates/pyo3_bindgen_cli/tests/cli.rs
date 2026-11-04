@@ -421,6 +421,10 @@ def ready():
         for required in [
             "pyo3_bindgen.cli.run",
             "source=\"external_ir\"",
+            // An ordinary run carries the same request flags as an analysis run.
+            "analysis_requested=false",
+            "semantic_requested=false",
+            "precision_requested=false",
             "operation_id=\"op:fnv1a64:",
             "pyo3_bindgen.source.acquire",
             "generation completed",

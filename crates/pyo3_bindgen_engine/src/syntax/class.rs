@@ -178,6 +178,8 @@ struct ValidatedAncestorForwarders {
 #[cfg(test)]
 thread_local! {
     static MEMBER_GENERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Retained class token renders on this thread.
+    pub(crate) static CLASS_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct LiveClassAnnotation {

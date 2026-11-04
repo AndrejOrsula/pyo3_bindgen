@@ -2049,3 +2049,83 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "facade must not widen the hidden surface beyond the engine: {facade_only:?}"
     );
 }
+
+/// Returns the version quoted after `prefix` on the first line of `text` that contains it.
+fn pinned_literal<'a>(text: &'a str, prefix: &str, context: &str) -> &'a str {
+    let line = text
+        .lines()
+        .find(|line| line.contains(prefix))
+        .unwrap_or_else(|| panic!("{context}: missing pin `{prefix}`"));
+    let rest = &line[line.find(prefix).expect("line contains prefix") + prefix.len()..];
+    let end = rest
+        .find(['"', '\''])
+        .unwrap_or_else(|| panic!("{context}: unterminated pin `{line}`"));
+    &rest[..end]
+}
+
+fn locked_package_version(lockfile: &str, package: &str, context: &str) -> String {
+    let marker = format!("name = \"{package}\"\nversion = \"");
+    let start = lockfile
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{context}: {package} is not locked"))
+        + marker.len();
+    lockfile[start..]
+        .split('"')
+        .next()
+        .expect("lockfile version is quoted")
+        .to_owned()
+}
+
+#[test]
+fn pinned_literal_reads_only_the_named_pin() {
+    let text = "a = \"=0.1.0\"\npyo3_version: '9.9.9',\n";
+    assert_eq!(pinned_literal(text, "pyo3_version: '", "sample"), "9.9.9");
+    assert_eq!(pinned_literal(text, "a = \"=", "sample"), "0.1.0");
+    let lock = "[[package]]\nname = \"pyo3\"\nversion = \"0.2.0\"\n";
+    assert_eq!(locked_package_version(lock, "pyo3", "sample"), "0.2.0");
+}
+
+#[test]
+fn pyo3_version_literals_match_the_workspace_lockfile() {
+    // These literals duplicate the locked PyO3 version, so a PyO3 bump that misses
+    // one of them must fail here rather than in a playground build or a curated page.
+    let root = workspace_root();
+    let read = |relative: &str| {
+        fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+    };
+    let locked = locked_package_version(&read("Cargo.lock"), "pyo3", "Cargo.lock");
+    let playground_locked = locked_package_version(
+        &read("examples/playground/Cargo.lock"),
+        "pyo3",
+        "examples/playground/Cargo.lock",
+    );
+    assert_eq!(playground_locked, locked, "examples/playground/Cargo.lock");
+
+    let pins = [
+        ("Cargo.toml", "pyo3 = { version = \"="),
+        ("Cargo.toml", "pyo3-build-config = { version = \"="),
+        ("examples/playground/Cargo.toml", "pyo3 = { version = \"="),
+        (
+            "examples/playground/site/compiler-worker.js",
+            "pyo3_version: '",
+        ),
+        (
+            "examples/playground/build-compiler.py",
+            "\"pyo3_version\": \"",
+        ),
+        ("examples/playground/build-curated.py", "PYO3_VERSION = \""),
+        (
+            "examples/playground/site/playground.py",
+            "get(\"pyo3_version\") or \"",
+        ),
+    ];
+    for (relative, prefix) in pins {
+        let text = read(relative);
+        assert_eq!(
+            pinned_literal(&text, prefix, relative),
+            locked,
+            "{relative}: `{prefix}` must equal the locked PyO3 version"
+        );
+    }
+}

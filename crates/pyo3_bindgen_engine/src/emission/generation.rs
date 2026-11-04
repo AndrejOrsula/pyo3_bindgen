@@ -8,6 +8,12 @@ use crate::planning::ImportPrefixes;
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
 use crate::syntax::{GenerationState, GenerationStats};
 
+#[cfg(test)]
+thread_local! {
+    /// Selected fixpoint emission rounds on this thread.
+    pub(crate) static SELECTED_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Plan and emit the single immutable normalized graph.
 pub(crate) fn emit(
     normalized: &Normalized,
@@ -86,6 +92,8 @@ pub(crate) fn emit_selected_plan(
     policy: &EmissionPolicy,
     selected: &super::selected::SelectedEmission,
 ) -> Result<PlanEmission> {
+    #[cfg(test)]
+    SELECTED_ROUNDS.with(|rounds| rounds.set(rounds.get() + 1));
     emit_plan_with_selection(plan, policy, Some(selected))
 }
 

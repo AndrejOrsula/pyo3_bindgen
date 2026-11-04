@@ -7,6 +7,73 @@
 use std::fmt;
 use std::time::Duration;
 
+/// Test-only ordered record of every budget interaction on this thread.
+///
+/// It observes calls only; it never changes a limit, an observed value, or an outcome.
+#[cfg(test)]
+pub(crate) mod meter_trace {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static WALL_FAILURE: Cell<Option<usize>> = const { Cell::new(None) };
+        static RSS_UNAVAILABLE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Fail the `ordinal`-th following wall checkpoint (1-based) as an exceeded limit.
+    pub(crate) fn inject_wall_failure(ordinal: Option<usize>) {
+        WALL_FAILURE.with(|slot| slot.set(ordinal));
+    }
+
+    /// Report the `ordinal`-th following bounded peak-RSS checkpoint as unmeasurable.
+    pub(crate) fn inject_rss_unavailable(ordinal: Option<usize>) {
+        RSS_UNAVAILABLE.with(|slot| slot.set(ordinal));
+    }
+
+    fn countdown(slot: &'static std::thread::LocalKey<Cell<Option<usize>>>) -> bool {
+        slot.with(|slot| match slot.get() {
+            Some(1) => {
+                slot.set(Some(0));
+                true
+            }
+            Some(0) | None => false,
+            Some(remaining) => {
+                slot.set(Some(remaining - 1));
+                false
+            }
+        })
+    }
+
+    pub(super) fn wall_fails() -> bool {
+        countdown(&WALL_FAILURE)
+    }
+
+    pub(super) fn rss_unavailable() -> bool {
+        countdown(&RSS_UNAVAILABLE)
+    }
+
+    pub(crate) fn record(event: impl FnOnce() -> String) {
+        EVENTS.with(|events| {
+            if let Some(events) = events.borrow_mut().as_mut() {
+                events.push(event());
+            }
+        });
+    }
+
+    /// Run `operation` while recording, returning its result and the ordered events.
+    pub(crate) fn capture<T>(operation: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let previous = EVENTS.with(|events| events.borrow_mut().replace(Vec::new()));
+        let result = operation();
+        let recorded = EVENTS.with(|events| {
+            let mut events = events.borrow_mut();
+            let recorded = events.take().unwrap_or_default();
+            *events = previous;
+            recorded
+        });
+        (result, recorded)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[must_use]
 pub(crate) struct StructuralResources {
@@ -213,6 +280,8 @@ impl BudgetTracker {
         phase: ResourcePhase,
         observed: u128,
     ) -> crate::PyBindgenResult<()> {
+        #[cfg(test)]
+        meter_trace::record(|| format!("budget.check {kind:?} {phase:?} {observed}"));
         let Some(limit) = self.limit_for(kind) else {
             return Ok(());
         };
@@ -243,6 +312,17 @@ impl BudgetTracker {
 
     /// Check elapsed wall time at a cooperative phase seam.
     pub(crate) fn checkpoint_wall(&self, phase: ResourcePhase) -> crate::PyBindgenResult<()> {
+        #[cfg(test)]
+        meter_trace::record(|| format!("budget.wall {phase:?}"));
+        #[cfg(test)]
+        if meter_trace::wall_fails() {
+            return Self::check_value(
+                ResourceKind::WallTime,
+                phase,
+                u128::MAX,
+                self.budget.max_wall_time.as_nanos(),
+            );
+        }
         self.checkpoint_wall_elapsed(phase, self.started_at.elapsed())
     }
 
@@ -251,9 +331,20 @@ impl BudgetTracker {
         &self,
         phase: ResourcePhase,
     ) -> crate::PyBindgenResult<()> {
+        #[cfg(test)]
+        meter_trace::record(|| format!("budget.rss {phase:?}"));
         let Some(limit) = self.budget.max_peak_rss_delta_bytes else {
             return Ok(());
         };
+        #[cfg(test)]
+        if meter_trace::rss_unavailable() {
+            return Err(ResourceMeasurementUnavailable {
+                kind: ResourceKind::PeakRssDeltaBytes,
+                phase,
+                limit: u128::from(limit),
+            }
+            .into());
+        }
         let baseline = match self.peak_rss_baseline {
             PeakRssBaseline::Disabled => return Ok(()),
             PeakRssBaseline::Measured(baseline) => baseline,

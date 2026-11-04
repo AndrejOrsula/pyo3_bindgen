@@ -1,0 +1,11 @@
+{
+  "modules": [{
+    "name": "chain", "is_package": false,
+    "classes": [
+      {"name": "chain.Base", "methods": [{"name": "chain.Base.foo", "kind": {"Method": {"method_type": "Instance"}}, "params": [{"name": "self", "kind": "PositionalOrKeyword", "annotation": ""}], "return_type": "chain.C1"}]},
+      {"name": "chain.C1", "base_classes": ["chain.Base"], "methods": [{"name": "chain.C1.foo", "kind": {"Method": {"method_type": "Instance"}}, "params": [{"name": "self", "kind": "PositionalOrKeyword", "annotation": ""}], "return_type": "chain.C2"}]},
+      {"name": "chain.C2", "base_classes": ["chain.Base"], "methods": [{"name": "chain.C2.foo", "kind": {"Method": {"method_type": "Instance"}}, "params": [{"name": "self", "kind": "PositionalOrKeyword", "annotation": ""}], "return_type": "chain.C3"}]},
+      {"name": "chain.C3", "base_classes": ["chain.Base"], "methods": [{"name": "chain.C3.foo", "kind": {"Method": {"method_type": "Instance"}}, "params": [{"name": "self", "kind": "PositionalOrKeyword", "annotation": ""}], "return_type": "int"}]}
+    ]
+  }]
+}

@@ -78,6 +78,53 @@ fn facade_proc_macro_rejects_invalid_input_deterministically() {
 }
 
 #[test]
+fn facade_proc_macro_maps_missing_module_failure_to_the_literal() {
+    // A module that cannot be imported fails during expansion, and the diagnostic
+    // must name the module and point at the string literal in the caller's source.
+    let Some(root) = bounded_consumer::workspace_root(
+        "facade_proc_macro_maps_missing_module_failure_to_the_literal",
+    ) else {
+        return;
+    };
+    let mut consumer = bounded_consumer::ConsumerWorkspace::new("macro_missing_module");
+    write_consumer_manifest(
+        consumer.path(),
+        &root,
+        "macro_missing_module_consumer",
+        "2024",
+    );
+    std::fs::write(
+        consumer.path().join("src/lib.rs"),
+        "use pyo3_bindgen::import_python;\n\n    import_python!(\"pyo3_bindgen_absent_test_module\");\n",
+    )
+    .expect("consumer source writable");
+
+    let output = bounded_consumer::cargo_check(&mut consumer).unwrap_or_else(|error| {
+        panic!(
+            "macro missing-module consumer cargo check did not finish cleanly: {error}\nstdout:\n{}\nstderr:\n{}",
+            error.stdout(),
+            error.stderr()
+        )
+    });
+    assert!(
+        !output.status.success(),
+        "a missing Python module should fail to compile\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr,
+    );
+    let diagnostics = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(
+        diagnostics.contains("'pyo3_bindgen_absent_test_module' Python module"),
+        "the diagnostic should name the missing module:\n{diagnostics}"
+    );
+    // Line 3, column 20: the opening quote of the literal after four spaces of indentation.
+    assert!(
+        diagnostics.contains("src/lib.rs:3:20"),
+        "the diagnostic should point at the module literal:\n{diagnostics}"
+    );
+}
+
+#[test]
 fn facade_proc_macro_tracks_imported_python_source_changes() {
     let Some(root) =
         bounded_consumer::workspace_root("facade_proc_macro_tracks_imported_python_source_changes")

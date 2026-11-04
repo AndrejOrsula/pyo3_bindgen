@@ -407,26 +407,35 @@ fn find_module(
     let relative = module.replace('.', "/");
     let mut matches = Vec::new();
     for (index, root) in roots.iter().enumerate() {
-        let module_file = format!("{relative}.pyi");
-        let package_file = format!("{relative}/__init__.pyi");
-        let module_exists = checked_regular_file_at(&root.directory, Path::new(&module_file))?;
-        let package_exists = checked_regular_file_at(&root.directory, Path::new(&package_file))?;
-        if module_exists && package_exists {
-            return Err(StubFailure::DuplicateModule(format!(
-                "{module} has both module and package stubs"
-            )));
-        }
-        if module_exists {
-            matches.push((index, module_file, false));
-        }
-        if package_exists {
-            matches.push((index, package_file, true));
+        if let Some((path, package)) = root_stub_match(root, module, &relative)? {
+            matches.push((index, path, package));
         }
     }
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.pop()),
         _ => Err(StubFailure::DuplicateModule(module.to_owned())),
+    }
+}
+
+/// Returns the stub file for `module` in one root and whether it is a package, rejecting a
+/// root that holds both `module.pyi` and `module/__init__.pyi`.
+fn root_stub_match(
+    root: &StubRoot,
+    module: &str,
+    relative: &str,
+) -> Result<Option<(String, bool)>, StubFailure> {
+    let module_file = format!("{relative}.pyi");
+    let package_file = format!("{relative}/__init__.pyi");
+    let module_exists = checked_regular_file_at(&root.directory, Path::new(&module_file))?;
+    let package_exists = checked_regular_file_at(&root.directory, Path::new(&package_file))?;
+    match (module_exists, package_exists) {
+        (true, true) => Err(StubFailure::DuplicateModule(format!(
+            "{module} has both module and package stubs"
+        ))),
+        (true, false) => Ok(Some((module_file, false))),
+        (false, true) => Ok(Some((package_file, true))),
+        (false, false) => Ok(None),
     }
 }
 
@@ -446,6 +455,8 @@ fn checked_regular_file_at(directory: &File, relative: &Path) -> Result<bool, St
     }
 }
 
+/// Returns the local modules a stub imports at module scope, including those in the
+/// guard branch selected for `profile`; class and function bodies are skipped.
 fn local_imports(
     root: Node<'_>,
     source: &str,
@@ -457,128 +468,143 @@ fn local_imports(
     let mut imports = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if matches!(node.kind(), "class_definition" | "function_definition") {
-            continue;
-        }
-        if node.kind() == "if_statement" {
-            if let Some(body) = lower::selected_branch(node, source, profile) {
-                pending.push(body);
+        match node.kind() {
+            "class_definition" | "function_definition" => continue,
+            "if_statement" => {
+                pending.extend(lower::selected_branch(node, source, profile));
+                continue;
             }
-            continue;
-        }
-        if node.kind() == "import_from_statement" {
-            let module_node = node.child_by_field_name("module_name");
-            if let Some(module_node) = module_node {
-                let from = source.get(module_node.byte_range()).unwrap_or("").trim();
-                if !from.starts_with('.') {
-                    if !is_external_stdlib(from) {
-                        let from_exists = find_module(roots, from)?.is_some();
-                        let mut has_named_imports = false;
-                        let mut candidate_modules = Vec::new();
-                        for index in 0..node.child_count() {
-                            let Ok(child_index) = u32::try_from(index) else {
-                                continue;
-                            };
-                            let Some(imported) = node.child(child_index) else {
-                                continue;
-                            };
-                            if node.field_name_for_child(child_index) != Some("name") {
-                                continue;
-                            }
-                            let name = if imported.kind() == "aliased_import" {
-                                imported
-                                    .child_by_field_name("name")
-                                    .and_then(|child| source.get(child.byte_range()))
-                                    .unwrap_or("")
-                            } else {
-                                source.get(imported.byte_range()).unwrap_or("")
-                            };
-                            if !name.is_empty() && name != "*" {
-                                has_named_imports = true;
-                                let candidate = format!("{from}.{name}");
-                                if find_module(roots, &candidate)?.is_some() || !from_exists {
-                                    candidate_modules.push(candidate);
-                                }
-                            }
-                        }
-                        if from_exists || !has_named_imports {
-                            insert_dotted_import(&mut imports, from, roots)?;
-                        }
-                        for candidate in candidate_modules {
-                            insert_dotted_import(&mut imports, &candidate, roots)?;
-                        }
-                    }
-                } else if let Some(base) = resolve_relative_import(module, package, from) {
-                    let base_exists = find_module(roots, &base)?.is_some();
-                    let mut has_named_imports = false;
-                    let mut candidate_modules = Vec::new();
-                    for index in 0..node.child_count() {
-                        let Ok(child_index) = u32::try_from(index) else {
-                            continue;
-                        };
-                        let Some(imported) = node.child(child_index) else {
-                            continue;
-                        };
-                        if node.field_name_for_child(child_index) != Some("name") {
-                            continue;
-                        }
-                        let name = if imported.kind() == "aliased_import" {
-                            imported
-                                .child_by_field_name("name")
-                                .and_then(|child| source.get(child.byte_range()))
-                                .unwrap_or("")
-                        } else {
-                            source.get(imported.byte_range()).unwrap_or("")
-                        };
-                        if !name.is_empty() && name != "*" {
-                            has_named_imports = true;
-                            let candidate = format!("{base}.{name}");
-                            if find_module(roots, &candidate)?.is_some() || !base_exists {
-                                candidate_modules.push(candidate);
-                            }
-                        }
-                    }
-                    if base_exists || !has_named_imports {
-                        insert_dotted_import(&mut imports, &base, roots)?;
-                    }
-                    for candidate in candidate_modules {
-                        insert_dotted_import(&mut imports, &candidate, roots)?;
-                    }
-                }
+            "import_from_statement" => {
+                insert_from_statement(&mut imports, node, source, module, package, roots)?;
             }
-        } else if node.kind() == "import_statement" {
-            let import_children = (0..node.child_count()).filter_map(|index| {
-                u32::try_from(index)
-                    .ok()
-                    .and_then(|index| node.child(index))
-            });
-            for child in import_children {
-                if matches!(child.kind(), "dotted_name" | "aliased_import") {
-                    let name = if child.kind() == "aliased_import" {
-                        child
-                            .child_by_field_name("name")
-                            .and_then(|child| source.get(child.byte_range()))
-                            .unwrap_or("")
-                    } else {
-                        source.get(child.byte_range()).unwrap_or("")
-                    };
-                    if !name.is_empty() && !is_external_stdlib(name) {
-                        insert_dotted_import(&mut imports, name, roots)?;
-                    }
-                }
-            }
+            "import_statement" => insert_plain_imports(&mut imports, node, source, roots)?,
+            _ => {}
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = u32::try_from(index)
-                .ok()
-                .and_then(|index| node.named_child(index))
-            {
-                pending.push(child);
-            }
-        }
+        push_named_children(&mut pending, node);
     }
     // Names outside `valid_module_name` are returned too, so the caller diagnoses them.
     Ok(imports.into_iter().filter(|name| name != module).collect())
+}
+
+/// Inserts the modules one from-import names when its base resolves outside the stdlib.
+fn insert_from_statement(
+    imports: &mut BTreeSet<String>,
+    node: Node<'_>,
+    source: &str,
+    module: &str,
+    package: bool,
+    roots: &[StubRoot],
+) -> Result<(), StubFailure> {
+    match from_import_base(node, source, module, package) {
+        Some(base) => insert_from_import(imports, node, source, &base, roots),
+        None => Ok(()),
+    }
+}
+
+/// Pushes `node`'s named children in reverse, so they pop in source order.
+fn push_named_children<'tree>(pending: &mut Vec<Node<'tree>>, node: Node<'tree>) {
+    for index in (0..node.named_child_count()).rev() {
+        if let Some(child) = u32::try_from(index)
+            .ok()
+            .and_then(|index| node.named_child(index))
+        {
+            pending.push(child);
+        }
+    }
+}
+
+/// The module a from-import names: an absolute non-stdlib name as written, or a relative
+/// name resolved against the importer; `None` for stdlib or unresolvable imports.
+fn from_import_base(node: Node<'_>, source: &str, module: &str, package: bool) -> Option<String> {
+    let module_node = node.child_by_field_name("module_name")?;
+    let from = source.get(module_node.byte_range()).unwrap_or("").trim();
+    if from.starts_with('.') {
+        resolve_relative_import(module, package, from)
+    } else if is_external_stdlib(from) {
+        None
+    } else {
+        Some(from.to_owned())
+    }
+}
+
+/// Inserts a from-import's `base` when it exists or the import names nothing, then each
+/// named submodule that exists, or every named candidate when `base` is missing.
+fn insert_from_import(
+    imports: &mut BTreeSet<String>,
+    node: Node<'_>,
+    source: &str,
+    base: &str,
+    roots: &[StubRoot],
+) -> Result<(), StubFailure> {
+    let base_exists = find_module(roots, base)?.is_some();
+    let names = from_import_names(node, source);
+    let candidate_modules = candidate_modules(base, base_exists, &names, roots)?;
+    if base_exists || names.is_empty() {
+        insert_dotted_import(imports, base, roots)?;
+    }
+    for candidate in candidate_modules {
+        insert_dotted_import(imports, &candidate, roots)?;
+    }
+    Ok(())
+}
+
+/// The `base.name` candidates to import: those that exist, or all when `base` is missing.
+fn candidate_modules(
+    base: &str,
+    base_exists: bool,
+    names: &[&str],
+    roots: &[StubRoot],
+) -> Result<Vec<String>, StubFailure> {
+    let mut candidate_modules = Vec::new();
+    for name in names {
+        let candidate = format!("{base}.{name}");
+        if find_module(roots, &candidate)?.is_some() || !base_exists {
+            candidate_modules.push(candidate);
+        }
+    }
+    Ok(candidate_modules)
+}
+
+/// The names a from-import binds, before aliasing; empty names and `*` are omitted.
+fn from_import_names<'source>(node: Node<'_>, source: &'source str) -> Vec<&'source str> {
+    (0..node.child_count())
+        .filter_map(|index| u32::try_from(index).ok())
+        .filter(|index| node.field_name_for_child(*index) == Some("name"))
+        .filter_map(|index| node.child(index))
+        .map(|imported| imported_name(imported, source))
+        .filter(|name| !name.is_empty() && *name != "*")
+        .collect()
+}
+
+/// Inserts each non-stdlib module that a plain `import` statement names.
+fn insert_plain_imports(
+    imports: &mut BTreeSet<String>,
+    node: Node<'_>,
+    source: &str,
+    roots: &[StubRoot],
+) -> Result<(), StubFailure> {
+    let names = (0..node.child_count())
+        .filter_map(|index| u32::try_from(index).ok())
+        .filter_map(|index| node.child(index))
+        .filter(|child| matches!(child.kind(), "dotted_name" | "aliased_import"))
+        .map(|child| imported_name(child, source))
+        .filter(|name| !name.is_empty() && !is_external_stdlib(name));
+    for name in names {
+        insert_dotted_import(imports, name, roots)?;
+    }
+    Ok(())
+}
+
+/// An imported dotted name, or the original name of an aliased import.
+fn imported_name<'source>(imported: Node<'_>, source: &'source str) -> &'source str {
+    if imported.kind() == "aliased_import" {
+        imported
+            .child_by_field_name("name")
+            .and_then(|child| source.get(child.byte_range()))
+            .unwrap_or("")
+    } else {
+        source.get(imported.byte_range()).unwrap_or("")
+    }
 }
 
 fn insert_dotted_import(
@@ -634,7 +660,9 @@ pub(in crate::stub) fn resolve_relative_import(
 #[cfg(target_os = "linux")]
 mod tests {
     use super::secure;
-    use super::{StubFailure, checked_roots, find_module, read_bounded};
+    use super::{StubFailure, StubRoot, checked_roots, find_module, local_imports, read_bounded};
+    use crate::stub::syntax::ParsedStub;
+    use crate::stub::{StubLimits, StubTargetProfile};
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::symlink;
@@ -667,6 +695,47 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).expect("remove test directory");
         }
+    }
+
+    #[test]
+    fn find_module_reports_root_relative_path_and_package_kind() {
+        let temp = OwnedTempDir::new();
+        let first = temp.0.join("first");
+        let second = temp.0.join("second");
+        fs::create_dir_all(first.join("pkg")).unwrap();
+        fs::create_dir_all(second.join("both")).unwrap();
+        fs::create_dir_all(second.join("pkg")).unwrap();
+        fs::write(first.join("pkg/__init__.pyi"), "").unwrap();
+        fs::write(second.join("only.pyi"), "").unwrap();
+        fs::write(second.join("pkg/leaf.pyi"), "").unwrap();
+        fs::write(second.join("both.pyi"), "").unwrap();
+        fs::write(second.join("both/__init__.pyi"), "").unwrap();
+        fs::write(first.join("twice.pyi"), "").unwrap();
+        fs::write(second.join("twice.pyi"), "").unwrap();
+        let roots = checked_roots(&[first, second], 2).unwrap();
+
+        assert_eq!(find_module(&roots, "absent").unwrap(), None);
+        assert_eq!(
+            find_module(&roots, "pkg").unwrap(),
+            Some((0, "pkg/__init__.pyi".to_owned(), true))
+        );
+        assert_eq!(
+            find_module(&roots, "only").unwrap(),
+            Some((1, "only.pyi".to_owned(), false))
+        );
+        assert_eq!(
+            find_module(&roots, "pkg.leaf").unwrap(),
+            Some((1, "pkg/leaf.pyi".to_owned(), false))
+        );
+        assert!(matches!(
+            find_module(&roots, "both"),
+            Err(StubFailure::DuplicateModule(message))
+                if message == "both has both module and package stubs"
+        ));
+        assert!(matches!(
+            find_module(&roots, "twice"),
+            Err(StubFailure::DuplicateModule(module)) if module == "twice"
+        ));
     }
 
     #[test]
@@ -709,6 +778,201 @@ mod tests {
             checked_roots(std::slice::from_ref(&root), 1),
             Err(StubFailure::Symlink(_))
         ));
+    }
+
+    /// Builds roots holding `local`, `pkg` (with `child` and the `sub` package and its
+    /// `leaf`), and `app` (with `mod`).
+    fn import_roots(temp: &OwnedTempDir) -> Vec<StubRoot> {
+        let root = temp.0.join("root");
+        for directory in ["pkg/sub", "app"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        for file in [
+            "local.pyi",
+            "pkg/__init__.pyi",
+            "pkg/child.pyi",
+            "pkg/sub/__init__.pyi",
+            "pkg/sub/leaf.pyi",
+            "app/__init__.pyi",
+            "app/mod.pyi",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        checked_roots(&[root], 1).unwrap()
+    }
+
+    fn imports_of(
+        roots: &[StubRoot],
+        module: &str,
+        package: bool,
+        source: &str,
+    ) -> Result<Vec<String>, StubFailure> {
+        let limits = StubLimits::default();
+        let parsed = ParsedStub::parse(
+            "test.pyi",
+            source.to_owned(),
+            limits.max_syntax_nodes,
+            limits.max_nesting,
+        )
+        .unwrap();
+        let profile = StubTargetProfile::new(3, 12, "linux").unwrap();
+        local_imports(
+            parsed.root(),
+            &parsed.source,
+            module,
+            package,
+            &profile,
+            roots,
+        )
+    }
+
+    #[test]
+    fn local_imports_cover_each_import_form_and_scope() {
+        let temp = OwnedTempDir::new();
+        let roots = import_roots(&temp);
+        let cases: &[(&str, bool, &str, &[&str])] = &[
+            // Plain imports: names, aliases, and package parents; stdlib and self are skipped.
+            (
+                "app.mod",
+                false,
+                "import local\nimport pkg.sub.leaf as leaf\nimport typing, os.path\nimport app.mod\n",
+                &["app", "local", "pkg", "pkg.sub", "pkg.sub.leaf"],
+            ),
+            ("app.mod", false, "import missing.deep\n", &["missing.deep"]),
+            // Absolute from-imports of an existing module keep only child modules.
+            (
+                "app.mod",
+                false,
+                "from pkg import child, Item as Alias\n",
+                &["pkg", "pkg.child"],
+            ),
+            (
+                "app.mod",
+                false,
+                "from pkg.sub import leaf as l, Other\n",
+                &["pkg", "pkg.sub", "pkg.sub.leaf"],
+            ),
+            ("app.mod", false, "from pkg import *\n", &["pkg"]),
+            // Absolute from-imports of a missing module keep every named candidate.
+            (
+                "app.mod",
+                false,
+                "from missing import a, b as c\n",
+                &["missing.a", "missing.b"],
+            ),
+            ("app.mod", false, "from missing import *\n", &["missing"]),
+            (
+                "app.mod",
+                false,
+                "from typing import Any\nfrom collections.abc import Sequence\n",
+                &[],
+            ),
+            // Relative from-imports resolve against the importer.
+            ("app.mod", false, "from . import mod, other\n", &["app"]),
+            ("app.mod", false, "from . import *\n", &["app"]),
+            ("app.mod", false, "from .. import x\n", &[]),
+            ("app.mod", false, "from ..up import x\n", &[]),
+            ("app", true, "from .missing import a\n", &["app.missing.a"]),
+            ("app", true, "from .mod import Item\n", &["app.mod"]),
+            (
+                "pkg.sub",
+                true,
+                "from .. import child, Thing\n",
+                &["pkg", "pkg.child"],
+            ),
+            ("pkg.sub.leaf", false, "from .. import *\n", &["pkg"]),
+            // Only the selected guard branch counts; unknown guards select nothing.
+            (
+                "app.mod",
+                false,
+                "import sys\nif sys.platform == 'win32':\n    import pkg\nelif sys.platform == 'linux':\n    import local\nelse:\n    import missing\n",
+                &["local"],
+            ),
+            (
+                "app.mod",
+                false,
+                "import sys\nif sys.platform == 'win32':\n    import pkg\nelse:\n    from pkg import child\n",
+                &["pkg", "pkg.child"],
+            ),
+            ("app.mod", false, "if FEATURE:\n    import pkg\n", &[]),
+            // Class and function bodies are not module imports.
+            (
+                "app.mod",
+                false,
+                "class C:\n    import pkg\ndef f() -> None:\n    import local\n",
+                &[],
+            ),
+            // Invalid module names are returned for the caller to diagnose.
+            (
+                "app.mod",
+                false,
+                "import \u{e9}t\u{e9}\n",
+                &["\u{e9}t\u{e9}"],
+            ),
+        ];
+        for (module, package, source, expected) in cases {
+            assert_eq!(
+                imports_of(&roots, module, *package, source).unwrap(),
+                *expected,
+                "{module} (package={package}): {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_imports_propagate_probe_errors_from_each_import_form() {
+        let temp = OwnedTempDir::new();
+        let roots = import_roots(&temp);
+        let root = temp.0.join("root");
+        fs::write(temp.0.join("outside.pyi"), "").unwrap();
+        symlink(temp.0.join("outside.pyi"), root.join("pkg/linked.pyi")).unwrap();
+        fs::create_dir(root.join("pkg/both")).unwrap();
+        fs::write(root.join("pkg/both/__init__.pyi"), "").unwrap();
+        fs::write(root.join("pkg/both.pyi"), "").unwrap();
+        for (module, package, source) in [
+            ("app.mod", false, "import pkg.linked.deeper\n"),
+            ("app.mod", false, "from pkg import linked\n"),
+            ("app.mod", false, "from pkg.linked import Item\n"),
+            ("pkg", true, "from . import linked\n"),
+            ("pkg", true, "from .linked import Item\n"),
+        ] {
+            assert!(
+                matches!(
+                    imports_of(&roots, module, package, source),
+                    Err(StubFailure::Symlink(path)) if path == "pkg/linked.pyi"
+                ),
+                "{source:?}"
+            );
+        }
+        for (module, package, source) in [
+            ("app.mod", false, "import pkg.both.deeper\n"),
+            ("app.mod", false, "from pkg import both\n"),
+            ("app.mod", false, "from pkg.both import Item\n"),
+            ("pkg", true, "from . import both\n"),
+            ("pkg.child", false, "from .both import *\n"),
+        ] {
+            assert!(
+                matches!(
+                    imports_of(&roots, module, package, source),
+                    Err(StubFailure::DuplicateModule(_))
+                ),
+                "{source:?}"
+            );
+        }
+        // External stdlib names are never probed.
+        fs::create_dir(root.join("typing")).unwrap();
+        fs::write(root.join("typing/__init__.pyi"), "").unwrap();
+        fs::write(root.join("typing.pyi"), "").unwrap();
+        assert_eq!(
+            imports_of(
+                &roots,
+                "app.mod",
+                false,
+                "import typing\nfrom typing import Any\n"
+            )
+            .unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

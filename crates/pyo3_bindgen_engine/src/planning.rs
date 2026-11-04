@@ -917,6 +917,13 @@ impl LocalTypes {
         })
     }
 
+    /// The module-scoped helper registry, shared by every clone of this namespace.
+    pub(crate) fn literal_union_registry(
+        &self,
+    ) -> Option<&Rc<crate::typing::literal_union::HelperRegistry>> {
+        self.literal_union_helpers.as_ref()
+    }
+
     pub(crate) fn literal_unions_enabled(&self) -> bool {
         self.literal_union_helpers.is_some()
     }

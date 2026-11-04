@@ -19,6 +19,8 @@ pub use output::{
 };
 pub(crate) mod precision;
 mod public;
+#[cfg(test)]
+mod render_tests;
 pub use public::{SelectedArtifact, SelectionOptions, SemanticManifest};
 #[cfg(test)]
 mod semantic_tests;

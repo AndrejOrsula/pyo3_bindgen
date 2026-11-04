@@ -49,6 +49,8 @@ pub(crate) struct SelectionAccounting {
 impl SelectionAccounting {
     pub(crate) fn charge(&self, amount: usize) -> crate::Result<()> {
         use crate::resource::{ResourceKind, ResourcePhase};
+        #[cfg(test)]
+        crate::resource::meter_trace::record(|| format!("accounting.charge {amount}"));
         let next = (self.nodes.get() as u128).saturating_add(amount as u128);
         self.budget.check_whole_resource(
             ResourceKind::ModelNodes,

@@ -296,7 +296,43 @@ fn deeply_nested_annotation_is_bounded_before_recursive_parsing() {
     };
     assert_eq!(error.kind, ResourceKind::RecursionDepth);
     assert_eq!(error.phase, ResourcePhase::Validation);
-    assert!(error.observed >= 1_000);
+    // The module root and the function level add two to the 1,000 nested `list[` levels.
+    assert_eq!(error.observed, 1_002);
+    assert_eq!(error.limit, 32);
+}
+
+fn nested_annotation_schema(levels: usize) -> SchemaIr {
+    let mut input = schema();
+    input.modules[0].functions.push(FunctionIr {
+        name: "budgeted.deep_type".to_owned(),
+        kind: FunctionKindIr::Function,
+        params: vec![],
+        return_type: format!("{}int{}", "list[".repeat(levels), "]".repeat(levels)),
+        docstring: None,
+    });
+    input
+}
+
+#[test]
+fn nested_annotation_depth_limit_is_inclusive() {
+    // 30 nested levels plus the module root and the function level observe exactly 32.
+    Codegen::default()
+        .modules_from_ir(nested_annotation_schema(30))
+        .expect("at-limit annotation fixture must register")
+        .generate()
+        .expect("an annotation exactly at the depth limit must generate");
+
+    let error = Codegen::default()
+        .modules_from_ir(nested_annotation_schema(31))
+        .expect("over-limit annotation fixture must register")
+        .generate()
+        .expect_err("one level over the depth limit must fail");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed depth evidence");
+    };
+    assert_eq!(error.kind, ResourceKind::RecursionDepth);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 33);
     assert_eq!(error.limit, 32);
 }
 
@@ -322,7 +358,46 @@ fn deeply_dotted_module_name_is_bounded_before_recursive_canonicalization() {
     };
     assert_eq!(error.kind, ResourceKind::RecursionDepth);
     assert_eq!(error.phase, ResourcePhase::Validation);
-    assert!(error.observed >= 64);
+    // Sixty-four dotted segments plus the member level beneath them.
+    assert_eq!(error.observed, 65);
+    assert_eq!(error.limit, 8);
+}
+
+fn dotted_module_schema(segments: usize) -> SchemaIr {
+    let mut input = schema();
+    input.modules[0].name = (0..segments)
+        .map(|index| format!("segment_{index}"))
+        .collect::<Vec<_>>()
+        .join(".");
+    input
+}
+
+#[test]
+fn dotted_module_depth_limit_is_inclusive() {
+    let budget = GenerationBudget {
+        max_recursion_depth: 8,
+        ..GenerationBudget::default()
+    };
+    // Seven segments plus the member level observe exactly the limit of 8.
+    Codegen::default()
+        .with_budget(budget)
+        .modules_from_ir(dotted_module_schema(7))
+        .expect("at-limit dotted fixture must register")
+        .generate()
+        .expect("a dotted module exactly at the depth limit must generate");
+
+    let error = Codegen::default()
+        .with_budget(budget)
+        .modules_from_ir(dotted_module_schema(8))
+        .expect("over-limit dotted fixture must register")
+        .generate()
+        .expect_err("one segment over the depth limit must fail");
+    let PyBindgenError::ResourceLimitExceeded(error) = error else {
+        panic!("expected typed depth evidence");
+    };
+    assert_eq!(error.kind, ResourceKind::RecursionDepth);
+    assert_eq!(error.phase, ResourcePhase::Validation);
+    assert_eq!(error.observed, 9);
     assert_eq!(error.limit, 8);
 }
 

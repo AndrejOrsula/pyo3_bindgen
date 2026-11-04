@@ -47,6 +47,8 @@ pub(crate) fn strip_safety_comment_markers(
 }
 
 mod generation;
+#[cfg(test)]
+pub(crate) use generation::SELECTED_ROUNDS;
 mod model;
 mod report;
 pub(crate) mod selected;

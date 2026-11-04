@@ -1874,6 +1874,70 @@ mod selection_tests {
     use crate::planning::Path;
     use crate::selection::acquisition::BlockedKind;
 
+    fn declared(form: AnnotationForm, spelling: Option<&str>) -> AnnotationObservation {
+        AnnotationObservation::Declared {
+            form,
+            spelling: spelling.map(str::to_owned),
+            typed_numpy_spelling: None,
+            literal_union_spelling: None,
+            literal_union_fallback: None,
+            outcome: AnnotationOutcome::Parsed,
+            parse_facts: ParseFacts::default(),
+        }
+    }
+
+    #[test]
+    fn overload_source_spelling_maps_each_observation_form() {
+        use crate::typing::Type;
+        let spell = AnnotationFacts::overload_source_spelling;
+        assert_eq!(
+            spell(&Type::PyInt, &AnnotationObservation::Absent),
+            Some(String::new())
+        );
+        assert_eq!(
+            spell(&Type::PyInt, &declared(AnnotationForm::NoneValue, None)),
+            Some("None".to_owned())
+        );
+        for (ty, expected) in [
+            (Type::PyBool, "builtins.bool"),
+            (Type::PyByteArray, "builtins.bytearray"),
+            (Type::PyBytes, "builtins.bytes"),
+            (Type::PyFloat, "builtins.float"),
+            (Type::PyInt, "builtins.int"),
+            (Type::PyString, "builtins.str"),
+        ] {
+            assert_eq!(
+                spell(&ty, &declared(AnnotationForm::RuntimeObject, None)),
+                Some(expected.to_owned()),
+                "{ty:?}"
+            );
+        }
+        assert_eq!(
+            spell(
+                &Type::PyList(Box::new(Type::PyInt)),
+                &declared(AnnotationForm::RuntimeObject, None)
+            ),
+            None
+        );
+        assert_eq!(
+            spell(
+                &Type::PyInt,
+                &declared(AnnotationForm::Text, Some("pkg.Alias"))
+            ),
+            Some("pkg.Alias".to_owned())
+        );
+        assert_eq!(
+            spell(&Type::PyInt, &declared(AnnotationForm::Text, None)),
+            None
+        );
+        for observation in [
+            AnnotationObservation::Inferred,
+            AnnotationObservation::Unreadable,
+        ] {
+            assert_eq!(spell(&Type::PyInt, &observation), None);
+        }
+    }
+
     #[test]
     fn overload_identity_distinguishes_class_and_static_binding() {
         let observations = CallableObservations {
