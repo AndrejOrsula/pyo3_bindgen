@@ -189,11 +189,7 @@ fn enum_entry_identity(entry: &crate::enum_metadata::EnumValueEntry) -> EnumEntr
 
 impl<'a> Seed<'a> {
     fn new(graph: &'a NormalizedGraph, config: &Config) -> Self {
-        let mut config = config.clone();
-        config.enum_raw_fallback_paths.sort();
-        config.enum_raw_fallback_paths.dedup();
-        config.blocklist_names.sort();
-        config.blocklist_names.dedup();
+        let config = config.canonicalized_identity();
         let source = graph.source();
         Self {
             algorithm: "pyo3_bindgen.operation",
@@ -652,6 +648,22 @@ mod tests {
         let value = format!("op:{}", crate::stable_hash(b"seed"));
         assert!(value.starts_with("op:fnv1a64:"));
         assert_eq!(value.len(), "op:fnv1a64:".len() + 16);
+    }
+
+    #[test]
+    fn operation_seed_sorts_and_deduplicates_identity_config_lists() {
+        let graph = historical_graph();
+        let config = Config {
+            blocklist_names: vec!["z".into(), "a".into(), "z".into()],
+            enum_raw_fallback_paths: vec!["pkg.Z".into(), "pkg.A".into(), "pkg.Z".into()],
+            ..Config::default()
+        };
+
+        let seed = Seed::new(&graph, &config);
+        assert_eq!(seed.config.blocklist_names, ["a", "z"]);
+        assert_eq!(seed.config.enum_raw_fallback_paths, ["pkg.A", "pkg.Z"]);
+        assert_eq!(config.blocklist_names, ["z", "a", "z"]);
+        assert_eq!(config.enum_raw_fallback_paths, ["pkg.Z", "pkg.A", "pkg.Z"]);
     }
 
     #[test]

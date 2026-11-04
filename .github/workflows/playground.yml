@@ -52,6 +52,10 @@ env:
 
 jobs:
   build:
+    # X64 is required by examples/playground/compiler/prepare-vm.py: it executes pinned
+    # amd64 host tools and builds i386 SeaBIOS/Linux with native GCC/binutils.
+    # build-compiler.py also hardcodes the x86_64 Rust 1.93.0 host toolchain.
+    # Port both recipes and qualify the full build on ARM64 before widening.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -223,6 +227,8 @@ jobs:
   deploy:
     needs: build
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
+    # Keep the build selector by contract; deployment itself has no X64 need.
+    # The public-main guard below rejects private runs before any action.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

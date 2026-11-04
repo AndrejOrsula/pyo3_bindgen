@@ -2,9 +2,9 @@
 //! allocation.
 
 use super::{Function, FunctionType, MethodType, Parameter, ParameterKind, param_binding_suffix};
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Ident, ImportModeView, Path};
+use crate::typing::Type;
 
 impl Function {
     /// Shared post-extraction parameter finalize/validate logic used by both

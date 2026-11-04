@@ -6,9 +6,9 @@ use super::{
     literal_spelling_has_local_shadow, param_binding_suffix,
 };
 use crate::annotation::{AnnotationFacts, CallableKind, CallableObservations};
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Forwarder, FunctionImplementation, Ident, ImportModeView, TraitMethod};
+use crate::typing::Type;
 use crate::{Config, Result};
 use proc_macro2::TokenStream;
 

@@ -43,7 +43,7 @@ pub(crate) struct AsyncTaskAnalysisDecision {
     pub(crate) bound_symbol: String,
     pub(crate) declaring_member: Option<String>,
     pub(crate) rust_module: String,
-    pub(crate) awaited_type: crate::planning::Type,
+    pub(crate) awaited_type: crate::typing::Type,
     pub(crate) annotation: crate::annotation::AnnotationObservation,
     /// Final result conversion selected by the ordinary per-position planner.
     pub(crate) lowered_type: crate::typing::into_rs::LoweredType,

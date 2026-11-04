@@ -665,6 +665,65 @@ fn module_overload_implementations_remain_valid_in_both_orders() {
 }
 
 #[test]
+fn registered_stub_overloads_emit_only_when_overloads_are_enabled() {
+    let module_name = "stub_overload_replay";
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_overload_replay").unwrap();
+    fs::write(
+        temp.path().join(format!("{module_name}.pyi")),
+        "from typing import overload\n@overload\ndef choose(value: int) -> int: ...\n@overload\ndef choose(value: str) -> str: ...\n",
+    )
+    .unwrap();
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name(module_name);
+    let generate = |overloads: bool| {
+        Codegen::default()
+            .with_generation_options(
+                pyo3_bindgen_engine::GenerationOptions::new().with_overloads(overloads),
+            )
+            .modules_from_stub(produce_stubs(options.clone()).unwrap())
+            .unwrap()
+            .generate_artifact_with_report()
+            .unwrap()
+    };
+    let unconsumed = |generated: &pyo3_bindgen_engine::GeneratedArtifact| {
+        generated
+            .report
+            .diagnostics
+            .iter()
+            .filter(|item| item.code == "overload_unconsumed")
+            .map(|item| item.message.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let enabled = generate(true);
+    assert!(
+        enabled.artifact.as_ref().contains("choose_overload_1")
+            && enabled.artifact.as_ref().contains("choose_overload_2"),
+        "{}",
+        enabled.artifact.as_ref()
+    );
+    assert!(
+        unconsumed(&enabled).is_empty(),
+        "{:?}",
+        unconsumed(&enabled)
+    );
+
+    let disabled = generate(false);
+    assert!(
+        !disabled.artifact.as_ref().contains("choose_overload_1"),
+        "{}",
+        disabled.artifact.as_ref()
+    );
+    assert_eq!(
+        unconsumed(&disabled),
+        [
+            "1 recognized static stub overload group(s) were not emitted because overload generation is disabled"
+        ]
+    );
+}
+
+#[test]
 fn standalone_module_and_class_properties_keep_owner_qualified_ir_paths() {
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_property_paths").unwrap();
     fs::write(

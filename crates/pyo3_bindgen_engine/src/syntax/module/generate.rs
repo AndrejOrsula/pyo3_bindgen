@@ -1067,7 +1067,7 @@ impl Module {
                     AnnotationFacts::is_none_value_declaration(&fact.observation);
                 let explicit_none = state.explicit_none
                     && (return_none_value
-                        || (matches!(fact.awaited_type, crate::planning::Type::PyNone)
+                        || (matches!(fact.awaited_type, crate::typing::Type::PyNone)
                             && AnnotationFacts::is_parsed_declaration(&fact.observation)));
                 let typed_numpy_spelling = AnnotationFacts::typed_numpy_spelling(&fact.observation);
                 let literal_union_spelling =
@@ -1075,15 +1075,13 @@ impl Module {
                 let literal_union_fallback =
                     AnnotationFacts::literal_union_fallback(&fact.observation);
                 let return_annotation = if return_none_value {
-                    crate::planning::Type::PyNone
+                    crate::typing::Type::PyNone
                 } else if helper_local_types.typed_numpy() {
                     typed_numpy_spelling.map_or_else(
                         || fact.awaited_type.clone(),
                         |spelling| {
-                            crate::planning::Type::from_typed_numpy_spelling(spelling)
-                                .unwrap_or_else(|| {
-                                    crate::planning::Type::Other(spelling.to_owned())
-                                })
+                            crate::typing::Type::from_typed_numpy_spelling(spelling)
+                                .unwrap_or_else(|| crate::typing::Type::Other(spelling.to_owned()))
                         },
                     )
                 } else {
@@ -1123,7 +1121,7 @@ impl Module {
                             if let Some(reason) = literal_union_fallback
                                 .or_else(|| literal_union_result.and_then(std::result::Result::err))
                             {
-                                crate::planning::Type::mark_literal_union_fallback(lowered, reason)
+                                crate::typing::Type::mark_literal_union_fallback(lowered, reason)
                             } else {
                                 lowered
                             }
@@ -1135,7 +1133,7 @@ impl Module {
                 let result_type = lowered.tokens.clone();
                 let result_conversion = if explicit_none
                     && (return_none_value
-                        || matches!(fact.awaited_type, crate::planning::Type::PyNone))
+                        || matches!(fact.awaited_type, crate::typing::Type::PyNone))
                 {
                     quote::quote! {
                         if ::pyo3::types::PyAnyMethods::is_none(&value) {

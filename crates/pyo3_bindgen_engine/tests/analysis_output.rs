@@ -303,6 +303,33 @@ fn sidecar_exposes_the_ownership_option_that_already_changes_identity() {
 }
 
 #[test]
+fn live_analysis_without_deduplication_requires_ownership_opt_in() {
+    let config = Config {
+        generate_dependencies: false,
+        traverse_submodules: false,
+        deduplicate_inherited_members: false,
+        ..Config::default()
+    };
+    let generate = |codegen: Codegen| {
+        codegen
+            .module_from_str(
+                "def f(value: int) -> int: return value",
+                "ownership_required",
+            )
+            .unwrap()
+            .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
+    };
+    let failure = generate(Codegen::new(config.clone()))
+        .expect_err("live analysis without deduplication must require with_analysis");
+    assert_eq!(
+        failure.to_string(),
+        "Failed to generate Rust code: live analysis with deduplicate_inherited_members=false requires Codegen::with_analysis before source registration"
+    );
+    generate(Codegen::new(config).with_analysis().unwrap())
+        .expect("opted-in live analysis without deduplication must generate");
+}
+
+#[test]
 fn delivery_limits_do_not_replace_rust_limits_or_generation_errors() {
     use pyo3_bindgen_engine::{GenerationBudget, PyBindgenError, ResourceKind};
     let reference = codegen().generate_artifact_with_report().unwrap();

@@ -9,9 +9,9 @@ use crate::annotation::{
     ParameterBinding, ParameterObservation, UninspectedReason,
 };
 use crate::live_operation::DefinitionOwner;
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Ident, Path};
+use crate::typing::Type;
 use crate::{Config, Result};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFunction, PyType};

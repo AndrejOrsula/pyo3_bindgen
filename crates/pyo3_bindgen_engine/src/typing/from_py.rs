@@ -596,15 +596,9 @@ impl Type {
                 .extract::<String>()?;
             Self::parse_str(&forward_arg, facts)
         } else if value.hasattr(pyo3::intern!(py, "__origin__"))? {
-            // Python 3.8 represents bare aliases such as `typing.List` as if
-            // they had the synthetic argument `~T`; newer interpreters expose
-            // no args. A genuine typing object's stable spelling distinguishes
-            // the bare alias from an explicit `typing.List[T]` subscription.
-            if value.to_string().contains('[') {
-                Self::from_parameterized(value, facts)
-            } else {
-                Self::from_python(value.getattr(pyo3::intern!(py, "__origin__"))?, facts)
-            }
+            // Bare aliases such as `typing.List` expose no `__args__`, so they
+            // keep only their parsed origin.
+            Self::from_parameterized(value, facts)
         } else {
             // Handle everything else as string
             Self::parse_str(&value.to_string(), facts)
@@ -838,7 +832,42 @@ mod tests {
         });
     }
 
-    #[cfg(Py_3_9)]
+    #[test]
+    fn bare_typing_alias_parses_as_its_origin() {
+        for (alias, origin) in [
+            (
+                pyo3::ffi::c_str!("__import__('typing').List"),
+                pyo3::ffi::c_str!("list"),
+            ),
+            (
+                pyo3::ffi::c_str!("__import__('typing').Dict"),
+                pyo3::ffi::c_str!("dict"),
+            ),
+            (
+                pyo3::ffi::c_str!("__import__('typing').FrozenSet"),
+                pyo3::ffi::c_str!("frozenset"),
+            ),
+            (
+                pyo3::ffi::c_str!("__import__('typing').Tuple"),
+                pyo3::ffi::c_str!("tuple"),
+            ),
+            (
+                pyo3::ffi::c_str!("__import__('typing').Type"),
+                pyo3::ffi::c_str!("type"),
+            ),
+            (
+                pyo3::ffi::c_str!("__import__('typing').Callable"),
+                pyo3::ffi::c_str!("__import__('collections.abc').abc.Callable"),
+            ),
+        ] {
+            assert_eq!(
+                parsed_python_annotation(alias),
+                parsed_python_annotation(origin),
+                "{alias:?}"
+            );
+        }
+    }
+
     #[test]
     fn pep_585_generic_alias_keeps_its_element_type() {
         assert_eq!(
@@ -847,7 +876,6 @@ mod tests {
         );
     }
 
-    #[cfg(Py_3_9)]
     #[test]
     fn pep_585_type_alias_remains_a_class_object() {
         assert_eq!(

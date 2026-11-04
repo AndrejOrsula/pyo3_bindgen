@@ -449,8 +449,8 @@ fn parse_annotation(source: &str, depth: usize) -> Result<NormalizedAnnotation, 
     }
 }
 
-/// Python 3.8's PEP 563 stringizer wraps multiple subscript arguments in a tuple,
-/// for example `Literal[('red', 'blue')]` or `Union[(str, int)]`. Unwrap only
+/// A tuple-wrapped subscript such as `Literal[('red', 'blue')]` or `Union[(str, int)]`
+/// is the same subscription as its unwrapped spelling in Python. Unwrap only
 /// this one outer argument tuple. Nested tuple members remain unsupported scalar
 /// values and continue through the ordinary literal parser.
 fn parse_subscript_arguments(arguments: &str) -> Result<Vec<&str>, FallbackReason> {

@@ -527,49 +527,45 @@ fn external_overload_annotation_shape_obeys_terminal_budgets() {
     ));
 }
 
-#[test]
-fn mixed_stub_groups_keep_class_kind_unavailable_and_recognized() {
+fn recognized_overload_fixture(group_path: &str) -> (SchemaIr, ExternalIrMetadata) {
     let schema: SchemaIr = serde_json::from_value(serde_json::json!({
         "modules": [{
-            "name": "legacy_pkg",
+            "name": "unconsumed_overload_pkg",
             "is_package": false,
-            "classes": [{
-                "name": "legacy_pkg.Box",
-                "base_classes": [],
-                "methods": [],
-                "properties": []
+            "functions": [{
+                "name": "unconsumed_overload_pkg.choose",
+                "kind": "Function",
+                "params": [{
+                    "name": "value",
+                    "kind": "PositionalOrKeyword",
+                    "annotation": "",
+                    "has_default": false
+                }],
+                "return_type": "",
+                "docstring": null
             }]
         }]
     }))
     .expect("schema fixture");
     let schema_bytes = serde_json::to_vec(&schema).expect("canonical SchemaIr serialization");
     let digest = format!("{:x}", sha2::Sha256::digest(&schema_bytes));
-    let group = |path: &str, parameters: serde_json::Value| {
-        serde_json::json!({
-            "path": path,
-            "signatures": [
-                {"parameters": parameters, "return_type": "int"},
-                {"parameters": parameters, "return_type": "str"}
-            ]
-        })
-    };
-    let manifest = serde_json::json!({
-        "producer_version": "0.6.0",
-        "target": {"python_major": 3, "python_minor": 14, "platform": "linux"},
-        "schema_identity": {
-            "algorithm": "pyo3_bindgen.schema_ir.serde_json",
-            "sha256": digest,
-            "bytes": schema_bytes.len()
-        },
-        "sources": [],
-        "complete": true,
-        "diagnostics": [],
-        "overloads": [
-            group("legacy_pkg.Box.parse", serde_json::json!([{"name":"self","kind":"positional_or_keyword","annotation":"","has_default":false}])),
-            group("legacy_pkg.convert", serde_json::json!([]))
-        ]
+    let extensions = serde_json::json!({
+        "pyo3_bindgen.overloads": {
+            "schema_identity": {
+                "algorithm": "pyo3_bindgen.schema_ir.serde_json",
+                "sha256": digest,
+                "bytes": schema_bytes.len()
+            },
+            "groups": [{
+                "path": group_path,
+                "kind": "Function",
+                "signatures": [
+                    {"parameters": [{"name":"value","kind":"positional_or_keyword","annotation":"int","has_default":false}],"return_type":"int"},
+                    {"parameters": [{"name":"value","kind":"positional_or_keyword","annotation":"str","has_default":false}],"return_type":"str"}
+                ]
+            }]
+        }
     });
-    let extensions = serde_json::json!({ "pyo3_bindgen.stub": manifest });
     let metadata = ExternalIrMetadata::from_extensions_json(
         &schema,
         &serde_json::to_vec(&extensions).expect("metadata JSON"),
@@ -578,5 +574,69 @@ fn mixed_stub_groups_keep_class_kind_unavailable_and_recognized() {
     assert_eq!(
         metadata.status(MetadataFamily::Overloads),
         pyo3_bindgen_engine::MetadataStatus::Recognized
+    );
+    (schema, metadata)
+}
+
+fn overload_diagnostics(report: &pyo3_bindgen_engine::GenerationReport) -> Vec<String> {
+    report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "overload_unconsumed")
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect()
+}
+
+#[test]
+fn recognized_overload_metadata_is_reported_unconsumed_when_disabled() {
+    let (schema, metadata) = recognized_overload_fixture("unconsumed_overload_pkg.choose");
+    let disabled = Codegen::new(Config::default())
+        .with_external_ir_metadata(metadata)
+        .expect("attach metadata")
+        .modules_from_ir(schema)
+        .expect("register schema")
+        .generate_with_report()
+        .expect("disabled recognized overload metadata remains a warning");
+    assert_eq!(
+        overload_diagnostics(&disabled.report),
+        ["1 recognized overload group(s) were not emitted because overload generation is disabled"]
+    );
+    let code = pretty(disabled.tokens);
+    assert!(
+        !code.contains("fn choose_overload_1"),
+        "disabled overloads must not emit signature entries:\n{code}"
+    );
+}
+
+#[test]
+fn recognized_overload_metadata_without_a_schema_owner_fails_only_when_enabled() {
+    let (schema, metadata) = recognized_overload_fixture("unconsumed_overload_absent.choose");
+    let enabled = enabled_codegen()
+        .with_external_ir_metadata(metadata.clone())
+        .expect("attach metadata")
+        .modules_from_ir(schema.clone())
+        .expect("register schema")
+        .generate()
+        .expect_err("enabled overload metadata must match the terminal schema");
+    assert!(
+        enabled
+            .to_string()
+            .contains("requested overload metadata is invalid for the terminal SchemaIr"),
+        "{enabled}"
+    );
+    let disabled = Codegen::new(Config::default())
+        .with_external_ir_metadata(metadata)
+        .expect("attach metadata")
+        .modules_from_ir(schema)
+        .expect("register schema")
+        .generate_with_report()
+        .expect("disabled mismatched overload metadata remains a warning");
+    let messages = overload_diagnostics(&disabled.report);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].starts_with(
+            "recognized overload metadata was not emitted because it does not match the terminal SchemaIr: "
+        ),
+        "{messages:?}"
     );
 }

@@ -478,8 +478,28 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
             == Some("Add the site root")
     }));
     let runner = yaml_string(yaml_get(build, "runs-on"), "playground runner");
+    // The VM recipe executes amd64 host tools and builds i386 with native
+    // GCC/binutils. Keep X64 until that recipe has an ARM64 cross-build port.
+    assert_eq!(
+        runner,
+        HOSTED_LINUX_RUNNER.replace(
+            "[\"GitHub-hosted runner\", \"Linux\"]",
+            "[\"GitHub-hosted runner\", \"Linux\", \"X64\"]"
+        ),
+        "the VM build needs X64 while preserving the repository guards"
+    );
 
-    assert!(runner.contains("fromJSON('[\"GitHub-hosted runner\", \"Linux\", \"X64\"]')"));
+    let workflow_source = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should be readable");
+    for rationale in [
+        "X64 is required by examples/playground/compiler/prepare-vm.py",
+        "amd64 host tools and builds i386 SeaBIOS/Linux with native GCC/binutils",
+    ] {
+        assert!(
+            workflow_source.contains(rationale),
+            "the runner selector must explain its architecture requirement: {rationale}"
+        );
+    }
     assert_eq!(
         yaml_string(
             yaml_get(workflow_job(&workflow, "deploy"), "runs-on"),

@@ -190,7 +190,7 @@ pub(crate) struct AsyncCallableFact {
     pub(crate) source_path: String,
     pub(crate) source_module: String,
     pub(crate) role: AsyncRole,
-    pub(crate) awaited_type: crate::planning::Type,
+    pub(crate) awaited_type: crate::typing::Type,
     pub(crate) observation: AnnotationObservation,
     /// Portable text already obtained safely during annotation inspection.
     pub(crate) source_spelling: Option<String>,
@@ -517,7 +517,7 @@ impl AnnotationFacts {
     }
 
     pub(crate) fn overload_source_spelling(
-        annotation: &crate::planning::Type,
+        annotation: &crate::typing::Type,
         observation: &AnnotationObservation,
     ) -> Option<String> {
         match observation {
@@ -530,12 +530,12 @@ impl AnnotationFacts {
                 form: AnnotationForm::RuntimeObject,
                 ..
             } => match annotation {
-                crate::planning::Type::PyBool => Some("builtins.bool".to_owned()),
-                crate::planning::Type::PyByteArray => Some("builtins.bytearray".to_owned()),
-                crate::planning::Type::PyBytes => Some("builtins.bytes".to_owned()),
-                crate::planning::Type::PyFloat => Some("builtins.float".to_owned()),
-                crate::planning::Type::PyInt => Some("builtins.int".to_owned()),
-                crate::planning::Type::PyString => Some("builtins.str".to_owned()),
+                crate::typing::Type::PyBool => Some("builtins.bool".to_owned()),
+                crate::typing::Type::PyByteArray => Some("builtins.bytearray".to_owned()),
+                crate::typing::Type::PyBytes => Some("builtins.bytes".to_owned()),
+                crate::typing::Type::PyFloat => Some("builtins.float".to_owned()),
+                crate::typing::Type::PyInt => Some("builtins.int".to_owned()),
+                crate::typing::Type::PyString => Some("builtins.str".to_owned()),
                 _ => None,
             },
             AnnotationObservation::Declared {

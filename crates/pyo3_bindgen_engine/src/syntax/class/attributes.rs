@@ -7,9 +7,9 @@ use crate::annotation::{
     AnnotationFacts, AnnotationObservation, AnnotationOutcome, ClassAnnotationIssue,
     ClassFieldObservation,
 };
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Function, Ident, Path};
+use crate::typing::Type;
 use pyo3::prelude::*;
 
 struct ClassAnnotationEntries<'a, 'py> {

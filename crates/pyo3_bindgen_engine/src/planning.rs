@@ -8,6 +8,8 @@
 use itertools::Itertools;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -613,160 +615,6 @@ impl ImportPrefixes {
     }
 }
 
-/// Enum that maps Python types to Rust types.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub(crate) enum Type {
-    PyAny,
-    Other(String),
-    Unknown,
-
-    // Primitives
-    PyBool,
-    PyByteArray,
-    PyBytes,
-    PyFloat,
-    PyInt,
-    PyString,
-
-    // Enums
-    Optional(Box<Self>),
-    Union(Vec<Self>),
-    PyNone,
-
-    // Collections
-    Collection(Box<Self>),
-    FixedArray(Box<Self>, Vec<usize>),
-    PyDict {
-        key_type: Box<Self>,
-        value_type: Box<Self>,
-    },
-    PyFrozenSet(Box<Self>),
-    PyList(Box<Self>),
-    PySet(Box<Self>),
-    PyTuple(Vec<Self>),
-
-    // Additional types - std
-    IpV4Addr,
-    IpV6Addr,
-    Path,
-    PySlice,
-
-    // Additional types - num-complex
-    PyComplex,
-
-    // Additional types - datetime
-    #[cfg(not(Py_LIMITED_API))]
-    PyDate,
-    #[cfg(not(Py_LIMITED_API))]
-    PyDateTime,
-    PyDelta,
-    #[cfg(not(Py_LIMITED_API))]
-    PyTime,
-    #[cfg(not(Py_LIMITED_API))]
-    PyTzInfo,
-
-    // Python-specific types
-    PyCapsule,
-    PyCFunction,
-    #[cfg(not(Py_LIMITED_API))]
-    PyCode,
-    PyEllipsis,
-    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
-    PyFrame,
-    PyFunction {
-        param_types: Vec<Self>,
-        return_annotation: Box<Self>,
-    },
-    PyModule,
-    #[cfg(not(PyPy))]
-    PySuper,
-    PyTraceback,
-    #[expect(clippy::enum_variant_names)]
-    PyType,
-}
-
-impl Type {
-    /// Iteratively count type nodes and maximum annotation depth.
-    pub(crate) fn resource_shape(&self) -> (usize, usize) {
-        let mut nodes = 0;
-        let mut max_depth = 0;
-        let mut pending = vec![(self, 1usize)];
-        while let Some((current, depth)) = pending.pop() {
-            nodes += 1;
-            max_depth = max_depth.max(depth);
-            match current {
-                Self::Optional(inner)
-                | Self::Collection(inner)
-                | Self::PyFrozenSet(inner)
-                | Self::PyList(inner)
-                | Self::PySet(inner) => pending.push((inner, depth + 1)),
-                Self::FixedArray(inner, dimensions) => {
-                    nodes += dimensions.len();
-                    pending.push((inner, depth + 1));
-                }
-                Self::Union(types) | Self::PyTuple(types) => {
-                    pending.extend(types.iter().map(|item| (item, depth + 1)));
-                }
-                Self::PyDict {
-                    key_type,
-                    value_type,
-                } => {
-                    pending.push((key_type, depth + 1));
-                    pending.push((value_type, depth + 1));
-                }
-                Self::PyFunction {
-                    param_types,
-                    return_annotation,
-                } => {
-                    pending.extend(param_types.iter().map(|item| (item, depth + 1)));
-                    pending.push((return_annotation, depth + 1));
-                }
-                _ => {}
-            }
-        }
-        (nodes, max_depth)
-    }
-
-    pub(crate) fn mentions_collection(&self) -> bool {
-        match self {
-            Self::Collection(..) => true,
-            Self::Optional(inner)
-            | Self::PyList(inner)
-            | Self::PySet(inner)
-            | Self::PyFrozenSet(inner)
-            | Self::FixedArray(inner, _) => inner.mentions_collection(),
-            Self::Union(types) | Self::PyTuple(types) => {
-                types.iter().any(Self::mentions_collection)
-            }
-            Self::PyDict {
-                key_type,
-                value_type,
-            } => key_type.mentions_collection() || value_type.mentions_collection(),
-            Self::PyFunction {
-                param_types,
-                return_annotation,
-            } => {
-                return_annotation.mentions_collection()
-                    || param_types.iter().any(Self::mentions_collection)
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn is_hashable(&self) -> bool {
-        matches!(
-            self,
-            Self::PyBool
-                | Self::PyBytes
-                | Self::IpV4Addr
-                | Self::IpV6Addr
-                | Self::Path
-                | Self::PyInt
-                | Self::PyString
-        )
-    }
-}
-
 /// One generated lookup address and its canonical Python definition. Re-export aliases
 /// retain the definition identity while carrying their existing lookup spelling/Rust path.
 #[derive(Clone)]
@@ -913,6 +761,15 @@ struct SelectionContext {
     original_memo: RefCell<HashMap<OriginalLookupKey, KnownTypeResolution>>,
 }
 
+struct NestedTypeMaps {
+    local: Rc<HashMap<Path, LocalType>>,
+    global: Rc<HashMap<Path, LocalType>>,
+    _source_local: Rc<HashMap<Path, LocalType>>,
+    _source_global: Rc<HashMap<Path, LocalType>>,
+}
+
+type NestedTypeMapCache = Rc<RefCell<HashMap<(usize, usize, usize), Rc<NestedTypeMaps>>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SelectionView {
     #[default]
@@ -938,6 +795,10 @@ pub(crate) struct LocalTypes {
     #[cfg(feature = "numpy")]
     typed_numpy: bool,
     literal_union_helpers: Option<Rc<crate::typing::literal_union::HelperRegistry>>,
+    nested_type_map_cache: NestedTypeMapCache,
+    nested_current_type: Option<Path>,
+    #[cfg(test)]
+    nested_map_rebases: Rc<Cell<usize>>,
 }
 
 impl LocalTypes {
@@ -947,33 +808,44 @@ impl LocalTypes {
         for _ in 0..depth {
             prefix = prefix.concat(&Path::from_rs("super"));
         }
-        let rebase = |types: &HashMap<Path, LocalType>| {
-            types
-                .iter()
-                .map(|(python_path, local_type)| {
-                    let mut local_type = local_type.clone();
-                    if local_type
-                        .path
-                        .first()
-                        .is_none_or(|segment| segment.as_rs() != "crate")
-                    {
-                        local_type.path = prefix.concat(&local_type.path);
-                        local_type.rust_path = OnceCell::new();
-                    }
-                    (python_path.clone(), local_type)
-                })
-                .collect::<HashMap<_, _>>()
-        };
-        let global_by_python_path = rebase(&self.global_by_python_path);
-        let mut local_by_python_path = rebase(&self.local_by_python_path);
-        let local_name = Path::from(current_type.name().clone());
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            local_by_python_path.entry(local_name)
-        {
-            if let Some(local_type) = global_by_python_path.get(current_type) {
-                entry.insert(local_type.clone());
-            }
-        }
+        let key = (
+            Rc::as_ptr(&self.local_by_python_path) as usize,
+            Rc::as_ptr(&self.global_by_python_path) as usize,
+            depth,
+        );
+        let cached_maps = self.nested_type_map_cache.borrow().get(&key).cloned();
+        let maps = cached_maps.unwrap_or_else(|| {
+            let rebase = |types: &HashMap<Path, LocalType>| {
+                types
+                    .iter()
+                    .map(|(python_path, local_type)| {
+                        let mut local_type = local_type.clone();
+                        if local_type
+                            .path
+                            .first()
+                            .is_none_or(|segment| segment.as_rs() != "crate")
+                        {
+                            local_type.path = prefix.concat(&local_type.path);
+                            local_type.rust_path = OnceCell::new();
+                        }
+                        (python_path.clone(), local_type)
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+            let maps = Rc::new(NestedTypeMaps {
+                local: Rc::new(rebase(&self.local_by_python_path)),
+                global: Rc::new(rebase(&self.global_by_python_path)),
+                _source_local: Rc::clone(&self.local_by_python_path),
+                _source_global: Rc::clone(&self.global_by_python_path),
+            });
+            self.nested_type_map_cache
+                .borrow_mut()
+                .insert(key, Rc::clone(&maps));
+            #[cfg(test)]
+            self.nested_map_rebases
+                .set(self.nested_map_rebases.get() + 2);
+            maps
+        });
         let collection_wrapper = self.collection_wrapper.as_ref().map(|wrapper| {
             let mut wrapper = (**wrapper).clone();
             if wrapper
@@ -987,10 +859,11 @@ impl LocalTypes {
             Rc::new(wrapper)
         });
         Self {
-            local_by_python_path: Rc::new(local_by_python_path),
-            global_by_python_path: Rc::new(global_by_python_path),
+            local_by_python_path: Rc::clone(&maps.local),
+            global_by_python_path: Rc::clone(&maps.global),
             collection_wrapper,
             nested_module_depth: depth,
+            nested_current_type: Some(current_type.clone()),
             ..self.clone()
         }
     }
@@ -1015,6 +888,10 @@ impl LocalTypes {
             #[cfg(feature = "numpy")]
             typed_numpy: false,
             literal_union_helpers: None,
+            nested_type_map_cache: Rc::new(RefCell::new(HashMap::default())),
+            nested_current_type: None,
+            #[cfg(test)]
+            nested_map_rebases: Rc::new(Cell::new(0)),
         }
     }
 
@@ -1209,12 +1086,24 @@ impl LocalTypes {
             #[cfg(feature = "numpy")]
             typed_numpy: self.typed_numpy,
             literal_union_helpers: self.literal_union_helpers.clone(),
+            nested_type_map_cache: self.nested_type_map_cache.clone(),
+            nested_current_type: self.nested_current_type.clone(),
+            #[cfg(test)]
+            nested_map_rebases: self.nested_map_rebases.clone(),
         }
     }
 
     pub(crate) fn get(&self, path: &Path) -> Option<&LocalType> {
         let primary = self.lookup_scope.as_ref().map_or_else(
-            || self.local_by_python_path.get(path),
+            || {
+                self.local_by_python_path.get(path).or_else(|| {
+                    let current_type = self.nested_current_type.as_ref()?;
+                    let local_name = Path::from(current_type.name().clone());
+                    (path == &local_name)
+                        .then(|| self.global_by_python_path.get(current_type))
+                        .flatten()
+                })
+            },
             |scope| self.global_by_python_path.get(&scope.concat(path)),
         );
         primary
@@ -1392,6 +1281,10 @@ impl LocalTypes {
             #[cfg(feature = "numpy")]
             typed_numpy: self.typed_numpy,
             literal_union_helpers: self.literal_union_helpers.clone(),
+            nested_type_map_cache: self.nested_type_map_cache.clone(),
+            nested_current_type: self.nested_current_type.clone(),
+            #[cfg(test)]
+            nested_map_rebases: self.nested_map_rebases.clone(),
         }
     }
 
@@ -1414,6 +1307,7 @@ impl LocalTypes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typing::Type;
     use quote::ToTokens;
 
     #[test]
@@ -1741,5 +1635,32 @@ mod tests {
                 .to_rs(),
             "super::super::super::super::mixed_family_owner::Mode"
         );
+    }
+
+    #[test]
+    fn nested_module_reuses_rebased_type_maps_for_sibling_classes() {
+        let mut global = HashMap::default();
+        global.insert(
+            Path::from_py("pkg.Outer.Inner"),
+            LocalType::try_from_path(Path::from_rs("self::pkg::Outer::Inner"), false).unwrap(),
+        );
+        global.insert(
+            Path::from_py("pkg.Outer.Other"),
+            LocalType::try_from_path(Path::from_rs("self::pkg::Outer::Other"), false).unwrap(),
+        );
+        let types = LocalTypes::from_maps(Rc::new(HashMap::default()), Rc::new(global), None);
+
+        let first = types.in_nested_module(2, &Path::from_py("pkg.Outer.Inner"));
+        let second = types.in_nested_module(2, &Path::from_py("pkg.Outer.Other"));
+
+        assert_eq!(
+            first.get(&Path::from_py("Inner")).unwrap().path.to_rs(),
+            "super::super::self::pkg::Outer::Inner"
+        );
+        assert_eq!(
+            second.get(&Path::from_py("Other")).unwrap().path.to_rs(),
+            "super::super::self::pkg::Outer::Other"
+        );
+        assert_eq!(types.nested_map_rebases.get(), 2);
     }
 }

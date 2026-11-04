@@ -364,9 +364,9 @@ is eligible only with at most eight normalized union branches and 32 distinct
 literal values; larger forms retain an explained dynamic mapping. Disabled
 generation keeps the existing parsed model, bytes, and identities unchanged.
 
-Static parsing also accepts the tuple-wrapped subscript arguments that Python
-3.8 stores for postponed annotations, such as `Literal[('red', 'blue')]` and
-`Union[(str, int)]`. These retain the same scalar branches as the equivalent
+Static parsing also accepts tuple-wrapped subscript arguments, such as
+`Literal[('red', 'blue')]` and `Union[(str, int)]`, which Python treats as the
+same subscription. These retain the same scalar branches as the equivalent
 ordinary spellings without evaluating annotation text. Nested tuple values,
 calls, and other unsupported scalar expressions remain explained fallbacks;
 the existing depth and value limits still apply.

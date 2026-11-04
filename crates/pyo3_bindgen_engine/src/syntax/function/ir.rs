@@ -6,9 +6,9 @@ use crate::annotation::{
     AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
     ParameterObservation, ParseFacts,
 };
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Ident, Path};
+use crate::typing::Type;
 use crate::{Config, Result};
 
 const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";

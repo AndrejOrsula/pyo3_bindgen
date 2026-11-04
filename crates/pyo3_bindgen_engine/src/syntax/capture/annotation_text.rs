@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::planning::Type;
+use crate::typing::Type;
 
 /// Unknown has the same dynamic generated mapping as Any; unsupported shapes
 /// remain unavailable to the caller so it can record a loss at the whole slot.

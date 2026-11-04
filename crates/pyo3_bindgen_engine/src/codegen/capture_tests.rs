@@ -1726,11 +1726,11 @@ fn capture_native_handle_types_cannot_be_shadowed_by_local_classes() {
     let callback = Function::parse_ir_annotation(&function.params[0].annotation, &scope).unwrap();
     let namespace = Function::parse_ir_annotation(&function.params[1].annotation, &scope).unwrap();
     if cfg!(Py_3_14) {
-        assert_eq!(callback, crate::planning::Type::PyAny);
-        assert_eq!(namespace, crate::planning::Type::PyAny);
+        assert_eq!(callback, crate::typing::Type::PyAny);
+        assert_eq!(namespace, crate::typing::Type::PyAny);
     } else {
-        assert!(matches!(callback, crate::planning::Type::PyFunction { .. }));
-        assert_eq!(namespace, crate::planning::Type::PyModule);
+        assert!(matches!(callback, crate::typing::Type::PyFunction { .. }));
+        assert_eq!(namespace, crate::typing::Type::PyModule);
     }
 }
 

@@ -477,7 +477,7 @@ impl ExternalIrState {
                                 )
                             }),
                         role,
-                        awaited_type: crate::planning::Type::Unknown,
+                        awaited_type: crate::typing::Type::Unknown,
                         observation: record.awaited_return.as_ref().map_or(
                             crate::annotation::AnnotationObservation::Absent,
                             |spelling| crate::annotation::AnnotationObservation::Declared {

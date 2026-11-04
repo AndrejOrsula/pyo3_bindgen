@@ -4,9 +4,9 @@
 use super::Function;
 use crate::Result;
 use crate::annotation::{AnnotationForm, AnnotationObservation, AnnotationOutcome, ParseFacts};
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
 use crate::syntax::Path;
+use crate::typing::Type;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString, PyTuple, PyType};
 
@@ -486,7 +486,7 @@ impl Function {
             .getattr(pyo3::intern!(value.py(), "__qualname__"))
             .ok()
             .and_then(|qualname| qualname.extract::<String>().ok());
-        // Python 3.8's canonical typing aliases expose `__module__` but not
+        // Python 3.9's canonical typing aliases expose `__module__` but not
         // `__qualname__`. When a qualified name is present, it must still agree with
         // the globals-dict spelling before the identity check below can succeed.
         if !matches!(module.as_str(), "typing" | "typing_extensions")

@@ -421,3 +421,149 @@ fn nested_capture_preserves_identity_opt_in_timing_and_byte_cap() {
         MetadataStatus::SchemaMismatch
     );
 }
+
+fn unconsumed_diagnostics(report: &pyo3_bindgen_engine::GenerationReport) -> Vec<(String, String)> {
+    report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code.ends_with("_unconsumed"))
+        .map(|diagnostic| (diagnostic.code.clone(), diagnostic.message.clone()))
+        .collect()
+}
+
+fn replay(
+    options: GenerationOptions,
+    metadata: ExternalIrMetadata,
+    schema: &pyo3_bindgen_engine::SchemaIr,
+) -> pyo3_bindgen_engine::PyBindgenResult<pyo3_bindgen_engine::GeneratedBindings> {
+    Codegen::new(config())
+        .with_generation_options(options)
+        .with_external_ir_metadata(metadata)
+        .expect("external metadata should attach before registration")
+        .modules_from_ir(schema.clone())
+        .expect("captured schema should register for replay")
+        .generate_with_report()
+}
+
+#[test]
+fn terminal_metadata_status_warns_when_disabled_and_fails_when_requested() {
+    // A flat module keeps the schema valid without nested-class lowering, so the
+    // disabled replays reach the terminal and expose their metadata diagnostics.
+    let enabled = Codegen::new(config())
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .with_capture(CaptureOptions::default().with_allow_partial(true))
+        .expect("flat nested-capture options should be accepted")
+        .module_from_str("class Flat:\n    pass\n", "capture_flat")
+        .expect("flat Python capture fixture should load")
+        .capture()
+        .expect("flat Python fixture should be captured");
+    let bytes = enabled.artifact().bytes();
+    let recognized = ExternalIrMetadata::from_envelope_json(enabled.schema(), bytes)
+        .expect("captured artifact metadata should be valid");
+    let disabled = replay(GenerationOptions::new(), recognized, enabled.schema())
+        .expect("disabled nested metadata should remain a warning");
+    let nested: Vec<_> = unconsumed_diagnostics(&disabled.report)
+        .into_iter()
+        .filter(|(code, _)| code == "nested_metadata_unconsumed")
+        .collect();
+    assert_eq!(
+        nested,
+        [(
+            "nested_metadata_unconsumed".to_owned(),
+            "nested-class metadata was not consumed because nested classes are disabled (status Recognized)".to_owned()
+        )]
+    );
+
+    let mut altered: Value = serde_json::from_slice(bytes)
+        .expect("captured artifact should contain valid JSON before alteration");
+    altered["extensions"]["pyo3_bindgen.nested_classes"]["schema_identity"]["sha256"] =
+        json!("0".repeat(64));
+    let altered =
+        serde_json::to_vec(&altered).expect("altered capture metadata should serialize to JSON");
+    let mismatched = ExternalIrMetadata::from_envelope_json(enabled.schema(), &altered)
+        .expect("altered metadata envelope should parse for identity comparison");
+
+    let warned = replay(
+        GenerationOptions::new(),
+        mismatched.clone(),
+        enabled.schema(),
+    )
+    .expect("disabled mismatched nested metadata should remain a warning");
+    assert_eq!(
+        unconsumed_diagnostics(&warned.report),
+        [(
+            "nested_metadata_unconsumed".to_owned(),
+            "nested-class metadata was not consumed because nested classes are disabled (status SchemaMismatch)".to_owned()
+        )]
+    );
+    let error = replay(
+        GenerationOptions::new().with_nested_classes(true),
+        mismatched,
+        enabled.schema(),
+    )
+    .expect_err("requested mismatched nested metadata must fail generation");
+    assert_eq!(
+        error.to_string(),
+        "Failed to generate Rust code: requested nested-class metadata is SchemaMismatch for the terminal SchemaIr"
+    );
+
+    // Metadata bound to another terminal schema mismatches every family at once.
+    let other = Codegen::new(config())
+        .with_capture(CaptureOptions::default().with_allow_partial(true))
+        .expect("second flat capture options should be accepted")
+        .module_from_str("class Other:\n    pass\n", "capture_other")
+        .expect("second flat Python fixture should load")
+        .capture()
+        .expect("second flat Python fixture should be captured");
+    let mismatched = ExternalIrMetadata::from_envelope_json(enabled.schema(), bytes)
+        .expect("captured artifact metadata should be valid");
+    let warned = replay(GenerationOptions::new(), mismatched.clone(), other.schema())
+        .expect("disabled metadata for another schema should remain warnings");
+    assert_eq!(
+        unconsumed_diagnostics(&warned.report),
+        [
+            (
+                "enum_values_unconsumed".to_owned(),
+                "enum-value metadata is SchemaMismatch and was not consumed because enum-value generation is disabled".to_owned()
+            ),
+            (
+                "async_metadata_unconsumed".to_owned(),
+                "async metadata is SchemaMismatch and was not consumed because async adapters are disabled".to_owned()
+            ),
+            (
+                "nested_metadata_unconsumed".to_owned(),
+                "nested-class metadata was not consumed because nested classes are disabled (status SchemaMismatch)".to_owned()
+            ),
+            (
+                "overload_unconsumed".to_owned(),
+                "overload metadata was not emitted because its status is SchemaMismatch".to_owned()
+            ),
+        ]
+    );
+
+    for (options, message) in [
+        (
+            GenerationOptions::new().with_flag_enum_values(true),
+            "requested enum-value metadata is SchemaMismatch for the terminal SchemaIr",
+        ),
+        (
+            GenerationOptions::new().with_overloads(true),
+            "requested overload metadata is SchemaMismatch for the terminal SchemaIr",
+        ),
+        (
+            GenerationOptions::new().with_async_adapters(true),
+            "requested async metadata is SchemaMismatch for the terminal SchemaIr",
+        ),
+        (
+            GenerationOptions::new().with_nested_classes(true),
+            "requested nested-class metadata is SchemaMismatch for the terminal SchemaIr",
+        ),
+    ] {
+        let error = replay(options, mismatched.clone(), other.schema())
+            .expect_err("requested mismatched metadata must fail generation");
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to generate Rust code: {message}")
+        );
+    }
+}

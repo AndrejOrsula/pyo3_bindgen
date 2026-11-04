@@ -188,6 +188,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Clone the portions of configuration whose identity is a canonical set.
+    pub(crate) fn canonicalized_identity(&self) -> Self {
+        let mut config = self.clone();
+        config.enum_raw_fallback_paths.sort();
+        config.enum_raw_fallback_paths.dedup();
+        config.blocklist_names.sort();
+        config.blocklist_names.dedup();
+        config
+    }
+
     pub(crate) fn is_attr_allowed(&self, attr_name: &Ident, attr_module: &Path) -> bool {
         self.is_name_allowed(attr_name) && self.is_module_allowed(attr_module)
     }

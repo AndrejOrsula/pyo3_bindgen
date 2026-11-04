@@ -436,9 +436,9 @@ impl SelectedMembers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planning::Type;
     use crate::syntax::naming::NameAllocator;
     use crate::syntax::{ImportMode, MethodType};
+    use crate::typing::Type;
 
     fn local_types() -> LocalTypes {
         LocalTypes::default().in_module(Path::from_py("selected_test"))

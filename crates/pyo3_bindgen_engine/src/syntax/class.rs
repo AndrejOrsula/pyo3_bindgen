@@ -1,6 +1,6 @@
 use super::{Function, Ident, ImportModeView, Path, Property, SelectedMembers};
 use crate::annotation::AnnotationFacts;
-use crate::planning::Type;
+use crate::typing::Type;
 use crate::{Config, Result};
 
 mod acquire;

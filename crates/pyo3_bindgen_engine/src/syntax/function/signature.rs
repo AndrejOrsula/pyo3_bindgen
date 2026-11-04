@@ -4,8 +4,8 @@
 use super::{
     CallableObjectProjection, Function, FunctionType, MethodType, Parameter, ParameterKind,
 };
-use crate::planning::Type;
 use crate::syntax::{AttributeVariant, Ident, Path};
+use crate::typing::Type;
 use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFunction, PyModule, PyTuple, PyType};
@@ -187,7 +187,7 @@ impl Function {
     /// Source callable of an exact `functools.partial`.
     ///
     /// Keep the type-identity check shared between signature-global and async-kind
-    /// traversal. In particular, Python 3.8 recognizes a partial of a plain coroutine
+    /// traversal. In particular, Python 3.9 recognizes a partial of a plain coroutine
     /// function but not a partial of a bound coroutine classmethod; following `.func`
     /// supplies the portable classification without treating arbitrary callable objects
     /// with a user-defined `func` attribute as transparent wrappers.
@@ -573,7 +573,7 @@ impl Function {
                 pending.push((func, true));
             }
 
-            // Python 3.8's `inspect.iscoroutinefunction` recognizes partials of plain
+            // Python 3.9's `inspect.iscoroutinefunction` recognizes partials of plain
             // coroutine functions, but not a partial whose source is a bound coroutine
             // classmethod. Exact `functools.partial` traversal closes that version gap.
             if let Some(func) = Self::functools_partial_source(&current) {

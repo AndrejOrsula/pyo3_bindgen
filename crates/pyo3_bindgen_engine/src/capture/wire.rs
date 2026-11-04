@@ -320,10 +320,7 @@ pub(crate) fn finish(
         format!("{:x}", schema_sink.hash.finalize()),
         schema_sink.length,
     );
-    cfg.blocklist_names.sort();
-    cfg.blocklist_names.dedup();
-    cfg.enum_raw_fallback_paths.sort();
-    cfg.enum_raw_fallback_paths.dedup();
+    cfg = cfg.canonicalized_identity();
     let manifest = CaptureManifest::new(
         runtime,
         packages,

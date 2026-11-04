@@ -1,6 +1,6 @@
 use super::{Ident, Path};
 use crate::annotation::{CallableKind, CallableObservations};
-use crate::planning::Type;
+use crate::typing::Type;
 
 mod annotations;
 mod generate;

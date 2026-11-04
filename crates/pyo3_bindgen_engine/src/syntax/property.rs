@@ -4,8 +4,8 @@ use crate::annotation::{
     UninspectedReason,
 };
 use crate::live_operation::DefinitionOwner;
-use crate::planning::Type;
 use crate::report::DomainDiagnostic;
+use crate::typing::Type;
 use crate::{Config, Result};
 use pyo3::prelude::*;
 
