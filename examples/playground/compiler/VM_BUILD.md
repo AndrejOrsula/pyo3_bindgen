@@ -33,13 +33,16 @@ source archives and notices alongside generated guest binaries as required by
 their licenses. Build-only host tools are not copied to the guest or output
 directory.
 
-The supported clean-build host is Ubuntu 22.04 x86_64 with GCC 11 or newer,
+The clean-build baseline is Ubuntu 22.04 x86_64 with GCC 11 or newer,
 GNU binutils `ld` 2.38 or newer, GNU Make 4.3 or newer, Python 3, and the
 kernel build utilities listed by the script. The script fetches and verifies
 task-local build tools: Zig 0.13.0, GNU Bison 3.8.2, Flex 2.6.4, GNU m4 1.4.18,
 ACPICA 20200925-6, and libsigsegv2 2.13-1ubuntu3. Each exact URL, version,
 archive size, and SHA-256 is recorded in `vm-build.json`; Debian package
 copyright metadata remains in the cache. No system packages are installed.
+
+Build outputs can vary across host versions. Record the exact inputs and test results for each qualifying build. The current amd64 host-tool pins and native i386 build recipe require
+x86_64; ARM64 needs a toolchain port and a complete qualifying Actions build.
 
 The BusyBox compiler wrapper `provenance/zig-cc` invokes the pinned Zig compiler
 for `x86-linux-musl`. The recipe builds Linux with `ARCH=i386`, builds static

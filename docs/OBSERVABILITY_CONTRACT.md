@@ -19,6 +19,11 @@ the `GenerationReport.operation_id` field, CLI lifecycle events, and publication
 before normalized source identity exists use `operation_id="unavailable"`; no second random ID is
 invented. Generated Rust bytes and provenance constants never contain the operation ID.
 
+Custom `BindingSource` provenance currently includes the adapter's Rust type name
+(`binding_source:{type_name}`). Its spelling is compiler-dependent, so the same custom
+adapter is not guaranteed the same operation ID across toolchains. Built-in adapter
+labels are stable. Changing the custom-adapter seed requires an identity compatibility
+
 Observed analysis, enabled call builders, and symbol selection derive the ID from a
 canonical JSON seed that contains the default seed as `generation`, mode `observed`, effective
 generator/interpreter feature flags, and the retained annotation observations. Callable

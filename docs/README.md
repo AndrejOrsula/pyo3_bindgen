@@ -6,7 +6,6 @@
 - [Observability contract](OBSERVABILITY_CONTRACT.md): events, correlation, and output policy.
 - [Producer support](PRODUCER_SUPPORT.md): naming protocol and report/provenance utilities.
 - [0.6 release notes](release_notes_0.6.md): consumer migration and release announcement source.
-- [Schema migration pointer](EXTERNAL_IR_SCHEMA_ADDITIONS.md): see the external IR contract for current definitions.
 
 Repository entry points: [README](../README.md),
 [security policy](../SECURITY.md),

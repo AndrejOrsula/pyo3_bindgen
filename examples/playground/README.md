@@ -214,13 +214,15 @@ separate from the build and qualification checks.
 
 Requirements: CPython 3.14.2, [rustup](https://rustup.rs), and network access
 for the Pyodide cross-build environment and pinned compiler inputs. The VM
-builder supports Ubuntu 22.04 x86_64 with GCC 11 or newer and freestanding
+builder's clean-build baseline is Ubuntu 22.04 x86_64 with GCC 11 or newer and freestanding
 32-bit support, GNU binutils `ld` 2.38 or newer, GNU `make` 4.3 or newer,
 Python 3, and the listed build tools:
 `as`, `ar`, `nm`, `objcopy`, `objdump`, `strip`, `cpp`, `perl`, `bc`,
 `dpkg-deb`, `tar`, `xz`, `bzip2`, `gzip`, and `readelf`. The build checks these
 host tools, fetches its pinned build-only helpers into a cache, and does not
 install system packages.
+The workflow selects `ubuntu-24.04` for hosted builds; output can vary across host versions;
+see the [VM recipe](compiler/VM_BUILD.md) for host assumptions and per-build provenance.
 [uv](https://docs.astral.sh/uv/) is used when present. The build compiles the
 native CLI against this interpreter before creating the Pyodide environment;
 set `PLAYGROUND_NATIVE_CLI` to reuse a matching native executable.
