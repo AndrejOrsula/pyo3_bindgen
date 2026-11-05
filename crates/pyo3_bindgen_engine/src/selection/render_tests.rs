@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 const CHAIN: &str = include_str!("../../tests/fixtures/selection/chain.json");
 const RETENTION: &str = include_str!("../../tests/fixtures/selection/retention.json");
 const REFERENCES: &str = include_str!("../../tests/fixtures/selection/references.json");
+const LITERAL_HELPERS: &str = include_str!("../../tests/fixtures/selection/literal_helpers.json");
 
 const RETENTION_ROOTS: &[&str] = &[
     "retention.A.foo",
@@ -27,6 +28,11 @@ const REFERENCE_ROOTS: &[&str] = &[
     "pkg.b.B.bar",
     "pkg.exports.echo",
     "pkg.exports.via_module",
+];
+const LITERAL_HELPER_ROOTS: &[&str] = &[
+    "literal_helpers.choose",
+    "literal_helpers.Box.value",
+    "literal_helpers.Kind.next",
 ];
 
 #[derive(Clone)]
@@ -82,6 +88,14 @@ fn cases() -> Vec<Case> {
             }
         }
     }
+    cases.push(Case {
+        name: "literal-helpers",
+        schema: LITERAL_HELPERS,
+        roots: LITERAL_HELPER_ROOTS,
+        referenced: ReferencedTypes::Include,
+        options: GenerationOptions::new().with_literal_unions(true),
+        no_forwarders: false,
+    });
     cases
 }
 
@@ -228,6 +242,63 @@ fn chain_fixpoint_renders_each_retained_class_once() {
         (4, 4),
         "rounds and retained class renders"
     );
+}
+
+/// A selected literal-union callable retains its helper when its return type
+/// expands the closure in a later selection round.
+#[test]
+fn literal_union_helper_survives_later_selection_round() {
+    let case = cases()
+        .into_iter()
+        .find(|case| case.name == "literal-helpers")
+        .unwrap();
+    crate::emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
+    let (outcome, _) = run(&case, GenerationBudget::default());
+    assert!(outcome.starts_with("ok\n"), "{outcome}");
+    assert!(outcome.contains("pub struct Kind "), "{outcome}");
+    assert_eq!(
+        outcome.matches("pub enum Pyo3BindgenLiteralUnion").count(),
+        1,
+        "expected one complete literal helper definition: {outcome}"
+    );
+    assert!(outcome.contains("FromPyObject"), "{outcome}");
+    assert!(outcome.contains("IntoPyObject"), "{outcome}");
+    let rounds = crate::emission::SELECTED_ROUNDS.with(std::cell::Cell::get);
+    assert!(
+        rounds >= 2,
+        "fixture must exercise multiple rounds; got {rounds}"
+    );
+}
+
+/// A helper-bearing function or property is lowered again on each round, but only its
+/// first lowering is charged: later rounds are cache hits, exactly as they are when the
+/// same members carry no helper. The fixture runs three rounds, so charging refreshes
+/// instead of first lowerings would change the count. Member charges are one unit; the
+/// helper definition itself is charged `1 + variants` and is excluded.
+#[test]
+fn literal_union_refresh_keeps_cache_hit_metering() {
+    let enabled = cases()
+        .into_iter()
+        .find(|case| case.name == "literal-helpers")
+        .unwrap();
+    let disabled = Case {
+        options: GenerationOptions::new(),
+        ..enabled
+    };
+    let charges = |case: &Case| {
+        crate::emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
+        let (outcome, trace) = run(case, GenerationBudget::default());
+        assert!(outcome.starts_with("ok\n"), "{outcome}");
+        let rounds = crate::emission::SELECTED_ROUNDS.with(std::cell::Cell::get);
+        assert!(rounds >= 3, "fixture must run three rounds; got {rounds}");
+        trace
+            .iter()
+            .filter(|event| *event == "accounting.charge 1")
+            .count()
+    };
+    let enabled_charges = charges(&enabled);
+    assert!(enabled_charges > 0);
+    assert_eq!(enabled_charges, charges(&disabled));
 }
 
 /// Reusing an unchanged class render changes no outcome and no budget interaction:

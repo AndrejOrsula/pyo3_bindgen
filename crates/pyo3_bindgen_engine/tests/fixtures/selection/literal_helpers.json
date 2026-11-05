@@ -1,0 +1,86 @@
+{
+  "modules": [
+    {
+      "name": "literal_helpers",
+      "is_package": false,
+      "classes": [
+        {
+          "name": "literal_helpers.Kind",
+          "methods": [
+            {
+              "name": "literal_helpers.Kind.next",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": ""
+                }
+              ],
+              "return_type": "literal_helpers.Next"
+            }
+          ]
+        },
+        {
+          "name": "literal_helpers.Next",
+          "base_classes": [
+            "literal_helpers.Kind"
+          ],
+          "methods": [
+            {
+              "name": "literal_helpers.Next.next",
+              "kind": {
+                "Method": {
+                  "method_type": "Instance"
+                }
+              },
+              "params": [
+                {
+                  "name": "self",
+                  "kind": "PositionalOrKeyword",
+                  "annotation": ""
+                }
+              ],
+              "return_type": "literal_helpers.Last"
+            }
+          ]
+        },
+        {
+          "name": "literal_helpers.Last",
+          "base_classes": [
+            "literal_helpers.Kind"
+          ]
+        },
+        {
+          "name": "literal_helpers.Box",
+          "properties": [
+            {
+              "name": "literal_helpers.Box.value",
+              "py_type": "Literal['a', 'b']",
+              "readonly": true
+            }
+          ]
+        }
+      ],
+      "functions": [
+        {
+          "name": "literal_helpers.choose",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "value",
+              "kind": "PositionalOrKeyword",
+              "annotation": "Literal['a', 'b']",
+              "has_default": false
+            }
+          ],
+          "return_type": "Kind"
+        }
+      ]
+    }
+  ]
+}

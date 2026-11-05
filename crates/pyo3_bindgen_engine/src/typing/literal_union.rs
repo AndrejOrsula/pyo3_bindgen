@@ -7,7 +7,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
 use std::rc::Rc;
@@ -110,6 +110,8 @@ pub(crate) struct Plan {
 pub(crate) struct HelperRegistry {
     names: Rc<RefCell<crate::syntax::naming::NameAllocator>>,
     helpers: RefCell<BTreeMap<String, (Ident, Plan)>>,
+    /// Number of helper identity requests, including reuse of an existing helper.
+    requests: Cell<u64>,
     /// Helper identities handed out while a selected class is being prepared.
     observed: RefCell<Option<Vec<Ident>>>,
 }
@@ -119,11 +121,13 @@ impl HelperRegistry {
         Self {
             names,
             helpers: RefCell::new(BTreeMap::new()),
+            requests: Cell::new(0),
             observed: RefCell::new(None),
         }
     }
 
     pub(crate) fn ident_for(&self, plan: Plan) -> Ident {
+        self.requests.set(self.requests.get().wrapping_add(1));
         let existing = self
             .helpers
             .borrow()
@@ -139,6 +143,12 @@ impl HelperRegistry {
             observed.push(ident.clone());
         }
         ident
+    }
+
+    /// Number of helper identity requests, whether or not they allocated a new helper.
+    #[must_use]
+    pub(crate) fn request_count(&self) -> u64 {
+        self.requests.get()
     }
 
     /// Start recording every helper identity returned by [`Self::ident_for`].

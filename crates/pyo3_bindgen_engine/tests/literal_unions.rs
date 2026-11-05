@@ -255,7 +255,7 @@ fn external_ir_quoted_forward_references_outside_literal_name_local_types() {
 
 fn literal_helpers(rust: &str) -> &str {
     let start = rust
-        .find("    #[derive(Debug, Clone, PartialEq)]\n    pub enum Pyo3BindgenLiteralUnion {")
+        .find("    #[derive(Debug, Clone, PartialEq)]\n    pub enum Pyo3BindgenLiteralUnion")
         .expect("literal helper enum");
     &rust[start..]
 }
@@ -705,6 +705,328 @@ fn property_builder_and_selected_paths_share_literal_helpers() {
         "{selected_rust}"
     );
     assert!(selected_rust.contains("echo_builder"), "{selected_rust}");
+}
+
+const SELECTED_LITERAL_UNION_IR: &str = r#"{"modules":[{"name":"literal_selection","is_package":false,
+  "classes":[
+    {"name":"literal_selection.Pyo3BindgenLiteralUnion","methods":[],"properties":[]},
+    {"name":"literal_selection.Kind","methods":[],"properties":[]},
+    {"name":"literal_selection.Box","methods":[],"properties":[
+      {"name":"literal_selection.Box.value","py_type":"Literal['get-a', 'get-b']",
+       "setter_type":"Literal['get-a', 'get-b']","readonly":false}
+    ]}
+  ],
+  "functions":[{"name":"literal_selection.f","kind":"Function","params":[
+    {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal['a', 'b']","has_default":false}
+  ],"return_type":"literal_selection.Kind"}]
+}]}"#;
+
+fn selected_literal_union_artifact() -> String {
+    Codegen::default()
+        .with_generation_options(
+            GenerationOptions::new()
+                .with_literal_unions(true)
+                .with_call_builders(true),
+        )
+        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+            "literal_selection.f",
+            "literal_selection.Box.value",
+        ]))
+        .unwrap()
+        .modules_from_ir(
+            serde_json::from_str::<SchemaIr>(SELECTED_LITERAL_UNION_IR)
+                .expect("valid selected literal-union IR"),
+        )
+        .unwrap()
+        .generate_artifact_with_selection()
+        .unwrap()
+        .generated()
+        .artifact
+        .contents()
+        .to_owned()
+}
+
+fn selected_literal_enum_definitions(rust: &str) -> Vec<&str> {
+    literal_helpers(rust)
+        .lines()
+        .filter_map(|line| {
+            let declaration = line.trim();
+            declaration
+                .strip_prefix("pub enum ")
+                .and_then(|name| name.strip_suffix(" {"))
+                .filter(|name| name.starts_with("Pyo3BindgenLiteralUnion"))
+        })
+        .collect()
+}
+
+#[test]
+fn selected_literal_helpers_survive_function_and_property_fixpoint_rounds() {
+    let first = selected_literal_union_artifact();
+    let second = selected_literal_union_artifact();
+    assert_eq!(
+        first, second,
+        "selected helper output must be deterministic"
+    );
+
+    let definitions = selected_literal_enum_definitions(&first);
+    assert_eq!(
+        definitions.len(),
+        2,
+        "function and shared getter/setter literal shapes each need one enum definition; reserved helper name must be skipped:\n{first}"
+    );
+    let mut names = definitions.clone();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 2, "each literal shape needs its own helper");
+    assert!(
+        names.iter().all(|name| *name != "Pyo3BindgenLiteralUnion"),
+        "the user-defined type reserves the unsuffixed helper name"
+    );
+    for name in names {
+        assert_eq!(
+            first.matches(&format!("pub enum {name} {{")).count(),
+            1,
+            "helper definition must appear exactly once: {name}\n{first}"
+        );
+    }
+}
+
+#[test]
+fn selected_literal_function_and_property_compile_and_run_on_2021_and_2024() {
+    let generated = selected_literal_union_artifact();
+    let function_helper = callable_literal_helper(&generated, "f");
+    let property_helper = property_literal_helper(&generated, "value");
+    let runtime = format!(
+        r#"{generated}
+
+#[cfg(test)]
+mod selected_literal_runtime {{
+    use pyo3::prelude::*;
+    use pyo3::types::{{PyAnyMethods, PyModule}};
+
+    #[test]
+    fn selected_function_getter_and_setter_round_trip() -> PyResult<()> {{
+        Python::initialize();
+        Python::attach(|py| {{
+            let module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!("import sys, types\nmodule = types.ModuleType('literal_selection')\nclass Kind: pass\nclass Box:\n    def __init__(self): self._value = 'get-a'\n    @property\n    def value(self): return self._value\n    @value.setter\n    def value(self, value): self._value = value\nmodule.Kind = Kind\nmodule.Box = Box\nmodule.f = lambda value: Kind()\nsys.modules['literal_selection'] = module"),
+                pyo3::ffi::c_str!("literal_selection.py"),
+                pyo3::ffi::c_str!("literal_selection"),
+            )?;
+            let kind = crate::literal_selection::f(
+                py,
+                &crate::literal_selection::{function_helper}::Literal0,
+            )?;
+            assert!(
+                kind.into_py_any()
+                    .bind(py)
+                    .is_instance(&module.getattr("Kind")?)?
+            );
+
+            let instance = crate::literal_selection::Box::from_py_any(module.getattr("Box")?.call0()?)?;
+            assert_eq!(
+                instance.value(py)?,
+                crate::literal_selection::{property_helper}::Literal0,
+            );
+            instance.set_value(
+                py,
+                &crate::literal_selection::{property_helper}::Literal1,
+            )?;
+            assert_eq!(
+                instance.value(py)?,
+                crate::literal_selection::{property_helper}::Literal1,
+            );
+            Ok(())
+        }})
+    }}
+}}
+"#
+    );
+    for edition in ["2021", "2024"] {
+        assert_runtime_consumer(&runtime, edition);
+    }
+}
+
+const SELECTED_LITERAL_NAME_SHIFT_IR: &str = r#"{"modules":[{"name":"literal_name_shift","is_package":false,
+  "classes":[
+    {"name":"literal_name_shift.AOwner","base_classes":["literal_name_shift.Base"],"methods":[],"properties":$PROPERTIES},
+    {"name":"literal_name_shift.Base","base_classes":[],"methods":[],"properties":[
+      {"name":"literal_name_shift.Base.value","py_type":"int","readonly":true}
+    ]},
+    {"name":"literal_name_shift.ZCached","base_classes":[],"methods":[],"properties":[
+      {"name":"literal_name_shift.ZCached.cached","py_type":"Literal['cached-a', 'cached-b']","readonly":true}
+    ]}
+  ],
+  "functions":[{"name":"literal_name_shift.z_make","kind":"Function","params":[
+    {"name":"value","kind":"PositionalOrKeyword","annotation":"Literal['cached-a', 'cached-b']","has_default":false}
+  ],"return_type":"literal_name_shift.AOwner"}]
+}]}"#;
+
+fn selected_literal_name_shift_artifact(with_property: bool) -> String {
+    let properties = if with_property {
+        r#"[{"name":"literal_name_shift.AOwner.value","py_type":"Literal['property-a', 'property-b']","readonly":true}]"#
+    } else {
+        "[]"
+    };
+    let schema = SELECTED_LITERAL_NAME_SHIFT_IR.replace("$PROPERTIES", properties);
+    Codegen::default()
+        .with_generation_options(GenerationOptions::new().with_literal_unions(true))
+        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+            "literal_name_shift.Base.value",
+            "literal_name_shift.ZCached.cached",
+            "literal_name_shift.z_make",
+        ]))
+        .unwrap()
+        .modules_from_ir(serde_json::from_str::<SchemaIr>(&schema).expect("valid local-type IR"))
+        .unwrap()
+        .generate_artifact_with_selection()
+        .unwrap()
+        .generated()
+        .artifact
+        .contents()
+        .to_owned()
+}
+
+fn callable_literal_helper<'a>(rust: &'a str, name: &str) -> &'a str {
+    let signature = rust
+        .split_once(&format!("pub fn {name}("))
+        .unwrap_or_else(|| panic!("missing selected function {name}: {rust}"))
+        .1
+        .split_once(") ->")
+        .expect("selected function return type")
+        .0;
+    signature
+        .split_once("p_value: &")
+        .expect("selected function literal parameter")
+        .1
+        .split_once(',')
+        .expect("selected function helper type delimiter")
+        .0
+}
+
+fn property_literal_helper<'a>(rust: &'a str, name: &str) -> &'a str {
+    let signature = rust
+        .split_once(&format!("pub fn {name}("))
+        .unwrap_or_else(|| panic!("missing selected property {name}: {rust}"))
+        .1
+        .split_once(") ->")
+        .expect("selected property return type")
+        .1;
+    signature
+        .split_once("PyResult<")
+        .expect("selected property result type")
+        .1
+        .split_once('>')
+        .expect("selected property helper type delimiter")
+        .0
+}
+
+fn selected_literal_helper_block<'a>(rust: &'a str, name: &str) -> &'a str {
+    let helpers = literal_helpers(rust);
+    let declaration = format!("pub enum {name} {{");
+    let start = helpers
+        .find(&declaration)
+        .unwrap_or_else(|| panic!("missing literal helper declaration {name}: {rust}"));
+    let block = &helpers[start..];
+    let next_helper =
+        "    #[derive(Debug, Clone, PartialEq)]\n    pub enum Pyo3BindgenLiteralUnion";
+    let end = block
+        .get(1..)
+        .and_then(|after_declaration| after_declaration.find(next_helper))
+        .map_or(block.len(), |offset| offset + 1);
+    &block[..end]
+}
+
+#[test]
+fn newly_retained_earlier_member_shifts_cached_function_helper_name() {
+    let baseline = selected_literal_name_shift_artifact(false);
+    let with_earlier_member = selected_literal_name_shift_artifact(true);
+    let original_name = callable_literal_helper(&baseline, "z_make");
+    let shifted_name = callable_literal_helper(&with_earlier_member, "z_make");
+    let original_cached_name = property_literal_helper(&baseline, "cached");
+    let shifted_cached_name = property_literal_helper(&with_earlier_member, "cached");
+
+    assert_eq!(
+        original_cached_name, "Pyo3BindgenLiteralUnion",
+        "the initially selected cached property claims the unsuffixed helper"
+    );
+    assert_eq!(
+        original_name, original_cached_name,
+        "the cached function and property initially share one helper"
+    );
+    assert_ne!(
+        shifted_cached_name, original_cached_name,
+        "the newly retained earlier class property consumes the cached property helper name; the cached property must be re-lowered:\n{with_earlier_member}"
+    );
+    assert_eq!(
+        shifted_cached_name, "Pyo3BindgenLiteralUnion1",
+        "the shared cached helper takes the next name after the new earlier property"
+    );
+    assert_ne!(
+        shifted_name, original_name,
+        "the newly retained earlier class property shifts the cached function helper name too:\n{with_earlier_member}"
+    );
+    assert_eq!(
+        shifted_name, shifted_cached_name,
+        "the cached function and property keep sharing the shifted helper"
+    );
+    let definitions = selected_literal_enum_definitions(&with_earlier_member);
+    assert_eq!(
+        definitions.len(),
+        2,
+        "the shadowed property and shared cached mapping require definitions:\n{with_earlier_member}"
+    );
+    let mut names = definitions.clone();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        2,
+        "each distinct literal mapping needs one helper"
+    );
+    for name in names {
+        assert_eq!(
+            with_earlier_member
+                .matches(&format!("pub enum {name} {{"))
+                .count(),
+            1,
+            "each shifted helper must be defined exactly once: {name}"
+        );
+    }
+    let shifted_block = selected_literal_helper_block(&with_earlier_member, shifted_name);
+    assert!(
+        shifted_block.contains("if extracted == \"cached-a\"")
+            && shifted_block.contains("if extracted == \"cached-b\""),
+        "the shifted shared helper must retain the cached mapping:\n{shifted_block}"
+    );
+    assert!(
+        !shifted_block.contains("property-a") && !shifted_block.contains("property-b"),
+        "the shifted shared helper must not take the earlier property's mapping:\n{shifted_block}"
+    );
+    let property_name = selected_literal_enum_definitions(&with_earlier_member)
+        .into_iter()
+        .find(|name| {
+            let block = selected_literal_helper_block(&with_earlier_member, name);
+            block.contains("if extracted == \"property-a\"")
+                && block.contains("if extracted == \"property-b\"")
+        })
+        .expect("retained property literal mapping");
+    assert_eq!(
+        property_name, "Pyo3BindgenLiteralUnion",
+        "the newly retained earlier property consumes the cached property's original helper name"
+    );
+    assert_ne!(
+        property_name, shifted_name,
+        "the newly retained property and cached function must keep distinct helper identities"
+    );
+    assert_eq!(
+        with_earlier_member
+            .matches(&format!("pub enum {shifted_name} {{"))
+            .count(),
+        1,
+        "the shifted cached function helper must be declared exactly once"
+    );
 }
 
 #[test]

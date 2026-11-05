@@ -73,6 +73,13 @@ impl CacheKey {
 struct CachedFunction {
     implementation: FunctionImplementation,
     diagnostics: Vec<DomainDiagnostic>,
+    has_literal_union_helper: bool,
+}
+
+#[derive(Clone)]
+struct CachedProperty {
+    implementation: FunctionImplementation,
+    has_literal_union_helper: bool,
 }
 
 /// Validated IR class members may use an unqualified leaf spelling.
@@ -88,14 +95,16 @@ pub(crate) fn qualified_member(owner: &Path, member: &Path) -> Path {
 ///
 /// The retained set is intentionally grow-only.  The cache is per namespace and
 /// object model so a relative type path lowered in one module cannot be replayed in
-/// another module.  Interior mutability is limited to this emission-local cache;
-/// callers can pass the same context through class ancestor validation and final
-/// assembly without cloning or rerunning type lowering.
+/// another module. Helper-free implementations can be replayed directly; entries that
+/// requested literal-union helpers are lowered again so the current module registry can
+/// supply the right identities. Interior mutability is limited to this emission-local
+/// cache; callers can pass the same context through class ancestor validation and final
+/// assembly without cloning the context.
 pub(crate) struct SelectedMembers {
     retained: RefCell<BTreeSet<Path>>,
     scopes: BTreeMap<Path, MemberScope>,
     functions: RefCell<HashMap<CacheKey, CachedFunction>>,
-    properties: RefCell<HashMap<CacheKey, FunctionImplementation>>,
+    properties: RefCell<HashMap<CacheKey, CachedProperty>>,
     accounting: Option<Rc<SelectionAccounting>>,
     /// Ordered retention answers observed while one class is being prepared.
     retention_log: RefCell<Option<Vec<(Path, bool)>>>,
@@ -107,8 +116,10 @@ pub(crate) struct SelectedMembers {
 /// selected emission. Everything else a class render reads (configuration, the normalized
 /// plan, the completed module namespace, and builder entry names) is fixed for the whole
 /// emission. Retained member surfaces reach a render only through answered retention
-/// queries, and the member caches return one immutable value per key, so equal inputs
-/// prove an equal render description.
+/// queries. Helper-free cache entries remain immutable; helper-bearing entries are
+/// lowered against the current registry, and their returned identities are recorded
+/// below. Equal retention answers and helper identities therefore prove an equal pure
+/// class render for the fixed semantic inputs.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassRenderInputs {
     pub(crate) namespace: (Option<Path>, Option<Path>, Option<Path>),
@@ -341,13 +352,26 @@ impl SelectedMembers {
             async_return_handle,
         );
 
-        if let Some(cached) = self.functions.borrow().get(&key).cloned() {
-            Self::replay_function_names(function, name_allocator, &mut Vec::new(), import_mode);
-            diagnostics.extend(cached.diagnostics);
-            return Ok(cached.implementation);
+        let cached = self.functions.borrow().get(&key).cloned();
+        let refreshing_helper = cached
+            .as_ref()
+            .is_some_and(|cached| cached.has_literal_union_helper);
+        if let Some(cached) = cached {
+            if !refreshing_helper {
+                Self::replay_function_names(function, name_allocator, &mut Vec::new(), import_mode);
+                diagnostics.extend(cached.diagnostics);
+                return Ok(cached.implementation);
+            }
         }
 
-        self.charge(1)?;
+        // Cache refreshes retain the cache-hit charge; generating the member performs
+        // the name allocations that a normal hit would otherwise replay.
+        if !refreshing_helper {
+            self.charge(1)?;
+        }
+        let helper_requests_before = local_types
+            .literal_union_registry()
+            .map(|registry| registry.request_count());
         let mut member_diagnostics = Vec::new();
         let function = if member == function.name {
             std::borrow::Cow::Borrowed(function)
@@ -385,11 +409,17 @@ impl SelectedMembers {
         );
         diagnostics.extend(member_diagnostics.iter().cloned());
         let implementation = result?;
+        let helper_requests_after = local_types
+            .literal_union_registry()
+            .map(|registry| registry.request_count());
+        let has_literal_union_helper =
+            refreshing_helper || helper_requests_before != helper_requests_after;
         self.functions.borrow_mut().insert(
             key,
             CachedFunction {
                 implementation: implementation.clone(),
                 diagnostics: member_diagnostics,
+                has_literal_union_helper,
             },
         );
         Ok(implementation)
@@ -466,12 +496,24 @@ impl SelectedMembers {
             .map(RetainedAnnotationScope::module_or_builtins);
         key.setter_declaration_owner = setter_owner;
 
-        if let Some(cached) = self.properties.borrow().get(&key).cloned() {
-            property.plan_module_names(name_allocator);
-            return Ok(cached);
+        let cached = self.properties.borrow().get(&key).cloned();
+        let refreshing_helper = cached
+            .as_ref()
+            .is_some_and(|cached| cached.has_literal_union_helper);
+        if let Some(cached) = cached {
+            if !refreshing_helper {
+                property.plan_module_names(name_allocator);
+                return Ok(cached.implementation);
+            }
         }
 
-        self.charge(1)?;
+        // A refresh is still a cache hit for selection metering.
+        if !refreshing_helper {
+            self.charge(1)?;
+        }
+        let helper_requests_before = local_types
+            .literal_union_registry()
+            .map(|registry| registry.request_count());
         let property = if member == property.name {
             std::borrow::Cow::Borrowed(property)
         } else {
@@ -501,9 +543,18 @@ impl SelectedMembers {
             import_mode,
             property_annotations,
         )?;
-        self.properties
-            .borrow_mut()
-            .insert(key, implementation.clone());
+        let helper_requests_after = local_types
+            .literal_union_registry()
+            .map(|registry| registry.request_count());
+        let has_literal_union_helper =
+            refreshing_helper || helper_requests_before != helper_requests_after;
+        self.properties.borrow_mut().insert(
+            key,
+            CachedProperty {
+                implementation: implementation.clone(),
+                has_literal_union_helper,
+            },
+        );
         Ok(implementation)
     }
 }
