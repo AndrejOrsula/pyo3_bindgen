@@ -791,6 +791,28 @@ fn strict_completeness_fails_before_writing_output() {
 }
 
 #[test]
+fn strict_completeness_accepts_a_fully_discovered_module() {
+    let _test_guard = dependency_test_guard();
+    let output = fresh_output_path();
+
+    Codegen::new(dependency_config(true))
+        .module_from_str(
+            "def strict_answer() -> int:\n    return 42\n",
+            "pyo3_bindgen_strict_complete",
+        )
+        .unwrap()
+        .build(output.path())
+        .expect("a fully discovered module must pass strict completeness");
+
+    assert!(
+        fs::read_to_string(output.path())
+            .unwrap()
+            .contains("strict_answer"),
+        "strict completeness must write the generated bindings"
+    );
+}
+
+#[test]
 fn duplicate_origins_parse_their_containing_module_once() {
     let _test_guard = dependency_test_guard();
     let package = TempDependencyPackage::new();

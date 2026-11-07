@@ -114,9 +114,11 @@ Supported conditional guards are static booleans, `typing.TYPE_CHECKING`,
 `sys.version_info` comparisons, `sys.platform` comparisons, and Boolean combinations
 of supported guards. Selection uses the required target profile. Unknown
 conditions produce diagnostics; neither branch is guessed or executed.
-to `(major, minor)`, so equality and `>`/`<=` at an equal version prefix can select
-the wrong branch. Until corrected, use the supported two-component `<`/`>=` version
-thresholds rather than relying on full-tuple equality or length-sensitive comparisons.
+`sys.version_info` comparisons follow Python tuple ordering against a tuple literal of
+integers. The runtime value has five components and the profile supplies only major and
+minor, so at an equal prefix `sys.version_info > (3, 10)` is true and `== (3, 10)` is false
+on a 3.10 target. A tuple that matches the target through its second component and continues
+depends on the micro version, and is an unknown condition, as is any other right operand.
 String literals in supported guards use the same checked Python string decoding
 as retained annotation strings. Unsupported literal forms produce a diagnostic;
 raw escape spelling must not silently select a different branch.

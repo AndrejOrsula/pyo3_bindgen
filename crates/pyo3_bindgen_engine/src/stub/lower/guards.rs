@@ -1,6 +1,7 @@
 //! Static evaluation of `sys.platform`, `sys.version_info`, and `TYPE_CHECKING` guards.
 
 use super::super::{StubTargetProfile, syntax};
+use std::cmp::Ordering;
 use tree_sitter::Node;
 
 pub(in crate::stub) fn selected_branch<'tree>(
@@ -36,14 +37,8 @@ pub(super) fn evaluate_guard(
     match node.kind() {
         "true" => Some(true),
         "false" => Some(false),
-        "identifier" => match spelling {
-            "TYPE_CHECKING" | "typing.TYPE_CHECKING" => Some(true),
-            _ => None,
-        },
-        "attribute" | "primary_expression" => match spelling {
-            "TYPE_CHECKING" | "typing.TYPE_CHECKING" => Some(true),
-            _ => None,
-        },
+        "identifier" => (spelling == "TYPE_CHECKING").then_some(true),
+        "attribute" => (spelling == "typing.TYPE_CHECKING").then_some(true),
         "not_operator" => {
             evaluate_guard(syntax::field(node, "argument")?, source, profile).map(|value| !value)
         }
@@ -63,11 +58,7 @@ pub(super) fn evaluate_guard(
             .first()
             .copied()
             .and_then(|inner| evaluate_guard(inner, source, profile)),
-        _ => match spelling {
-            "True" => Some(true),
-            "False" => Some(false),
-            _ => None,
-        },
+        _ => None,
     }
 }
 
@@ -77,7 +68,6 @@ fn compare_guard(node: Node<'_>, source: &str, profile: &StubTargetProfile) -> O
         return None;
     }
     let left = syntax::text(children[0], source).trim();
-    let right = syntax::text(children[1], source).trim();
     let operator = (0..node.child_count())
         .filter_map(|index| {
             u32::try_from(index)
@@ -88,17 +78,16 @@ fn compare_guard(node: Node<'_>, source: &str, profile: &StubTargetProfile) -> O
         .map(|child| syntax::text(child, source).trim())?;
     if left == "sys.platform" {
         let expected = parse_string_value(children[1], source)?;
-        return compare_order(left, operator, &profile.platform, &expected);
+        return compare_order(operator, &profile.platform, &expected);
     }
     if left == "sys.version_info" {
-        let expected = parse_version(right)?;
-        let actual = (profile.python_major, profile.python_minor);
-        return compare_order(left, operator, &actual, &expected);
+        let ordering = order_version_info(children[1], source, profile)?;
+        return compare_order(operator, &ordering, &Ordering::Equal);
     }
     None
 }
 
-fn compare_order<T: Ord>(_: &str, operator: &str, left: &T, right: &T) -> Option<bool> {
+fn compare_order<T: Ord>(operator: &str, left: &T, right: &T) -> Option<bool> {
     match operator {
         "==" => Some(left == right),
         "!=" | "<>" => Some(left != right),
@@ -110,18 +99,36 @@ fn compare_order<T: Ord>(_: &str, operator: &str, left: &T, right: &T) -> Option
     }
 }
 
-fn parse_version(raw: &str) -> Option<(u8, u8)> {
-    let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
-    let mut parts = inner
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty());
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().unwrap_or("0").parse().ok()?;
-    if parts.next().is_some() {
+/// Orders the five-component `sys.version_info` against a tuple literal as Python does.
+///
+/// The target profile knows only major and minor, so a tuple that reaches a third component
+/// without a difference has no answer. A tuple that ends sooner is a proper prefix of the
+/// runtime value, which therefore orders after it.
+fn order_version_info(
+    tuple: Node<'_>,
+    source: &str,
+    profile: &StubTargetProfile,
+) -> Option<Ordering> {
+    if tuple.kind() != "tuple" {
         return None;
     }
-    Some((major, minor))
+    let target = [profile.python_major, profile.python_minor].map(u64::from);
+    let components = syntax::named_children(tuple);
+    let components = components.iter().filter(|component| !component.is_extra());
+    for (index, component) in components.enumerate() {
+        let known = target.get(index)?;
+        let ordering = known.cmp(&parse_integer(*component, source)?);
+        if ordering.is_ne() {
+            return Some(ordering);
+        }
+    }
+    Some(Ordering::Greater)
+}
+
+fn parse_integer(node: Node<'_>, source: &str) -> Option<u64> {
+    (node.kind() == "integer")
+        .then(|| syntax::text(node, source).parse().ok())
+        .flatten()
 }
 
 fn parse_string_value(node: Node<'_>, source: &str) -> Option<String> {
