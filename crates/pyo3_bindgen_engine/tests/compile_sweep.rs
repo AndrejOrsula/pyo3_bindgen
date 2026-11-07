@@ -292,9 +292,9 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
 }
 
 #[test]
-fn bounded_consumer_timeout_reaps_direct_child_and_retains_directory() {
+fn bounded_consumer_timeout_kills_descendants_and_retains_directory() {
     bounded_consumer::assert_timeout_regression(
-        "bounded_consumer_timeout_reaps_direct_child_and_retains_directory",
+        "bounded_consumer_timeout_kills_descendants_and_retains_directory",
     );
 }
 

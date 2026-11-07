@@ -991,6 +991,7 @@ dependencies = [
 name = "pyo3_bindgen"
 version = "0.6.0"
 dependencies = [
+ "libc",
  "pyo3",
  "pyo3_bindgen_engine",
  "pyo3_bindgen_macros",

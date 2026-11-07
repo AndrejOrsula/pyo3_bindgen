@@ -26,6 +26,9 @@ const TIMEOUT_CHILD_MARKER_ENV: &str = "PYO3_BINDGEN_BOUNDED_CONSUMER_START_MARK
 const TIMEOUT_CHILD_START_MARKER: &[u8] = b"pyo3-bindgen-bounded-consumer-child-started-v1\n";
 const TIMEOUT_CHILD_SLEEP: Duration = Duration::from_secs(60);
 const TIMEOUT_CHILD_DEADLINE: Duration = Duration::from_secs(5);
+const TIMEOUT_DESCENDANT_PID_ENV: &str = "PYO3_BINDGEN_BOUNDED_CONSUMER_DESCENDANT_PID";
+#[cfg(unix)]
+const DESCENDANT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 static NEXT_LOG_FILE: AtomicU64 = AtomicU64::new(0);
@@ -61,8 +64,9 @@ pub enum ConsumerManifest<'a> {
 
 /// A directory allocated by this test task with an atomic create operation.
 ///
-/// The runner owns and reaps only its direct child. It provides no process-tree isolation, so a
-/// timeout or uncertain status retains this directory and its file-backed reports.
+/// On timeout or uncertain status the runner kills the child's process group (Unix) or the
+/// direct child (elsewhere), and retains this directory and its file-backed reports: a process
+/// outside the group, such as a shared sccache server's compiler, may still be writing.
 pub struct OwnedTempDir {
     path: PathBuf,
     cleanup_on_drop: bool,
@@ -322,8 +326,8 @@ fn write_termination_results(
     reap: &io::Result<ExitStatus>,
 ) -> std::fmt::Result {
     match kill {
-        Ok(()) => write!(formatter, "direct child kill succeeded; ")?,
-        Err(error) => write!(formatter, "direct child kill failed: {error}; ")?,
+        Ok(()) => write!(formatter, "{OWNED_PROCESSES} kill succeeded; ")?,
+        Err(error) => write!(formatter, "{OWNED_PROCESSES} kill failed: {error}; ")?,
     }
     match reap {
         Ok(status) => write!(
@@ -385,10 +389,58 @@ fn make_error(
     }
 }
 
-/// Kill and reap only the direct child. A failed kill is followed by a non-blocking reap check;
-/// a direct child that does not exit after a successful kill is also reported as uncertain.
-fn terminate_direct_child(mut child: Child) -> (io::Result<()>, io::Result<ExitStatus>) {
-    let kill = child.kill();
+/// What a timeout kills: on Unix the process group the child leads, so Cargo's descendants die
+/// with it; elsewhere only the direct child.
+const OWNED_PROCESSES: &str = if cfg!(unix) {
+    "process group"
+} else {
+    "direct child"
+};
+
+/// Starts the child as the leader of a new process group on Unix, which makes the group the
+/// child and every descendant that does not leave it. A process that starts its own session,
+/// such as a shared sccache server, leaves the group and is not owned.
+fn own_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+/// Kills the owned processes: the child's process group on Unix, else the direct child. The
+/// child is not reaped yet, so its PID still names the group and cannot be reused.
+fn kill_owned_processes(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let group = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+        // SAFETY: `kill` has no memory-safety preconditions; a negative PID addresses the
+        // process group created at spawn.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // ESRCH: every member has already exited; the reap below collects the child.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(error)
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill()
+    }
+}
+
+/// Kill the owned processes and reap the direct child. A failed kill is followed by a
+/// non-blocking reap check; a direct child that does not exit after a successful kill is also
+/// reported as uncertain.
+fn terminate_owned_processes(mut child: Child) -> (io::Result<()>, io::Result<ExitStatus>) {
+    let kill = kill_owned_processes(&mut child);
     let reap = if kill.is_err() {
         match child.try_wait() {
             Ok(Some(status)) => Ok(status),
@@ -420,7 +472,9 @@ fn terminate_direct_child(mut child: Child) -> (io::Result<()>, io::Result<ExitS
 
 /// Run one command with file-backed stdout/stderr and a finite deadline.
 ///
-/// Only the direct child is owned and terminated. This is not a process-tree isolation primitive.
+/// On timeout or status error the child's process group is killed (Unix) and the direct child
+/// reaped; elsewhere only the direct child is killed. Processes that leave the group are not
+/// owned, and the group does not receive the terminal's interrupt.
 fn run_bounded_command(
     label: String,
     command: &mut Command,
@@ -457,7 +511,10 @@ fn run_bounded_command(
             false,
         ))
     })?;
+    own_process_group(command);
+    // A background process group that reads the terminal would stop on SIGTTIN.
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()
@@ -489,7 +546,7 @@ fn run_bounded_command(
             }
             Ok(None) => {
                 working_directory.retain();
-                let (kill, reap) = terminate_direct_child(child);
+                let (kill, reap) = terminate_owned_processes(child);
                 return Err(Box::new(make_error(
                     label,
                     BoundedCommandErrorKind::Timeout {
@@ -505,7 +562,7 @@ fn run_bounded_command(
             }
             Err(source) => {
                 working_directory.retain();
-                let (kill, reap) = terminate_direct_child(child);
+                let (kill, reap) = terminate_owned_processes(child);
                 return Err(Box::new(make_error(
                     label,
                     BoundedCommandErrorKind::StatusCheck { source, kill, reap },
@@ -607,6 +664,26 @@ fn run_timeout_child() -> ! {
         std::env::var_os(TIMEOUT_CHILD_MARKER_ENV)
             .expect("timeout child start-marker path is required"),
     );
+    // A Cargo build owns descendants (rustc, linkers, build scripts). This stand-in descendant
+    // must die with the child; its PID is recorded before the start marker.
+    #[cfg(unix)]
+    {
+        let pid_path = PathBuf::from(
+            std::env::var_os(TIMEOUT_DESCENDANT_PID_ENV)
+                .expect("timeout child descendant PID path is required"),
+        );
+        #[expect(
+            clippy::zombie_processes,
+            reason = "the descendant must outlive this child until the runner kills both"
+        )]
+        let descendant = Command::new("sleep")
+            .arg(TIMEOUT_CHILD_SLEEP.as_secs().to_string())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("timeout child descendant must spawn");
+        fs::write(&pid_path, descendant.id().to_string())
+            .expect("timeout child descendant PID write failed");
+    }
     let mut marker = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -630,7 +707,7 @@ fn run_timeout_child() -> ! {
 }
 
 /// Prove the bounded runner selects an exact test-binary child, observes its start marker, and
-/// reports a timeout while preserving direct-child termination and retained diagnostics.
+/// reports a timeout that kills the child's descendants (Unix) and retains diagnostics.
 pub fn assert_timeout_regression(test_name: &str) {
     if std::env::var_os(TIMEOUT_CHILD_ROLE_ENV).is_some() {
         run_timeout_child();
@@ -640,6 +717,7 @@ pub fn assert_timeout_regression(test_name: &str) {
         .expect("timeout regression workdir must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
     let marker_path = crate_dir.join("timeout-child.started");
+    let descendant_pid_path = crate_dir.join("timeout-child.descendant-pid");
     assert!(
         !marker_path.exists(),
         "timeout child marker must start absent"
@@ -650,7 +728,8 @@ pub fn assert_timeout_regression(test_name: &str) {
     command
         .args(["--exact", test_name, "--nocapture"])
         .env(TIMEOUT_CHILD_ROLE_ENV, TIMEOUT_CHILD_ROLE)
-        .env(TIMEOUT_CHILD_MARKER_ENV, &marker_path);
+        .env(TIMEOUT_CHILD_MARKER_ENV, &marker_path)
+        .env(TIMEOUT_DESCENDANT_PID_ENV, &descendant_pid_path);
 
     let error = match working_directory.run(&mut command, TIMEOUT_CHILD_DEADLINE) {
         Ok(output) => panic!(
@@ -670,7 +749,7 @@ pub fn assert_timeout_regression(test_name: &str) {
     );
     assert!(
         error.termination_succeeded(),
-        "direct-child kill/reap must be preserved and successful: {error}"
+        "owned-process kill and direct-child reap must succeed: {error}"
     );
     assert!(
         error.retained_working_directory(),
@@ -686,6 +765,8 @@ pub fn assert_timeout_regression(test_name: &str) {
         TIMEOUT_CHILD_START_MARKER,
         "the marker proves the exact child branch executed"
     );
+    #[cfg(unix)]
+    assert_descendant_exits(&descendant_pid_path);
     assert!(
         working_directory.path().is_dir(),
         "timed-out child workdir must remain available for diagnostics"
@@ -699,9 +780,32 @@ pub fn assert_timeout_regression(test_name: &str) {
         "timed-out child stderr log must be retained"
     );
 
-    // This exact child has no descendants. Cleanup is safe after the direct child was reaped;
-    // the runner itself never claims process-tree isolation.
+    // The child was reaped and, on Unix, its descendant is gone, so nothing writes here now.
     working_directory
         .cleanup_now()
-        .expect("owned timeout regression directory must clean up after direct-child reap");
+        .expect("owned timeout regression directory must clean up after termination");
+}
+
+/// Asserts that the descendant recorded by the timeout child is gone shortly after the timeout,
+/// and kills a survivor so a failing run leaves nothing behind.
+#[cfg(unix)]
+fn assert_descendant_exits(pid_path: &Path) {
+    let pid: libc::pid_t = fs::read_to_string(pid_path)
+        .expect("timeout child descendant PID must be recorded")
+        .trim()
+        .parse()
+        .expect("timeout child descendant PID must be an integer");
+    assert!(pid > 0, "timeout child descendant PID must be positive");
+    let deadline = Instant::now() + DESCENDANT_EXIT_TIMEOUT;
+    // SAFETY: `kill` has no memory-safety preconditions; signal 0 only probes existence.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if Instant::now() >= deadline {
+            // SAFETY: as above; the PID was recorded by this test's own child moments ago.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!(
+                "descendant {pid} of the timed-out child survived for {DESCENDANT_EXIT_TIMEOUT:?}"
+            );
+        }
+        thread::sleep(CHILD_POLL_INTERVAL);
+    }
 }
