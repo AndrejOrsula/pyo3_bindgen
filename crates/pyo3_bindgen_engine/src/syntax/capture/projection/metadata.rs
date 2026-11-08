@@ -7,6 +7,10 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+#[path = "metadata_tests.rs"]
+mod tests;
+
 impl Projector<'_> {
     pub(super) fn repair_graph(&mut self, schema: &mut SchemaIr, cfg: &Config) -> Result<()> {
         // Resolve against the complete candidate first so valid chains and

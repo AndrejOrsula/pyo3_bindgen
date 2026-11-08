@@ -29,6 +29,8 @@ mod annotations;
 use annotations::{property_annotation_modules, source_module};
 mod budget;
 mod lowering;
+#[cfg(test)]
+mod lowering_tests;
 mod metadata;
 
 pub(crate) use crate::capture::{

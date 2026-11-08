@@ -9,12 +9,7 @@ use std::collections::BTreeMap;
 use tree_sitter::Node;
 
 impl ModuleContext<'_> {
-    pub(super) fn lower_function(
-        &mut self,
-        wrapper: Node<'_>,
-        function: Node<'_>,
-        owner: Option<&str>,
-    ) {
+    pub(super) fn lower_function(&mut self, wrapper: Node<'_>, function: Node<'_>) {
         let (decorators, unsupported) = self.parse_decorators(wrapper);
         if unsupported {
             self.unsupported(
@@ -25,7 +20,7 @@ impl ModuleContext<'_> {
             return;
         }
         if decorators.overload {
-            if let Some(ir) = self.parse_function(function, owner, None) {
+            if let Some(ir) = self.parse_function(function, None, None) {
                 self.top_overloads
                     .entry(ir.name.clone())
                     .or_default()
@@ -43,16 +38,10 @@ impl ModuleContext<'_> {
         }
         if let Some(ir) = self.parse_function(
             function,
-            owner,
+            None,
             decorators.method_kind(function, self.source),
         ) {
-            if owner.is_some() {
-                self.unsupported(
-                    wrapper,
-                    "orphan_method",
-                    "method declaration has no class owner",
-                );
-            } else if retain_later(
+            if retain_later(
                 &mut self.module.functions,
                 &mut self.function_slots,
                 ir.name.clone(),
@@ -101,9 +90,8 @@ impl ModuleContext<'_> {
         let kind = match owner {
             None => FunctionKindIr::Function,
             Some(_) => FunctionKindIr::Method {
+                // Class callers supply constructor/callable kinds through method_kind.
                 method_type: explicit_kind.unwrap_or(match short_name {
-                    "__init__" => MethodKindIr::Constructor,
-                    "__call__" => MethodKindIr::Callable,
                     "__new__" => MethodKindIr::Static,
                     "__init_subclass__" | "__class_getitem__" => MethodKindIr::Class,
                     _ => MethodKindIr::Instance,
@@ -434,9 +422,6 @@ impl ModuleContext<'_> {
 fn accessor_parameter_kinds(function: Node<'_>, source: &str) -> Option<Vec<ParameterKindIr>> {
     let parameters = syntax::field(function, "parameters")?;
     let children = syntax::named_children(parameters);
-    let slash = children
-        .iter()
-        .position(|child| child.kind() == "positional_separator");
     let star = children
         .iter()
         .position(|child| child.kind() == "keyword_separator");
@@ -445,13 +430,11 @@ fn accessor_parameter_kinds(function: Node<'_>, source: &str) -> Option<Vec<Para
     let indexed_children = children.into_iter().enumerate();
     for (index, child) in indexed_children {
         let keyword_only = after_var_positional || star.is_some_and(|star| index > star);
-        let positional_only = slash.is_some_and(|slash| index < slash);
+        // Accessor validation accepts both positional forms; their distinction is unused.
         let kind = match child.kind() {
             "typed_default_parameter" | "default_parameter" | "identifier" => {
                 if keyword_only {
                     ParameterKindIr::KeywordOnly
-                } else if positional_only {
-                    ParameterKindIr::PositionalOnly
                 } else {
                     ParameterKindIr::PositionalOrKeyword
                 }
@@ -460,10 +443,10 @@ fn accessor_parameter_kinds(function: Node<'_>, source: &str) -> Option<Vec<Para
                 let pattern = syntax::named_children(child)
                     .into_iter()
                     .find(|item| item.kind() != "type")?;
-                parameter_pattern(syntax::text(pattern, source), keyword_only, positional_only).1
+                parameter_pattern(syntax::text(pattern, source), keyword_only, false).1
             }
             "list_splat_pattern" | "dictionary_splat_pattern" => {
-                parameter_pattern(syntax::text(child, source), keyword_only, positional_only).1
+                parameter_pattern(syntax::text(child, source), keyword_only, false).1
             }
             _ => continue,
         };

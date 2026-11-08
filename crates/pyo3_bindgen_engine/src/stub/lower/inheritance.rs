@@ -411,152 +411,223 @@ fn qualify_inherited_annotation(
     scope: &InheritedAnnotationScope<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<String, StubFailure> {
-    qualify_inherited_annotation_depth(annotation, scope, budget, 0)
-}
-
-fn qualify_inherited_annotation_depth(
-    annotation: &str,
-    scope: &InheritedAnnotationScope<'_>,
-    budget: &mut ExpansionBudget,
-    depth: usize,
-) -> Result<String, StubFailure> {
-    if depth > 64 {
-        return Err(StubFailure::Limit(
-            "inherited annotation qualification exceeded its nesting bound".to_owned(),
-        ));
-    }
     let mut output = String::new();
     let mut previous_non_whitespace = None;
     let mut index = 0;
     while index < annotation.len() {
         budget.charge_work(1)?;
-        let character = annotation[index..]
-            .chars()
-            .next()
-            .expect("index stays on a character boundary");
-        if character == '\'' || character == '"' {
-            let mut cursor = index + character.len_utf8();
-            let mut escaped = false;
-            let mut close = None;
-            while cursor < annotation.len() {
-                budget.charge_work(1)?;
-                let inner = annotation[cursor..]
-                    .chars()
-                    .next()
-                    .expect("cursor stays on a character boundary");
-                if inner == character && !escaped {
-                    close = Some(cursor);
-                    break;
-                }
-                escaped = inner == '\\' && !escaped;
-                if inner != '\\' {
-                    escaped = false;
-                }
-                cursor += inner.len_utf8();
-            }
-            let quote_end = close.unwrap_or(annotation.len());
-            let interior = &annotation[index + character.len_utf8()..quote_end];
-            append_annotation_char(&mut output, character, budget)?;
-            previous_non_whitespace = Some(character);
-            if interior.contains('\\') {
-                append_annotation_text(&mut output, interior, budget)?;
-                previous_non_whitespace = interior
-                    .chars()
-                    .rev()
-                    .find(|character| !character.is_whitespace())
-                    .or(previous_non_whitespace);
-            } else {
-                let qualified =
-                    qualify_inherited_annotation_depth(interior, scope, budget, depth + 1)?;
-                previous_non_whitespace = qualified
-                    .chars()
-                    .rev()
-                    .find(|character| !character.is_whitespace())
-                    .or(previous_non_whitespace);
-                append_annotation_text(&mut output, &qualified, budget)?;
-            }
-            if let Some(close) = close {
-                append_annotation_char(&mut output, character, budget)?;
-                previous_non_whitespace = Some(character);
-                index = close + character.len_utf8();
-            } else {
-                index = annotation.len();
-            }
-            continue;
-        }
-        if character == '_' || character.is_ascii_alphabetic() {
-            let mut imported_match = None;
-            for imported in scope.canonical_imports {
-                budget.charge_work(imported.len().saturating_add(1))?;
-                if imported.len() <= imported_match.map_or(0, |current: &String| current.len())
-                    || !annotation[index..].starts_with(imported)
-                {
-                    continue;
-                }
-                let next = annotation[index + imported.len()..].chars().next();
-                if next.is_none_or(|next| !is_identifier_continue(next)) {
-                    imported_match = Some(imported);
-                }
-            }
-            if let Some(imported) = imported_match {
-                append_annotation_text(&mut output, imported, budget)?;
-                previous_non_whitespace = imported.chars().next_back().or(previous_non_whitespace);
-                index += imported.len();
-                continue;
-            }
-            let mut end = index + character.len_utf8();
-            while end < annotation.len() {
-                let next = annotation[end..]
-                    .chars()
-                    .next()
-                    .expect("end stays on a character boundary");
-                if next != '_' && !next.is_ascii_alphanumeric() {
-                    break;
-                }
-                budget.charge_work(1)?;
-                end += next.len_utf8();
-            }
-            let token = &annotation[index..end];
-            let mut after_token = end;
-            while after_token < annotation.len() {
-                let next = annotation[after_token..]
-                    .chars()
-                    .next()
-                    .expect("after-token index stays on a character boundary");
-                if !next.is_whitespace() {
-                    break;
-                }
-                budget.charge_work(1)?;
-                after_token += next.len_utf8();
-            }
-            let next_non_whitespace = annotation[after_token..].chars().next();
-            if previous_non_whitespace == Some('.') {
-                append_annotation_text(&mut output, token, budget)?;
-            } else if next_non_whitespace == Some('.') {
-                if scope.local_types.contains(token) {
-                    append_qualified_name(&mut output, scope.declaring_module, token, budget)?;
-                } else if scope.canonical_roots.contains(token)
-                    || matches!(token, "builtins" | "typing" | "typing_extensions")
-                {
-                    append_annotation_text(&mut output, token, budget)?;
-                } else {
-                    append_qualified_name(&mut output, scope.declaring_module, token, budget)?;
-                }
-            } else {
-                append_inherited_type_name(&mut output, token, scope, budget)?;
-            }
-            previous_non_whitespace = token.chars().next_back().or(previous_non_whitespace);
-            index = end;
-            continue;
-        }
-        append_annotation_char(&mut output, character, budget)?;
-        if !character.is_whitespace() {
-            previous_non_whitespace = Some(character);
-        }
-        index += character.len_utf8();
+        let (next, last_non_whitespace) = append_annotation_unit(
+            &mut output,
+            annotation,
+            index,
+            previous_non_whitespace,
+            scope,
+            budget,
+        )?;
+        previous_non_whitespace = last_non_whitespace.or(previous_non_whitespace);
+        index = next;
     }
     budget.charge_bytes(output.len())?;
     Ok(output)
+}
+
+/// Appends the quoted segment, identifier or single character starting at `index`.
+///
+/// Returns the index after it and its last non-whitespace character, if it has one that
+/// later identifiers should see.
+fn append_annotation_unit(
+    output: &mut String,
+    annotation: &str,
+    index: usize,
+    previous_non_whitespace: Option<char>,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<(usize, Option<char>), StubFailure> {
+    let character = annotation[index..]
+        .chars()
+        .next()
+        .expect("index stays on a character boundary");
+    if character == '\'' || character == '"' {
+        let close = append_quoted_annotation(output, annotation, index, character, scope, budget)?;
+        return Ok(close.map_or((annotation.len(), None), |close| {
+            (close + character.len_utf8(), Some(character))
+        }));
+    }
+    if character == '_' || character.is_ascii_alphabetic() {
+        return append_annotation_identifier(
+            output,
+            annotation,
+            index,
+            previous_non_whitespace == Some('.'),
+            scope,
+            budget,
+        );
+    }
+    append_annotation_char(output, character, budget)?;
+    Ok((
+        index + character.len_utf8(),
+        (!character.is_whitespace()).then_some(character),
+    ))
+}
+
+/// Appends the canonical import or identifier starting at `index` and returns the index
+/// after it and its last character.
+fn append_annotation_identifier(
+    output: &mut String,
+    annotation: &str,
+    index: usize,
+    after_dot: bool,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<(usize, Option<char>), StubFailure> {
+    if let Some(imported) = longest_canonical_import(&annotation[index..], scope, budget)? {
+        append_annotation_text(output, imported, budget)?;
+        return Ok((index + imported.len(), imported.chars().next_back()));
+    }
+    let end = identifier_end(annotation, index + 1, budget)?;
+    let token = &annotation[index..end];
+    let before_dot = next_non_whitespace(annotation, end, budget)? == Some('.');
+    append_inherited_identifier(output, token, after_dot, before_dot, scope, budget)?;
+    Ok((end, token.chars().next_back()))
+}
+
+/// Appends the quoted segment opening at `open` and returns its closing index, if any.
+///
+/// An interior without backslashes cannot contain its own quote character, so each
+/// recursion level loses one of the two quote characters: depth stays at most two.
+fn append_quoted_annotation(
+    output: &mut String,
+    annotation: &str,
+    open: usize,
+    quote: char,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<usize>, StubFailure> {
+    let interior_start = open + quote.len_utf8();
+    let close = find_closing_quote(annotation, interior_start, quote, budget)?;
+    let interior = &annotation[interior_start..close.unwrap_or(annotation.len())];
+    append_annotation_char(output, quote, budget)?;
+    if interior.contains('\\') {
+        append_annotation_text(output, interior, budget)?;
+    } else {
+        let qualified = qualify_inherited_annotation(interior, scope, budget)?;
+        append_annotation_text(output, &qualified, budget)?;
+    }
+    if close.is_some() {
+        append_annotation_char(output, quote, budget)?;
+    }
+    Ok(close)
+}
+
+fn find_closing_quote(
+    annotation: &str,
+    mut cursor: usize,
+    quote: char,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<usize>, StubFailure> {
+    let mut escaped = false;
+    while cursor < annotation.len() {
+        budget.charge_work(1)?;
+        let inner = annotation[cursor..]
+            .chars()
+            .next()
+            .expect("cursor stays on a character boundary");
+        if inner == quote && !escaped {
+            return Ok(Some(cursor));
+        }
+        escaped = inner == '\\' && !escaped;
+        if inner != '\\' {
+            escaped = false;
+        }
+        cursor += inner.len_utf8();
+    }
+    Ok(None)
+}
+
+/// Returns the longest canonical import that `rest` starts with as a whole identifier.
+fn longest_canonical_import<'a>(
+    rest: &str,
+    scope: &InheritedAnnotationScope<'a>,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<&'a String>, StubFailure> {
+    let mut imported_match = None;
+    for imported in scope.canonical_imports {
+        budget.charge_work(imported.len().saturating_add(1))?;
+        if imported.len() <= imported_match.map_or(0, |current: &String| current.len())
+            || !rest.starts_with(imported)
+        {
+            continue;
+        }
+        let next = rest[imported.len()..].chars().next();
+        if next.is_none_or(|next| !is_identifier_continue(next)) {
+            imported_match = Some(imported);
+        }
+    }
+    Ok(imported_match)
+}
+
+fn identifier_end(
+    annotation: &str,
+    mut end: usize,
+    budget: &mut ExpansionBudget,
+) -> Result<usize, StubFailure> {
+    while end < annotation.len() {
+        let next = annotation[end..]
+            .chars()
+            .next()
+            .expect("end stays on a character boundary");
+        if next != '_' && !next.is_ascii_alphanumeric() {
+            break;
+        }
+        budget.charge_work(1)?;
+        end += next.len_utf8();
+    }
+    Ok(end)
+}
+
+fn next_non_whitespace(
+    annotation: &str,
+    mut index: usize,
+    budget: &mut ExpansionBudget,
+) -> Result<Option<char>, StubFailure> {
+    while index < annotation.len() {
+        let next = annotation[index..]
+            .chars()
+            .next()
+            .expect("index stays on a character boundary");
+        if !next.is_whitespace() {
+            return Ok(Some(next));
+        }
+        budget.charge_work(1)?;
+        index += next.len_utf8();
+    }
+    Ok(None)
+}
+
+/// Appends one identifier: an attribute segment verbatim, a dotted root resolved against
+/// the declaring scope, and any other name as an inherited type name.
+fn append_inherited_identifier(
+    output: &mut String,
+    token: &str,
+    after_dot: bool,
+    before_dot: bool,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &ExpansionBudget,
+) -> Result<(), StubFailure> {
+    if after_dot {
+        return append_annotation_text(output, token, budget);
+    }
+    if !before_dot {
+        return append_inherited_type_name(output, token, scope, budget);
+    }
+    if !scope.local_types.contains(token)
+        && (scope.canonical_roots.contains(token)
+            || matches!(token, "builtins" | "typing" | "typing_extensions"))
+    {
+        append_annotation_text(output, token, budget)
+    } else {
+        append_qualified_name(output, scope.declaring_module, token, budget)
+    }
 }
 
 fn append_annotation_text(
@@ -772,4 +843,25 @@ fn is_builtin_annotation_type(name: &str, profile: &StubTargetProfile) -> bool {
 
 fn python_profile_at_least(profile: &StubTargetProfile, major: u8, minor: u8) -> bool {
     (profile.python_major(), profile.python_minor()) >= (major, minor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpansionBudget, StubFailure, append_annotation_text};
+
+    #[test]
+    fn annotation_text_may_fill_the_byte_budget_exactly_but_not_exceed_it() {
+        let budget = ExpansionBudget {
+            remaining: 3,
+            work_remaining: 0,
+        };
+        let mut output = String::from("a");
+        assert!(append_annotation_text(&mut output, "bc", &budget).is_ok());
+        assert_eq!(output, "abc");
+        assert!(matches!(
+            append_annotation_text(&mut output, "d", &budget),
+            Err(StubFailure::Limit(message)) if message.contains("annotation qualification")
+        ));
+        assert_eq!(output, "abc");
+    }
 }

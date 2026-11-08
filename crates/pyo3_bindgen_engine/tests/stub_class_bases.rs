@@ -115,3 +115,83 @@ fn aliased_nominal_class_bases_remain_resolved_and_replayable() {
         .generate_artifact_with_report()
         .unwrap();
 }
+
+#[test]
+fn supported_marker_bases_are_omitted_without_losing_class_members() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_marker_bases").unwrap();
+    for base in ["object", "typing.Generic", "Generic", "enum.Enum", "Enum"] {
+        write_source(
+            temp.path(),
+            "host.pyi",
+            &format!(
+                "import typing\nimport enum\nfrom typing import Generic\nfrom enum import Enum\nclass Value({base}):\n    kept: int\n"
+            ),
+        );
+        let output = pyo3_bindgen_engine::produce_stubs(
+            StubOptions::new(profile())
+                .with_source_root(temp.path())
+                .with_module_name("host"),
+        )
+        .unwrap();
+        assert!(output.complete(), "{base}: {:?}", output.diagnostics());
+        assert_eq!(output.diagnostics(), []);
+        let class = &output
+            .schema()
+            .modules
+            .iter()
+            .find(|module| module.name == "host")
+            .unwrap()
+            .classes[0];
+        assert_eq!(class.name, "host.Value");
+        assert_eq!(class.base_classes, Vec::<String>::new(), "{base}");
+        assert_eq!(class.properties.len(), 1);
+        assert_eq!(class.properties[0].name, "kept");
+        assert_eq!(class.properties[0].py_type, "int");
+    }
+}
+
+#[test]
+fn dotted_nominal_bases_resolve_and_retain_inherited_methods() {
+    type Case = (&'static str, &'static str);
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_dotted_bases").unwrap();
+    fs::create_dir(temp.path().join("pkg")).unwrap();
+    write_source(temp.path(), "pkg/__init__.pyi", "");
+    write_source(
+        temp.path(),
+        "pkg/base.pyi",
+        "class Base:\n    @staticmethod\n    def kept(value: int) -> str: ...\n",
+    );
+    let cases: &[Case] = &[
+        ("from pkg import base", "base.Base"),
+        ("import pkg.base", "pkg.base.Base"),
+    ];
+    for &(import, base) in cases {
+        write_source(
+            temp.path(),
+            "host.pyi",
+            &format!("{import}\nclass Child({base}): ...\n"),
+        );
+        let output = pyo3_bindgen_engine::produce_stubs(
+            StubOptions::new(profile())
+                .with_source_root(temp.path())
+                .with_module_name("host"),
+        )
+        .unwrap();
+        assert!(output.complete(), "{base}: {:?}", output.diagnostics());
+        assert_eq!(output.diagnostics(), []);
+        let child = &output
+            .schema()
+            .modules
+            .iter()
+            .find(|module| module.name == "host")
+            .unwrap()
+            .classes[0];
+        assert_eq!(child.name, "host.Child");
+        assert_eq!(child.base_classes, ["pkg.base.Base"]);
+        assert_eq!(child.methods.len(), 1);
+        assert_eq!(child.methods[0].name, "host.Child.kept");
+        assert_eq!(child.methods[0].params.len(), 1);
+        assert_eq!(child.methods[0].params[0].annotation, "builtins.int");
+        assert_eq!(child.methods[0].return_type, "builtins.str");
+    }
+}

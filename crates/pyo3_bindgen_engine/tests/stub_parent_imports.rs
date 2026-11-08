@@ -355,3 +355,100 @@ fn sources_exactly_at_the_byte_limits_are_accepted() {
         Err(StubFailure::Limit(message)) if message == format!("combined .pyi sources exceed {} bytes", total - 1)
     ));
 }
+
+#[test]
+fn class_import_bindings_use_local_names_for_overload_collisions() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_class_import_bindings").unwrap();
+    fs::create_dir(root.path().join("pkg")).unwrap();
+    fs::write(root.path().join("pkg/__init__.pyi"), "class Item: ...\n").unwrap();
+    fs::write(root.path().join("pkg/sub.pyi"), "class Item: ...\n").unwrap();
+    let cases = [
+        ("import pkg.sub", "pkg", true),
+        ("import pkg.sub", "sub", false),
+        ("import pkg.sub as Local", "Local", true),
+        ("from pkg import Item as Local", "Local", true),
+        ("from pkg import Item", "Item", true),
+        ("from pkg import Item", "pkg", false),
+        ("from .pkg import Item", "Item", true),
+    ];
+    for (import, name, collides) in cases {
+        fs::write(root.path().join("host.pyi"), format!("from typing import overload\nclass Host:\n    {import}\n    @overload\n    def {name}(self, value: int) -> int: ...\n    @overload\n    def {name}(self, value: str) -> str: ...\n")).unwrap();
+        let output =
+            pyo3_bindgen_engine::produce_stubs(options(&root, "host").allow_partial(true)).unwrap();
+        assert_eq!(
+            output
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.code() == "overload_noncallable_collision")
+                .count(),
+            usize::from(collides),
+            "{import}, {name}: {:?}",
+            output.diagnostics()
+        );
+        assert_eq!(
+            output.overloads().len(),
+            usize::from(!collides),
+            "{import}, {name}"
+        );
+        if !collides {
+            assert_eq!(output.overloads()[0].path(), format!("host.Host.{name}"));
+        }
+    }
+}
+
+#[test]
+fn import_annotations_preserve_relative_dotted_and_special_module_origins() {
+    let root = bounded_consumer::OwnedTempDir::allocate("stub_import_origins").unwrap();
+    fs::create_dir(root.path().join("pkg")).unwrap();
+    fs::write(root.path().join("pkg/__init__.pyi"), "class Item: ...\n").unwrap();
+    fs::write(root.path().join("pkg/sub.pyi"), "class Item: ...\n").unwrap();
+    let cases = [
+        ("from .sub import Item", "Item", "pkg.sub.Item"),
+        ("import pkg.sub", "pkg.sub.Item", "pkg.sub.Item"),
+        ("import pkg.sub\ntype pkg = int", "pkg", "int"),
+        (
+            "from collections import Counter as Count",
+            "Count",
+            "Counter",
+        ),
+        ("from typing import Any as Any", "Any", "Any"),
+        (
+            "from typing import Any.Inner as Dynamic",
+            "Dynamic",
+            "Dynamic",
+        ),
+    ];
+    for (import, annotation, expected) in cases {
+        fs::write(
+            root.path().join("pkg/host.pyi"),
+            format!("{import}\ndef accept(value: {annotation}) -> {annotation}: ...\n"),
+        )
+        .unwrap();
+        let output =
+            pyo3_bindgen_engine::produce_stubs(options(&root, "pkg.host").allow_partial(true))
+                .unwrap();
+        if import.contains("type pkg") {
+            assert!(
+                output.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.code() == "ambiguous_alias"
+                        && diagnostic.message().contains("neither binding was applied")
+                }),
+                "{import}: {:?}",
+                output.diagnostics()
+            );
+        }
+        let host = output
+            .schema()
+            .modules
+            .iter()
+            .find(|module| module.name == "pkg.host")
+            .unwrap();
+        assert_eq!(
+            host.functions[0].params[0].annotation,
+            expected,
+            "{import}: {:?}",
+            output.diagnostics()
+        );
+        assert_eq!(host.functions[0].return_type, expected, "{import}");
+    }
+}

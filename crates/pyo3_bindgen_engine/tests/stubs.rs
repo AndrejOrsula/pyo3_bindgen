@@ -2400,3 +2400,409 @@ fn generated_call_runs_against_a_runtime_module() -> PyResult<()> {
         );
     }
 }
+
+#[test]
+fn module_assignments_shadow_imports_before_annotations_are_resolved() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_assignment_shadow").unwrap();
+    fs::write(temp.path().join("dep.pyi"), "class Item: ...\n").unwrap();
+    for assignment in ["Item: int", "Item = 1"] {
+        fs::write(
+            temp.path().join("host.pyi"),
+            format!("from dep import Item\n{assignment}\ndef accept(value: Item) -> Item: ...\n"),
+        )
+        .unwrap();
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name("host")
+                .allow_partial(true),
+        )
+        .unwrap();
+        assert!(
+            output.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code() == "ambiguous_alias"
+                    && diagnostic.message().contains("local declaration 'Item'")
+            }),
+            "{assignment}: {:?}",
+            output.diagnostics()
+        );
+        let host = module(output.schema(), "host");
+        assert!(host.imports.is_empty(), "{assignment}: {:?}", host.imports);
+        assert_eq!(host.functions[0].params[0].annotation, "Item");
+        assert_eq!(host.functions[0].return_type, "Item");
+    }
+}
+
+#[test]
+fn module_collisions_distinguish_properties_functions_and_overload_owners() {
+    let cases = [
+        (
+            "guard",
+            "if sys.platform == 'linux':\n    def Shared() -> int: ...\n    def Shared() -> str: ...\n",
+            1,
+            0,
+        ),
+        (
+            "property",
+            "@property\ndef Shared() -> int: ...\ndef Shared() -> str: ...\n",
+            0,
+            0,
+        ),
+        (
+            "setter",
+            "@Shared.setter\ndef Shared(value: int) -> None: ...\ndef Shared() -> str: ...\n",
+            0,
+            0,
+        ),
+        (
+            "functions",
+            "def Shared() -> int: ...\ndef Shared() -> str: ...\n",
+            1,
+            0,
+        ),
+        (
+            "overloaded_functions",
+            "@overload\ndef Shared(value: int) -> int: ...\n@overload\ndef Shared(value: str) -> str: ...\ndef Shared() -> int: ...\ndef Shared() -> str: ...\n",
+            1,
+            0,
+        ),
+        (
+            "one_noncallable",
+            "@overload\ndef Shared(value: int) -> int: ...\n@overload\ndef Shared(value: str) -> str: ...\ndef Shared() -> int: ...\nShared: int\n",
+            1,
+            1,
+        ),
+        (
+            "two_noncallables",
+            "@overload\ndef Shared(value: int) -> int: ...\n@overload\ndef Shared(value: str) -> str: ...\nShared: int\nShared: str\n",
+            1,
+            1,
+        ),
+    ];
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_collision_kinds").unwrap();
+    for (case, declarations, ambiguous, noncallable) in cases {
+        fs::write(
+            temp.path().join("host.pyi"),
+            format!("import sys\nfrom typing import overload\n{declarations}"),
+        )
+        .unwrap();
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name("host")
+                .allow_partial(true),
+        )
+        .unwrap();
+        for (code, count) in [
+            ("ambiguous_definition", ambiguous),
+            ("overload_noncallable_collision", noncallable),
+        ] {
+            assert_eq!(
+                output
+                    .diagnostics()
+                    .iter()
+                    .filter(|diagnostic| diagnostic.code() == code)
+                    .count(),
+                count,
+                "{case}: {code}: {:?}",
+                output.diagnostics()
+            );
+        }
+        if ambiguous == 0 {
+            assert_eq!(module(output.schema(), "host").functions.len(), 1, "{case}");
+            assert_eq!(
+                module(output.schema(), "host").functions[0].return_type,
+                "str",
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn guarded_star_imports_suppress_only_selected_module_overloads() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_star_overload").unwrap();
+    fs::write(temp.path().join("dep.pyi"), "class Item: ...\n").unwrap();
+    for (platform, collision_count, overload_count) in [("linux", 1, 0), ("win32", 0, 1)] {
+        fs::write(temp.path().join("host.pyi"), "import sys\nfrom typing import overload\nif sys.platform == 'linux':\n    from dep import *\n@overload\ndef lookup(value: int) -> int: ...\n@overload\ndef lookup(value: str) -> str: ...\n").unwrap();
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, platform))
+                .with_source_root(temp.path())
+                .with_module_name("host")
+                .allow_partial(true),
+        )
+        .unwrap();
+        assert_eq!(
+            output
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.code() == "overload_noncallable_collision")
+                .count(),
+            collision_count,
+            "{platform}: {:?}",
+            output.diagnostics()
+        );
+        assert_eq!(output.overloads().len(), overload_count, "{platform}");
+        assert_eq!(
+            module(output.schema(), "host").functions,
+            Vec::<pyo3_bindgen_engine::FunctionIr>::new(),
+            "{platform}"
+        );
+    }
+}
+
+#[test]
+fn type_alias_redefinitions_and_cycles_report_exact_diagnostics() {
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_alias_diagnostics").unwrap();
+    for (source, code, message) in [
+        (
+            "type Value = int\ntype Value = str\n",
+            "ambiguous_alias",
+            "type alias 'Value' has conflicting definitions; the first binding was retained",
+        ),
+        (
+            "type Alpha = Beta\ntype Beta = Gamma\ntype Gamma = Alpha\n",
+            "alias_cycle",
+            "type alias cycle includes Alpha -> Beta -> Gamma -> Alpha",
+        ),
+    ] {
+        fs::write(temp.path().join("host.pyi"), source).unwrap();
+        let options = StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("host");
+        assert!(matches!(
+            produce_stubs(options.clone()),
+            Err(StubFailure::Incomplete(_))
+        ));
+        let output = produce_stubs(options.allow_partial(true)).unwrap();
+        let diagnostics = output
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code() == code)
+            .collect::<Vec<_>>();
+        assert_eq!(diagnostics.len(), 1, "{source}: {:?}", output.diagnostics());
+        assert_eq!(diagnostics[0].message(), message);
+    }
+    fs::write(
+        temp.path().join("host.pyi"),
+        "type Value = int\ntype Value = int\ndef accept(value: Value) -> Value: ...\n",
+    )
+    .unwrap();
+    let output = produce_stubs(
+        StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("host"),
+    )
+    .unwrap();
+    assert!(output.complete(), "{:?}", output.diagnostics());
+    assert_eq!(
+        module(output.schema(), "host").functions[0].return_type,
+        "int"
+    );
+}
+
+#[test]
+fn cyclic_annotation_aliases_stop_at_the_first_repeated_spelling() {
+    type Case = (&'static str, &'static str, &'static str);
+    let cases: &[Case] = &[
+        ("type A = B\ntype B = A\n", "A", "A"),
+        ("type A = B\ntype B = C\ntype C = A\n", "B", "B"),
+        ("type A = B\ntype B = int\n", "A", "int"),
+    ];
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_alias_repeat").unwrap();
+    for &(aliases, annotation, expected) in cases {
+        fs::write(
+            temp.path().join("host.pyi"),
+            format!("{aliases}def accept(value: {annotation}) -> {annotation}: ...\n"),
+        )
+        .unwrap();
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name("host")
+                .allow_partial(true),
+        )
+        .unwrap();
+        let function = &module(output.schema(), "host").functions[0];
+        assert_eq!(function.params[0].annotation, expected, "{aliases}");
+        assert_eq!(function.return_type, expected, "{aliases}");
+    }
+}
+
+#[test]
+fn retained_stub_overload_annotations_obey_terminal_node_and_depth_budgets() {
+    use pyo3_bindgen_engine::{
+        GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, ResourcePhase,
+    };
+
+    type Row = (String, GenerationBudget, ResourceKind);
+
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_terminal_budget").unwrap();
+    let options = StubOptions::new(profile(3, 12, "linux"))
+        .with_source_root(temp.path())
+        .with_module_name("bounded_overload");
+    let wide = format!("tuple[{}]", vec!["int"; 40].join(", "));
+    let deep = format!("{}int{}", "list[".repeat(10), "]".repeat(10));
+    let rows: [Row; 2] = [
+        (
+            wide,
+            GenerationBudget {
+                max_model_nodes: 20,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::ModelNodes,
+        ),
+        (
+            deep,
+            GenerationBudget {
+                max_recursion_depth: 3,
+                ..GenerationBudget::default()
+            },
+            ResourceKind::RecursionDepth,
+        ),
+    ];
+    for (annotation, budget, kind) in rows {
+        fs::write(temp.path().join("bounded_overload.pyi"), format!(
+            "from typing import overload\n@overload\ndef choose(value: int) -> {annotation}: ...\n@overload\ndef choose(value: str) -> {annotation}: ...\n"
+        )).unwrap();
+        let output = produce_stubs(options.clone()).unwrap();
+        assert!(output.complete());
+        assert_eq!(output.overloads().len(), 1);
+        for enabled in [false, true] {
+            let make_codegen = || {
+                Codegen::default()
+                    .with_generation_options(GenerationOptions::new().with_overloads(enabled))
+                    .modules_from_stub(output.clone())
+                    .unwrap()
+            };
+            let error = make_codegen().with_budget(budget).generate_artifact_with_report()
+                .expect_err("retained overload annotations must be budgeted before lowering, even when disabled");
+            assert!(
+                matches!(error, PyBindgenError::ResourceLimitExceeded(ref detail)
+                if detail.kind == kind && detail.phase == ResourcePhase::Validation && detail.observed > detail.limit),
+                "enabled={enabled}: {error}"
+            );
+            let generated = make_codegen().generate_artifact_with_report().unwrap();
+            if enabled {
+                assert!(
+                    generated
+                        .artifact
+                        .as_ref()
+                        .contains("pub fn choose_overload_1")
+                );
+                assert!(
+                    generated
+                        .artifact
+                        .as_ref()
+                        .contains("pub fn choose_overload_2")
+                );
+            } else {
+                assert_eq!(
+                    generated
+                        .report
+                        .diagnostics
+                        .iter()
+                        .filter(|item| item.code == "overload_unconsumed")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_class_declarations_keep_specific_diagnostics_and_other_members() {
+    type Case = (&'static str, &'static str, &'static str);
+    let cases: &[Case] = &[
+        (
+            "type Value = int",
+            "unsupported_type_alias_scope",
+            "class-scoped type alias declarations are not represented",
+        ),
+        (
+            "class Inner: ...",
+            "nested_class",
+            "nested classes are not represented",
+        ),
+    ];
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_class_declarations").unwrap();
+    for &(declaration, code, message) in cases {
+        fs::write(
+            temp.path().join("host.pyi"),
+            format!("class Outer:\n    {declaration}\n    kept: int\n"),
+        )
+        .unwrap();
+        let options = StubOptions::new(profile(3, 12, "linux"))
+            .with_source_root(temp.path())
+            .with_module_name("host");
+        assert!(matches!(
+            produce_stubs(options.clone()),
+            Err(StubFailure::Incomplete(_))
+        ));
+        let output = produce_stubs(options.allow_partial(true)).unwrap();
+        assert!(!output.complete());
+        let diagnostics: Vec<_> = output
+            .diagnostics()
+            .iter()
+            .map(|item| {
+                (
+                    item.code(),
+                    item.message(),
+                    item.path(),
+                    item.line(),
+                    item.column(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            diagnostics,
+            [(code, message, Some("host.pyi"), Some(2), Some(5))],
+            "{declaration}"
+        );
+        let classes = &module(output.schema(), "host").classes;
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].name, "host.Outer");
+        assert_eq!(classes[0].properties.len(), 1);
+        assert_eq!(classes[0].properties[0].name, "kept");
+        assert_eq!(classes[0].properties[0].py_type, "int");
+    }
+}
+
+#[test]
+fn conflicting_type_aliases_keep_statement_order_in_partial_annotations() {
+    type Case = (&'static str, &'static str);
+    let cases: &[Case] = &[("", ""), ("if TYPE_CHECKING:\n", "    ")];
+    let temp = bounded_consumer::OwnedTempDir::allocate("stub_alias_statement_order").unwrap();
+    for &(prefix, indent) in cases {
+        let source = format!(
+            "{prefix}{indent}type Value = int\n{indent}def before(value: Value) -> Value: ...\n{indent}type Value = str\n{indent}def after(value: Value) -> Value: ...\n"
+        );
+        fs::write(temp.path().join("host.pyi"), source).unwrap();
+        let output = produce_stubs(
+            StubOptions::new(profile(3, 12, "linux"))
+                .with_source_root(temp.path())
+                .with_module_name("host")
+                .allow_partial(true),
+        )
+        .unwrap();
+        assert!(!output.complete());
+        let codes: Vec<_> = output
+            .diagnostics()
+            .iter()
+            .map(pyo3_bindgen_engine::StubDiagnostic::code)
+            .collect();
+        assert_eq!(codes, ["ambiguous_alias"]);
+        let functions = &module(output.schema(), "host").functions;
+        assert_eq!(functions.len(), 2);
+        for (function, name, annotation) in [
+            (&functions[0], "host.before", "int"),
+            (&functions[1], "host.after", "str"),
+        ] {
+            assert_eq!(function.name, name);
+            assert_eq!(function.params.len(), 1);
+            assert_eq!(function.params[0].annotation, annotation);
+            assert_eq!(function.return_type, annotation);
+        }
+    }
+}

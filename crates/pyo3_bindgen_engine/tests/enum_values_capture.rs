@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::capture::{CaptureFailureKind, CaptureOptions};
+use pyo3_bindgen_engine::capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
 };
@@ -237,7 +237,8 @@ fn unsupported_requested_open_values_remain_a_capture_loss() {
             .unwrap()
             .losses()
             .iter()
-            .any(|loss| loss.symbol() == "enum_value_loss.Values"),
+            .any(|loss| loss.symbol() == "enum_value_loss.Values"
+                && loss.reason() == CaptureLossReason::MissingObservation),
         "{:?}",
         failure.assessment().unwrap().losses()
     );

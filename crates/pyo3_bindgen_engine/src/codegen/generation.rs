@@ -542,7 +542,6 @@ impl Codegen {
         )?;
         let normalized =
             self.normalize_acquired(acquisition, config, modules, live_parents, budget)?;
-        let policy = with_live_overload_groups(policy, source_kind, &normalized);
         Ok(AcquiredGraph {
             normalized,
             policy,
@@ -1927,25 +1926,6 @@ fn observe_selection_sources(
     Ok((inventory, enum_sources))
 }
 
-/// Live emission replays the overload groups normalization recovered from Python.
-fn with_live_overload_groups(
-    policy: EmissionPolicy,
-    source_kind: SourceKind,
-    normalized: &crate::normalized::Normalized,
-) -> EmissionPolicy {
-    if source_kind == SourceKind::Live && policy.generation_options().overloads() {
-        let groups = normalized
-            .graph()
-            .annotations()
-            .overload_emission_groups()
-            .to_vec();
-        if !groups.is_empty() {
-            return policy.with_overload_groups(crate::overload::OverloadEmissionMap { groups });
-        }
-    }
-    policy
-}
-
 /// Check normalized structure, including enum-value members, against the budget.
 fn check_normalized_resources(
     normalized: &crate::normalized::Normalized,
@@ -2075,3 +2055,7 @@ mod metadata_resource_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "generation_trace_tests.rs"]
+mod terminal_trace_tests;

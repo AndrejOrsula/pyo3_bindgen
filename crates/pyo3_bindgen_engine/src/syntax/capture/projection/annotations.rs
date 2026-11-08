@@ -5,6 +5,10 @@ use super::{
 };
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "annotations_tests.rs"]
+mod tests;
+
 impl Projector<'_> {
     pub(super) fn annotation(
         &mut self,
@@ -70,9 +74,6 @@ impl Projector<'_> {
                     },
                 )) =>
             {
-                Some(LossReason::AsyncSemantics)
-            }
-            Some(Observation::Uninspected(UninspectedReason::AsyncSetter)) => {
                 Some(LossReason::AsyncSemantics)
             }
             Some(Observation::Declared { parse_facts, .. })
@@ -224,12 +225,6 @@ pub(super) fn property_annotation_modules(
             .as_deref()
             .unwrap_or(runtime_module)
             .to_owned(),
-        PropertyTypeOrigin::Getter if getter_origin == PropertyTypeOrigin::ClassDeclaration => {
-            declaration_module
-                .as_deref()
-                .unwrap_or(runtime_module)
-                .to_owned()
-        }
         PropertyTypeOrigin::Getter => getter_module.clone(),
         PropertyTypeOrigin::Annotation => {
             accessor_module(crate::annotation::PropertyAccessor::Setter)

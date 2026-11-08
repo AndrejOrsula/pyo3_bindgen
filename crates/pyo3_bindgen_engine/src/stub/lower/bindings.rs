@@ -355,43 +355,36 @@ pub(super) fn imported_binding_names(node: Node<'_>, source: &str) -> BTreeSet<S
         if module_range == Some(child.byte_range()) || child.kind() == "relative_import" {
             continue;
         }
-        match child.kind() {
-            "wildcard_import" => {
-                bindings.insert("*".to_owned());
-            }
-            "aliased_import" => {
-                let name = syntax::field(child, "alias")
-                    .or_else(|| syntax::field(child, "name"))
-                    .map_or("", |name| syntax::text(name, source));
-                if !name.is_empty() {
-                    let binding = if node.kind() == "import_statement"
-                        && syntax::field(child, "alias").is_none()
-                    {
-                        name.split('.').next().unwrap_or(name)
-                    } else {
-                        name
-                    };
-                    bindings.insert(binding.to_owned());
-                }
-            }
-            "dotted_name" => {
-                let name = syntax::text(child, source);
-                let binding = if node.kind() == "import_statement" {
-                    name.split('.').next().unwrap_or(name)
-                } else {
-                    name.rsplit('.').next().unwrap_or(name)
-                };
-                if !binding.is_empty() {
-                    bindings.insert(binding.to_owned());
-                }
-            }
-            "identifier" if node.kind() == "import_from_statement" => {
-                bindings.insert(syntax::text(child, source).to_owned());
-            }
-            _ => {}
+        if let Some(binding) = imported_child_binding(node, child, source) {
+            bindings.insert(binding.to_owned());
         }
     }
     bindings
+}
+
+/// Returns the local name one imported item of `statement` binds, if any.
+fn imported_child_binding<'a>(
+    statement: Node<'_>,
+    child: Node<'_>,
+    source: &'a str,
+) -> Option<&'a str> {
+    let binding = match child.kind() {
+        "wildcard_import" => "*",
+        // The grammar requires a single identifier alias here.
+        "aliased_import" => syntax::field(child, "alias")
+            .or_else(|| syntax::field(child, "name"))
+            .map_or("", |name| syntax::text(name, source)),
+        "dotted_name" => {
+            let name = syntax::text(child, source);
+            if statement.kind() == "import_statement" {
+                name.split('.').next().unwrap_or(name)
+            } else {
+                name.rsplit('.').next().unwrap_or(name)
+            }
+        }
+        _ => "",
+    };
+    (!binding.is_empty()).then_some(binding)
 }
 
 pub(super) fn collect_imports(

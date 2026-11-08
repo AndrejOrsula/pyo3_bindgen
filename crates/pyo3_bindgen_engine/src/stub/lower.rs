@@ -147,7 +147,7 @@ pub(super) fn lower_all(
             function_slots: BTreeMap::new(),
         };
         context.module.docstring = context.docstring(root);
-        context.lower_suite(root, None, &mut exported)?;
+        context.lower_suite(root, &mut exported)?;
         let top_overloads = std::mem::take(&mut context.top_overloads);
         let overloaded_paths = top_overloads.keys().cloned().collect::<BTreeSet<_>>();
         context.finish_overloads(top_overloads);

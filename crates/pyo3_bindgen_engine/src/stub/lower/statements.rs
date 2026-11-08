@@ -11,13 +11,11 @@ impl ModuleContext<'_> {
     pub(super) fn lower_suite(
         &mut self,
         suite: Node<'_>,
-        owner: Option<&str>,
         exports: &mut Option<Vec<String>>,
     ) -> Result<(), StubFailure> {
         for statement in syntax::named_children(suite) {
             match statement.kind() {
-                "block" | "module" => self.lower_suite(statement, owner, exports)?,
-                "if_statement" => self.lower_if(statement, owner, exports)?,
+                "if_statement" => self.lower_if(statement, exports)?,
                 "decorated_definition" | "class_definition" | "function_definition" => {
                     let (_, unsupported) = self.parse_decorators(statement);
                     if unsupported {
@@ -28,7 +26,7 @@ impl ModuleContext<'_> {
                         );
                         continue;
                     }
-                    self.lower_declaration(statement, owner);
+                    self.lower_declaration(statement);
                 }
                 "import_from_statement"
                 | "import_statement"
@@ -37,7 +35,7 @@ impl ModuleContext<'_> {
                 | "comment" => {}
                 "expression_statement" => {
                     if syntax::text(statement, self.source).trim() != "..." {
-                        self.lower_assignment(statement, owner, exports);
+                        self.lower_assignment(statement, exports);
                     }
                 }
                 "type_alias_statement" => self.lower_type_alias(statement),
@@ -54,7 +52,6 @@ impl ModuleContext<'_> {
     fn lower_if(
         &mut self,
         statement: Node<'_>,
-        owner: Option<&str>,
         exports: &mut Option<Vec<String>>,
     ) -> Result<(), StubFailure> {
         let Some(condition) = syntax::field(statement, "condition") else {
@@ -68,7 +65,7 @@ impl ModuleContext<'_> {
         match evaluate_guard(condition, self.source, self.profile) {
             Some(_) => {
                 if let Some(body) = selected_branch(statement, self.source, self.profile) {
-                    self.lower_suite(body, owner, exports)?;
+                    self.lower_suite(body, exports)?;
                 } else if let Some(condition) = syntax::named_children(statement)
                     .iter()
                     .filter(|node| node.kind() == "elif_clause")
@@ -91,7 +88,7 @@ impl ModuleContext<'_> {
         Ok(())
     }
 
-    fn lower_declaration(&mut self, wrapper: Node<'_>, owner: Option<&str>) {
+    fn lower_declaration(&mut self, wrapper: Node<'_>) {
         let Some(declaration) = syntax::declaration(wrapper) else {
             self.unsupported(
                 wrapper,
@@ -101,18 +98,11 @@ impl ModuleContext<'_> {
             return;
         };
         match declaration.kind() {
-            "class_definition" if owner.is_none() => {
+            "class_definition" => {
                 self.lower_class(wrapper, declaration);
             }
-            "class_definition" => {
-                self.unsupported(
-                    wrapper,
-                    "nested_class",
-                    "nested classes are not represented",
-                );
-            }
             "function_definition" => {
-                self.lower_function(wrapper, declaration, owner);
+                self.lower_function(wrapper, declaration);
             }
             _ => {
                 self.unsupported(
@@ -168,22 +158,15 @@ impl ModuleContext<'_> {
         })
     }
 
-    fn lower_assignment(
-        &mut self,
-        statement: Node<'_>,
-        owner: Option<&str>,
-        exports: &mut Option<Vec<String>>,
-    ) {
+    fn lower_assignment(&mut self, statement: Node<'_>, exports: &mut Option<Vec<String>>) {
         let assignment = syntax::named_children(statement)
             .into_iter()
             .find(|node| node.kind() == "assignment");
         let Some(assignment) = assignment else {
             return;
         };
-        if owner.is_none()
-            && syntax::field(assignment, "type").is_some_and(|annotation| {
-                syntax::text(annotation, self.source).contains("TypeAlias")
-            })
+        if syntax::field(assignment, "type")
+            .is_some_and(|annotation| syntax::text(annotation, self.source).contains("TypeAlias"))
         {
             return;
         }
@@ -196,7 +179,7 @@ impl ModuleContext<'_> {
             return;
         };
         let name = syntax::text(left, self.source).trim();
-        if name == "__all__" && owner.is_none() {
+        if name == "__all__" {
             match literal_string_sequence(syntax::field(assignment, "right"), self.source) {
                 Some(values) => *exports = Some(values),
                 None => self.unsupported(
@@ -207,30 +190,22 @@ impl ModuleContext<'_> {
             }
             return;
         }
-        if owner.is_none() {
-            if let Some(ty) = syntax::field(assignment, "type") {
-                let py_type = self.resolve_typed_annotation(ty, None);
-                self.note_typing_loss(ty, &py_type);
-                self.module.properties.push(PropertyIr {
-                    name: format!("{}.{}", self.module_name, name),
-                    py_type,
-                    setter_type: None,
-                    readonly: true,
-                    docstring: None,
-                    setter_docstring: None,
-                });
-            } else {
-                self.unsupported(
-                    assignment,
-                    "unsupported_assignment",
-                    "unannotated module assignment is omitted",
-                );
-            }
+        if let Some(ty) = syntax::field(assignment, "type") {
+            let py_type = self.resolve_typed_annotation(ty, None);
+            self.note_typing_loss(ty, &py_type);
+            self.module.properties.push(PropertyIr {
+                name: format!("{}.{}", self.module_name, name),
+                py_type,
+                setter_type: None,
+                readonly: true,
+                docstring: None,
+                setter_docstring: None,
+            });
         } else {
             self.unsupported(
                 assignment,
-                "class_constant_unsupported",
-                "class assignment is omitted",
+                "unsupported_assignment",
+                "unannotated module assignment is omitted",
             );
         }
     }
