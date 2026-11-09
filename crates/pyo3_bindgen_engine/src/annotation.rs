@@ -339,6 +339,13 @@ pub(crate) enum CaptureMember {
     Setter,
 }
 
+/// Record only bounded ownership shape, never an arbitrary Python spelling.
+#[derive(Clone, Copy)]
+pub(crate) enum DefinitionOwner {
+    ClassDefinition,
+    ClassMember,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptureObservation {
     pub(crate) ownership: QualifiedOwnership,

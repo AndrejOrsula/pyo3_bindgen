@@ -294,7 +294,7 @@ impl Class {
                             crate::live_operation::observe_capture_definition(
                                 &attr,
                                 &nested_name,
-                                crate::live_operation::DefinitionOwner::ClassDefinition,
+                                crate::annotation::DefinitionOwner::ClassDefinition,
                                 facts,
                             );
                             facts.declare_type(

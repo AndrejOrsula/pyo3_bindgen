@@ -16,6 +16,7 @@
 //! cleanup errors propagate (cleanup errors take precedence or are aggregated), and `Drop` is
 //! retained only as the best-effort partial-setup or panic/unwind fallback.
 
+use crate::annotation::DefinitionOwner;
 use crate::planning::{ImportPrefixes, Path};
 use crate::report::{
     DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, PythonMetadata,
@@ -785,13 +786,6 @@ impl<'py> LiveSession<'py> {
             import_prefixes: ImportPrefixes::new(entries)?,
         })
     }
-}
-
-/// Record only bounded ownership shape, never an arbitrary Python spelling.
-#[derive(Clone, Copy)]
-pub(crate) enum DefinitionOwner {
-    ClassDefinition,
-    ClassMember,
 }
 
 pub(crate) fn observe_capture_definition(

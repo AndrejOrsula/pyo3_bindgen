@@ -426,3 +426,35 @@ fn replacing_nested_policy_before_registration_clears_live_acquisition_facts() {
         "capture with nested policy disabled should omit the nested metadata extension"
     );
 }
+
+#[test]
+fn live_selection_preserves_function_local_class_alias_failures() {
+    let source = "def make_local():\n    class Local:\n        def read(self) -> int:\n            return 7\n    return Local\nLocalAlias = make_local()\n";
+    for (suffix, expected) in [
+        ("LocalAlias", "UnsupportedRoot"),
+        ("LocalAlias.read", "UnacquiredRoot"),
+    ] {
+        let root = format!("nested_local_selection.{suffix}");
+        let error = Codegen::new(
+            Config::builder()
+                .traverse_submodules(false)
+                .generate_provenance(false)
+                .build(),
+        )
+        .with_generation_options(GenerationOptions::new().with_nested_classes(true))
+        .with_selection(SelectionOptions::new([root.clone()]))
+        .expect("accept the function-local alias selection")
+        .module_from_str(source, "nested_local_selection")
+        .expect("acquire the function-local alias fixture")
+        .generate()
+        .expect_err("function-local class aliases and descendants must remain unavailable");
+        let PyBindgenError::CodegenError(message) = error else {
+            panic!("unexpected error for {root}: {error}");
+        };
+        assert_eq!(
+            message,
+            format!("selected source: {expected}({root:?})"),
+            "function-local ownership failure must remain unchanged at {root}"
+        );
+    }
+}

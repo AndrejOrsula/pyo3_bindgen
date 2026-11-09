@@ -6,9 +6,8 @@ use super::{
 };
 use crate::annotation::{
     AnnotationFacts, AnnotationObservation, CallableKey, CallableKind, CallableObservations,
-    ParameterBinding, ParameterObservation, UninspectedReason,
+    DefinitionOwner, ParameterBinding, ParameterObservation, UninspectedReason,
 };
-use crate::live_operation::DefinitionOwner;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{Ident, Path};
 use crate::typing::Type;

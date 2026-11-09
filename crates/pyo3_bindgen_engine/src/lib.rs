@@ -18,6 +18,7 @@ mod enum_metadata;
 pub mod environment;
 mod extension_metadata;
 mod external_ir;
+mod generated_bindings;
 mod hierarchy;
 mod lexical;
 mod live_enum_values;

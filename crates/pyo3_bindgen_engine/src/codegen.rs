@@ -3,6 +3,8 @@ use crate::syntax::Module;
 use crate::{Config, GenerationBudget, PyBindgenError};
 use rustc_hash::FxHashMap as HashMap;
 
+pub use crate::generated_bindings::GeneratedBindings;
+
 #[cfg(test)]
 use crate::emission::{EmissionPolicy, TokenStreamMetadata};
 #[cfg(test)]
@@ -147,18 +149,6 @@ pub struct Codegen {
     dependency_diagnostics: Vec<DomainDiagnostic>,
     /// Ordered, deduplicated acquisition chain retained by the private normalized source context.
     source_provenance: Vec<String>,
-}
-
-/// Rust bindings and the report describing the selected generated output.
-///
-/// The token stream is the canonical generated source before formatting. The report
-/// records generation diagnostics, provenance, output identity, and selected policy.
-#[derive(Debug, Clone)]
-pub struct GeneratedBindings {
-    /// Generated Rust tokens. Use [`GeneratedArtifact`] when canonical source text is needed.
-    pub tokens: proc_macro2::TokenStream,
-    /// Structured facts and diagnostics for these generated tokens.
-    pub report: GenerationReport,
 }
 
 /// Canonically formatted bindings and their structured generation report.

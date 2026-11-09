@@ -664,3 +664,51 @@ fn shadowed_submodule_recovery_reports_truncation_or_failure() {
         "failed shadowed origin must retain the import exception: {failed_outcomes:?}"
     );
 }
+
+#[test]
+fn live_dynamic_module_member_is_discovered_without_a_child_file() {
+    let _fixture = python_fixture::isolate();
+    let package = TempPackage::with_files(
+        "dynamic_module_member",
+        &[(
+            "__init__.py",
+            r#"import sys as _sys
+import types as _types
+
+class _ChildModule(_types.ModuleType):
+    pass
+
+child = _ChildModule(__name__ + ".child")
+exec("def read() -> int:\n    return 7\n", child.__dict__)
+_sys.modules[child.__name__] = child
+"#,
+        )],
+    );
+    package.add_to_sys_path();
+    let generated = Codegen::new(Config {
+        generate_provenance: false,
+        ..Config::default()
+    })
+    .module_name(&package.name)
+    .expect("register the package with a dynamic module member")
+    .generate_artifact_with_report()
+    .expect("generate the dynamic child module");
+    let rust = generated.artifact.contents();
+    assert!(
+        rust.contains("pub mod child"),
+        "dynamic child missing:\n{rust}"
+    );
+    assert!(
+        rust.contains("pub fn read"),
+        "child callable missing:\n{rust}"
+    );
+    let child_path = format!("{}.child", package.name);
+    assert!(
+        generated.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "discovery_submodule_emitted"
+                && diagnostic.path.as_deref() == Some(child_path.as_str())
+        }),
+        "dynamic child must be reported as emitted: {:?}",
+        generated.report.diagnostics
+    );
+}

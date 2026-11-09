@@ -2,7 +2,7 @@
 
 use super::{EmissionDecisions, EmissionPolicy, EmittedBindings, PlanEmission};
 use crate::Result;
-use crate::codegen::GeneratedBindings;
+use crate::generated_bindings::GeneratedBindings;
 use crate::normalized::{Normalized, NormalizedPlan};
 use crate::planning::ImportPrefixes;
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};

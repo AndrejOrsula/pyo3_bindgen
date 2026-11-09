@@ -1,6 +1,6 @@
 //! Private state and policy shared by canonical emission and its report consumers.
 
-use crate::codegen::GeneratedBindings;
+use crate::generated_bindings::GeneratedBindings;
 use crate::report::PythonMetadata;
 use crate::syntax::common::function_definition::ModuleSignatures;
 use std::collections::BTreeMap;

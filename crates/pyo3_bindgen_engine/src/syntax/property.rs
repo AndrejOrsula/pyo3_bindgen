@@ -1,9 +1,8 @@
 use super::{FunctionImplementation, ImportModeView, Path, TraitMethod};
 use crate::annotation::{
-    AnnotationFacts, AnnotationObservation, PropertyObservations, PropertyTypeOrigin,
-    UninspectedReason,
+    AnnotationFacts, AnnotationObservation, DefinitionOwner, PropertyObservations,
+    PropertyTypeOrigin, UninspectedReason,
 };
-use crate::live_operation::DefinitionOwner;
 use crate::report::DomainDiagnostic;
 use crate::typing::Type;
 use crate::{Config, Result};
