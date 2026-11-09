@@ -52,3 +52,7 @@ impl Projector<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod tests;
