@@ -220,3 +220,50 @@ pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
     }
     code
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema_support;
+    use serde_json::Value;
+
+    #[test]
+    fn semantic_comparison_error_document_wire_parity() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../schemas/semantic_comparison.json"))
+                .expect("checked semantic comparison schema");
+        let codes = [
+            "comparison_input_read_failed",
+            "comparison_invalid_limits",
+            "comparison_invalid_manifest",
+            "comparison_incompatible",
+            "comparison_incomplete",
+            "comparison_input_limit",
+            "comparison_node_limit",
+            "comparison_change_limit",
+            "comparison_output_limit",
+            "comparison_encoding",
+        ];
+        let policies = [
+            FailurePolicy::Breaking,
+            FailurePolicy::Review,
+            FailurePolicy::Any,
+            FailurePolicy::None,
+        ];
+        let documents: Vec<Value> = codes
+            .into_iter()
+            .flat_map(|code| {
+                policies.into_iter().map(move |policy| {
+                    serde_json::to_value(error_document(code, policy, "parity"))
+                        .expect("error document should serialize")
+                })
+            })
+            .collect();
+        for document in &documents {
+            schema_support::assert_valid(&schema, document);
+        }
+        let branch_json =
+            serde_json::to_string(&schema["oneOf"][1]).expect("branch schema should serialize");
+        schema_support::check(&branch_json, &documents, "", &[]);
+    }
+}

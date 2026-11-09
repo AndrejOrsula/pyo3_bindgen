@@ -467,3 +467,19 @@ pub(crate) fn finish(
         raw_sha256,
     ))
 }
+
+#[cfg(test)]
+#[path = "../../tests/schema_support/capture.rs"]
+mod capture_fixture;
+
+#[cfg(test)]
+mod schema_parity_async;
+
+#[cfg(test)]
+mod schema_parity_enum_values;
+
+#[cfg(test)]
+mod schema_parity_nested_classes;
+
+#[cfg(test)]
+mod schema_parity_overloads;

@@ -16,6 +16,10 @@ mod name_plan;
 mod observability;
 mod outcome;
 mod reports;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../pyo3_bindgen_engine/tests/schema_support/mod.rs"]
+mod schema_support;
 #[cfg(feature = "stubs")]
 mod stub;
 

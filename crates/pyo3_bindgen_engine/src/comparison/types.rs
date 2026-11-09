@@ -255,3 +255,6 @@ impl Comparison {
         &self.changes
     }
 }
+
+#[cfg(test)]
+mod schema_parity_semantic_comparison;

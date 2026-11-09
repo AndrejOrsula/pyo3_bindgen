@@ -662,3 +662,6 @@ impl std::error::Error for CaptureFailure {
         }
     }
 }
+
+#[cfg(test)]
+mod schema_parity_capture;

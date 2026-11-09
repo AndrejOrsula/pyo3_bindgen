@@ -478,3 +478,6 @@ impl StubOutput {
         sources_valid && diagnostics_valid
     }
 }
+
+#[cfg(test)]
+mod schema_parity_stub;

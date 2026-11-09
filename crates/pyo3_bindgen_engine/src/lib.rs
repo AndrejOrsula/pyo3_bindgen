@@ -130,3 +130,7 @@ pub use stub::{
 pub use stub_manifest::{StubManifestError, StubManifestFacts, read_stub_manifest};
 pub use utils::error::PyBindgenError;
 pub use utils::result::PyBindgenResult;
+
+#[cfg(test)]
+#[path = "../tests/schema_support/unit.rs"]
+mod schema_parity_support;
