@@ -37,163 +37,14 @@ pub(super) fn lower_all(
     };
     let mut class_facts = BTreeMap::<String, ClassFacts>::new();
     for file in files.values() {
-        let mut module = types::empty_module(
-            file.module.clone(),
-            file.relative_path.ends_with("/__init__.pyi"),
-        );
-        let root = file.parsed.root();
-        let mut aliases = BTreeMap::<String, String>::new();
-        let mut imports = BTreeMap::<String, String>::new();
-        let mut module_aliases = BTreeSet::<String>::new();
-        let mut shadowed_bindings = BTreeSet::<String>::new();
-        let mut exported = None;
-        collect_module_aliases(
-            root,
-            &file.parsed.source,
+        modules.push(lower_file(
+            file,
             profile,
-            &mut aliases,
-            diagnostics,
-            &file.relative_path,
-        );
-        collect_imports(
-            root,
-            &file.parsed.source,
-            ImportContext {
-                module: &file.module,
-                package: file.relative_path.ends_with("/__init__.pyi"),
-                profile,
-            },
-            &mut imports,
-            &mut module_aliases,
-            diagnostics,
-            &file.relative_path,
-        );
-        let module_collisions =
-            collect_module_definition_collisions(root, &file.parsed.source, profile);
-        for (name, collision) in &module_collisions {
-            let (line, column) = syntax::location(collision.node);
-            diagnostics.push(StubDiagnostic::new(
-                "ambiguous_definition",
-                format!("module name '{name}' has multiple canonical definitions; all competing definitions were omitted"),
-                Some(file.relative_path.clone()),
-                Some(line),
-                Some(column),
-            ));
-            if collision.overload_noncallable {
-                diagnostics.push(StubDiagnostic::new(
-                    "overload_noncallable_collision",
-                    format!("overload group '{}.{}' conflicts with a non-callable declaration or has no compatible callable owner; the group was omitted", file.module, name),
-                    Some(file.relative_path.clone()),
-                    Some(line),
-                    Some(column),
-                ));
-            }
-        }
-        shadowed_bindings.extend(collect_module_import_bindings(
-            root,
-            &file.parsed.source,
-            profile,
-        ));
-        for (name, node) in collect_module_bindings(root, &file.parsed.source, profile) {
-            let removed_alias = aliases.remove(&name).is_some();
-            let removed_import = imports.remove(&name).is_some();
-            if removed_alias || removed_import {
-                shadowed_bindings.insert(name.clone());
-                let (line, column) = syntax::location(node);
-                diagnostics.push(StubDiagnostic::new(
-                    "ambiguous_alias",
-                    format!("local declaration '{name}' shadows an imported or aliased type binding; the competing binding was omitted"),
-                    Some(file.relative_path.clone()),
-                    Some(line),
-                    Some(column),
-                ));
-                module_aliases.remove(&name);
-            }
-        }
-        let shadowed = aliases
-            .keys()
-            .filter(|name| imports.contains_key(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in shadowed {
-            shadowed_bindings.insert(name.clone());
-            diagnostics.push(StubDiagnostic::new(
-                "ambiguous_alias",
-                format!("name '{name}' is bound as both a type alias and an import; neither binding was applied"),
-                Some(file.relative_path.clone()),
-                None,
-                None,
-            ));
-            aliases.remove(&name);
-            imports.remove(&name);
-            module_aliases.remove(&name);
-        }
-        let mut context = ModuleContext {
-            module: &mut module,
-            module_name: &file.module,
-            source: &file.parsed.source,
-            path: &file.relative_path,
-            profile,
-            aliases,
-            imports,
-            module_aliases,
-            shadowed_bindings,
+            &mut alias_expansion,
+            &mut class_facts,
             diagnostics,
             overloads,
-            alias_expansion: &mut alias_expansion,
-            top_overloads: BTreeMap::new(),
-            class_facts: &mut class_facts,
-            class_slots: BTreeMap::new(),
-            function_slots: BTreeMap::new(),
-        };
-        context.module.docstring = context.docstring(root);
-        context.lower_suite(root, &mut exported)?;
-        let top_overloads = std::mem::take(&mut context.top_overloads);
-        let overloaded_paths = top_overloads.keys().cloned().collect::<BTreeSet<_>>();
-        context.finish_overloads(top_overloads);
-        context
-            .module
-            .functions
-            .retain(|function| !overloaded_paths.contains(&function.name));
-        if !module_collisions.is_empty() {
-            let collision_paths = module_collisions
-                .keys()
-                .map(|name| format!("{}.{}", file.module, name))
-                .collect::<BTreeSet<_>>();
-            context
-                .module
-                .functions
-                .retain(|item| !collision_paths.contains(&item.name));
-            context
-                .module
-                .classes
-                .retain(|item| !collision_paths.contains(&item.name));
-            context
-                .module
-                .properties
-                .retain(|item| !collision_paths.contains(&item.name));
-            context
-                .overloads
-                .retain(|item| !collision_paths.contains(item.path()));
-        }
-        context.module.imports = context
-            .imports
-            .iter()
-            .filter(|(alias, origin)| {
-                origin.contains('.')
-                    && !origin.starts_with("typing")
-                    && !context.module_aliases.contains(*alias)
-                    && *origin != &format!("{}.{}", file.module, alias)
-            })
-            .map(|(alias, origin)| ImportIr {
-                origin: origin.clone(),
-                target: format!("{}.{}", file.module, alias),
-            })
-            .collect();
-        if let Some(exports) = exported {
-            context.module.prelude = exports;
-        }
-        modules.push(module);
+        )?);
     }
     if alias_expansion.exceeded {
         return Err(StubFailure::Limit(
@@ -215,64 +66,211 @@ pub(super) fn lower_all(
     Ok(schema)
 }
 
+fn lower_file(
+    file: &AcquiredFile,
+    profile: &StubTargetProfile,
+    alias_expansion: &mut AliasExpansionBudget,
+    class_facts: &mut BTreeMap<String, ClassFacts>,
+    diagnostics: &mut StubDiagnostics,
+    overloads: &mut Vec<StubOverload>,
+) -> Result<ModuleIr, StubFailure> {
+    let mut module = types::empty_module(
+        file.module.clone(),
+        file.relative_path.ends_with("/__init__.pyi"),
+    );
+    let root = file.parsed.root();
+    let mut context = ModuleContext {
+        module: &mut module,
+        module_name: &file.module,
+        source: &file.parsed.source,
+        path: &file.relative_path,
+        profile,
+        aliases: BTreeMap::new(),
+        imports: BTreeMap::new(),
+        module_aliases: BTreeSet::new(),
+        shadowed_bindings: BTreeSet::new(),
+        diagnostics,
+        overloads,
+        alias_expansion,
+        top_overloads: BTreeMap::new(),
+        class_facts,
+        class_slots: BTreeMap::new(),
+        function_slots: BTreeMap::new(),
+    };
+    let module_collisions = context.collect_bindings(root);
+    context.module.docstring = context.docstring(root);
+    let mut exported = None;
+    context.lower_suite(root, &mut exported)?;
+    context.finish_module_overloads(&module_collisions);
+    context.finish_module_imports();
+    if let Some(exports) = exported {
+        context.module.prelude = exports;
+    }
+    Ok(module)
+}
+
+impl ModuleContext<'_> {
+    fn collect_bindings<'tree>(
+        &mut self,
+        root: tree_sitter::Node<'tree>,
+    ) -> BTreeMap<String, bindings::ModuleDefinitionCollision<'tree>> {
+        collect_module_aliases(
+            root,
+            self.source,
+            self.profile,
+            &mut self.aliases,
+            self.diagnostics,
+            self.path,
+        );
+        collect_imports(
+            root,
+            self.source,
+            ImportContext {
+                module: self.module_name,
+                package: self.path.ends_with("/__init__.pyi"),
+                profile: self.profile,
+            },
+            &mut self.imports,
+            &mut self.module_aliases,
+            self.diagnostics,
+            self.path,
+        );
+        let module_collisions =
+            collect_module_definition_collisions(root, self.source, self.profile);
+        self.diagnose_module_collisions(&module_collisions);
+        self.shadowed_bindings
+            .extend(collect_module_import_bindings(
+                root,
+                self.source,
+                self.profile,
+            ));
+        self.remove_shadowed_bindings(root);
+        self.remove_ambiguous_aliases();
+        module_collisions
+    }
+
+    fn diagnose_module_collisions(
+        &mut self,
+        module_collisions: &BTreeMap<String, bindings::ModuleDefinitionCollision<'_>>,
+    ) {
+        for (name, collision) in module_collisions {
+            let (line, column) = syntax::location(collision.node);
+            self.diagnostics.push(StubDiagnostic::new(
+                "ambiguous_definition",
+                format!("module name '{name}' has multiple canonical definitions; all competing definitions were omitted"),
+                Some(self.path.to_owned()),
+                Some(line),
+                Some(column),
+            ));
+            if collision.overload_noncallable {
+                self.diagnostics.push(StubDiagnostic::new(
+                    "overload_noncallable_collision",
+                    format!("overload group '{}.{}' conflicts with a non-callable declaration or has no compatible callable owner; the group was omitted", self.module_name, name),
+                    Some(self.path.to_owned()),
+                    Some(line),
+                    Some(column),
+                ));
+            }
+        }
+    }
+
+    fn remove_shadowed_bindings(&mut self, root: tree_sitter::Node<'_>) {
+        for (name, node) in collect_module_bindings(root, self.source, self.profile) {
+            let removed_alias = self.aliases.remove(&name).is_some();
+            let removed_import = self.imports.remove(&name).is_some();
+            if removed_alias || removed_import {
+                self.shadowed_bindings.insert(name.clone());
+                let (line, column) = syntax::location(node);
+                self.diagnostics.push(StubDiagnostic::new(
+                    "ambiguous_alias",
+                    format!("local declaration '{name}' shadows an imported or aliased type binding; the competing binding was omitted"),
+                    Some(self.path.to_owned()),
+                    Some(line),
+                    Some(column),
+                ));
+                self.module_aliases.remove(&name);
+            }
+        }
+    }
+
+    fn remove_ambiguous_aliases(&mut self) {
+        let shadowed = self
+            .aliases
+            .keys()
+            .filter(|name| self.imports.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in shadowed {
+            self.shadowed_bindings.insert(name.clone());
+            self.diagnostics.push(StubDiagnostic::new(
+                "ambiguous_alias",
+                format!("name '{name}' is bound as both a type alias and an import; neither binding was applied"),
+                Some(self.path.to_owned()),
+                None,
+                None,
+            ));
+            self.aliases.remove(&name);
+            self.imports.remove(&name);
+            self.module_aliases.remove(&name);
+        }
+    }
+
+    fn finish_module_overloads(
+        &mut self,
+        module_collisions: &BTreeMap<String, bindings::ModuleDefinitionCollision<'_>>,
+    ) {
+        let top_overloads = std::mem::take(&mut self.top_overloads);
+        let overloaded_paths = top_overloads.keys().cloned().collect::<BTreeSet<_>>();
+        self.finish_overloads(top_overloads);
+        self.module
+            .functions
+            .retain(|function| !overloaded_paths.contains(&function.name));
+        if !module_collisions.is_empty() {
+            let collision_paths = module_collisions
+                .keys()
+                .map(|name| format!("{}.{}", self.module_name, name))
+                .collect::<BTreeSet<_>>();
+            self.module
+                .functions
+                .retain(|item| !collision_paths.contains(&item.name));
+            self.module
+                .classes
+                .retain(|item| !collision_paths.contains(&item.name));
+            self.module
+                .properties
+                .retain(|item| !collision_paths.contains(&item.name));
+            self.overloads
+                .retain(|item| !collision_paths.contains(item.path()));
+        }
+    }
+
+    fn finish_module_imports(&mut self) {
+        self.module.imports = self
+            .imports
+            .iter()
+            .filter(|(alias, origin)| {
+                origin.contains('.')
+                    && !origin.starts_with("typing")
+                    && !self.module_aliases.contains(*alias)
+                    && *origin != &format!("{}.{}", self.module_name, alias)
+            })
+            .map(|(alias, origin)| ImportIr {
+                origin: origin.clone(),
+                target: format!("{}.{}", self.module_name, alias),
+            })
+            .collect();
+    }
+}
+
 fn retain_schema_valid_overloads(
     schema: &SchemaIr,
     overloads: &mut Vec<StubOverload>,
     diagnostics: &mut StubDiagnostics,
 ) {
-    let mut modules = BTreeSet::new();
-    let mut classes = BTreeSet::new();
-    let mut noncallables = BTreeSet::new();
-    let mut callables = BTreeMap::new();
-    let mut pending = schema.modules.iter().collect::<Vec<_>>();
-    while let Some(module) = pending.pop() {
-        modules.insert(module.name.as_str());
-        noncallables.insert(module.name.clone());
-        for class in &module.classes {
-            classes.insert(class.name.as_str());
-            noncallables.insert(class.name.clone());
-            for property in &class.properties {
-                noncallables.insert(format!("{}.{}", class.name, property.name));
-            }
-            for method in &class.methods {
-                callables.insert(
-                    format!("{}.{}", class.name, method.name),
-                    method.kind.clone(),
-                );
-            }
-        }
-        for function in &module.functions {
-            callables.insert(
-                format!("{}.{}", module.name, function.name),
-                function.kind.clone(),
-            );
-        }
-        for property in &module.properties {
-            noncallables.insert(property.name.clone());
-        }
-        noncallables.extend(module.enums.iter().map(|item| item.name.clone()));
-        noncallables.extend(module.imports.iter().map(|item| item.target.clone()));
-        pending.extend(module.submodules.iter());
-    }
+    let index = OverloadSchemaIndex::collect(schema);
     let rejected = overloads
         .iter()
-        .filter(|group| {
-            let owner = group.path().rsplit_once('.').map(|(owner, _)| owner);
-            let is_module_owner = owner.is_some_and(|owner| modules.contains(owner));
-            let is_class_owner = owner.is_some_and(|owner| classes.contains(owner));
-            let owner_kind_matches = match (is_module_owner, is_class_owner, group.kind()) {
-                (true, false, FunctionKindIr::Function | FunctionKindIr::Closure) => true,
-                (false, true, FunctionKindIr::Method { method_type }) => {
-                    *method_type != MethodKindIr::Unknown
-                }
-                _ => false,
-            };
-            noncallables.contains(group.path())
-                || !owner_kind_matches
-                || callables
-                    .get(group.path())
-                    .is_some_and(|kind| kind != group.kind())
-        })
+        .filter(|group| index.rejects(group))
         .map(|group| group.path().to_owned())
         .collect::<BTreeSet<_>>();
     if rejected.is_empty() {
@@ -287,6 +285,67 @@ fn retain_schema_valid_overloads(
             None,
             None,
         ));
+    }
+}
+
+/// Schema identities used to validate overload ownership without changing traversal order.
+#[derive(Default)]
+struct OverloadSchemaIndex<'a> {
+    modules: BTreeSet<&'a str>,
+    classes: BTreeSet<&'a str>,
+    noncallables: BTreeSet<String>,
+}
+
+impl<'a> OverloadSchemaIndex<'a> {
+    fn collect(schema: &'a SchemaIr) -> Self {
+        let mut index = Self::default();
+        let mut pending = schema.modules.iter().collect::<Vec<_>>();
+        while let Some(module) = pending.pop() {
+            index.collect_module(module);
+            pending.extend(module.submodules.iter());
+        }
+        index
+    }
+
+    fn collect_module(&mut self, module: &'a ModuleIr) {
+        self.modules.insert(module.name.as_str());
+        self.noncallables.insert(module.name.clone());
+        for class in &module.classes {
+            self.collect_class(class);
+        }
+        for property in &module.properties {
+            self.noncallables.insert(property.name.clone());
+        }
+        self.noncallables
+            .extend(module.enums.iter().map(|item| item.name.clone()));
+        self.noncallables
+            .extend(module.imports.iter().map(|item| item.target.clone()));
+    }
+
+    fn collect_class(&mut self, class: &'a crate::ClassIr) {
+        self.classes.insert(class.name.as_str());
+        self.noncallables.insert(class.name.clone());
+        for property in &class.properties {
+            self.noncallables
+                .insert(format!("{}.{}", class.name, property.name));
+        }
+    }
+
+    fn owner_kind_matches(&self, group: &StubOverload) -> bool {
+        let owner = group.path().rsplit_once('.').map(|(owner, _)| owner);
+        let is_module_owner = owner.is_some_and(|owner| self.modules.contains(owner));
+        let is_class_owner = owner.is_some_and(|owner| self.classes.contains(owner));
+        match (is_module_owner, is_class_owner, group.kind()) {
+            (true, false, FunctionKindIr::Function | FunctionKindIr::Closure) => true,
+            (false, true, FunctionKindIr::Method { method_type }) => {
+                *method_type != MethodKindIr::Unknown
+            }
+            _ => false,
+        }
+    }
+
+    fn rejects(&self, group: &StubOverload) -> bool {
+        self.noncallables.contains(group.path()) || !self.owner_kind_matches(group)
     }
 }
 

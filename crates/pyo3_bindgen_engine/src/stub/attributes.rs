@@ -119,47 +119,83 @@ fn string_qualifier_parts(spelling: &str) -> (&str, Option<&str>, bool) {
     let Some(open) = spelling.find('[') else {
         return (spelling, None, false);
     };
-    let mut delimiters = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut close = None;
-    let mut comma = false;
-    for (offset, character) in spelling[open..].char_indices() {
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '[' => delimiters.push(']'),
-            '(' => delimiters.push(')'),
-            '{' => delimiters.push('}'),
-            ']' | ')' | '}' => {
-                if delimiters.last().copied() != Some(character) {
-                    return (spelling[..open].trim(), None, true);
-                }
-                delimiters.pop();
-                if delimiters.is_empty() {
-                    close = Some(open + offset);
-                    break;
-                }
-            }
-            ',' if delimiters.len() == 1 => comma = true,
-            _ => {}
-        }
-    }
-    let Some(close) = close else {
+    let Some((offset, comma)) = qualifier_end(&spelling[open..]) else {
         return (spelling[..open].trim(), None, true);
     };
+    let close = open + offset;
     let argument = &spelling[open + 1..close];
     let malformed = comma || !spelling[close + 1..].trim().is_empty();
     (spelling[..open].trim(), Some(argument), malformed)
+}
+
+/// Quote and escape state shared by the two annotation scanners.
+#[derive(Default)]
+struct QuotedText {
+    delimiter: Option<char>,
+    escaped: bool,
+}
+
+impl QuotedText {
+    /// Consume opening/closing quotes and everything inside them.
+    fn consume(&mut self, character: char) -> bool {
+        if let Some(delimiter) = self.delimiter {
+            if self.escaped {
+                self.escaped = false;
+            } else if character == '\\' {
+                self.escaped = true;
+            } else if character == delimiter {
+                self.delimiter = None;
+            }
+            return true;
+        }
+        if ['\'', '"'].contains(&character) {
+            self.delimiter = Some(character);
+            return true;
+        }
+        false
+    }
+}
+
+const DELIMITER_PAIRS: &[(char, char)] = &[('[', ']'), ('(', ')'), ('{', '}')];
+
+#[derive(Default)]
+struct QualifierDelimiters {
+    closing: Vec<char>,
+    comma: bool,
+}
+
+impl QualifierDelimiters {
+    /// Return whether the outer delimiter closed, or reject a mismatched closer.
+    fn consume(&mut self, character: char) -> Result<bool, ()> {
+        if let Some((_, close)) = DELIMITER_PAIRS.iter().find(|(open, _)| *open == character) {
+            self.closing.push(*close);
+            return Ok(false);
+        }
+        if [']', ')', '}'].contains(&character) {
+            if self.closing.pop() != Some(character) {
+                return Err(());
+            }
+            return Ok(self.closing.is_empty());
+        }
+        if character == ',' && self.closing.len() == 1 {
+            self.comma = true;
+        }
+        Ok(false)
+    }
+}
+
+fn qualifier_end(text: &str) -> Option<(usize, bool)> {
+    let mut quotes = QuotedText::default();
+    let mut delimiters = QualifierDelimiters::default();
+    for (offset, character) in text.char_indices() {
+        if quotes.consume(character) {
+            continue;
+        }
+        if delimiters.consume(character).ok()? {
+            return Some((offset, delimiters.comma));
+        }
+    }
+    None
 }
 
 fn transparent_type(mut annotation: Node<'_>) -> Node<'_> {
@@ -206,25 +242,14 @@ fn qualifier_parts<'tree, 'source>(
 }
 
 fn top_level_comma_in_subscript(text: &str) -> bool {
-    let Some(open) = text.find('[') else {
-        return false;
-    };
+    let body = text.split_once('[').map_or("", |(_, body)| body);
     let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for character in text[open + 1..].chars() {
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
+    let mut quotes = QuotedText::default();
+    for character in body.chars() {
+        if quotes.consume(character) {
             continue;
         }
         match character {
-            '\'' | '"' => quote = Some(character),
             '[' | '(' | '{' => depth += 1,
             ']' if depth == 0 => return false,
             ']' | ')' | '}' => depth = depth.saturating_sub(1),

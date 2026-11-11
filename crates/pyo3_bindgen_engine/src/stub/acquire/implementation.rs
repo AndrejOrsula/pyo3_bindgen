@@ -363,15 +363,7 @@ fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std
 /// identifiers throughout lowering, which stays ASCII-only. Requested names outside
 /// the subset fail with `InvalidModuleName`; imported ones are diagnosed by `produce`.
 fn valid_module_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('.').all(|part| {
-            !part.is_empty()
-                && part.bytes().enumerate().all(|(index, byte)| {
-                    byte == b'_'
-                        || byte.is_ascii_alphabetic()
-                        || (index > 0 && byte.is_ascii_digit())
-                })
-        })
+    name.split('.').all(crate::stub::syntax::is_identifier)
 }
 
 fn checked_roots(roots: &[PathBuf], max_files: usize) -> Result<Vec<StubRoot>, StubFailure> {

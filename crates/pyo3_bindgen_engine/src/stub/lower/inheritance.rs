@@ -14,90 +14,197 @@ pub(super) fn materialize_inherited_special_methods(
     max_bytes: usize,
     diagnostics: &mut StubDiagnostics,
 ) -> Result<(), StubFailure> {
-    let mut direct_bases = BTreeMap::new();
-    let mut own_methods = BTreeMap::<String, BTreeMap<String, &FunctionIr>>::new();
-    let mut class_modules = BTreeMap::<String, BTreeSet<String>>::new();
     let mut expansion = ExpansionBudget {
         remaining: max_bytes,
         work_remaining: max_bytes,
     };
-    let mut graph_copy_bytes = 0usize;
-    for module in &schema.modules {
-        expansion.charge_work(1)?;
-        expansion.charge_bytes(module.name.len().saturating_add(24))?;
-        let local_type_names = class_modules.entry(module.name.clone()).or_default();
-        for item in &module.enums {
-            let name = item.name.rsplit('.').next().unwrap_or(&item.name);
-            expansion.charge_work(1)?;
-            expansion.charge_bytes(name.len().saturating_add(24))?;
-            local_type_names.insert(name.to_owned());
-        }
-        for name in &module.type_vars {
-            expansion.charge_work(1)?;
-            expansion.charge_bytes(name.len().saturating_add(24))?;
-            local_type_names.insert(name.clone());
-        }
-        for class in &module.classes {
-            graph_copy_bytes = class
-                .base_classes
-                .iter()
-                .try_fold(graph_copy_bytes, |total, base| {
-                    total.checked_add(base.len().saturating_add(24))
-                })
-                .ok_or_else(|| {
-                    StubFailure::Limit(
-                        "inherited class hierarchy exceeded its configured bound".to_owned(),
-                    )
-                })?;
-            if graph_copy_bytes > max_bytes {
-                return Err(StubFailure::Limit(
-                    "inherited class hierarchy exceeded its configured bound".to_owned(),
-                ));
-            }
-            expansion.charge_work(1)?;
-            expansion.charge_bytes(class.name.len().saturating_add(24))?;
-            for base in &class.base_classes {
-                expansion.charge_work(1)?;
-                expansion.charge_bytes(base.len().saturating_add(24))?;
-            }
-            direct_bases.insert(class.name.clone(), class.base_classes.clone());
-            let short_name = class.name.rsplit('.').next().unwrap_or(&class.name);
-            expansion.charge_bytes(short_name.len().saturating_add(24))?;
-            local_type_names.insert(short_name.to_owned());
-            let mut members = BTreeMap::new();
-            for method in &class.methods {
-                expansion.charge_work(1)?;
-                let Some(name) = method
-                    .name
-                    .strip_prefix(&class.name)
-                    .and_then(|name| name.strip_prefix('.'))
-                    .filter(|name| !name.contains('.'))
-                else {
-                    continue;
-                };
-                expansion.charge_bytes(name.len().saturating_add(24))?;
-                members.insert(name.to_owned(), method);
-            }
-            expansion.charge_bytes(class.name.len().saturating_add(24))?;
-            own_methods.insert(class.name.clone(), members);
-        }
+    let index = InheritanceIndex::collect(schema, &mut expansion, max_bytes)?;
+    let Some(mros) = resolve_inheritance(&index.direct_bases, max_bytes, diagnostics)? else {
+        drop(index);
+        clear_base_edges(schema);
+        return Ok(());
+    };
+    let own_overloads = index_overloads(overloads, &mut expansion)?;
+    let additions = InheritedExpansion {
+        index: &index,
+        own_overloads: &own_overloads,
+        facts,
+        profile,
+        budget: &mut expansion,
+        diagnostics,
+        additions: InheritedAdditions::default(),
     }
-    let mros = match crate::hierarchy::c3_linearizations(
-        &direct_bases,
+    .collect(&mros)?;
+    drop(index);
+    additions.apply(schema, overloads);
+    Ok(())
+}
+
+/// Original declarations only: copied members never become inputs to later children.
+#[derive(Default)]
+struct InheritanceIndex<'a> {
+    direct_bases: BTreeMap<String, Vec<String>>,
+    own_methods: BTreeMap<String, BTreeMap<String, &'a FunctionIr>>,
+    class_modules: BTreeMap<String, BTreeSet<String>>,
+    graph_copy_bytes: usize,
+}
+
+impl<'a> InheritanceIndex<'a> {
+    fn collect(
+        schema: &'a SchemaIr,
+        budget: &mut ExpansionBudget,
+        max_bytes: usize,
+    ) -> Result<Self, StubFailure> {
+        let mut index = Self::default();
+        for module in &schema.modules {
+            index.collect_module(module, budget, max_bytes)?;
+        }
+        Ok(index)
+    }
+
+    fn collect_module(
+        &mut self,
+        module: &'a crate::ModuleIr,
+        budget: &mut ExpansionBudget,
+        max_bytes: usize,
+    ) -> Result<(), StubFailure> {
+        budget.charge(Meter::Work, 1)?;
+        budget.charge(Meter::Bytes, module.name.len().saturating_add(24))?;
+        let local_types = self.class_modules.entry(module.name.clone()).or_default();
+        collect_module_types(module, local_types, budget)?;
+        for class in &module.classes {
+            self.collect_class(module, class, budget, max_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn collect_class(
+        &mut self,
+        module: &crate::ModuleIr,
+        class: &'a crate::ClassIr,
+        budget: &mut ExpansionBudget,
+        max_bytes: usize,
+    ) -> Result<(), StubFailure> {
+        self.check_graph_copy(class, max_bytes)?;
+        charge_class_bases(class, budget)?;
+        self.direct_bases
+            .insert(class.name.clone(), class.base_classes.clone());
+        let short_name = class.name.rsplit('.').next().unwrap_or(&class.name);
+        let local_types = self
+            .class_modules
+            .get_mut(&module.name)
+            .expect("module types were indexed before its classes");
+        collect_local_type(local_types, short_name, budget)?;
+        let members = index_methods(class, budget)?;
+        budget.charge(Meter::Bytes, class.name.len().saturating_add(24))?;
+        self.own_methods.insert(class.name.clone(), members);
+        Ok(())
+    }
+
+    fn check_graph_copy(
+        &mut self,
+        class: &crate::ClassIr,
+        max_bytes: usize,
+    ) -> Result<(), StubFailure> {
+        self.graph_copy_bytes = class
+            .base_classes
+            .iter()
+            .try_fold(self.graph_copy_bytes, |total, base| {
+                total.checked_add(base.len().saturating_add(24))
+            })
+            .ok_or_else(|| {
+                StubFailure::Limit(
+                    "inherited class hierarchy exceeded its configured bound".to_owned(),
+                )
+            })?;
+        if self.graph_copy_bytes > max_bytes {
+            return Err(StubFailure::Limit(
+                "inherited class hierarchy exceeded its configured bound".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn collect_module_types(
+    module: &crate::ModuleIr,
+    local_types: &mut BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+) -> Result<(), StubFailure> {
+    let enum_names = module
+        .enums
+        .iter()
+        .map(|item| item.name.rsplit('.').next().unwrap_or(&item.name));
+    for name in enum_names.chain(module.type_vars.iter().map(String::as_str)) {
+        budget.charge(Meter::Work, 1)?;
+        collect_local_type(local_types, name, budget)?;
+    }
+    Ok(())
+}
+
+fn collect_local_type(
+    local_types: &mut BTreeSet<String>,
+    name: &str,
+    budget: &mut ExpansionBudget,
+) -> Result<(), StubFailure> {
+    budget.charge(Meter::Bytes, name.len().saturating_add(24))?;
+    local_types.insert(name.to_owned());
+    Ok(())
+}
+
+fn charge_class_bases(
+    class: &crate::ClassIr,
+    budget: &mut ExpansionBudget,
+) -> Result<(), StubFailure> {
+    budget.charge(Meter::Work, 1)?;
+    budget.charge(Meter::Bytes, class.name.len().saturating_add(24))?;
+    for base in &class.base_classes {
+        budget.charge(Meter::Work, 1)?;
+        budget.charge(Meter::Bytes, base.len().saturating_add(24))?;
+    }
+    Ok(())
+}
+
+fn index_methods<'a>(
+    class: &'a crate::ClassIr,
+    budget: &mut ExpansionBudget,
+) -> Result<BTreeMap<String, &'a FunctionIr>, StubFailure> {
+    let mut members = BTreeMap::new();
+    for method in &class.methods {
+        budget.charge(Meter::Work, 1)?;
+        let Some(name) = method
+            .name
+            .strip_prefix(&class.name)
+            .and_then(|name| name.strip_prefix('.'))
+            .filter(|name| !name.contains('.'))
+        else {
+            continue;
+        };
+        budget.charge(Meter::Bytes, name.len().saturating_add(24))?;
+        members.insert(name.to_owned(), method);
+    }
+    Ok(members)
+}
+
+fn resolve_inheritance(
+    direct_bases: &BTreeMap<String, Vec<String>>,
+    max_bytes: usize,
+    diagnostics: &mut StubDiagnostics,
+) -> Result<Option<BTreeMap<String, Vec<String>>>, StubFailure> {
+    match crate::hierarchy::c3_linearizations(
+        direct_bases,
         Some(crate::hierarchy::C3Limits {
             max_work: max_bytes,
             max_retained_bytes: max_bytes,
         }),
     ) {
-        Ok(mros) => mros,
+        Ok(mros) => Ok(Some(mros)),
         Err(
             error @ (crate::hierarchy::C3Error::WorkLimitExceeded { .. }
             | crate::hierarchy::C3Error::RetainedBytesLimitExceeded { .. }),
-        ) => {
-            return Err(StubFailure::Limit(format!(
-                "inherited class hierarchy exceeded its configured bound: {error:?}"
-            )));
-        }
+        ) => Err(StubFailure::Limit(format!(
+            "inherited class hierarchy exceeded its configured bound: {error:?}"
+        ))),
         Err(error) => {
             diagnostics.push(StubDiagnostic::new(
                 "inheritance_resolution",
@@ -106,160 +213,289 @@ pub(super) fn materialize_inherited_special_methods(
                 None,
                 None,
             ));
-            drop(own_methods);
-            for module in &mut schema.modules {
-                for class in &mut module.classes {
-                    class.base_classes.clear();
-                }
-            }
-            return Ok(());
+            Ok(None)
         }
-    };
-    for _ in overloads.iter() {
-        expansion.charge_work(1)?;
-        expansion.charge_bytes(24)?;
     }
-    let own_overloads = overloads
+}
+
+fn clear_base_edges(schema: &mut SchemaIr) {
+    for module in &mut schema.modules {
+        for class in &mut module.classes {
+            class.base_classes.clear();
+        }
+    }
+}
+
+fn index_overloads<'a>(
+    overloads: &'a [StubOverload],
+    budget: &mut ExpansionBudget,
+) -> Result<BTreeMap<&'a str, &'a StubOverload>, StubFailure> {
+    for _ in overloads {
+        budget.charge(Meter::Work, 1)?;
+        budget.charge(Meter::Bytes, 24)?;
+    }
+    Ok(overloads
         .iter()
         .map(|group| (group.path.as_str(), group))
-        .collect::<BTreeMap<_, _>>();
-    let mut additions = BTreeMap::<String, Vec<FunctionIr>>::new();
-    let mut overload_additions = Vec::new();
-    for (child, mro) in &mros {
-        expansion.charge_work(1)?;
-        let child_facts = facts.get(child);
+        .collect())
+}
+
+/// Ordered traversal state; publish only after every expansion succeeds.
+struct InheritedExpansion<'a, 'schema> {
+    index: &'a InheritanceIndex<'schema>,
+    own_overloads: &'a BTreeMap<&'a str, &'a StubOverload>,
+    facts: &'a BTreeMap<String, ClassFacts>,
+    profile: &'a StubTargetProfile,
+    budget: &'a mut ExpansionBudget,
+    diagnostics: &'a mut StubDiagnostics,
+    additions: InheritedAdditions,
+}
+
+impl InheritedExpansion<'_, '_> {
+    fn collect(
+        mut self,
+        mros: &BTreeMap<String, Vec<String>>,
+    ) -> Result<InheritedAdditions, StubFailure> {
+        for (child, mro) in mros {
+            self.collect_child(child, mro)?;
+        }
+        Ok(self.additions)
+    }
+
+    fn collect_child(&mut self, child: &str, mro: &[String]) -> Result<(), StubFailure> {
+        self.budget.charge(Meter::Work, 1)?;
+        let child_facts = self.facts.get(child);
         if child_facts.is_some_and(|facts| facts.opaque) {
-            continue;
+            return Ok(());
         }
-        let mut decided = BTreeSet::new();
-        if let Some(child_facts) = child_facts {
-            for member in &child_facts.declared {
-                expansion.charge_work(1)?;
-                expansion.charge_bytes(member.len().saturating_add(24))?;
-                decided.insert(member.clone());
-            }
-        }
-        let inherited_ancestors = mro.iter().skip(1);
-        for ancestor in inherited_ancestors {
-            expansion.charge_work(1)?;
-            let ancestor_facts = facts.get(ancestor);
+        let mut decided = declared_child_members(child_facts, self.budget)?;
+        for ancestor in mro.iter().skip(1) {
+            self.budget.charge(Meter::Work, 1)?;
+            let ancestor_facts = self.facts.get(ancestor);
             if ancestor_facts.is_some_and(|facts| facts.opaque) {
                 break;
             }
-            let ancestor_module = ancestor.rsplit_once('.').map_or("", |(module, _)| module);
-            let empty_types = BTreeSet::new();
-            let local_types = class_modules.get(ancestor_module).unwrap_or(&empty_types);
-            let empty_roots = BTreeSet::new();
-            let canonical_roots =
-                ancestor_facts.map_or(&empty_roots, |facts| &facts.canonical_roots);
-            let empty_imports = BTreeSet::new();
-            let canonical_imports =
-                ancestor_facts.map_or(&empty_imports, |facts| &facts.canonical_imports);
-            let annotation_scope = InheritedAnnotationScope {
-                declaring_module: ancestor_module,
-                local_types,
-                canonical_roots,
-                canonical_imports,
-                profile,
-            };
-            let ancestor_methods = own_methods.get(ancestor).into_iter().flatten();
-            for (member, function) in ancestor_methods {
-                expansion.charge_work(1)?;
-                if decided.contains(member) {
-                    continue;
-                }
-                expansion.charge_bytes(member.len().saturating_add(24))?;
+            self.collect_ancestor(child, ancestor, ancestor_facts, &mut decided)?;
+        }
+        Ok(())
+    }
+
+    fn collect_ancestor(
+        &mut self,
+        child: &str,
+        ancestor: &str,
+        ancestor_facts: Option<&ClassFacts>,
+        decided: &mut BTreeSet<String>,
+    ) -> Result<(), StubFailure> {
+        let ancestor_module = ancestor.rsplit_once('.').map_or("", |(module, _)| module);
+        let empty_types = BTreeSet::new();
+        let local_types = self
+            .index
+            .class_modules
+            .get(ancestor_module)
+            .unwrap_or(&empty_types);
+        let empty_roots = BTreeSet::new();
+        let canonical_roots = ancestor_facts.map_or(&empty_roots, |facts| &facts.canonical_roots);
+        let empty_imports = BTreeSet::new();
+        let canonical_imports =
+            ancestor_facts.map_or(&empty_imports, |facts| &facts.canonical_imports);
+        let scope = InheritedAnnotationScope {
+            declaring_module: ancestor_module,
+            local_types,
+            canonical_roots,
+            canonical_imports,
+            profile: self.profile,
+        };
+        let ancestor_methods = self.index.own_methods.get(ancestor).into_iter().flatten();
+        for (member, function) in ancestor_methods {
+            self.collect_method(child, member, function, &scope, decided)?;
+        }
+        for (path, group) in self.own_overloads {
+            self.collect_overload(child, ancestor, path, group, &scope, decided)?;
+        }
+        declare_ancestor_members(ancestor_facts, decided, self.budget)
+    }
+
+    fn collect_method(
+        &mut self,
+        child: &str,
+        member: &str,
+        function: &FunctionIr,
+        scope: &InheritedAnnotationScope<'_>,
+        decided: &mut BTreeSet<String>,
+    ) -> Result<(), StubFailure> {
+        self.budget.charge(Meter::Work, 1)?;
+        if decided.contains(member) {
+            return Ok(());
+        }
+        self.budget
+            .charge(Meter::Bytes, member.len().saturating_add(24))?;
+        decided.insert(member.to_owned());
+        if !is_inheritable_method(&function.kind) {
+            return Ok(());
+        }
+        self.copy_method(child, member, function, scope)
+    }
+
+    fn copy_method(
+        &mut self,
+        child: &str,
+        member: &str,
+        function: &FunctionIr,
+        scope: &InheritedAnnotationScope<'_>,
+    ) -> Result<(), StubFailure> {
+        let child_path = inherited_path(child, member, self.budget)?;
+        match qualify_inherited_function(function, &child_path, scope, self.budget)? {
+            Some(copied) => self.additions.push_method(child, copied, self.budget)?,
+            None => diagnose_unsupported_annotation(&child_path, self.diagnostics),
+        }
+        Ok(())
+    }
+
+    fn collect_overload(
+        &mut self,
+        child: &str,
+        ancestor: &str,
+        path: &str,
+        group: &StubOverload,
+        scope: &InheritedAnnotationScope<'_>,
+        decided: &mut BTreeSet<String>,
+    ) -> Result<(), StubFailure> {
+        self.budget.charge(Meter::Work, 1)?;
+        let Some(member) = inherited_overload_member(ancestor, path, group, decided) else {
+            return Ok(());
+        };
+        self.budget
+            .charge(Meter::Bytes, member.len().saturating_add(24))?;
+        decided.insert(member.to_owned());
+        self.copy_overload(child, member, group, scope)
+    }
+
+    fn copy_overload(
+        &mut self,
+        child: &str,
+        member: &str,
+        group: &StubOverload,
+        scope: &InheritedAnnotationScope<'_>,
+    ) -> Result<(), StubFailure> {
+        let child_path = inherited_path(child, member, self.budget)?;
+        if let Some(copied) = qualify_inherited_overload(group, &child_path, scope, self.budget)? {
+            self.budget.charge(Meter::Bytes, 24)?;
+            self.additions.overloads.push(copied);
+        } else {
+            diagnose_unsupported_annotation(&child_path, self.diagnostics);
+        }
+        Ok(())
+    }
+}
+
+fn declared_child_members(
+    facts: Option<&ClassFacts>,
+    budget: &mut ExpansionBudget,
+) -> Result<BTreeSet<String>, StubFailure> {
+    let mut decided = BTreeSet::new();
+    if let Some(facts) = facts {
+        for member in &facts.declared {
+            budget.charge(Meter::Work, 1)?;
+            budget.charge(Meter::Bytes, member.len().saturating_add(24))?;
+            decided.insert(member.clone());
+        }
+    }
+    Ok(decided)
+}
+
+fn declare_ancestor_members(
+    facts: Option<&ClassFacts>,
+    decided: &mut BTreeSet<String>,
+    budget: &mut ExpansionBudget,
+) -> Result<(), StubFailure> {
+    if let Some(facts) = facts {
+        for member in &facts.declared {
+            budget.charge(Meter::Work, 1)?;
+            if !decided.contains(member) {
+                budget.charge(Meter::Bytes, member.len().saturating_add(24))?;
                 decided.insert(member.clone());
-                if !is_inheritable_method(&function.kind) {
-                    continue;
-                }
-                expansion
-                    .charge_bytes(child.len().saturating_add(member.len()).saturating_add(1))?;
-                let child_path = format!("{child}.{member}");
-                match qualify_inherited_function(
-                    function,
-                    &child_path,
-                    &annotation_scope,
-                    &mut expansion,
-                )? {
-                    Some(copied) => {
-                        expansion.charge_bytes(24)?;
-                        if let Some(existing) = additions.get_mut(child) {
-                            existing.push(copied);
-                        } else {
-                            expansion.charge_bytes(child.len().saturating_add(24))?;
-                            additions.insert(child.clone(), vec![copied]);
-                        }
-                    }
-                    None => diagnostics.push(StubDiagnostic::new(
-                        "inherited_annotation_unsupported",
-                        format!("inherited callable '{child_path}' has annotation metadata whose scope cannot be preserved"),
-                        None,
-                        None,
-                        None,
-                    )),
-                }
-            }
-            for (path, group) in &own_overloads {
-                expansion.charge_work(1)?;
-                let Some(member) = path
-                    .strip_prefix(ancestor)
-                    .and_then(|suffix| suffix.strip_prefix('.'))
-                else {
-                    continue;
-                };
-                if member.contains('.')
-                    || decided.contains(member)
-                    || !is_inheritable_method(&group.kind)
-                {
-                    continue;
-                }
-                expansion.charge_bytes(member.len().saturating_add(24))?;
-                decided.insert(member.to_owned());
-                expansion
-                    .charge_bytes(child.len().saturating_add(member.len()).saturating_add(1))?;
-                let child_path = format!("{child}.{member}");
-                if let Some(copied) = qualify_inherited_overload(
-                    group,
-                    &child_path,
-                    &annotation_scope,
-                    &mut expansion,
-                )? {
-                    expansion.charge_bytes(24)?;
-                    overload_additions.push(copied);
-                } else {
-                    diagnostics.push(StubDiagnostic::new(
-                        "inherited_annotation_unsupported",
-                        format!("inherited callable '{child_path}' has annotation metadata whose scope cannot be preserved"),
-                        None,
-                        None,
-                        None,
-                    ));
-                }
-            }
-            if let Some(ancestor_facts) = ancestor_facts {
-                for member in &ancestor_facts.declared {
-                    expansion.charge_work(1)?;
-                    if !decided.contains(member) {
-                        expansion.charge_bytes(member.len().saturating_add(24))?;
-                        decided.insert(member.clone());
-                    }
-                }
             }
         }
     }
-    for module in &mut schema.modules {
-        for class in &mut module.classes {
-            if let Some(mut copied) = additions.remove(&class.name) {
-                class.methods.append(&mut copied);
-                class
-                    .methods
-                    .sort_by(|left, right| left.name.cmp(&right.name));
-            }
-        }
-    }
-    overloads.extend(overload_additions);
     Ok(())
+}
+
+fn inherited_overload_member<'a>(
+    ancestor: &str,
+    path: &'a str,
+    group: &StubOverload,
+    decided: &BTreeSet<String>,
+) -> Option<&'a str> {
+    let member = path
+        .strip_prefix(ancestor)
+        .and_then(|suffix| suffix.strip_prefix('.'))?;
+    if member.contains('.') || decided.contains(member) || !is_inheritable_method(&group.kind) {
+        return None;
+    }
+    Some(member)
+}
+
+fn inherited_path(
+    child: &str,
+    member: &str,
+    budget: &mut ExpansionBudget,
+) -> Result<String, StubFailure> {
+    budget.charge(
+        Meter::Bytes,
+        child.len().saturating_add(member.len()).saturating_add(1),
+    )?;
+    Ok(format!("{child}.{member}"))
+}
+
+fn diagnose_unsupported_annotation(path: &str, diagnostics: &mut StubDiagnostics) {
+    diagnostics.push(StubDiagnostic::new(
+        "inherited_annotation_unsupported",
+        format!(
+            "inherited callable '{path}' has annotation metadata whose scope cannot be preserved"
+        ),
+        None,
+        None,
+        None,
+    ));
+}
+
+#[derive(Default)]
+struct InheritedAdditions {
+    methods: BTreeMap<String, Vec<FunctionIr>>,
+    overloads: Vec<StubOverload>,
+}
+
+impl InheritedAdditions {
+    fn push_method(
+        &mut self,
+        child: &str,
+        copied: FunctionIr,
+        budget: &mut ExpansionBudget,
+    ) -> Result<(), StubFailure> {
+        budget.charge(Meter::Bytes, 24)?;
+        if let Some(existing) = self.methods.get_mut(child) {
+            existing.push(copied);
+        } else {
+            budget.charge(Meter::Bytes, child.len().saturating_add(24))?;
+            self.methods.insert(child.to_owned(), vec![copied]);
+        }
+        Ok(())
+    }
+
+    fn apply(mut self, schema: &mut SchemaIr, overloads: &mut Vec<StubOverload>) {
+        for module in &mut schema.modules {
+            for class in &mut module.classes {
+                if let Some(mut copied) = self.methods.remove(&class.name) {
+                    class.methods.append(&mut copied);
+                    class
+                        .methods
+                        .sort_by(|left, right| left.name.cmp(&right.name));
+                }
+            }
+        }
+        overloads.extend(self.overloads);
+    }
 }
 
 fn is_inheritable_method(kind: &FunctionKindIr) -> bool {
@@ -284,22 +520,28 @@ struct InheritedAnnotationScope<'a> {
     profile: &'a StubTargetProfile,
 }
 
-impl ExpansionBudget {
-    fn charge_work(&mut self, amount: usize) -> Result<(), StubFailure> {
-        self.work_remaining = self.work_remaining.checked_sub(amount).ok_or_else(|| {
-            StubFailure::Limit(
-                "inherited callable expansion work exceeded its configured byte budget".to_owned(),
-            )
-        })?;
-        Ok(())
-    }
+/// The two independent expansion meters; each has its own exhaustion message.
+#[derive(Clone, Copy)]
+enum Meter {
+    Work,
+    Bytes,
+}
 
-    fn charge_bytes(&mut self, amount: usize) -> Result<(), StubFailure> {
-        self.remaining = self.remaining.checked_sub(amount).ok_or_else(|| {
-            StubFailure::Limit(
-                "inherited callable expansion exceeded its configured byte budget".to_owned(),
-            )
-        })?;
+impl ExpansionBudget {
+    fn charge(&mut self, meter: Meter, amount: usize) -> Result<(), StubFailure> {
+        let (remaining, exhausted) = match meter {
+            Meter::Work => (
+                &mut self.work_remaining,
+                "inherited callable expansion work exceeded its configured byte budget",
+            ),
+            Meter::Bytes => (
+                &mut self.remaining,
+                "inherited callable expansion exceeded its configured byte budget",
+            ),
+        };
+        *remaining = remaining
+            .checked_sub(amount)
+            .ok_or_else(|| StubFailure::Limit(exhausted.to_owned()))?;
         Ok(())
     }
 }
@@ -315,7 +557,8 @@ fn qualify_inherited_function(
     {
         return Ok(None);
     }
-    budget.charge_bytes(
+    budget.charge(
+        Meter::Bytes,
         function
             .name
             .len()
@@ -369,28 +612,43 @@ fn qualify_inherited_overload(
                     },
                 ))
         }));
-    budget.charge_bytes(copied_bytes)?;
+    budget.charge(Meter::Bytes, copied_bytes)?;
     let mut copied = group.clone();
     path.clone_into(&mut copied.path);
     for signature in &mut copied.signatures {
-        if !signature.return_type.is_ascii()
-            || has_unsupported_annotation_metadata(&signature.return_type)
-        {
+        if !qualify_inherited_signature(signature, scope, budget)? {
             return Ok(None);
-        }
-        signature.return_type =
-            qualify_inherited_annotation(&signature.return_type, scope, budget)?;
-        for parameter in &mut signature.parameters {
-            if !parameter.annotation.is_ascii()
-                || has_unsupported_annotation_metadata(&parameter.annotation)
-            {
-                return Ok(None);
-            }
-            parameter.annotation =
-                qualify_inherited_annotation(&parameter.annotation, scope, budget)?;
         }
     }
     Ok(Some(copied))
+}
+
+fn qualify_inherited_signature(
+    signature: &mut super::super::StubOverloadSignature,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<bool, StubFailure> {
+    if !qualify_overload_annotation(&mut signature.return_type, scope, budget)? {
+        return Ok(false);
+    }
+    for parameter in &mut signature.parameters {
+        if !qualify_overload_annotation(&mut parameter.annotation, scope, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn qualify_overload_annotation(
+    annotation: &mut String,
+    scope: &InheritedAnnotationScope<'_>,
+    budget: &mut ExpansionBudget,
+) -> Result<bool, StubFailure> {
+    if !annotation.is_ascii() || has_unsupported_annotation_metadata(annotation) {
+        return Ok(false);
+    }
+    *annotation = qualify_inherited_annotation(annotation, scope, budget)?;
+    Ok(true)
 }
 
 fn has_unsupported_annotation_metadata(annotation: &str) -> bool {
@@ -415,7 +673,7 @@ fn qualify_inherited_annotation(
     let mut previous_non_whitespace = None;
     let mut index = 0;
     while index < annotation.len() {
-        budget.charge_work(1)?;
+        budget.charge(Meter::Work, 1)?;
         let (next, last_non_whitespace) = append_annotation_unit(
             &mut output,
             annotation,
@@ -427,7 +685,7 @@ fn qualify_inherited_annotation(
         previous_non_whitespace = last_non_whitespace.or(previous_non_whitespace);
         index = next;
     }
-    budget.charge_bytes(output.len())?;
+    budget.charge(Meter::Bytes, output.len())?;
     Ok(output)
 }
 
@@ -527,7 +785,7 @@ fn find_closing_quote(
 ) -> Result<Option<usize>, StubFailure> {
     let mut escaped = false;
     while cursor < annotation.len() {
-        budget.charge_work(1)?;
+        budget.charge(Meter::Work, 1)?;
         let inner = annotation[cursor..]
             .chars()
             .next()
@@ -552,7 +810,7 @@ fn longest_canonical_import<'a>(
 ) -> Result<Option<&'a String>, StubFailure> {
     let mut imported_match = None;
     for imported in scope.canonical_imports {
-        budget.charge_work(imported.len().saturating_add(1))?;
+        budget.charge(Meter::Work, imported.len().saturating_add(1))?;
         if imported.len() <= imported_match.map_or(0, |current: &String| current.len())
             || !rest.starts_with(imported)
         {
@@ -579,7 +837,7 @@ fn identifier_end(
         if next != '_' && !next.is_ascii_alphanumeric() {
             break;
         }
-        budget.charge_work(1)?;
+        budget.charge(Meter::Work, 1)?;
         end += next.len_utf8();
     }
     Ok(end)
@@ -598,7 +856,7 @@ fn next_non_whitespace(
         if !next.is_whitespace() {
             return Ok(Some(next));
         }
-        budget.charge_work(1)?;
+        budget.charge(Meter::Work, 1)?;
         index += next.len_utf8();
     }
     Ok(None)
@@ -733,111 +991,114 @@ fn append_inherited_type_name(
 }
 
 fn is_builtin_annotation_type(name: &str, profile: &StubTargetProfile) -> bool {
-    if matches!(
-        name,
-        "ArithmeticError"
-            | "AssertionError"
-            | "AttributeError"
-            | "BaseException"
-            | "BufferError"
-            | "BytesWarning"
-            | "DeprecationWarning"
-            | "EnvironmentError"
-            | "EOFError"
-            | "Exception"
-            | "FloatingPointError"
-            | "FutureWarning"
-            | "GeneratorExit"
-            | "ImportError"
-            | "ImportWarning"
-            | "IOError"
-            | "IndentationError"
-            | "IndexError"
-            | "KeyError"
-            | "KeyboardInterrupt"
-            | "LookupError"
-            | "MemoryError"
-            | "NameError"
-            | "NotImplementedError"
-            | "OSError"
-            | "OverflowError"
-            | "PendingDeprecationWarning"
-            | "ReferenceError"
-            | "RuntimeError"
-            | "RuntimeWarning"
-            | "StopIteration"
-            | "SyntaxError"
-            | "SyntaxWarning"
-            | "SystemError"
-            | "SystemExit"
-            | "TabError"
-            | "TypeError"
-            | "UnboundLocalError"
-            | "UnicodeDecodeError"
-            | "UnicodeEncodeError"
-            | "UnicodeError"
-            | "UnicodeTranslateError"
-            | "UnicodeWarning"
-            | "UserWarning"
-            | "ValueError"
-            | "Warning"
-            | "ZeroDivisionError"
-            | "bool"
-            | "bytearray"
-            | "bytes"
-            | "classmethod"
-            | "complex"
-            | "dict"
-            | "enumerate"
-            | "filter"
-            | "float"
-            | "frozenset"
-            | "int"
-            | "list"
-            | "map"
-            | "memoryview"
-            | "object"
-            | "property"
-            | "range"
-            | "reversed"
-            | "set"
-            | "slice"
-            | "staticmethod"
-            | "str"
-            | "super"
-            | "tuple"
-            | "type"
-            | "zip"
-    ) {
-        return true;
-    }
-    (python_profile_at_least(profile, 3, 3)
-        && matches!(
-            name,
-            "BlockingIOError"
-                | "BrokenPipeError"
-                | "ChildProcessError"
-                | "ConnectionAbortedError"
-                | "ConnectionError"
-                | "ConnectionRefusedError"
-                | "ConnectionResetError"
-                | "FileExistsError"
-                | "FileNotFoundError"
-                | "InterruptedError"
-                | "IsADirectoryError"
-                | "NotADirectoryError"
-                | "PermissionError"
-                | "ProcessLookupError"
-                | "TimeoutError"
-        ))
-        || (python_profile_at_least(profile, 3, 2) && name == "ResourceWarning")
-        || (python_profile_at_least(profile, 3, 5)
-            && matches!(name, "RecursionError" | "StopAsyncIteration"))
-        || (python_profile_at_least(profile, 3, 6) && name == "ModuleNotFoundError")
-        || (python_profile_at_least(profile, 3, 10) && name == "EncodingWarning")
-        || (python_profile_at_least(profile, 3, 11)
-            && matches!(name, "BaseExceptionGroup" | "ExceptionGroup"))
-        || (python_profile_at_least(profile, 3, 13) && name == "PythonFinalizationError")
+    const ALWAYS: &[&str] = &[
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BaseException",
+        "BufferError",
+        "BytesWarning",
+        "DeprecationWarning",
+        "EnvironmentError",
+        "EOFError",
+        "Exception",
+        "FloatingPointError",
+        "FutureWarning",
+        "GeneratorExit",
+        "ImportError",
+        "ImportWarning",
+        "IOError",
+        "IndentationError",
+        "IndexError",
+        "KeyError",
+        "KeyboardInterrupt",
+        "LookupError",
+        "MemoryError",
+        "NameError",
+        "NotImplementedError",
+        "OSError",
+        "OverflowError",
+        "PendingDeprecationWarning",
+        "ReferenceError",
+        "RuntimeError",
+        "RuntimeWarning",
+        "StopIteration",
+        "SyntaxError",
+        "SyntaxWarning",
+        "SystemError",
+        "SystemExit",
+        "TabError",
+        "TypeError",
+        "UnboundLocalError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "UnicodeError",
+        "UnicodeTranslateError",
+        "UnicodeWarning",
+        "UserWarning",
+        "ValueError",
+        "Warning",
+        "ZeroDivisionError",
+        "bool",
+        "bytearray",
+        "bytes",
+        "classmethod",
+        "complex",
+        "dict",
+        "enumerate",
+        "filter",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "map",
+        "memoryview",
+        "object",
+        "property",
+        "range",
+        "reversed",
+        "set",
+        "slice",
+        "staticmethod",
+        "str",
+        "super",
+        "tuple",
+        "type",
+        "zip",
+    ];
+    const VERSIONED: &[(u8, u8, &[&str])] = &[
+        (
+            3,
+            3,
+            &[
+                "BlockingIOError",
+                "BrokenPipeError",
+                "ChildProcessError",
+                "ConnectionAbortedError",
+                "ConnectionError",
+                "ConnectionRefusedError",
+                "ConnectionResetError",
+                "FileExistsError",
+                "FileNotFoundError",
+                "InterruptedError",
+                "IsADirectoryError",
+                "NotADirectoryError",
+                "PermissionError",
+                "ProcessLookupError",
+                "TimeoutError",
+            ],
+        ),
+        (3, 2, &["ResourceWarning"]),
+        (3, 5, &["RecursionError", "StopAsyncIteration"]),
+        (3, 6, &["ModuleNotFoundError"]),
+        (3, 10, &["EncodingWarning"]),
+        (3, 11, &["BaseExceptionGroup", "ExceptionGroup"]),
+        (3, 13, &["PythonFinalizationError"]),
+    ];
+    ALWAYS.contains(&name)
+        || VERSIONED.iter().any(|(major, minor, names)| {
+            python_profile_at_least(profile, *major, *minor) && names.contains(&name)
+        })
         || (profile.platform() == "win32" && name == "WindowsError")
 }
 

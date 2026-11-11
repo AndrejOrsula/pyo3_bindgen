@@ -142,6 +142,15 @@ fn validate_tree_limits(
     Ok(())
 }
 
+/// Whether `name` is one ASCII Python identifier: `_` or a letter, then `_`, letters or
+/// digits. Non-ASCII (PEP 3131) identifiers are outside the supported subset.
+pub(super) fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+        })
+}
+
 pub(super) fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
     (0..node.named_child_count())
         .filter_map(|index| {
@@ -282,105 +291,111 @@ fn ascii_character_named(name: &str) -> Option<char> {
 }
 
 fn decode_string_literal(raw: &str) -> Option<String> {
-    let quote_start = raw.find(['\'', '"'])?;
-    let quote = raw.as_bytes()[quote_start];
-    let triple = raw.as_bytes().get(quote_start + 1).copied() == Some(quote)
-        && raw.as_bytes().get(quote_start + 2).copied() == Some(quote);
-    let delimiter = if triple { 3 } else { 1 };
-    let end = raw.len().checked_sub(delimiter)?;
-    if raw.as_bytes().get(end) != Some(&quote) {
-        return None;
-    }
-    if triple
-        && (raw.as_bytes().get(end + 1) != Some(&quote)
-            || raw.as_bytes().get(end + 2) != Some(&quote))
-    {
-        return None;
-    }
-    let body = &raw[quote_start + delimiter..end];
-    let prefix = &raw[..quote_start];
+    let (prefix, body) = split_string_literal(raw)?;
     match prefix {
-        "" | "u" | "U" => {}
-        "r" | "R" => return Some(body.to_owned()),
-        _ => return None,
+        "" | "u" | "U" => decode_escapes(body),
+        "r" | "R" => Some(body.to_owned()),
+        _ => None,
     }
+}
+
+/// Split a literal into its prefix and the body between matching delimiters.
+fn split_string_literal(raw: &str) -> Option<(&str, &str)> {
+    let quote_start = raw.find(['\'', '"'])?;
+    let (prefix, quoted) = raw.split_at(quote_start);
+    let delimiter = ["'''", "\"\"\"", "'", "\""]
+        .into_iter()
+        .find(|delimiter| quoted.starts_with(delimiter))?;
+    let body = quoted.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
+    Some((prefix, body))
+}
+
+/// Escapes whose decoded character is fixed.
+const SIMPLE_ESCAPES: [(char, char); 10] = [
+    ('\\', '\\'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('a', '\u{0007}'),
+    ('b', '\u{0008}'),
+    ('f', '\u{000c}'),
+    ('n', '\n'),
+    ('r', '\r'),
+    ('t', '\t'),
+    ('v', '\u{000b}'),
+];
+
+/// Escapes followed by a fixed number of hexadecimal digits.
+const HEX_ESCAPES: [(char, usize); 3] = [('x', 2), ('u', 4), ('U', 8)];
+
+fn decode_escapes(body: &str) -> Option<String> {
     let mut result = String::with_capacity(body.len());
     let chars = body.chars().collect::<Vec<_>>();
-    let mut index = 0;
-    while index < chars.len() {
-        let character = chars[index];
-        index += 1;
-        if character != '\\' {
+    let mut rest = chars.as_slice();
+    while let Some((&character, tail)) = rest.split_first() {
+        rest = if character == '\\' {
+            decode_escape(tail, &mut result)?
+        } else {
             result.push(character);
-            continue;
-        }
-        let escaped = *chars.get(index)?;
-        index += 1;
-        match escaped {
-            '\\' => result.push('\\'),
-            '\'' => result.push('\''),
-            '"' => result.push('"'),
-            'a' => result.push('\u{0007}'),
-            'b' => result.push('\u{0008}'),
-            'f' => result.push('\u{000c}'),
-            'n' => result.push('\n'),
-            'r' => result.push('\r'),
-            't' => result.push('\t'),
-            'v' => result.push('\u{000b}'),
-            '\n' => {}
-            '\r' => {
-                if chars.get(index) == Some(&'\n') {
-                    index += 1;
-                }
-            }
-            'x' | 'u' | 'U' => {
-                let digits = match escaped {
-                    'x' => 2,
-                    'u' => 4,
-                    _ => 8,
-                };
-                let end = index.checked_add(digits)?;
-                let number = chars
-                    .get(index..end)?
-                    .iter()
-                    .try_fold(0u32, |value, digit| {
-                        value.checked_mul(16)?.checked_add(digit.to_digit(16)?)
-                    })?;
-                result.push(char::from_u32(number)?);
-                index = end;
-            }
-            'N' => {
-                if chars.get(index) != Some(&'{') {
-                    return None;
-                }
-                let name_start = index + 1;
-                let name_end = name_start
-                    + chars
-                        .get(name_start..)?
-                        .iter()
-                        .position(|character| *character == '}')?;
-                let name = chars.get(name_start..name_end)?.iter().collect::<String>();
-                result.push(ascii_character_named(&name)?);
-                index = name_end + 1;
-            }
-            '0'..='7' => {
-                let mut value = escaped.to_digit(8)?;
-                for _ in 0..2 {
-                    let Some(digit) = chars.get(index).and_then(|digit| digit.to_digit(8)) else {
-                        break;
-                    };
-                    value = value * 8 + digit;
-                    index += 1;
-                }
-                result.push(char::from_u32(value)?);
-            }
-            other => {
-                result.push('\\');
-                result.push(other);
-            }
-        }
+            tail
+        };
     }
     Some(result)
+}
+
+/// Decode the escape after a backslash and return the characters that follow it.
+fn decode_escape<'a>(after_backslash: &'a [char], result: &mut String) -> Option<&'a [char]> {
+    let (&escaped, rest) = after_backslash.split_first()?;
+    if let Some(&(_, character)) = SIMPLE_ESCAPES.iter().find(|(name, _)| *name == escaped) {
+        result.push(character);
+        return Some(rest);
+    }
+    if let Some(&(_, width)) = HEX_ESCAPES.iter().find(|(name, _)| *name == escaped) {
+        return hex_escape(rest, width, result);
+    }
+    match escaped {
+        '\n' => Some(rest),
+        '\r' => Some(rest.strip_prefix(&['\n']).unwrap_or(rest)),
+        'N' => named_escape(rest, result),
+        '0'..='7' => octal_escape(escaped, rest, result),
+        other => {
+            result.push('\\');
+            result.push(other);
+            Some(rest)
+        }
+    }
+}
+
+fn hex_escape<'a>(rest: &'a [char], width: usize, result: &mut String) -> Option<&'a [char]> {
+    let (digits, rest) = rest.split_at_checked(width)?;
+    let number = digits.iter().try_fold(0u32, |value, digit| {
+        value.checked_mul(16)?.checked_add(digit.to_digit(16)?)
+    })?;
+    result.push(char::from_u32(number)?);
+    Some(rest)
+}
+
+fn named_escape<'a>(rest: &'a [char], result: &mut String) -> Option<&'a [char]> {
+    let rest = rest.strip_prefix(&['{'])?;
+    let (name, rest) = rest.split_at(rest.iter().position(|character| *character == '}')?);
+    result.push(ascii_character_named(&name.iter().collect::<String>())?);
+    Some(&rest[1..])
+}
+
+/// Decode up to three octal digits, the first already consumed.
+fn octal_escape<'a>(first: char, mut rest: &'a [char], result: &mut String) -> Option<&'a [char]> {
+    let mut value = first.to_digit(8)?;
+    for _ in 0..2 {
+        let Some((digit, tail)) = rest
+            .split_first()
+            .and_then(|(digit, tail)| Some((digit.to_digit(8)?, tail)))
+        else {
+            break;
+        };
+        value = value * 8 + digit;
+        rest = tail;
+    }
+    result.push(char::from_u32(value)?);
+    Some(rest)
 }
 
 #[cfg(test)]
@@ -420,8 +435,92 @@ mod tests {
             r"'\N{SPACE'",
             r"'\NSPACE'",
             r"'\N'",
+            r"'\N{}'",
         ] {
             assert_eq!(decode_string_literal(literal), None, "{literal}");
+        }
+    }
+
+    #[test]
+    fn delimiters_and_prefixes_select_the_body() {
+        for (literal, expected) in [
+            ("'a'", Some("a")),
+            ("\"a\"", Some("a")),
+            ("''", Some("")),
+            ("'''a'b'''", Some("a'b")),
+            ("\"\"\"a\"\"\"", Some("a")),
+            ("''''''", Some("")),
+            ("u'''a'''", Some("a")),
+            (r#"r"""\n""""#, Some(r"\n")),
+            ("b'''a'''", None),
+            ("u'a'", Some("a")),
+            ("U'a'", Some("a")),
+            (r"r'\n'", Some(r"\n")),
+            (r"R'\n'", Some(r"\n")),
+            ("b'a'", None),
+            ("f'a'", None),
+            ("rb'a'", None),
+            ("'a\"", None),
+            ("'''a'", None),
+            ("'''a''", None),
+            ("'''a'x'", None),
+            ("plain", None),
+            ("'", None),
+        ] {
+            assert_eq!(
+                decode_string_literal(literal).as_deref(),
+                expected,
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_triple_quotes_fail_without_panicking() {
+        for literal in ["'''", "''''", "\"\"\"\"\""] {
+            assert_eq!(decode_string_literal(literal), None, "{literal}");
+        }
+    }
+
+    #[test]
+    fn simple_escapes_decode_and_unknown_escapes_stay_verbatim() {
+        assert_eq!(
+            decode_string_literal(r#"'\\\'\"\a\b\f\n\r\t\v'"#).as_deref(),
+            Some("\\'\"\u{7}\u{8}\u{c}\n\r\t\u{b}")
+        );
+        assert_eq!(decode_string_literal(r"'\q\z'").as_deref(), Some(r"\q\z"));
+        assert_eq!(
+            decode_string_literal("'a\\\nb\\\r\nc\\\rd'").as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(decode_string_literal(r"'a\'").as_deref(), None);
+    }
+
+    #[test]
+    fn numeric_escapes_decode_exact_widths() {
+        for (literal, expected) in [
+            (r"'\x41\x4a'", Some("AJ")),
+            (r"'\x4a1'", Some("J1")),
+            (r"'\u0041'", Some("A")),
+            (r"'\U0001F600'", Some("\u{1F600}")),
+            (r"'\x4'", None),
+            (r"'\xZZ'", None),
+            (r"'\u004'", None),
+            (r"'\UFFFFFFFF'", None),
+            (r"'\ud800'", None),
+            (r"'\101'", Some("A")),
+            (r"'\0'", Some("\0")),
+            (r"'\1018'", Some("A8")),
+            (r"'\12x'", Some("\nx")),
+            (r"'\7z'", Some("\u{7}z")),
+            (r"'\777'", Some("\u{1ff}")),
+            (r"'\8'", Some(r"\8")),
+        ] {
+            assert_eq!(
+                decode_string_literal(literal).as_deref(),
+                expected,
+                "{literal}"
+            );
         }
     }
 }

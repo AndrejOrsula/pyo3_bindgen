@@ -4,27 +4,49 @@ use super::super::{StubTargetProfile, syntax};
 use std::cmp::Ordering;
 use tree_sitter::Node;
 
+#[cfg(test)]
+mod tests;
+
 pub(in crate::stub) fn selected_branch<'tree>(
     statement: Node<'tree>,
     source: &str,
     profile: &StubTargetProfile,
 ) -> Option<Node<'tree>> {
     if evaluate_guard(syntax::field(statement, "condition")?, source, profile)? {
-        syntax::field(statement, "consequence")
-    } else {
-        for alternative in syntax::named_children(statement) {
-            match alternative.kind() {
-                "elif_clause" => {
-                    let condition = syntax::field(alternative, "condition")?;
-                    if evaluate_guard(condition, source, profile)? {
-                        return syntax::field(alternative, "consequence");
-                    }
-                }
-                "else_clause" => return syntax::field(alternative, "body"),
-                _ => {}
-            }
+        return syntax::field(statement, "consequence");
+    }
+    for alternative in syntax::named_children(statement) {
+        if let AlternativeSelection::Selected(body) =
+            select_alternative(alternative, source, profile)?
+        {
+            return Some(body);
         }
-        None
+    }
+    None
+}
+
+enum AlternativeSelection<'tree> {
+    Continue,
+    Selected(Node<'tree>),
+}
+
+/// `None` stops selection for an unknown guard or missing selected body.
+fn select_alternative<'tree>(
+    alternative: Node<'tree>,
+    source: &str,
+    profile: &StubTargetProfile,
+) -> Option<AlternativeSelection<'tree>> {
+    match alternative.kind() {
+        "elif_clause" => {
+            let condition = syntax::field(alternative, "condition")?;
+            if evaluate_guard(condition, source, profile)? {
+                return syntax::field(alternative, "consequence")
+                    .map(AlternativeSelection::Selected);
+            }
+            Some(AlternativeSelection::Continue)
+        }
+        "else_clause" => syntax::field(alternative, "body").map(AlternativeSelection::Selected),
+        _ => Some(AlternativeSelection::Continue),
     }
 }
 
@@ -35,29 +57,38 @@ pub(super) fn evaluate_guard(
 ) -> Option<bool> {
     let spelling = syntax::text(node, source).trim();
     match node.kind() {
-        "true" => Some(true),
-        "false" => Some(false),
+        "true" | "false" => Some(node.kind() == "true"),
         "identifier" => (spelling == "TYPE_CHECKING").then_some(true),
         "attribute" => (spelling == "typing.TYPE_CHECKING").then_some(true),
         "not_operator" => {
-            evaluate_guard(syntax::field(node, "argument")?, source, profile).map(|value| !value)
+            evaluate_guard_field(node, "argument", source, profile).map(|value| !value)
         }
-        "boolean_operator" => {
-            let left = evaluate_guard(syntax::field(node, "left")?, source, profile)?;
-            let right = evaluate_guard(syntax::field(node, "right")?, source, profile)?;
-            let operator =
-                syntax::field(node, "operator").map_or("", |node| syntax::text(node, source));
-            match operator {
-                "and" => Some(left && right),
-                "or" => Some(left || right),
-                _ => None,
-            }
-        }
+        "boolean_operator" => evaluate_boolean(node, source, profile),
         "comparison_operator" => compare_guard(node, source, profile),
         "parenthesized_expression" => syntax::named_children(node)
             .first()
             .copied()
             .and_then(|inner| evaluate_guard(inner, source, profile)),
+        _ => None,
+    }
+}
+
+fn evaluate_guard_field(
+    node: Node<'_>,
+    field: &str,
+    source: &str,
+    profile: &StubTargetProfile,
+) -> Option<bool> {
+    evaluate_guard(syntax::field(node, field)?, source, profile)
+}
+
+fn evaluate_boolean(node: Node<'_>, source: &str, profile: &StubTargetProfile) -> Option<bool> {
+    let left = evaluate_guard_field(node, "left", source, profile)?;
+    let right = evaluate_guard_field(node, "right", source, profile)?;
+    let operator = syntax::field(node, "operator").map_or("", |node| syntax::text(node, source));
+    match operator {
+        "and" => Some(left && right),
+        "or" => Some(left || right),
         _ => None,
     }
 }

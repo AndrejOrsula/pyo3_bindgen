@@ -311,7 +311,7 @@ fn requests_without_roots_or_names_or_with_invalid_names_are_rejected() {
         pyo3_bindgen_engine::produce_stubs(no_names),
         Err(StubFailure::MissingModuleNames)
     ));
-    for name in ["café", "host.", "1host"] {
+    for name in ["café", "host.", "1host", "", ".host", "host..x", "a.1b"] {
         assert!(
             matches!(
                 pyo3_bindgen_engine::produce_stubs(options(&root, name)),

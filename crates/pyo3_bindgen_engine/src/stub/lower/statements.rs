@@ -14,39 +14,58 @@ impl ModuleContext<'_> {
         exports: &mut Option<Vec<String>>,
     ) -> Result<(), StubFailure> {
         for statement in syntax::named_children(suite) {
-            match statement.kind() {
-                "if_statement" => self.lower_if(statement, exports)?,
-                "decorated_definition" | "class_definition" | "function_definition" => {
-                    let (_, unsupported) = self.parse_decorators(statement);
-                    if unsupported {
-                        self.unsupported(
-                            statement,
-                            "unsupported_decorator",
-                            "unsupported decorator semantics are omitted",
-                        );
-                        continue;
-                    }
-                    self.lower_declaration(statement);
-                }
-                "import_from_statement"
-                | "import_statement"
-                | "future_import_statement"
-                | "pass_statement"
-                | "comment" => {}
-                "expression_statement" => {
-                    if syntax::text(statement, self.source).trim() != "..." {
-                        self.lower_assignment(statement, exports);
-                    }
-                }
-                "type_alias_statement" => self.lower_type_alias(statement),
-                _ => self.unsupported(
-                    statement,
-                    "unsupported_statement",
-                    "unsupported statement is omitted",
-                ),
-            }
+            self.lower_statement(statement, exports)?;
         }
         Ok(())
+    }
+
+    fn lower_statement(
+        &mut self,
+        statement: Node<'_>,
+        exports: &mut Option<Vec<String>>,
+    ) -> Result<(), StubFailure> {
+        match statement.kind() {
+            "if_statement" => self.lower_if(statement, exports)?,
+            "decorated_definition" | "class_definition" | "function_definition" => {
+                self.lower_decorated_declaration(statement);
+            }
+            "import_from_statement"
+            | "import_statement"
+            | "future_import_statement"
+            | "pass_statement"
+            | "comment" => {}
+            "expression_statement" => self.lower_expression_statement(statement, exports),
+            "type_alias_statement" => self.lower_type_alias(statement),
+            _ => self.unsupported(
+                statement,
+                "unsupported_statement",
+                "unsupported statement is omitted",
+            ),
+        }
+        Ok(())
+    }
+
+    fn lower_decorated_declaration(&mut self, statement: Node<'_>) {
+        let (_, unsupported) = self.parse_decorators(statement);
+        if unsupported {
+            self.unsupported(
+                statement,
+                "unsupported_decorator",
+                "unsupported decorator semantics are omitted",
+            );
+            return;
+        }
+        self.lower_declaration(statement);
+    }
+
+    fn lower_expression_statement(
+        &mut self,
+        statement: Node<'_>,
+        exports: &mut Option<Vec<String>>,
+    ) {
+        if syntax::text(statement, self.source).trim() != "..." {
+            self.lower_assignment(statement, exports);
+        }
     }
 
     fn lower_if(

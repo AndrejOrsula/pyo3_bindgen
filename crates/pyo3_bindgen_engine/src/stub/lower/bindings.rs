@@ -14,66 +14,72 @@ pub(super) fn collect_module_aliases(
     diagnostics: &mut StubDiagnostics,
     path: &str,
 ) {
+    // Keep the initial reverse visit order; selected suites use source order.
     let mut pending = syntax::named_children(root);
     while let Some(node) = pending.pop() {
-        if matches!(
-            node.kind(),
-            "class_definition" | "function_definition" | "decorated_definition"
-        ) {
-            continue;
-        }
-        if node.kind() == "if_statement" {
-            if let Some(body) = selected_branch(node, source, profile) {
-                pending.extend(syntax::named_children(body).into_iter().rev());
-            }
-            continue;
-        }
-        if node.kind() == "block" {
-            pending.extend(syntax::named_children(node).into_iter().rev());
-            continue;
-        }
-        if node.kind() == "type_alias_statement" {
-            if let [name, .., value] = syntax::named_children(node)[..] {
-                insert_type_alias(
-                    aliases,
-                    syntax::text(name, source),
-                    syntax::text(value, source),
-                    diagnostics,
-                    path,
-                    node,
-                );
-            }
-        } else if node.kind() == "expression_statement" {
-            let assignment = syntax::named_children(node)
-                .into_iter()
-                .find(|child| child.kind() == "assignment");
-            if let Some(assignment) = assignment {
-                let left = syntax::field(assignment, "left");
-                let right = syntax::field(assignment, "right");
-                let annotation = syntax::field(assignment, "type");
-                if left.is_some_and(|left| left.kind() == "identifier")
-                    && annotation.is_some_and(|annotation| {
-                        syntax::text(annotation, source).contains("TypeAlias")
-                    })
-                {
-                    if let (Some(left), Some(right)) = (left, right) {
-                        insert_type_alias(
-                            aliases,
-                            syntax::text(left, source),
-                            syntax::text(right, source),
-                            diagnostics,
-                            path,
-                            assignment,
-                        );
-                    }
+        match node.kind() {
+            "if_statement" => {
+                if let Some(body) = selected_branch(node, source, profile) {
+                    pending.extend(syntax::named_children(body).into_iter().rev());
                 }
             }
+            "type_alias_statement" => {
+                if let [name, .., value] = syntax::named_children(node)[..] {
+                    insert_alias(
+                        aliases,
+                        syntax::text(name, source),
+                        syntax::text(value, source),
+                        diagnostics,
+                        path,
+                        node,
+                        AliasKind::Type,
+                    );
+                }
+            }
+            "expression_statement" => {
+                collect_annotated_alias(node, source, aliases, diagnostics, path);
+            }
+            _ => {}
         }
     }
-    let mut graph = BTreeMap::new();
-    for (name, value) in aliases.iter() {
-        graph.insert(name.clone(), referenced_aliases(value, aliases));
+    diagnose_alias_cycles(aliases, diagnostics, path);
+}
+
+fn collect_annotated_alias(
+    node: Node<'_>,
+    source: &str,
+    aliases: &mut BTreeMap<String, String>,
+    diagnostics: &mut StubDiagnostics,
+    path: &str,
+) {
+    let Some(assignment) = expression_assignment(node) else {
+        return;
+    };
+    let left = assignment_name(assignment);
+    if left.is_some() && is_type_alias(assignment, source) {
+        if let (Some(left), Some(right)) = (left, syntax::field(assignment, "right")) {
+            insert_alias(
+                aliases,
+                syntax::text(left, source),
+                syntax::text(right, source),
+                diagnostics,
+                path,
+                assignment,
+                AliasKind::Type,
+            );
+        }
     }
+}
+
+fn diagnose_alias_cycles(
+    aliases: &BTreeMap<String, String>,
+    diagnostics: &mut StubDiagnostics,
+    path: &str,
+) {
+    let graph = aliases
+        .iter()
+        .map(|(name, value)| (name.clone(), referenced_aliases(value, aliases)))
+        .collect();
     for cycle in alias_cycles(&graph) {
         diagnostics.push(StubDiagnostic::new(
             "alias_cycle",
@@ -111,46 +117,54 @@ pub(super) fn collect_module_bindings<'tree>(
     let mut bindings = BTreeMap::<String, Node<'tree>>::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if node.kind() == "if_statement" {
-            if let Some(body) = selected_branch(node, source, profile) {
-                pending.push(body);
+        match node.kind() {
+            "if_statement" => {
+                if let Some(body) = selected_branch(node, source, profile) {
+                    pending.push(body);
+                }
             }
-            continue;
-        }
-        if node.kind() == "block" || node.kind() == "module" {
-            pending.extend(syntax::named_children(node).into_iter().rev());
-            continue;
-        }
-        if matches!(
-            node.kind(),
-            "class_definition" | "function_definition" | "decorated_definition"
-        ) {
-            if let Some(name) =
-                syntax::declaration(node).and_then(|declaration| syntax::field(declaration, "name"))
-            {
-                bindings.insert(syntax::text(name, source).to_owned(), node);
+            "block" | "module" => {
+                pending.extend(syntax::named_children(node).into_iter().rev());
             }
-            continue;
-        }
-        if node.kind() == "expression_statement" {
-            let assignment = syntax::named_children(node)
-                .into_iter()
-                .find(|child| child.kind() == "assignment");
-            if let Some(assignment) = assignment {
-                let type_alias = syntax::field(assignment, "type").is_some_and(|annotation| {
-                    syntax::text(annotation, source).contains("TypeAlias")
-                });
-                if !type_alias {
-                    if let Some(name) =
-                        syntax::field(assignment, "left").filter(|left| left.kind() == "identifier")
-                    {
-                        bindings.insert(syntax::text(name, source).to_owned(), node);
-                    }
+            _ => {
+                if let Some(name) = module_binding_name(node, source) {
+                    bindings.insert(syntax::text(name, source).to_owned(), node);
                 }
             }
         }
     }
     bindings.into_iter().collect()
+}
+
+fn expression_assignment(node: Node<'_>) -> Option<Node<'_>> {
+    syntax::named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "assignment")
+}
+
+fn assignment_name(assignment: Node<'_>) -> Option<Node<'_>> {
+    syntax::field(assignment, "left").filter(|left| left.kind() == "identifier")
+}
+
+fn is_type_alias(assignment: Node<'_>, source: &str) -> bool {
+    syntax::field(assignment, "type")
+        .is_some_and(|annotation| syntax::text(annotation, source).contains("TypeAlias"))
+}
+
+fn module_binding_name<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    match node.kind() {
+        "class_definition" | "function_definition" | "decorated_definition" => {
+            syntax::declaration(node).and_then(|declaration| syntax::field(declaration, "name"))
+        }
+        "expression_statement" => {
+            let assignment = expression_assignment(node)?;
+            if is_type_alias(assignment, source) {
+                return None;
+            }
+            assignment_name(assignment)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn collect_module_definition_collisions<'tree>(
@@ -170,102 +184,77 @@ pub(super) fn collect_module_definition_collisions<'tree>(
             "module" | "block" => {
                 pending.extend(syntax::named_children(node).into_iter().rev());
             }
-            "class_definition" | "function_definition" | "decorated_definition" => {
-                let Some(declaration) = syntax::declaration(node) else {
-                    continue;
-                };
-                let Some(name) = syntax::field(declaration, "name") else {
-                    continue;
-                };
-                let name = syntax::text(name, source).to_owned();
-                let is_overload = declaration.kind() == "function_definition"
-                    && syntax::decorators(node).iter().any(|decorator| {
-                        matches!(
-                            syntax::text(*decorator, source)
-                                .trim()
-                                .trim_start_matches('@'),
-                            "overload" | "typing.overload" | "typing_extensions.overload"
-                        )
-                    });
-                let is_property = declaration.kind() == "function_definition"
-                    && syntax::decorators(node).iter().any(|decorator| {
-                        matches!(
-                            syntax::text(*decorator, source)
-                                .trim()
-                                .trim_start_matches('@'),
-                            "property" | "builtins.property"
-                        ) || syntax::text(*decorator, source)
-                            .trim()
-                            .trim_start_matches('@')
-                            .ends_with(".setter")
-                    });
-                if is_property {
-                    continue;
-                }
-                let entry = definitions.entry(name).or_insert(ModuleDefinitionCounts {
-                    function_count: 0,
-                    other_definition_count: 0,
-                    overloaded: false,
-                    first_node: node,
-                });
-                if is_overload {
-                    entry.overloaded = true;
-                } else if declaration.kind() == "function_definition" {
-                    entry.function_count += 1;
-                } else {
-                    entry.other_definition_count += 1;
+            _ => {
+                if let Some((name, kind)) = module_definition(node, source) {
+                    definitions
+                        .entry(name.to_owned())
+                        .or_insert(ModuleDefinitionCounts {
+                            function_count: 0,
+                            other_definition_count: 0,
+                            overloaded: false,
+                            first_node: node,
+                        })
+                        .record(kind);
                 }
             }
-            "expression_statement" => {
-                let Some(assignment) = syntax::named_children(node)
-                    .into_iter()
-                    .find(|child| child.kind() == "assignment")
-                else {
-                    continue;
-                };
-                if syntax::field(assignment, "type").is_some_and(|annotation| {
-                    syntax::text(annotation, source).contains("TypeAlias")
-                }) {
-                    continue;
-                }
-                let Some(name) =
-                    syntax::field(assignment, "left").filter(|left| left.kind() == "identifier")
-                else {
-                    continue;
-                };
-                let name = syntax::text(name, source);
-                if name == "__all__" {
-                    continue;
-                }
-                let entry = definitions
-                    .entry(name.to_owned())
-                    .or_insert(ModuleDefinitionCounts {
-                        function_count: 0,
-                        other_definition_count: 0,
-                        overloaded: false,
-                        first_node: node,
-                    });
-                entry.other_definition_count += 1;
-            }
-            _ => {}
         }
     }
     definitions
         .into_iter()
-        .filter_map(|(name, definition)| {
-            let duplicate_functions = definition.function_count > 1;
-            let conflicting_non_function = definition.other_definition_count > 0
-                && (definition.function_count > 0 || definition.other_definition_count > 1);
-            (duplicate_functions || conflicting_non_function).then_some((
-                name,
-                ModuleDefinitionCollision {
-                    node: definition.first_node,
-                    overload_noncallable: definition.overloaded
-                        && definition.other_definition_count > 0,
-                },
-            ))
-        })
+        .filter_map(|(name, definition)| definition.collision().map(|collision| (name, collision)))
         .collect()
+}
+
+fn module_definition<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, DefinitionKind)> {
+    match node.kind() {
+        "class_definition" | "function_definition" | "decorated_definition" => {
+            let declaration = syntax::declaration(node)?;
+            let name = syntax::field(declaration, "name")?;
+            let kind = declaration_kind(node, declaration, source)?;
+            Some((syntax::text(name, source), kind))
+        }
+        "expression_statement" => {
+            let name = syntax::text(module_binding_name(node, source)?, source);
+            (name != "__all__").then_some((name, DefinitionKind::Other))
+        }
+        _ => None,
+    }
+}
+
+enum DefinitionKind {
+    Overload,
+    Function,
+    Other,
+}
+
+fn declaration_kind(node: Node<'_>, declaration: Node<'_>, source: &str) -> Option<DefinitionKind> {
+    if declaration.kind() != "function_definition" {
+        return Some(DefinitionKind::Other);
+    }
+    if syntax::decorators(node)
+        .iter()
+        .any(|decorator| is_property_decorator(*decorator, source))
+    {
+        return None;
+    }
+    let overloaded = syntax::decorators(node).iter().any(|decorator| {
+        ["overload", "typing.overload", "typing_extensions.overload"]
+            .contains(&decorator_name(*decorator, source))
+    });
+    Some(if overloaded {
+        DefinitionKind::Overload
+    } else {
+        DefinitionKind::Function
+    })
+}
+
+fn decorator_name<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    syntax::text(node, source).trim().trim_start_matches('@')
+}
+
+fn is_property_decorator(node: Node<'_>, source: &str) -> bool {
+    let name = decorator_name(node, source);
+    ["property", "builtins.property"].contains(&name) || name.ends_with(".setter")
 }
 
 struct ModuleDefinitionCounts<'tree> {
@@ -275,24 +264,71 @@ struct ModuleDefinitionCounts<'tree> {
     first_node: Node<'tree>,
 }
 
+impl<'tree> ModuleDefinitionCounts<'tree> {
+    fn record(&mut self, kind: DefinitionKind) {
+        match kind {
+            DefinitionKind::Overload => self.overloaded = true,
+            DefinitionKind::Function => self.function_count += 1,
+            DefinitionKind::Other => self.other_definition_count += 1,
+        }
+    }
+
+    fn collision(self) -> Option<ModuleDefinitionCollision<'tree>> {
+        let duplicate_functions = self.function_count > 1;
+        let conflicting_non_function = self.other_definition_count > 0
+            && (self.function_count > 0 || self.other_definition_count > 1);
+        (duplicate_functions || conflicting_non_function).then_some(ModuleDefinitionCollision {
+            node: self.first_node,
+            overload_noncallable: self.overloaded && self.other_definition_count > 0,
+        })
+    }
+}
+
 pub(super) struct ModuleDefinitionCollision<'tree> {
     pub(super) node: Node<'tree>,
     pub(super) overload_noncallable: bool,
 }
 
-fn insert_type_alias(
+enum AliasKind {
+    Type,
+    Import,
+}
+
+impl AliasKind {
+    fn unsupported_name(&self, name: &str) -> String {
+        let label = match self {
+            Self::Type => "type alias name",
+            Self::Import => "import alias",
+        };
+        format!("{label} '{name}' is outside the supported identifier subset")
+    }
+
+    fn conflict(&self, name: &str, previous: &str, target: &str) -> String {
+        match self {
+            Self::Type => format!(
+                "type alias '{name}' has conflicting definitions; the first binding was retained"
+            ),
+            Self::Import => format!(
+                "alias '{name}' names both '{previous}' and '{target}'; the first binding was retained"
+            ),
+        }
+    }
+}
+
+fn insert_alias(
     aliases: &mut BTreeMap<String, String>,
     name: &str,
     target: &str,
     diagnostics: &mut StubDiagnostics,
     path: &str,
     node: Node<'_>,
+    kind: AliasKind,
 ) {
     if !is_identifier(name) {
         let (line, column) = syntax::location(node);
         diagnostics.push(StubDiagnostic::new(
             "unsupported_alias_name",
-            format!("type alias name '{name}' is outside the supported identifier subset"),
+            kind.unsupported_name(name),
             Some(path.to_owned()),
             Some(line),
             Some(column),
@@ -304,7 +340,7 @@ fn insert_type_alias(
             let (line, column) = syntax::location(node);
             diagnostics.push(StubDiagnostic::new(
                 "ambiguous_alias",
-                format!("type alias '{name}' has conflicting definitions; the first binding was retained"),
+                kind.conflict(name, previous, target),
                 Some(path.to_owned()),
                 Some(line),
                 Some(column),
@@ -396,166 +432,191 @@ pub(super) fn collect_imports(
     diagnostics: &mut StubDiagnostics,
     path: &str,
 ) {
+    let mut collector = ImportCollector {
+        source,
+        context,
+        imports,
+        module_aliases,
+        diagnostics,
+        path,
+    };
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if matches!(node.kind(), "class_definition" | "decorated_definition") {
-            continue;
-        }
-        if node.kind() == "if_statement" {
-            if let Some(body) = selected_branch(node, source, context.profile) {
-                pending.push(body);
-            }
-            continue;
-        }
-        if node.kind() == "import_from_statement" {
-            let module_node = syntax::field(node, "module_name");
-            let imported_names = import_items(node, module_node);
-            if let Some(wildcard) = imported_names
-                .iter()
-                .copied()
-                .find(|child| child.kind() == "wildcard_import")
-            {
-                let (line, column) = syntax::location(wildcard);
-                diagnostics.push(StubDiagnostic::new(
-                    "unsupported_star_import",
-                    "star imports are not represented by static stub acquisition",
-                    Some(path.to_owned()),
-                    Some(line),
-                    Some(column),
-                ));
-            }
-            let from = module_node.map_or("", |node| syntax::text(node, source).trim());
-            if matches!(
-                from,
-                "typing"
-                    | "typing_extensions"
-                    | "collections.abc"
-                    | "collections"
-                    | "enum"
-                    | "sys"
-                    | "os"
-            ) {
-                let imported_children = imported_names.iter().copied();
-                for child in imported_children {
-                    if child.kind() == "aliased_import" {
-                        let name = syntax::field(child, "name")
-                            .map_or("", |name| syntax::text(name, source));
-                        let alias = syntax::field(child, "alias")
-                            .map_or(name, |alias| syntax::text(alias, source));
-                        if is_identifier(name) && is_identifier(alias) {
-                            // Preserve the identity of renamed typing imports. Expanding
-                            // `DynamicAny` to bare `Any` would let a same-module class named
-                            // `Any` capture that imported annotation when methods are copied.
-                            let origin = if matches!(from, "typing" | "typing_extensions")
-                                && alias != name
-                            {
-                                format!("{from}.{name}")
-                            } else {
-                                name.to_owned()
-                            };
-                            insert_import_alias(imports, alias, &origin, diagnostics, path, child);
-                        }
-                    } else if child.kind() == "dotted_name" {
-                        let name = syntax::text(child, source);
-                        insert_import_alias(imports, name, name, diagnostics, path, child);
-                    }
-                }
-            } else if !from.is_empty() && !from.starts_with('.') {
-                let imported_children = imported_names.iter().copied();
-                for child in imported_children {
-                    if child.kind() == "aliased_import" {
-                        let name = syntax::field(child, "name")
-                            .map_or("", |name| syntax::text(name, source));
-                        let alias = syntax::field(child, "alias")
-                            .map_or(name, |alias| syntax::text(alias, source));
-                        insert_import_alias(
-                            imports,
-                            alias,
-                            &format!("{from}.{name}"),
-                            diagnostics,
-                            path,
-                            child,
-                        );
-                    } else if child.kind() == "dotted_name" {
-                        let name = syntax::text(child, source);
-                        insert_import_alias(
-                            imports,
-                            name,
-                            &format!("{from}.{name}"),
-                            diagnostics,
-                            path,
-                            child,
-                        );
-                    }
-                }
-            } else if let Some(base) =
-                super::acquire::resolve_relative_import(context.module, context.package, from)
-            {
-                let imported_children = imported_names.iter().copied();
-                for child in imported_children {
-                    if child.kind() == "aliased_import" {
-                        let name = syntax::field(child, "name")
-                            .map_or("", |name| syntax::text(name, source));
-                        let alias = syntax::field(child, "alias")
-                            .map_or(name, |alias| syntax::text(alias, source));
-                        insert_import_alias(
-                            imports,
-                            alias,
-                            &format!("{base}.{name}"),
-                            diagnostics,
-                            path,
-                            child,
-                        );
-                    } else if child.kind() == "dotted_name" {
-                        let name = syntax::text(child, source);
-                        insert_import_alias(
-                            imports,
-                            name,
-                            &format!("{base}.{name}"),
-                            diagnostics,
-                            path,
-                            child,
-                        );
-                    }
-                }
-            } else {
-                diagnostics.push(StubDiagnostic::new(
-                    "unresolved_import",
-                    format!(
-                        "cannot resolve import {from:?} from module {}",
-                        context.module
-                    ),
-                    Some(path.to_owned()),
-                    Some(syntax::location(node).0),
-                    Some(syntax::location(node).1),
-                ));
-            }
-        } else if node.kind() == "import_statement" {
-            for child in syntax::named_children(node) {
-                if child.kind() == "aliased_import" {
-                    let name =
-                        syntax::field(child, "name").map_or("", |name| syntax::text(name, source));
-                    let alias = syntax::field(child, "alias").map_or_else(
-                        || name.split('.').next().unwrap_or(name),
-                        |alias| syntax::text(alias, source),
-                    );
-                    insert_import_alias(imports, alias, name, diagnostics, path, child);
-                    module_aliases.insert(alias.to_owned());
-                } else if child.kind() == "dotted_name" {
-                    let name = syntax::text(child, source);
-                    let alias = name.split('.').next().unwrap_or(name);
-                    insert_import_alias(imports, alias, alias, diagnostics, path, child);
-                    module_aliases.insert(alias.to_owned());
+        match node.kind() {
+            "class_definition" | "decorated_definition" | "function_definition" => {}
+            "if_statement" => {
+                if let Some(body) = selected_branch(node, source, collector.context.profile) {
+                    pending.push(body);
                 }
             }
+            _ => {
+                collector.collect_statement(node);
+                pending.extend(syntax::named_children(node).into_iter().rev());
+            }
         }
-        if node.kind() == "function_definition" {
-            continue;
+    }
+}
+
+struct ImportCollector<'a> {
+    source: &'a str,
+    context: ImportContext<'a>,
+    imports: &'a mut BTreeMap<String, String>,
+    module_aliases: &'a mut BTreeSet<String>,
+    diagnostics: &'a mut StubDiagnostics,
+    path: &'a str,
+}
+
+impl ImportCollector<'_> {
+    fn collect_statement(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "import_from_statement" => self.collect_from(node),
+            "import_statement" => {
+                for child in syntax::named_children(node) {
+                    self.collect_plain_item(child);
+                }
+            }
+            _ => {}
         }
-        let children_in_reverse = syntax::named_children(node).into_iter().rev();
-        for child in children_in_reverse {
-            pending.push(child);
+    }
+
+    fn collect_from(&mut self, node: Node<'_>) {
+        let module_node = syntax::field(node, "module_name");
+        let imported_names = import_items(node, module_node);
+        self.diagnose_star_import(&imported_names);
+        let from = module_node.map_or("", |node| syntax::text(node, self.source).trim());
+        if [
+            "typing",
+            "typing_extensions",
+            "collections.abc",
+            "collections",
+            "enum",
+            "sys",
+            "os",
+        ]
+        .contains(&from)
+        {
+            for child in imported_names {
+                self.collect_builtin_item(child, from);
+            }
+            return;
         }
+        let base = super::acquire::resolve_relative_import(
+            self.context.module,
+            self.context.package,
+            from,
+        );
+        if let Some(base) = base {
+            for child in imported_names {
+                self.collect_qualified_item(child, &base);
+            }
+        } else {
+            self.diagnostics.push(StubDiagnostic::new(
+                "unresolved_import",
+                format!(
+                    "cannot resolve import {from:?} from module {}",
+                    self.context.module
+                ),
+                Some(self.path.to_owned()),
+                Some(syntax::location(node).0),
+                Some(syntax::location(node).1),
+            ));
+        }
+    }
+
+    fn diagnose_star_import(&mut self, imported_names: &[Node<'_>]) {
+        if let Some(wildcard) = imported_names
+            .iter()
+            .copied()
+            .find(|child| child.kind() == "wildcard_import")
+        {
+            let (line, column) = syntax::location(wildcard);
+            self.diagnostics.push(StubDiagnostic::new(
+                "unsupported_star_import",
+                "star imports are not represented by static stub acquisition",
+                Some(self.path.to_owned()),
+                Some(line),
+                Some(column),
+            ));
+        }
+    }
+
+    fn collect_builtin_item(&mut self, child: Node<'_>, from: &str) {
+        match child.kind() {
+            "aliased_import" => {
+                let (name, alias) = import_name_and_alias(child, self.source);
+                if is_identifier(name) && is_identifier(alias) {
+                    // Renamed typing imports retain their identity so a local class
+                    // cannot capture the annotation when inherited methods are copied.
+                    let origin = builtin_import_origin(from, name, alias);
+                    self.insert(alias, &origin, child);
+                }
+            }
+            "dotted_name" => {
+                let name = syntax::text(child, self.source);
+                self.insert(name, name, child);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_qualified_item(&mut self, child: Node<'_>, base: &str) {
+        let (name, alias) = match child.kind() {
+            "aliased_import" => import_name_and_alias(child, self.source),
+            "dotted_name" => {
+                let name = syntax::text(child, self.source);
+                (name, name)
+            }
+            _ => return,
+        };
+        self.insert(alias, &format!("{base}.{name}"), child);
+    }
+
+    fn collect_plain_item(&mut self, child: Node<'_>) {
+        let (alias, origin) = match child.kind() {
+            "aliased_import" => {
+                let name =
+                    syntax::field(child, "name").map_or("", |name| syntax::text(name, self.source));
+                let alias = syntax::field(child, "alias").map_or_else(
+                    || name.split('.').next().unwrap_or(name),
+                    |alias| syntax::text(alias, self.source),
+                );
+                (alias, name)
+            }
+            "dotted_name" => {
+                let name = syntax::text(child, self.source);
+                let alias = name.split('.').next().unwrap_or(name);
+                (alias, alias)
+            }
+            _ => return,
+        };
+        self.insert(alias, origin, child);
+        self.module_aliases.insert(alias.to_owned());
+    }
+
+    fn insert(&mut self, alias: &str, origin: &str, node: Node<'_>) {
+        insert_alias(
+            self.imports,
+            alias,
+            origin,
+            self.diagnostics,
+            self.path,
+            node,
+            AliasKind::Import,
+        );
+    }
+}
+
+fn import_name_and_alias<'a>(child: Node<'_>, source: &'a str) -> (&'a str, &'a str) {
+    let name = syntax::field(child, "name").map_or("", |name| syntax::text(name, source));
+    let alias = syntax::field(child, "alias").map_or(name, |alias| syntax::text(alias, source));
+    (name, alias)
+}
+
+fn builtin_import_origin(from: &str, name: &str, alias: &str) -> String {
+    if ["typing", "typing_extensions"].contains(&from) && alias != name {
+        format!("{from}.{name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -567,41 +628,6 @@ fn import_items<'tree>(node: Node<'tree>, module_name: Option<Node<'tree>>) -> V
             module_range != Some(child.byte_range()) && child.kind() != "relative_import"
         })
         .collect()
-}
-
-fn insert_import_alias(
-    imports: &mut BTreeMap<String, String>,
-    alias: &str,
-    origin: &str,
-    diagnostics: &mut StubDiagnostics,
-    path: &str,
-    node: Node<'_>,
-) {
-    if !is_identifier(alias) {
-        let (line, column) = syntax::location(node);
-        diagnostics.push(StubDiagnostic::new(
-            "unsupported_alias_name",
-            format!("import alias '{alias}' is outside the supported identifier subset"),
-            Some(path.to_owned()),
-            Some(line),
-            Some(column),
-        ));
-        return;
-    }
-    if let Some(previous) = imports.get(alias) {
-        if previous != origin {
-            let (line, column) = syntax::location(node);
-            diagnostics.push(StubDiagnostic::new(
-                "ambiguous_alias",
-                format!("alias '{alias}' names both '{previous}' and '{origin}'; the first binding was retained"),
-                Some(path.to_owned()),
-                Some(line),
-                Some(column),
-            ));
-        }
-    } else {
-        imports.insert(alias.to_owned(), origin.to_owned());
-    }
 }
 
 fn alias_cycles(graph: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {

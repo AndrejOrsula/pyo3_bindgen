@@ -5,6 +5,9 @@ use super::ModuleContext;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
+#[cfg(test)]
+mod tests;
+
 impl ModuleContext<'_> {
     pub(super) fn resolve_annotation(&mut self, spelling: String, owner: Option<&str>) -> String {
         let mut resolved = spelling;
@@ -117,12 +120,7 @@ pub(super) fn canonical_name(name: &str, imports: &BTreeMap<String, String>) -> 
         .unwrap_or_else(|| name.to_owned())
 }
 
-pub(super) fn is_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().enumerate().all(|(index, byte)| {
-            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
-        })
-}
+pub(super) use super::super::syntax::is_identifier;
 
 #[cfg(test)]
 pub(super) fn replace_identifier_bounded(
@@ -147,25 +145,8 @@ fn replace_annotation_tokens(
     max_output_bytes: Option<usize>,
     work_remaining: &mut usize,
 ) -> Option<String> {
-    let mut output_len = 0usize;
-    let mut previous_end = 0usize;
-    for_each_annotation_identifier(source, |_, start, end| {
-        *work_remaining = work_remaining.checked_sub(1)?;
-        output_len = output_len.checked_add(start.checked_sub(previous_end)?)?;
-        if let Some(replacement) = replacements.get(&source[start..end]) {
-            output_len = output_len.checked_add(replacement.len())?;
-        } else {
-            output_len = output_len.checked_add(end.checked_sub(start)?)?;
-        }
-        previous_end = end;
-        max_output_bytes
-            .is_some_and(|limit| output_len <= limit)
-            .then_some(())
-    })?;
-    output_len = output_len.checked_add(source.len().checked_sub(previous_end)?)?;
-    if max_output_bytes.is_none_or(|limit| output_len > limit) {
-        return None;
-    }
+    let output_len =
+        annotation_replacement_len(source, replacements, max_output_bytes, work_remaining)?;
     let mut result = String::with_capacity(output_len);
     let mut cursor = 0;
     for_each_annotation_identifier(source, |token, start, end| {
@@ -182,79 +163,164 @@ fn replace_annotation_tokens(
     Some(result)
 }
 
+fn annotation_replacement_len(
+    source: &str,
+    replacements: &BTreeMap<String, String>,
+    max_output_bytes: Option<usize>,
+    work_remaining: &mut usize,
+) -> Option<usize> {
+    let mut output_len = 0usize;
+    let mut previous_end = 0usize;
+    for_each_annotation_identifier(source, |token, start, end| {
+        *work_remaining = work_remaining.checked_sub(1)?;
+        // Visits are disjoint, increasing source slices, so these differences cannot
+        // underflow. Only additions of replacement bytes can overflow.
+        output_len = output_len.checked_add(start - previous_end)?;
+        let token_len = replacements.get(token).map_or(token.len(), String::len);
+        output_len = output_len.checked_add(token_len)?;
+        previous_end = end;
+        max_output_bytes
+            .is_some_and(|limit| output_len <= limit)
+            .then_some(())
+    })?;
+    output_len = output_len.checked_add(source.len() - previous_end)?;
+    max_output_bytes
+        .is_some_and(|limit| output_len <= limit)
+        .then_some(output_len)
+}
+
 fn for_each_annotation_identifier(
     source: &str,
     mut visit: impl FnMut(&str, usize, usize) -> Option<()>,
 ) -> Option<()> {
-    let bytes = source.as_bytes();
-    let mut index = 0;
-    let mut previous_significant = None;
-    while index < bytes.len() {
-        if matches!(bytes[index], b'\'' | b'"') {
-            let quote = bytes[index];
-            let triple = bytes.get(index..index + 3) == Some(&[quote, quote, quote]);
-            index += if triple { 3 } else { 1 };
-            while index < bytes.len() {
-                if bytes[index] == b'\\' {
-                    index += 1;
-                    if index < bytes.len() {
-                        index += source[index..].chars().next()?.len_utf8();
-                    }
-                } else if triple && bytes.get(index..index + 3) == Some(&[quote, quote, quote]) {
-                    index += 3;
-                    break;
-                } else if !triple && bytes[index] == quote {
-                    index += 1;
-                    break;
-                } else {
-                    let character = source[index..].chars().next()?;
-                    index += character.len_utf8();
-                }
-            }
-            // A string is an opaque annotation atom. Its contents cannot be alias names.
-            previous_significant = Some(' ');
+    let mut scanner = AnnotationScanner {
+        source,
+        index: 0,
+        previous_significant: None,
+    };
+    while scanner.index < source.len() {
+        if scanner.skip_string()? || scanner.skip_comment() {
             continue;
         }
-
-        if bytes[index] == b'#' {
-            // A comment inside a parenthesized annotation is not significant text.
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-
-        let character = source[index..].chars().next()?;
-        // Numeric literals are consumed whole too, so `1e5` cannot expose `e5`.
-        if is_identifier_continue(character) {
-            let start = index;
-            index += character.len_utf8();
-            while index < bytes.len() {
-                let next = source[index..].chars().next()?;
-                if !is_identifier_continue(next) {
-                    break;
-                }
-                index += next.len_utf8();
-            }
-            let token = &source[start..index];
-            let string_prefix = matches!(
-                token.to_ascii_lowercase().as_str(),
-                "r" | "u" | "b" | "f" | "br" | "rb" | "fr" | "rf"
-            ) && bytes
-                .get(index)
-                .is_some_and(|byte| matches!(byte, b'\'' | b'"'));
-            if previous_significant != Some('.') && !string_prefix {
-                visit(token, start, index)?;
-            }
-            previous_significant = Some(if string_prefix { ' ' } else { '_' });
-        } else {
-            index += character.len_utf8();
-            if !character.is_whitespace() {
-                previous_significant = Some(character);
-            }
-        }
+        scanner.visit_character(&mut visit)?;
     }
     Some(())
+}
+
+struct AnnotationScanner<'a> {
+    source: &'a str,
+    index: usize,
+    previous_significant: Option<char>,
+}
+
+impl AnnotationScanner<'_> {
+    fn skip_string(&mut self) -> Option<bool> {
+        let bytes = self.source.as_bytes();
+        let quote = bytes[self.index];
+        if !matches!(quote, b'\'' | b'"') {
+            return Some(false);
+        }
+        let width = if bytes.get(self.index..self.index + 3) == Some(&[quote, quote, quote]) {
+            3
+        } else {
+            1
+        };
+        let delimiter = &bytes[self.index..self.index + width];
+        self.index += width;
+        while self.index < bytes.len() {
+            if bytes[self.index] == b'\\' {
+                self.skip_escape()?;
+            } else if bytes.get(self.index..self.index + width) == Some(delimiter) {
+                self.index += width;
+                break;
+            } else {
+                self.advance_character()?;
+            }
+        }
+        // A string is an opaque annotation atom. Its contents cannot be alias names.
+        self.previous_significant = Some(' ');
+        Some(true)
+    }
+
+    fn skip_escape(&mut self) -> Option<()> {
+        self.index += 1;
+        if self.index < self.source.len() {
+            self.advance_character()?;
+        }
+        Some(())
+    }
+
+    fn advance_character(&mut self) -> Option<()> {
+        self.index += self.source[self.index..].chars().next()?.len_utf8();
+        Some(())
+    }
+
+    fn skip_comment(&mut self) -> bool {
+        let bytes = self.source.as_bytes();
+        if bytes[self.index] != b'#' {
+            return false;
+        }
+        // A comment inside a parenthesized annotation is not significant text.
+        while self.index < bytes.len() && bytes[self.index] != b'\n' {
+            self.index += 1;
+        }
+        true
+    }
+
+    fn visit_character(
+        &mut self,
+        visit: &mut impl FnMut(&str, usize, usize) -> Option<()>,
+    ) -> Option<()> {
+        let character = self.source[self.index..].chars().next()?;
+        // Numeric literals are consumed whole too, so `1e5` cannot expose `e5`.
+        if is_identifier_continue(character) {
+            self.visit_identifier(visit)?;
+        } else {
+            self.index += character.len_utf8();
+            if !character.is_whitespace() {
+                self.previous_significant = Some(character);
+            }
+        }
+        Some(())
+    }
+
+    fn visit_identifier(
+        &mut self,
+        visit: &mut impl FnMut(&str, usize, usize) -> Option<()>,
+    ) -> Option<()> {
+        let start = self.index;
+        self.consume_identifier()?;
+        let token = &self.source[start..self.index];
+        let string_prefix = self.is_string_prefix(token);
+        if self.previous_significant != Some('.') && !string_prefix {
+            visit(token, start, self.index)?;
+        }
+        self.previous_significant = Some(if string_prefix { ' ' } else { '_' });
+        Some(())
+    }
+
+    fn consume_identifier(&mut self) -> Option<()> {
+        self.advance_character()?;
+        while self.index < self.source.len() {
+            let next = self.source[self.index..].chars().next()?;
+            if !is_identifier_continue(next) {
+                break;
+            }
+            self.index += next.len_utf8();
+        }
+        Some(())
+    }
+
+    fn is_string_prefix(&self, token: &str) -> bool {
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "r" | "u" | "b" | "f" | "br" | "rb" | "fr" | "rf"
+        ) && self
+            .source
+            .as_bytes()
+            .get(self.index)
+            .is_some_and(|byte| matches!(byte, b'\'' | b'"'))
+    }
 }
 
 pub(super) fn is_identifier_continue(character: char) -> bool {

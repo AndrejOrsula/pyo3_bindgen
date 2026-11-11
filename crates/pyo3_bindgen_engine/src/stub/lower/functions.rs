@@ -91,62 +91,13 @@ impl ModuleContext<'_> {
             None => FunctionKindIr::Function,
             Some(_) => FunctionKindIr::Method {
                 // Class callers supply constructor/callable kinds through method_kind.
-                method_type: explicit_kind.unwrap_or(match short_name {
-                    "__new__" => MethodKindIr::Static,
-                    "__init_subclass__" | "__class_getitem__" => MethodKindIr::Class,
-                    _ => MethodKindIr::Instance,
-                }),
+                method_type: explicit_kind.unwrap_or_else(|| implicit_method_kind(short_name)),
             },
         };
         let mut parameters = syntax::field(function, "parameters")
             .map(|parameters| self.parameters(parameters))
             .unwrap_or_default();
-        if let FunctionKindIr::Method { method_type } = &kind {
-            match *method_type {
-                MethodKindIr::Class => {
-                    let has_positional_receiver = parameters.first().is_some_and(|parameter| {
-                        matches!(
-                            parameter.kind,
-                            ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword
-                        )
-                    });
-                    if !has_positional_receiver {
-                        self.unsupported(
-                            function,
-                            "invalid_method_receiver",
-                            "class method must declare a leading positional receiver",
-                        );
-                        return None;
-                    }
-                    parameters.remove(0);
-                }
-                MethodKindIr::Instance | MethodKindIr::Constructor | MethodKindIr::Callable => {
-                    let Some(receiver) = parameters.first_mut() else {
-                        self.unsupported(
-                            function,
-                            "invalid_method_receiver",
-                            "bound method must declare a leading positional receiver",
-                        );
-                        return None;
-                    };
-                    if !matches!(
-                        receiver.kind,
-                        ParameterKindIr::PositionalOnly | ParameterKindIr::PositionalOrKeyword
-                    ) {
-                        self.unsupported(
-                            function,
-                            "invalid_method_receiver",
-                            "bound method receiver must be positional-only or positional-or-keyword",
-                        );
-                        return None;
-                    }
-                    if !matches!(receiver.name.as_str(), "self" | "cls") {
-                        "self".clone_into(&mut receiver.name);
-                    }
-                }
-                MethodKindIr::Static | MethodKindIr::Unknown => {}
-            }
-        }
+        self.bind_method_parameters(function, &kind, &mut parameters)?;
         let return_type = syntax::field(function, "return_type")
             .map(|ty| {
                 let annotation = self.resolve_typed_annotation(ty, owner);
@@ -163,6 +114,65 @@ impl ModuleContext<'_> {
         })
     }
 
+    fn bind_method_parameters(
+        &mut self,
+        function: Node<'_>,
+        kind: &FunctionKindIr,
+        parameters: &mut Vec<ParameterIr>,
+    ) -> Option<()> {
+        let FunctionKindIr::Method { method_type } = kind else {
+            return Some(());
+        };
+        match method_type {
+            MethodKindIr::Class => {
+                let has_positional_receiver = parameters
+                    .first()
+                    .is_some_and(|parameter| accepts_positional_argument(parameter.kind));
+                if !has_positional_receiver {
+                    self.unsupported(
+                        function,
+                        "invalid_method_receiver",
+                        "class method must declare a leading positional receiver",
+                    );
+                    return None;
+                }
+                parameters.remove(0);
+            }
+            MethodKindIr::Instance | MethodKindIr::Constructor | MethodKindIr::Callable => {
+                self.bind_instance_receiver(function, parameters)?;
+            }
+            MethodKindIr::Static | MethodKindIr::Unknown => {}
+        }
+        Some(())
+    }
+
+    fn bind_instance_receiver(
+        &mut self,
+        function: Node<'_>,
+        parameters: &mut [ParameterIr],
+    ) -> Option<()> {
+        let Some(receiver) = parameters.first_mut() else {
+            self.unsupported(
+                function,
+                "invalid_method_receiver",
+                "bound method must declare a leading positional receiver",
+            );
+            return None;
+        };
+        if !accepts_positional_argument(receiver.kind) {
+            self.unsupported(
+                function,
+                "invalid_method_receiver",
+                "bound method receiver must be positional-only or positional-or-keyword",
+            );
+            return None;
+        }
+        if !matches!(receiver.name.as_str(), "self" | "cls") {
+            "self".clone_into(&mut receiver.name);
+        }
+        Some(())
+    }
+
     fn parameters(&mut self, node: Node<'_>) -> Vec<ParameterIr> {
         let mut parameters = Vec::new();
         let children = syntax::named_children(node);
@@ -175,98 +185,109 @@ impl ModuleContext<'_> {
         let mut after_var_positional = false;
         let indexed_children = children.into_iter().enumerate();
         for (index, child) in indexed_children {
-            let keyword_only = after_var_positional || star.is_some_and(|star| index > star);
+            let keyword_only = keyword_only_parameter(index, star, after_var_positional);
             let positional_only = slash.is_some_and(|slash| index < slash);
-            let (name, annotation, has_default, kind) = match child.kind() {
-                "typed_default_parameter" => {
-                    let Some(name) = syntax::field(child, "name") else {
-                        continue;
-                    };
-                    let Some(ty) = syntax::field(child, "type") else {
-                        continue;
-                    };
-                    let kind = if positional_only {
-                        ParameterKindIr::PositionalOnly
-                    } else if keyword_only {
-                        ParameterKindIr::KeywordOnly
-                    } else {
-                        ParameterKindIr::PositionalOrKeyword
-                    };
-                    (
-                        syntax::text(name, self.source).to_owned(),
-                        {
-                            let annotation = self.resolve_typed_annotation(ty, None);
-                            self.note_typing_loss(ty, &annotation);
-                            annotation
-                        },
-                        true,
-                        kind,
-                    )
-                }
-                "typed_parameter" => {
-                    let Some(ty) = syntax::field(child, "type") else {
-                        continue;
-                    };
-                    let pattern = syntax::named_children(child)
-                        .into_iter()
-                        .find(|item| item.kind() != "type");
-                    let Some(pattern) = pattern else { continue };
-                    let raw = syntax::text(pattern, self.source);
-                    let (name, kind) = parameter_pattern(raw, keyword_only, positional_only);
-                    (
-                        name,
-                        {
-                            let annotation = self.resolve_typed_annotation(ty, None);
-                            self.note_typing_loss(ty, &annotation);
-                            annotation
-                        },
-                        false,
-                        kind,
-                    )
-                }
-                "default_parameter" => {
-                    let Some(name) = syntax::field(child, "name") else {
-                        continue;
-                    };
-                    let raw_name = syntax::text(name, self.source).to_owned();
-                    let kind = if keyword_only {
-                        ParameterKindIr::KeywordOnly
-                    } else if positional_only {
-                        ParameterKindIr::PositionalOnly
-                    } else {
-                        ParameterKindIr::PositionalOrKeyword
-                    };
-                    (raw_name, String::new(), true, kind)
-                }
-                "identifier" => {
-                    let name = syntax::text(child, self.source).to_owned();
-                    let kind = if keyword_only {
-                        ParameterKindIr::KeywordOnly
-                    } else if positional_only {
-                        ParameterKindIr::PositionalOnly
-                    } else {
-                        ParameterKindIr::PositionalOrKeyword
-                    };
-                    (name, String::new(), false, kind)
-                }
-                "list_splat_pattern" | "dictionary_splat_pattern" => {
-                    let raw = syntax::text(child, self.source);
-                    let (name, kind) = parameter_pattern(raw, keyword_only, positional_only);
-                    (name, String::new(), false, kind)
-                }
-                _ => continue,
+            let Some(parameter) = self.parameter(child, keyword_only, positional_only) else {
+                continue;
             };
-            parameters.push(ParameterIr {
-                name,
-                kind,
-                annotation,
-                has_default,
-            });
+            let kind = parameter.kind;
+            parameters.push(parameter);
             if kind == ParameterKindIr::VarPositional {
                 after_var_positional = true;
             }
         }
         parameters
+    }
+
+    fn parameter(
+        &mut self,
+        child: Node<'_>,
+        keyword_only: bool,
+        positional_only: bool,
+    ) -> Option<ParameterIr> {
+        let (name, annotation, has_default, kind) = match child.kind() {
+            "typed_default_parameter" => {
+                return self.typed_default_parameter(child, keyword_only, positional_only);
+            }
+            "typed_parameter" => {
+                return self.typed_parameter(child, keyword_only, positional_only);
+            }
+            "default_parameter" => {
+                let name = syntax::field(child, "name")?;
+                (
+                    syntax::text(name, self.source).to_owned(),
+                    String::new(),
+                    true,
+                    ordinary_parameter_kind(keyword_only, positional_only),
+                )
+            }
+            "identifier" => (
+                syntax::text(child, self.source).to_owned(),
+                String::new(),
+                false,
+                ordinary_parameter_kind(keyword_only, positional_only),
+            ),
+            "list_splat_pattern" | "dictionary_splat_pattern" => {
+                let raw = syntax::text(child, self.source);
+                let (name, kind) = parameter_pattern(raw, keyword_only, positional_only);
+                (name, String::new(), false, kind)
+            }
+            _ => return None,
+        };
+        Some(ParameterIr {
+            name,
+            kind,
+            annotation,
+            has_default,
+        })
+    }
+
+    fn typed_default_parameter(
+        &mut self,
+        child: Node<'_>,
+        keyword_only: bool,
+        positional_only: bool,
+    ) -> Option<ParameterIr> {
+        let name = syntax::field(child, "name")?;
+        let ty = syntax::field(child, "type")?;
+        // Typed defaults give the positional separator precedence.
+        let kind = if positional_only {
+            ParameterKindIr::PositionalOnly
+        } else {
+            ordinary_parameter_kind(keyword_only, false)
+        };
+        Some(ParameterIr {
+            name: syntax::text(name, self.source).to_owned(),
+            annotation: self.parameter_annotation(ty),
+            has_default: true,
+            kind,
+        })
+    }
+
+    fn typed_parameter(
+        &mut self,
+        child: Node<'_>,
+        keyword_only: bool,
+        positional_only: bool,
+    ) -> Option<ParameterIr> {
+        let ty = syntax::field(child, "type")?;
+        let pattern = syntax::named_children(child)
+            .into_iter()
+            .find(|item| item.kind() != "type")?;
+        let raw = syntax::text(pattern, self.source);
+        let (name, kind) = parameter_pattern(raw, keyword_only, positional_only);
+        Some(ParameterIr {
+            name,
+            annotation: self.parameter_annotation(ty),
+            has_default: false,
+            kind,
+        })
+    }
+
+    fn parameter_annotation(&mut self, ty: Node<'_>) -> String {
+        let annotation = self.resolve_typed_annotation(ty, None);
+        self.note_typing_loss(ty, &annotation);
+        annotation
     }
 
     pub(super) fn parse_decorators(&mut self, wrapper: Node<'_>) -> (DecoratorSet, bool) {
@@ -276,19 +297,7 @@ impl ModuleContext<'_> {
             let raw = syntax::text(decorator, self.source)
                 .trim()
                 .trim_start_matches('@');
-            match raw {
-                "overload" | "typing.overload" | "typing_extensions.overload" => {
-                    result.overload = true;
-                }
-                "classmethod" | "builtins.classmethod" => result.class_method = true,
-                "staticmethod" | "builtins.staticmethod" => result.static_method = true,
-                "property" | "builtins.property" => result.property = true,
-                value if value.ends_with(".setter") => {
-                    result.setter = value.strip_suffix(".setter").map(str::to_owned);
-                }
-                "abstractmethod" | "typing.final" | "final" => {}
-                _ => unsupported = true,
-            }
+            unsupported |= result.record(raw);
         }
         if result.class_method && result.static_method {
             unsupported = true;
@@ -429,15 +438,11 @@ fn accessor_parameter_kinds(function: Node<'_>, source: &str) -> Option<Vec<Para
     let mut after_var_positional = false;
     let indexed_children = children.into_iter().enumerate();
     for (index, child) in indexed_children {
-        let keyword_only = after_var_positional || star.is_some_and(|star| index > star);
+        let keyword_only = keyword_only_parameter(index, star, after_var_positional);
         // Accessor validation accepts both positional forms; their distinction is unused.
         let kind = match child.kind() {
             "typed_default_parameter" | "default_parameter" | "identifier" => {
-                if keyword_only {
-                    ParameterKindIr::KeywordOnly
-                } else {
-                    ParameterKindIr::PositionalOrKeyword
-                }
+                ordinary_parameter_kind(keyword_only, false)
             }
             "typed_parameter" => {
                 let pattern = syntax::named_children(child)
@@ -475,6 +480,22 @@ pub(super) struct DecoratorSet {
 }
 
 impl DecoratorSet {
+    /// Record every decorator, including those after an unsupported one.
+    fn record(&mut self, raw: &str) -> bool {
+        match raw {
+            "overload" | "typing.overload" | "typing_extensions.overload" => self.overload = true,
+            "classmethod" | "builtins.classmethod" => self.class_method = true,
+            "staticmethod" | "builtins.staticmethod" => self.static_method = true,
+            "property" | "builtins.property" => self.property = true,
+            value if value.ends_with(".setter") => {
+                self.setter = value.strip_suffix(".setter").map(str::to_owned);
+            }
+            "abstractmethod" | "typing.final" | "final" => {}
+            _ => return true,
+        }
+        false
+    }
+
     pub(super) fn method_kind(&self, function: Node<'_>, source: &str) -> Option<MethodKindIr> {
         if self.class_method {
             Some(MethodKindIr::Class)
@@ -491,6 +512,28 @@ impl DecoratorSet {
     }
 }
 
+fn implicit_method_kind(name: &str) -> MethodKindIr {
+    match name {
+        "__new__" => MethodKindIr::Static,
+        "__init_subclass__" | "__class_getitem__" => MethodKindIr::Class,
+        _ => MethodKindIr::Instance,
+    }
+}
+
+fn keyword_only_parameter(index: usize, star: Option<usize>, after_var_positional: bool) -> bool {
+    after_var_positional || star.is_some_and(|star| index > star)
+}
+
+fn ordinary_parameter_kind(keyword_only: bool, positional_only: bool) -> ParameterKindIr {
+    if keyword_only {
+        ParameterKindIr::KeywordOnly
+    } else if positional_only {
+        ParameterKindIr::PositionalOnly
+    } else {
+        ParameterKindIr::PositionalOrKeyword
+    }
+}
+
 fn parameter_pattern(
     raw: &str,
     keyword_only: bool,
@@ -503,13 +546,7 @@ fn parameter_pattern(
     } else {
         (
             raw.to_owned(),
-            if keyword_only {
-                ParameterKindIr::KeywordOnly
-            } else if positional_only {
-                ParameterKindIr::PositionalOnly
-            } else {
-                ParameterKindIr::PositionalOrKeyword
-            },
+            ordinary_parameter_kind(keyword_only, positional_only),
         )
     }
 }
