@@ -131,6 +131,7 @@ fn object(value: &Value, schema: &Value, path: &str, coverage: &mut Coverage) {
         }
     }
     map_values(value, schema, path, coverage);
+    map_names(value, schema, path, coverage);
 }
 
 fn required_fields(definition: &Value, path: &str, coverage: &Coverage) {
@@ -169,6 +170,19 @@ fn map_values(value: &Value, schema: &Value, path: &str, coverage: &mut Coverage
                 child,
                 schema,
                 &format!("{path}/additionalProperties"),
+                coverage,
+            );
+        }
+    }
+}
+
+fn map_names(value: &Value, schema: &Value, path: &str, coverage: &mut Coverage) {
+    if schema.pointer(path).expect("schema path exists")["propertyNames"].is_object() {
+        for name in value.as_object().expect("object").keys() {
+            walk(
+                &Value::String(name.clone()),
+                schema,
+                &format!("{path}/propertyNames"),
                 coverage,
             );
         }
@@ -229,7 +243,7 @@ fn nodes(schema: &Value, path: &str, expected: &mut BTreeSet<String>) {
 }
 
 fn node_children(schema: &Value, path: &str, expected: &mut BTreeSet<String>) {
-    for keyword in ["items", "additionalProperties"] {
+    for keyword in ["items", "additionalProperties", "propertyNames"] {
         if schema[keyword].is_object() {
             nodes(&schema[keyword], &format!("{path}/{keyword}"), expected);
         }

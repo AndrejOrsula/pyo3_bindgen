@@ -15,6 +15,8 @@ use crate::selection::enum_source_facts::EnumSourceFacts;
 use crate::selection::precision::SelectionPrecision;
 
 mod encoding;
+#[cfg(test)]
+pub(super) mod fixtures;
 mod model;
 mod projection;
 

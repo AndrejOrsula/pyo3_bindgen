@@ -6,3 +6,22 @@ pub(crate) mod callable;
 pub(crate) mod config;
 #[path = "mod.rs"]
 pub(crate) mod schema;
+
+#[test]
+fn schema_parity_covers_property_names() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "propertyNames": {"enum": ["left", "right"]},
+        "additionalProperties": {"type": "integer"}
+    });
+    schema::assert_parity(&schema, &[serde_json::json!({"left": 1, "right": 2})], &[]);
+    for incomplete in [serde_json::json!({"left": 1}), serde_json::json!({})] {
+        let failure = std::panic::catch_unwind(|| {
+            schema::assert_parity(&schema, &[incomplete], &[]);
+        });
+        assert!(
+            failure.is_err(),
+            "property-name coverage must be exhaustive"
+        );
+    }
+}

@@ -217,3 +217,7 @@ impl std::error::Error for SelectionOutputFailure {
         Some(&self.0)
     }
 }
+
+#[cfg(test)]
+#[path = "manifest/schema_parity_semantic_manifest.rs"]
+mod schema_parity_semantic_manifest;

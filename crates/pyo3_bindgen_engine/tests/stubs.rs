@@ -29,6 +29,7 @@ fn options(module: &str) -> StubOptions {
         .with_module_name(module)
 }
 
+/// Compile the stub wire schema with its `schema_ir.json` reference resolved offline.
 fn stub_validator() -> jsonschema::Validator {
     let base = "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/";
     let registry = Registry::new()
