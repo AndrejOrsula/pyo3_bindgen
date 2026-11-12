@@ -1,9 +1,9 @@
 //! Bounded semantic-manifest encoding.
 
 use super::{CHECKPOINT_BYTES, MAX_MANIFEST_BYTES, SemanticManifest};
-use crate::analysis::{PositionKind, SymbolKind};
+use crate::analysis::SymbolKind;
 use crate::resource::{BudgetTracker, ResourcePhase};
-use crate::selection::precision::{SelectionFallback, SelectionPrecision};
+use crate::selection::precision::{SelectionFallback, SelectionPositionKind, SelectionPrecision};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use std::io;
@@ -12,20 +12,7 @@ use std::io;
 struct WirePrecisionPosition<'a> {
     symbol: &'a str,
     symbol_kind: &'static str,
-    kind: WirePrecisionPositionKind,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum WirePrecisionPositionKind {
-    Parameter { ordinal: usize },
-    SyntheticParameter { ordinal: usize },
-    Return,
-    Getter,
-    Setter,
-    SetterResult,
-    AwaitedReturn,
-    TypeAlias,
+    kind: SelectionPositionKind,
 }
 
 #[derive(Serialize)]
@@ -49,7 +36,7 @@ impl Serialize for WirePrecisionFallbacks<'_> {
                 position: WirePrecisionPosition {
                     symbol: position.symbol(),
                     symbol_kind: symbol_kind_name(position.symbol_kind()),
-                    kind: position.kind().into(),
+                    kind: position.kind(),
                 },
                 target: fallback.target(),
                 reason: fallback.reason().code(),
@@ -79,23 +66,6 @@ fn symbol_kind_name(kind: SymbolKind) -> &'static str {
         SymbolKind::Closure => "closure",
         SymbolKind::Property => "property",
         SymbolKind::TypeAlias => "type_alias",
-    }
-}
-
-impl From<&PositionKind> for WirePrecisionPositionKind {
-    fn from(kind: &PositionKind) -> Self {
-        match kind {
-            PositionKind::Parameter { ordinal } => Self::Parameter { ordinal: *ordinal },
-            PositionKind::SyntheticParameter { ordinal } => {
-                Self::SyntheticParameter { ordinal: *ordinal }
-            }
-            PositionKind::Return => Self::Return,
-            PositionKind::Getter => Self::Getter,
-            PositionKind::Setter => Self::Setter,
-            PositionKind::SetterResult => Self::SetterResult,
-            PositionKind::AwaitedReturn => Self::AwaitedReturn,
-            PositionKind::TypeAlias => Self::TypeAlias,
-        }
     }
 }
 
@@ -220,9 +190,11 @@ fn checkpoint(budget: &BudgetTracker) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{PositionKind, SymbolKind};
+    use crate::analysis::SymbolKind;
     use crate::resource::{BudgetTracker, GenerationBudget, ResourceKind, ResourcePhase};
-    use crate::selection::precision::{SelectionFallbackReason, SelectionPosition};
+    use crate::selection::precision::{
+        SelectionFallbackReason, SelectionPosition, SelectionPositionKind,
+    };
     use crate::{Config, PyBindgenError};
     use serde_json::Value;
     use std::io::Write;
@@ -244,7 +216,7 @@ mod tests {
                     position: SelectionPosition {
                         symbol: "pkg.mod.call".to_owned(),
                         symbol_kind: SymbolKind::Function,
-                        kind: PositionKind::Parameter { ordinal: 0 },
+                        kind: SelectionPositionKind::Parameter { ordinal: 0 },
                     },
                     target: "pkg.mod.Value".to_owned(),
                     reason: SelectionFallbackReason::NotSelected,
@@ -253,7 +225,7 @@ mod tests {
                     position: SelectionPosition {
                         symbol: "pkg.mod.Prop".to_owned(),
                         symbol_kind: SymbolKind::Property,
-                        kind: PositionKind::SetterResult,
+                        kind: SelectionPositionKind::Setter,
                     },
                     target: "pkg.mod.Other".to_owned(),
                     reason: SelectionFallbackReason::Disabled,
@@ -438,6 +410,65 @@ mod tests {
         assert_eq!(value["fallbacks"].as_array().map(Vec::len), Some(2));
         assert_eq!(value["fallbacks"][0]["position"]["symbol"], "pkg.mod.call");
         assert_eq!(value["fallbacks"][1]["reason"], "disabled");
+    }
+
+    #[test]
+    fn precision_positions_nest_their_kind_object() {
+        let value = serde_json::to_value(precision_fixture()).expect("precision serializes");
+        assert_eq!(
+            value["fallbacks"][0]["position"],
+            serde_json::json!({
+                "symbol": "pkg.mod.call",
+                "symbol_kind": "function",
+                "kind": {"kind": "parameter", "ordinal": 0}
+            })
+        );
+        assert_eq!(
+            value["fallbacks"][1]["position"],
+            serde_json::json!({
+                "symbol": "pkg.mod.Prop",
+                "symbol_kind": "property",
+                "kind": {"kind": "setter"}
+            })
+        );
+    }
+
+    #[test]
+    fn every_encodable_position_kind_is_a_manifest_schema_kind() {
+        let kinds = [
+            SelectionPositionKind::Parameter { ordinal: 0 },
+            SelectionPositionKind::SyntheticParameter { ordinal: 1 },
+            SelectionPositionKind::Return,
+            SelectionPositionKind::Getter,
+            SelectionPositionKind::Setter,
+        ];
+        for kind in kinds {
+            // No wildcard: a new variant must be added to `kinds` before this compiles.
+            match kind {
+                SelectionPositionKind::Parameter { .. }
+                | SelectionPositionKind::SyntheticParameter { .. }
+                | SelectionPositionKind::Return
+                | SelectionPositionKind::Getter
+                | SelectionPositionKind::Setter => {}
+            }
+        }
+        for schema in [include_str!(
+            "../../../../../schemas/semantic_manifest.json"
+        )] {
+            let schema: Value = serde_json::from_str(schema).expect("manifest schema JSON");
+            let fragment = schema
+                .pointer("/$defs/precision/properties/fallbacks/items/properties/position/properties/kind")
+                .expect("position kind schema");
+            let validator =
+                jsonschema::validator_for(fragment).expect("position kind schema compiles");
+            for kind in &kinds {
+                let value = serde_json::to_value(kind).expect("position kind serializes");
+                assert!(
+                    validator.is_valid(&value),
+                    "{value} is not a manifest position kind"
+                );
+            }
+        }
     }
 
     #[test]

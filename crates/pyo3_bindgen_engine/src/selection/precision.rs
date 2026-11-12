@@ -9,20 +9,37 @@ use super::FallbackReason;
 use super::meter::{SelectionMeter, SelectionResourceError};
 use super::source::SourceSelection;
 use crate::Result;
-use crate::analysis::{self, PositionKind, SymbolKind};
+use crate::analysis::{self, SymbolKind};
 use crate::annotation::{AnnotationFacts, CallableKind};
 use crate::emission::EmissionDecisions;
 use crate::resource::{BudgetTracker, ResourcePhase};
 use crate::syntax::common::function_definition::{EmittedSignature, MemberKind, SignatureResult};
 use crate::typing::into_rs::{ReferenceTarget, Resolution, TypeDecision};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Slot of a selection fallback position, limited to what semantic manifests can carry.
+///
+/// Each variant is a position kind the manifest schemas accept, in the order of the analysis
+/// [`analysis::PositionKind`] it was split from, so sorted fallbacks keep their order. Only
+/// slots that selection explains are representable: an awaited return belongs to analysis
+/// sidecars, and the schemas' `setter_result` and `type_alias` kinds have no selection producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SelectionPositionKind {
+    Parameter { ordinal: usize },
+    SyntheticParameter { ordinal: usize },
+    Return,
+    Getter,
+    Setter,
+}
 
 /// Canonical source position affected by a selection fallback.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SelectionPosition {
     pub(crate) symbol: String,
     pub(crate) symbol_kind: SymbolKind,
-    pub(crate) kind: PositionKind,
+    pub(crate) kind: SelectionPositionKind,
 }
 
 impl SelectionPosition {
@@ -34,8 +51,8 @@ impl SelectionPosition {
         self.symbol_kind
     }
 
-    pub(crate) const fn kind(&self) -> &PositionKind {
-        &self.kind
+    pub(crate) const fn kind(&self) -> SelectionPositionKind {
+        self.kind
     }
 }
 
@@ -197,11 +214,10 @@ impl<'a> Explanation<'a> {
                     .zip(&observed.bindings)
                     .enumerate();
                 for (ordinal, ((_, typ), binding)) in parameter_bindings {
-                    let kind = binding
-                        .original
-                        .map_or(PositionKind::SyntheticParameter { ordinal }, |ordinal| {
-                            PositionKind::Parameter { ordinal }
-                        });
+                    let kind = binding.original.map_or(
+                        SelectionPositionKind::SyntheticParameter { ordinal },
+                        |ordinal| SelectionPositionKind::Parameter { ordinal },
+                    );
                     self.explain_slot(member, &source, symbol_kind, kind, &typ.decision)?;
                 }
                 if let SignatureResult::Lowered(typ) = &member.signature.result {
@@ -209,7 +225,7 @@ impl<'a> Explanation<'a> {
                         member,
                         &source,
                         symbol_kind,
-                        PositionKind::Return,
+                        SelectionPositionKind::Return,
                         &typ.decision,
                     )?;
                 }
@@ -230,7 +246,7 @@ impl<'a> Explanation<'a> {
                         if !member.signature.parameters.is_empty() {
                             return Err(inconsistent("getter parameters"));
                         }
-                        (PositionKind::Getter, typ)
+                        (SelectionPositionKind::Getter, typ)
                     }
                     MemberKind::Setter => {
                         let [(_, typ)] = member.signature.parameters.as_slice() else {
@@ -239,7 +255,7 @@ impl<'a> Explanation<'a> {
                         if !matches!(member.signature.result, SignatureResult::Setter) {
                             return Err(inconsistent("setter result"));
                         }
-                        (PositionKind::Setter, typ)
+                        (SelectionPositionKind::Setter, typ)
                     }
                     MemberKind::Callable(_) => return Err(inconsistent("property member kind")),
                 };
@@ -254,7 +270,7 @@ impl<'a> Explanation<'a> {
         member: &EmittedSignature,
         source: &str,
         symbol_kind: SymbolKind,
-        kind: PositionKind,
+        kind: SelectionPositionKind,
         decision: &TypeDecision,
     ) -> Result<()> {
         let fallbacks = matching_fallbacks(member, source, &self.fallback_index, &mut self.meter)?;
@@ -568,7 +584,8 @@ mod tests {
                 .iter()
                 .any(
                     |fallback| fallback.position.symbol() == "retention.echo_dict"
-                        && fallback.position.kind == PositionKind::Parameter { ordinal: 0 }
+                        && fallback.position.kind
+                            == SelectionPositionKind::Parameter { ordinal: 0 }
                 )
         );
         assert!(
@@ -577,7 +594,7 @@ mod tests {
                 .iter()
                 .any(
                     |fallback| fallback.position.symbol() == "retention.echo_dict"
-                        && fallback.position.kind == PositionKind::Return
+                        && fallback.position.kind == SelectionPositionKind::Return
                 )
         );
         assert!(
@@ -586,7 +603,8 @@ mod tests {
                 .iter()
                 .any(
                     |fallback| fallback.position.symbol() == "retention.echo_set"
-                        && fallback.position.kind == PositionKind::Parameter { ordinal: 0 }
+                        && fallback.position.kind
+                            == SelectionPositionKind::Parameter { ordinal: 0 }
                 )
         );
     }
