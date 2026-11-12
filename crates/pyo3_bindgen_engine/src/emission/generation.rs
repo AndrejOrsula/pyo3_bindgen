@@ -136,7 +136,6 @@ fn emit_plan_with_selection(
             policy.enum_value_observations(),
             policy.generation_options(),
         )
-        .with_overload_groups(policy.overload_groups())
         .with_builder_names(policy.generation_options().call_builders().then(|| {
             crate::syntax::class::BuilderNames::build(
                 cfg,

@@ -137,7 +137,6 @@ impl EmittedBindings {
 #[derive(Debug, Clone)]
 pub(crate) struct EmissionPolicy {
     generation_options: crate::GenerationOptions,
-    overload_groups: Option<Arc<crate::overload::OverloadEmissionMap>>,
     enum_values: Option<Arc<BTreeMap<String, crate::enum_metadata::EnumValueEntry>>>,
     enum_value_observations:
         Option<Arc<BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>>,
@@ -160,7 +159,6 @@ impl EmissionPolicy {
     pub(crate) const fn new(token_stream_metadata: TokenStreamMetadata) -> Self {
         Self {
             generation_options: crate::GenerationOptions::new(),
-            overload_groups: None,
             enum_values: None,
             enum_value_observations: None,
             token_stream_metadata: matches!(token_stream_metadata, TokenStreamMetadata::Included),
@@ -213,19 +211,6 @@ impl EmissionPolicy {
     #[must_use = "generation options control emitted bindings"]
     pub(crate) fn generation_options(&self) -> &crate::GenerationOptions {
         &self.generation_options
-    }
-
-    pub(crate) fn with_overload_groups(
-        mut self,
-        groups: crate::overload::OverloadEmissionMap,
-    ) -> Self {
-        self.overload_groups = Some(Arc::new(groups));
-        self
-    }
-
-    #[must_use = "overload groups carry source declarations needed for emission"]
-    pub(crate) fn overload_groups(&self) -> Option<&crate::overload::OverloadEmissionMap> {
-        self.overload_groups.as_deref()
     }
 
     pub(crate) fn with_enum_values(

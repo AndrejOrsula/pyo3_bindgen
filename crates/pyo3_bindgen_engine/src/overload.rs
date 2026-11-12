@@ -74,11 +74,6 @@ pub(crate) struct ResolvedOverloadGroup {
     pub(crate) capture_representable: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct OverloadEmissionMap {
-    pub(crate) groups: Vec<OverloadEmissionGroup>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverloadEmissionGroup {
     pub(crate) path: String,
@@ -768,7 +763,7 @@ pub(crate) fn lower_for_emission(
     schema: &SchemaIr,
     resolved: &[ResolvedOverloadGroup],
     facts: &mut crate::annotation::AnnotationFacts,
-) -> crate::Result<OverloadEmissionMap> {
+) -> crate::Result<()> {
     let schema_annotations = crate::syntax::module::IrSchemaAnnotations::new(&schema.modules);
     let mut modules = BTreeMap::new();
     let mut classes = BTreeMap::new();
@@ -781,7 +776,6 @@ pub(crate) fn lower_for_emission(
         pending.extend(module.submodules.iter());
     }
 
-    let mut result = OverloadEmissionMap::default();
     for group in resolved {
         facts.record_selection_overload_group(group.clone());
         let Some(kind) = group.kind.clone() else {
@@ -867,10 +861,9 @@ pub(crate) fn lower_for_emission(
             kind,
             signatures,
         };
-        facts.record_overload_emission_group(emission_group.clone());
-        result.groups.push(emission_group);
+        facts.record_overload_emission_group(emission_group);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn schema_identity_matches(

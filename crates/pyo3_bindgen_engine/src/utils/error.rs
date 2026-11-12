@@ -21,3 +21,30 @@ pub enum PyBindgenError {
     #[error(transparent)]
     Infallible(#[from] std::convert::Infallible),
 }
+
+impl PyBindgenError {
+    /// An engine invariant failed: a selected observation contradicts the `surface` built from it.
+    pub(crate) fn inconsistent_observation(surface: &str, detail: &str) -> Self {
+        Self::CodegenError(format!(
+            "selected {surface} observation is inconsistent: {detail}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PyBindgenError;
+
+    #[test]
+    fn inconsistent_observation_names_the_surface_and_the_detail() {
+        let PyBindgenError::CodegenError(message) =
+            PyBindgenError::inconsistent_observation("precision", "slot 2 has no parameter")
+        else {
+            panic!("an inconsistent observation is a code generation error");
+        };
+        assert_eq!(
+            message,
+            "selected precision observation is inconsistent: slot 2 has no parameter"
+        );
+    }
+}

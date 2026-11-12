@@ -379,9 +379,7 @@ struct Slot<'a> {
 }
 
 fn invariant(detail: &str) -> crate::PyBindgenError {
-    crate::PyBindgenError::CodegenError(format!(
-        "selected analysis observation is inconsistent: {detail}"
-    ))
+    crate::PyBindgenError::inconsistent_observation("analysis", detail)
 }
 
 impl Builder<'_> {

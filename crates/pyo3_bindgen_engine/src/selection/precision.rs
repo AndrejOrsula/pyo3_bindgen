@@ -427,9 +427,7 @@ fn collect_local_targets(
 }
 
 fn inconsistent(detail: &str) -> crate::PyBindgenError {
-    crate::PyBindgenError::CodegenError(format!(
-        "selected precision observation is inconsistent: {detail}"
-    ))
+    crate::PyBindgenError::inconsistent_observation("precision", detail)
 }
 
 #[cfg(test)]

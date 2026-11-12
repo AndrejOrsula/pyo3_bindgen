@@ -53,7 +53,6 @@ pub(crate) struct GenerationState<'a> {
     flag_enum_values: bool,
     open_enum_values: bool,
     enum_alias_identity: bool,
-    overload_groups: Option<&'a crate::overload::OverloadEmissionMap>,
     builder_names: Option<super::class::BuilderNames>,
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
@@ -95,7 +94,6 @@ impl<'a> GenerationState<'a> {
             flag_enum_values: false,
             open_enum_values: false,
             enum_alias_identity: false,
-            overload_groups: None,
             builder_names: None,
             diagnostics,
             stats,
@@ -150,15 +148,6 @@ impl<'a> GenerationState<'a> {
         selected: Option<&'a crate::emission::selected::SelectedEmission>,
     ) -> Self {
         self.selected = selected;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_overload_groups(
-        mut self,
-        groups: Option<&'a crate::overload::OverloadEmissionMap>,
-    ) -> Self {
-        self.overload_groups = groups;
         self
     }
 

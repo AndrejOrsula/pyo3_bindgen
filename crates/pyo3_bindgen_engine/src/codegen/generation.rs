@@ -447,7 +447,7 @@ impl Codegen {
         mut analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
         semantic_manifest: bool,
     ) -> Result<crate::emission::EmittedBindings> {
-        let (mut policy, mut enum_value_entries) = self.resolve_generation_policy(
+        let (policy, mut enum_value_entries) = self.resolve_generation_policy(
             policy,
             precision_failure_out.as_deref_mut(),
             analysis_failure_out.as_deref_mut(),
@@ -458,7 +458,7 @@ impl Codegen {
         let _entered = span.enter();
         tracing::info!(operation_id = "unavailable", "generation started");
 
-        let lowering = self.lower_external_ir(&budget, &mut policy, &mut enum_value_entries)?;
+        let lowering = self.lower_external_ir(&budget, &mut enum_value_entries)?;
         self.prepare_registered_modules()?;
         let source_kind = self.source_kind()?;
         let config = self.cfg.clone();
@@ -615,14 +615,13 @@ impl Codegen {
     fn lower_external_ir(
         &mut self,
         budget: &BudgetTracker,
-        policy: &mut EmissionPolicy,
         enum_value_entries: &mut EnumValueEntries,
     ) -> Result<ExternalIrLowering> {
         let mut lowering = ExternalIrLowering::default();
         if self.source_mode == SourceMode::ExternalIr {
             if let Some(state) = self.external_ir_state.take() {
                 lowering =
-                    self.validate_and_lower_external_ir(state, budget, policy, enum_value_entries)?;
+                    self.validate_and_lower_external_ir(state, budget, enum_value_entries)?;
             }
         }
         Ok(lowering)
@@ -632,7 +631,6 @@ impl Codegen {
         &mut self,
         state: crate::external_ir::ExternalIrState,
         budget: &BudgetTracker,
-        policy: &mut EmissionPolicy,
         enum_value_entries: &mut EnumValueEntries,
     ) -> Result<ExternalIrLowering> {
         let pending_modules = state.pending_module_count();
@@ -652,7 +650,6 @@ impl Codegen {
                     &state,
                     budget,
                     derived_nested_owner_nodes,
-                    policy,
                     enum_value_entries,
                 )?
             } else {
@@ -663,7 +660,7 @@ impl Codegen {
             };
         #[cfg(feature = "stubs")]
         let selection_overload_groups =
-            self.apply_stub_overloads(&state, budget, policy, selection_overload_groups)?;
+            self.apply_stub_overloads(&state, budget, selection_overload_groups)?;
         let (finish, selection_inventory, selection_enum_sources) = self.finish_external_ir(
             state,
             budget,
@@ -715,7 +712,6 @@ impl Codegen {
         state: &crate::external_ir::ExternalIrState,
         budget: &BudgetTracker,
         derived_nested_owner_nodes: usize,
-        policy: &mut EmissionPolicy,
         enum_value_entries: &mut EnumValueEntries,
     ) -> Result<(
         Option<crate::async_metadata::AsyncMetadata>,
@@ -738,13 +734,8 @@ impl Codegen {
             merged_overloads.as_ref(),
             derived_nested_nodes,
         )?;
-        let selection_overload_groups = self.consume_overload_metadata(
-            status,
-            merged_overloads.as_ref(),
-            state,
-            enabled,
-            policy,
-        )?;
+        let selection_overload_groups =
+            self.consume_overload_metadata(status, merged_overloads.as_ref(), state, enabled)?;
         Ok((async_metadata_facts, selection_overload_groups))
     }
 
@@ -778,7 +769,6 @@ impl Codegen {
         merged_overloads: Option<&crate::overload::OverloadMetadata>,
         state: &crate::external_ir::ExternalIrState,
         enabled: bool,
-        policy: &mut EmissionPolicy,
     ) -> Result<Vec<crate::overload::ResolvedOverloadGroup>> {
         let mut selection_overload_groups = Vec::new();
         if status == crate::MetadataStatus::Recognized {
@@ -787,7 +777,6 @@ impl Codegen {
                     overloads,
                     state,
                     enabled,
-                    policy,
                     &mut selection_overload_groups,
                 )?;
             }
@@ -933,13 +922,12 @@ impl Codegen {
         overloads: &crate::overload::OverloadMetadata,
         state: &crate::external_ir::ExternalIrState,
         enabled: bool,
-        policy: &mut EmissionPolicy,
         selection_overload_groups: &mut Vec<crate::overload::ResolvedOverloadGroup>,
     ) -> Result<()> {
         match overloads.validate_against(state.schema()) {
             Ok(resolved) if enabled => {
                 selection_overload_groups.extend(resolved.iter().cloned());
-                self.lower_recognized_overloads(state, &resolved, policy)?;
+                self.lower_recognized_overloads(state, &resolved)?;
             }
             Ok(resolved) => {
                 selection_overload_groups.extend(resolved.iter().cloned());
@@ -976,26 +964,13 @@ impl Codegen {
         &mut self,
         state: &crate::external_ir::ExternalIrState,
         resolved: &[crate::overload::ResolvedOverloadGroup],
-        policy: &mut EmissionPolicy,
     ) -> Result<()> {
-        let unresolved = resolved.iter().filter(|group| group.kind.is_none()).count();
-        let groups = crate::overload::lower_for_emission(
+        crate::overload::lower_for_emission(
             &self.cfg,
             state.schema(),
             resolved,
             &mut self.annotation_facts,
-        )?;
-        if unresolved > 0 {
-            self.dependency_diagnostics.push(DomainDiagnostic::warning(
-                "overload_unconsumed",
-                "pyo3_bindgen.overloads",
-                format!(
-                    "{unresolved} legacy class-owned overload group(s) lack a callable kind and remain unconsumed"
-                ),
-            ));
-        }
-        *policy = policy.clone().with_overload_groups(groups);
-        Ok(())
+        )
     }
 
     /// Replay overload groups retained by the static stub producer.
@@ -1004,7 +979,6 @@ impl Codegen {
         &mut self,
         state: &crate::external_ir::ExternalIrState,
         budget: &BudgetTracker,
-        policy: &mut EmissionPolicy,
         mut selection_overload_groups: Vec<crate::overload::ResolvedOverloadGroup>,
     ) -> Result<Vec<crate::overload::ResolvedOverloadGroup>> {
         if let Some(stub_groups) = self.stub_overloads.take() {
@@ -1020,7 +994,7 @@ impl Codegen {
                 })?;
                 selection_overload_groups.extend(resolved.iter().cloned());
                 check_stub_overload_resources(state, budget, &resolved)?;
-                self.lower_stub_overloads(state, &resolved, policy)?;
+                self.lower_stub_overloads(state, &resolved)?;
             }
         }
         Ok(selection_overload_groups)
@@ -1031,10 +1005,9 @@ impl Codegen {
         &mut self,
         state: &crate::external_ir::ExternalIrState,
         resolved: &[crate::overload::ResolvedOverloadGroup],
-        policy: &mut EmissionPolicy,
     ) -> Result<()> {
         if self.generation_options.overloads() {
-            self.lower_recognized_overloads(state, resolved, policy)?;
+            self.lower_recognized_overloads(state, resolved)?;
         } else {
             self.dependency_diagnostics.push(DomainDiagnostic::warning(
                 "overload_unconsumed",
