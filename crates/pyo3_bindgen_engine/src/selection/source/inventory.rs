@@ -386,7 +386,7 @@ impl Capture {
                     prefix.clone(),
                 );
                 if let Some(owner) = owner {
-                    declaration.add_edge(EdgeKind::Owner, owner.clone());
+                    declaration.add_edge(EdgeKind::Owner, owner);
                 }
                 self.insert(declaration);
             }

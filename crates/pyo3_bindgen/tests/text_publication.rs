@@ -319,7 +319,7 @@ fn text_revalidates_late_aliases_symlinks_and_changed_parents() {
             let retained = match attack {
                 "report_alias" => {
                     fs::hard_link(&output, &report).unwrap();
-                    output.clone()
+                    output
                 }
                 "symlink" => {
                     let target = directory.join("target.json");

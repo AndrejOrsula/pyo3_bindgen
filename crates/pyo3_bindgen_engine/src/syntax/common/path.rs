@@ -375,7 +375,7 @@ mod tests {
             }
             // Owned and borrowed conversions must agree with each other too.
             assert_eq!(
-                syn::Ident::try_from(ident.clone()).is_ok(),
+                syn::Ident::try_from(ident).is_ok(),
                 converted.is_ok(),
                 "owned and borrowed ident conversions disagreed on {spelling:?}",
             );

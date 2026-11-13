@@ -889,10 +889,14 @@ describe('starter crates run', { skip: process.env.PLAYGROUND_CARGO !== '1' }, (
     });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /^Python module ready: <module 'greeting'/);
-    const [generated] = readdirSync(join(scratch, 'target-build-rs', 'debug', 'build'))
-      .filter((entry) => entry.startsWith('greeting_bindings-'))
-      .map((entry) => join(scratch, 'target-build-rs', 'debug', 'build', entry, 'out', 'bindings.rs'))
-      .filter((path) => existsSync(path));
+    // Cargo 1.100 moved build-script output from `build/<package>-<hash>/out` to
+    // `build/<package>/<hash>/out`, so search for the file instead of assuming a layout.
+    const buildDir = join(scratch, 'target-build-rs', 'debug', 'build');
+    const generatedFiles = readdirSync(buildDir, { recursive: true })
+      .filter((entry) => entry.startsWith('greeting_bindings') && entry.endsWith(join('out', 'bindings.rs')))
+      .map((entry) => join(buildDir, entry));
+    assert.equal(generatedFiles.length, 1, `expected one generated bindings file under ${buildDir}`);
+    const [generated] = generatedFiles;
     assert.equal(readFileSync(generated, 'utf8'), result.code);
   });
 });

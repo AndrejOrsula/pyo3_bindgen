@@ -783,8 +783,8 @@ impl Module {
                         crate::syntax::common::function_definition::BuilderDecision {
                             bound_member: observed.bound_member.clone(),
                             signature: signature.clone(),
-                            type_ident: builder.clone(),
-                            entry_ident: entry.clone(),
+                            type_ident: builder,
+                            entry_ident: entry,
                             rust_module_segments: Vec::new(),
                             class: None,
                             locations: vec![
@@ -1236,7 +1236,7 @@ impl Module {
                         lowered_type: lowered.clone(),
                         helper_locations: vec![crate::emission::AsyncTaskAnalysisLocation {
                             bound_symbol: emitted.bound_member.to_py(),
-                            rust_module: module_path.clone(),
+                            rust_module: module_path,
                             helper_member: helper_ident.to_string(),
                             location: helper_location,
                             parameters,

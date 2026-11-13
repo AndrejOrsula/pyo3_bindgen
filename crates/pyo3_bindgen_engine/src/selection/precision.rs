@@ -191,78 +191,65 @@ impl<'a> Explanation<'a> {
 
     fn explain_member(&mut self, facts: &AnnotationFacts, member: &EmittedSignature) -> Result<()> {
         match member.signature.kind {
-            MemberKind::Callable(kind) => {
-                self.meter.visit().map_err(resource_error)?;
-                let observed = facts.get_emitted_callable(member, kind).ok_or_else(|| {
-                    inconsistent("missing callable observation for selected signature")
-                })?;
-                if observed.bindings.len() != member.signature.parameters.len() {
-                    return Err(inconsistent("parameter association count"));
-                }
-                self.meter.visit().map_err(resource_error)?;
-                let (source, _) =
-                    analysis::canonical_member(facts, member, &observed.source_member);
-                let symbol_kind = match kind {
-                    CallableKind::Function => SymbolKind::Function,
-                    CallableKind::Method => SymbolKind::Method,
-                    CallableKind::Closure => SymbolKind::Closure,
-                };
-                let parameter_bindings = member
-                    .signature
-                    .parameters
-                    .iter()
-                    .zip(&observed.bindings)
-                    .enumerate();
-                for (ordinal, ((_, typ), binding)) in parameter_bindings {
-                    let kind = binding.original.map_or(
-                        SelectionPositionKind::SyntheticParameter { ordinal },
-                        |ordinal| SelectionPositionKind::Parameter { ordinal },
-                    );
-                    self.explain_slot(member, &source, symbol_kind, kind, &typ.decision)?;
-                }
-                if let SignatureResult::Lowered(typ) = &member.signature.result {
-                    self.explain_slot(
-                        member,
-                        &source,
-                        symbol_kind,
-                        SelectionPositionKind::Return,
-                        &typ.decision,
-                    )?;
-                }
-            }
-            MemberKind::Getter | MemberKind::Setter => {
-                self.meter.visit().map_err(resource_error)?;
-                let property = facts.get_emitted_property(member).ok_or_else(|| {
-                    inconsistent("missing property observation for selected signature")
-                })?;
-                self.meter.visit().map_err(resource_error)?;
-                let (source, _) =
-                    analysis::canonical_member(facts, member, &property.source_member);
-                let (kind, typ) = match member.signature.kind {
-                    MemberKind::Getter => {
-                        let SignatureResult::Lowered(typ) = &member.signature.result else {
-                            return Err(inconsistent("getter result"));
-                        };
-                        if !member.signature.parameters.is_empty() {
-                            return Err(inconsistent("getter parameters"));
-                        }
-                        (SelectionPositionKind::Getter, typ)
-                    }
-                    MemberKind::Setter => {
-                        let [(_, typ)] = member.signature.parameters.as_slice() else {
-                            return Err(inconsistent("setter value slot"));
-                        };
-                        if !matches!(member.signature.result, SignatureResult::Setter) {
-                            return Err(inconsistent("setter result"));
-                        }
-                        (SelectionPositionKind::Setter, typ)
-                    }
-                    MemberKind::Callable(_) => return Err(inconsistent("property member kind")),
-                };
-                self.explain_slot(member, &source, SymbolKind::Property, kind, &typ.decision)?;
-            }
+            MemberKind::Callable(kind) => self.explain_callable(facts, member, kind),
+            MemberKind::Getter | MemberKind::Setter => self.explain_property(facts, member),
+        }
+    }
+
+    fn explain_callable(
+        &mut self,
+        facts: &AnnotationFacts,
+        member: &EmittedSignature,
+        kind: CallableKind,
+    ) -> Result<()> {
+        self.meter.visit().map_err(resource_error)?;
+        let observed = facts
+            .get_emitted_callable(member, kind)
+            .ok_or_else(|| inconsistent("missing callable observation for selected signature"))?;
+        if observed.bindings.len() != member.signature.parameters.len() {
+            return Err(inconsistent("parameter association count"));
+        }
+        self.meter.visit().map_err(resource_error)?;
+        let (source, _) = analysis::canonical_member(facts, member, &observed.source_member);
+        let symbol_kind = callable_symbol_kind(kind);
+        let parameter_bindings = member
+            .signature
+            .parameters
+            .iter()
+            .zip(&observed.bindings)
+            .enumerate();
+        for (ordinal, ((_, typ), binding)) in parameter_bindings {
+            let kind = binding.original.map_or(
+                SelectionPositionKind::SyntheticParameter { ordinal },
+                |ordinal| SelectionPositionKind::Parameter { ordinal },
+            );
+            self.explain_slot(member, &source, symbol_kind, kind, &typ.decision)?;
+        }
+        if let SignatureResult::Lowered(typ) = &member.signature.result {
+            self.explain_slot(
+                member,
+                &source,
+                symbol_kind,
+                SelectionPositionKind::Return,
+                &typ.decision,
+            )?;
         }
         Ok(())
+    }
+
+    fn explain_property(
+        &mut self,
+        facts: &AnnotationFacts,
+        member: &EmittedSignature,
+    ) -> Result<()> {
+        self.meter.visit().map_err(resource_error)?;
+        let property = facts
+            .get_emitted_property(member)
+            .ok_or_else(|| inconsistent("missing property observation for selected signature"))?;
+        self.meter.visit().map_err(resource_error)?;
+        let (source, _) = analysis::canonical_member(facts, member, &property.source_member);
+        let (kind, decision) = property_slot(member)?;
+        self.explain_slot(member, &source, SymbolKind::Property, kind, decision)
     }
 
     fn explain_slot(
@@ -293,27 +280,68 @@ impl<'a> Explanation<'a> {
         for fallback in fallbacks {
             // Charge the target lookup before consulting the original resolution set.
             self.meter.visit().map_err(resource_error)?;
-            if !targets.contains(&fallback.target) {
-                continue;
-            }
-            if !self.positions.contains(&position) {
-                self.meter.visit().map_err(resource_error)?;
-                self.positions.insert(position.clone());
-            }
-            // Charge before the set insertion so a rejected record never leaves an over-limit
-            // semantic result partially constructed.
-            self.meter.visit().map_err(resource_error)?;
-            let record = SelectionFallback {
-                position: position.clone(),
-                target: fallback.target.clone(),
-                reason: fallback.reason,
-            };
-            if self.records.insert(record) && !self.omitted_targets.contains(&fallback.target) {
-                self.meter.visit().map_err(resource_error)?;
-                self.omitted_targets.insert(fallback.target);
+            if targets.contains(&fallback.target) {
+                self.record_fallback(&position, fallback)?;
             }
         }
         Ok(())
+    }
+
+    fn record_fallback(
+        &mut self,
+        position: &SelectionPosition,
+        fallback: IndexedFallback,
+    ) -> Result<()> {
+        if !self.positions.contains(position) {
+            self.meter.visit().map_err(resource_error)?;
+            self.positions.insert(position.clone());
+        }
+        // Charge before the set insertion so a rejected record never leaves an over-limit
+        // semantic result partially constructed.
+        self.meter.visit().map_err(resource_error)?;
+        let record = SelectionFallback {
+            position: position.clone(),
+            target: fallback.target.clone(),
+            reason: fallback.reason,
+        };
+        if self.records.insert(record) && !self.omitted_targets.contains(&fallback.target) {
+            self.meter.visit().map_err(resource_error)?;
+            self.omitted_targets.insert(fallback.target);
+        }
+        Ok(())
+    }
+}
+
+fn callable_symbol_kind(kind: CallableKind) -> SymbolKind {
+    match kind {
+        CallableKind::Function => SymbolKind::Function,
+        CallableKind::Method => SymbolKind::Method,
+        CallableKind::Closure => SymbolKind::Closure,
+    }
+}
+
+/// The one typed slot of a property accessor: a getter's result or a setter's value.
+fn property_slot(member: &EmittedSignature) -> Result<(SelectionPositionKind, &TypeDecision)> {
+    match member.signature.kind {
+        MemberKind::Getter => {
+            let SignatureResult::Lowered(typ) = &member.signature.result else {
+                return Err(inconsistent("getter result"));
+            };
+            if !member.signature.parameters.is_empty() {
+                return Err(inconsistent("getter parameters"));
+            }
+            Ok((SelectionPositionKind::Getter, &typ.decision))
+        }
+        MemberKind::Setter => {
+            let [(_, typ)] = member.signature.parameters.as_slice() else {
+                return Err(inconsistent("setter value slot"));
+            };
+            if !matches!(member.signature.result, SignatureResult::Setter) {
+                return Err(inconsistent("setter result"));
+            }
+            Ok((SelectionPositionKind::Setter, &typ.decision))
+        }
+        MemberKind::Callable(_) => Err(inconsistent("property member kind")),
     }
 }
 
@@ -362,12 +390,12 @@ fn index_fallbacks(
     Ok(index)
 }
 
-fn matching_fallbacks(
+/// Every exact name under which a fallback may have recorded this member as its source.
+fn source_identities(
     member: &EmittedSignature,
     source: &str,
-    fallback_index: &BTreeMap<String, Vec<IndexedFallback>>,
     meter: &mut SelectionMeter<'_>,
-) -> Result<Vec<IndexedFallback>> {
+) -> Result<BTreeSet<String>> {
     let mut source_names = BTreeSet::new();
     // Charge each source-identity node before its path/string clone and tree insertion.
     meter.visit().map_err(resource_error)?;
@@ -384,6 +412,16 @@ fn matching_fallbacks(
             member.signature.member.name().as_py()
         ));
     }
+    Ok(source_names)
+}
+
+fn matching_fallbacks(
+    member: &EmittedSignature,
+    source: &str,
+    fallback_index: &BTreeMap<String, Vec<IndexedFallback>>,
+    meter: &mut SelectionMeter<'_>,
+) -> Result<Vec<IndexedFallback>> {
+    let source_names = source_identities(member, source, meter)?;
 
     let mut matches = BTreeSet::new();
     for name in source_names {
@@ -605,6 +643,81 @@ mod tests {
                             == SelectionPositionKind::Parameter { ordinal: 0 }
                 )
         );
+    }
+
+    /// The references fixture with a read-write property of an unselected type on `pkg.b.B`.
+    fn fixture_with_property() -> SchemaIr {
+        let mut value: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/selection/references.json"
+        ))
+        .expect("selection fixture");
+        let class = value["modules"]
+            .as_array_mut()
+            .expect("modules")
+            .iter_mut()
+            .flat_map(|module| module["classes"].as_array_mut().expect("classes"))
+            .find(|class| class["name"] == "pkg.b.B")
+            .expect("class pkg.b.B");
+        class["properties"] = serde_json::json!([
+            {"name": "value", "py_type": "Item", "setter_type": "Item", "readonly": false}
+        ]);
+        serde_json::from_value(value).expect("selection fixture with a property")
+    }
+
+    #[test]
+    fn property_getter_and_setter_positions_are_explained() {
+        let (_emitted, precision) = selected(
+            fixture_with_property(),
+            &["pkg.b.B"],
+            ReferencedTypes::Dynamic,
+            config(),
+        );
+        let property_positions = precision
+            .fallbacks
+            .iter()
+            .filter(|fallback| fallback.position.symbol_kind() == SymbolKind::Property)
+            .map(|fallback| {
+                (
+                    fallback.position.symbol(),
+                    fallback.position.kind(),
+                    fallback.target(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            property_positions,
+            [
+                ("pkg.b.B.value", SelectionPositionKind::Getter, "pkg.b.Item"),
+                ("pkg.b.B.value", SelectionPositionKind::Setter, "pkg.b.Item"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_target_omitted_at_two_positions_is_charged_once() {
+        // `pkg.exports.echo` names the unselected `Item` in its parameter and its result: two
+        // fallback records, one omitted target. Recording the target is charged once, so the
+        // exact node cost is pinned; charging it per record would raise the minimum.
+        let (emitted, precision) = selected(
+            fixture("references"),
+            &["pkg.exports.echo"],
+            ReferencedTypes::Dynamic,
+            config(),
+        );
+        assert_eq!(precision.fallbacks.len(), 2);
+        assert_eq!(precision.omitted_targets, 1);
+        let source = emitted.selection.as_ref().expect("source selection");
+        let minimum = (0..4096)
+            .find(|limit| {
+                SelectionPrecision::from_selected(
+                    &emitted.decisions,
+                    source,
+                    &BudgetTracker::new(budget(*limit)),
+                )
+                .is_ok()
+            })
+            .expect("precision node boundary");
+        assert_eq!(minimum, 33);
     }
 
     #[test]

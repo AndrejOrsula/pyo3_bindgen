@@ -295,7 +295,7 @@ impl Class {
             if !cfg.is_name_allowed(&name) {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
-                        class_name.join(&name.clone().into()),
+                        class_name.join(&name.into()),
                         crate::selection::acquisition::BlockedKind::Disabled,
                         crate::selection::acquisition::DescendantScope::Exact,
                     );

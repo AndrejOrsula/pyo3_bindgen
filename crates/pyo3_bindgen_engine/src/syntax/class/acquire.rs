@@ -166,7 +166,7 @@ impl Class {
                 if !runtime_override_wins {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
-                            attr_name_full.clone(),
+                            attr_name_full,
                             crate::selection::acquisition::BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
@@ -197,13 +197,13 @@ impl Class {
             {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
-                        attr_name_full.clone(),
+                        attr_name_full,
                         crate::selection::acquisition::BlockedKind::Disabled,
                         DescendantScope::Exact,
                     );
                     if !attr_module.is_empty() {
                         selection.record_blocked(
-                            attr_module.clone(),
+                            attr_module,
                             crate::selection::acquisition::BlockedKind::Disabled,
                             DescendantScope::Subtree,
                         );
@@ -337,12 +337,10 @@ impl Class {
                         attr_name_full,
                         FunctionType::Method {
                             class_path: name.clone(),
-                            typ: partialmethod_type.clone().unwrap_or_else(|| {
-                                match attr_name.as_py() {
-                                    "__init__" => MethodType::Constructor,
-                                    "__call__" => MethodType::Callable,
-                                    _ => MethodType::Unknown,
-                                }
+                            typ: partialmethod_type.unwrap_or_else(|| match attr_name.as_py() {
+                                "__init__" => MethodType::Constructor,
+                                "__call__" => MethodType::Callable,
+                                _ => MethodType::Unknown,
                             }),
                         },
                         class,
@@ -455,7 +453,7 @@ impl Class {
                 if !dir_names.contains(annotation.name.as_py()) {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
-                            name.join(&annotation.name.clone().into()),
+                            name.join(&annotation.name.into()),
                             crate::selection::acquisition::BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );

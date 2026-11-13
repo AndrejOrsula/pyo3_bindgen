@@ -1861,7 +1861,7 @@ fn validate_inheritance(
                 }
             } else {
                 let (node, _) = stack.pop().expect("stack is non-empty");
-                states.insert(node.clone(), VisitState::Complete);
+                states.insert(node, VisitState::Complete);
             }
         }
     }
